@@ -1,6 +1,7 @@
 //! MCP JSON-RPC 2.0 protocol dispatcher and `roots/list` coordinator.
 
 use agy_core::ToolOutput;
+use agy_core::limits::MCP_CALL_BUDGET_SEC;
 use agy_core::paths::{file_uri_to_path, should_request_roots_for_args};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -52,6 +53,7 @@ pub struct McpServer {
     stdin_ended: AtomicBool,
     outbound_tx: RwLock<Option<mpsc::UnboundedSender<OutboundFrame>>>,
     roots_timeout: Duration,
+    call_budget: Duration,
 }
 
 impl McpServer {
@@ -71,7 +73,14 @@ impl McpServer {
             stdin_ended: AtomicBool::new(false),
             outbound_tx: RwLock::new(None),
             roots_timeout: Duration::from_millis(1000),
+            call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_call_budget(mut self, budget: Duration) -> Self {
+        self.call_budget = budget;
+        self
     }
 
     pub async fn attach_outbound(&self, tx: mpsc::UnboundedSender<OutboundFrame>) {
@@ -229,7 +238,28 @@ impl McpServer {
             self.ensure_roots_if_needed(use_content_length).await;
         }
         let default_root = self.default_workspace_root().await;
-        let out = (tool.handler)(args, default_root).await;
+        // Give mutating `apply_edits` a small grace window beyond the production call budget so
+        // post-timeout process-tree cleanup and `rollbackOnVerifyFail` cannot be dropped mid-flight.
+        const MUTATING_ROLLBACK_GRACE: Duration = Duration::from_secs(5);
+        let effective_budget =
+            if name == "apply_edits" && self.call_budget >= Duration::from_secs(10) {
+                self.call_budget.saturating_add(MUTATING_ROLLBACK_GRACE)
+            } else {
+                self.call_budget
+            };
+        let out = match timeout(effective_budget, (tool.handler)(args, default_root)).await {
+            Ok(out) => out,
+            Err(_) => {
+                let budget_label = if self.call_budget.subsec_nanos() == 0 {
+                    format!("{}s", self.call_budget.as_secs())
+                } else {
+                    format!("{}ms", self.call_budget.as_millis())
+                };
+                ToolOutput::err(format!(
+                    "Error: tool '{name}' timed out after {budget_label} call budget."
+                ))
+            }
+        };
 
         json!({
             "jsonrpc": "2.0",
@@ -523,5 +553,133 @@ mod tests {
             .await
             .expect("error");
         assert_eq!(unk_tool["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn tools_call_enforces_call_budget_timeout_and_keeps_serving() {
+        use crate::framing::serve_stdio;
+        use std::time::Instant;
+        use tokio::io::AsyncReadExt;
+
+        let default_server = McpServer::new(Vec::new());
+        assert_eq!(
+            default_server.call_budget,
+            Duration::from_secs(MCP_CALL_BUDGET_SEC)
+        );
+
+        let slow_tool = RegisteredTool {
+            name: "slow_tool".to_string(),
+            definition: json!({ "name": "slow_tool", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, _root| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    ToolOutput::ok("too-late")
+                })
+            }),
+        };
+        let fast_tool = RegisteredTool {
+            name: "fast_tool".to_string(),
+            definition: json!({ "name": "fast_tool", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, _root| Box::pin(async { ToolOutput::ok("fast-ok") })),
+        };
+        let server = Arc::new(
+            McpServer::new(vec![slow_tool, fast_tool]).with_call_budget(Duration::from_millis(80)),
+        );
+
+        let started = Instant::now();
+        let timed_out = server
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": { "name": "slow_tool", "arguments": {} }
+                }),
+                false,
+            )
+            .await
+            .expect("timeout response");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slow tool must time out promptly"
+        );
+        assert!(
+            timed_out.get("error").is_none(),
+            "timeout should return MCP tool result frame, got: {timed_out}"
+        );
+        assert_eq!(timed_out["result"]["isError"], json!(true));
+        let timeout_text = timed_out["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            timeout_text.contains("slow_tool")
+                && timeout_text.contains("timed out")
+                && timeout_text.contains("80ms"),
+            "unexpected timeout message: {timeout_text}"
+        );
+
+        // Subsequent tools/list and fast tools/call continue succeeding immediately.
+        let listed = server
+            .handle_message(
+                json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}),
+                false,
+            )
+            .await
+            .expect("tools/list response");
+        assert_eq!(listed["result"]["tools"].as_array().expect("tools").len(), 2);
+
+        let fast = server
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": { "name": "fast_tool", "arguments": {} }
+                }),
+                false,
+            )
+            .await
+            .expect("fast_tool response");
+        assert_eq!(fast["result"]["isError"], json!(false));
+        assert_eq!(fast["result"]["content"][0]["text"], json!("fast-ok"));
+
+        // Verify over stdio framing that a timed-out call does not break the session stream.
+        let wire = concat!(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":22,"method":"tools/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"fast_tool","arguments":{}}}"#,
+            "\n"
+        );
+        let (mut out_reader, out_writer) = tokio::io::duplex(8192);
+        serve_stdio(Arc::clone(&server), wire.as_bytes(), out_writer).await;
+        let mut raw_out = Vec::new();
+        out_reader
+            .read_to_end(&mut raw_out)
+            .await
+            .expect("read stdio output");
+        let frames: Vec<Value> = String::from_utf8(raw_out)
+            .expect("utf8 output")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json frame"))
+            .collect();
+        assert_eq!(frames.len(), 3, "expected 3 responses, got: {frames:?}");
+        let f_slow = frames
+            .iter()
+            .find(|f| f["id"] == json!(21))
+            .expect("slow response");
+        assert_eq!(f_slow["result"]["isError"], json!(true));
+        let f_list = frames
+            .iter()
+            .find(|f| f["id"] == json!(22))
+            .expect("list response");
+        assert_eq!(f_list["result"]["tools"].as_array().expect("tools").len(), 2);
+        let f_fast = frames
+            .iter()
+            .find(|f| f["id"] == json!(23))
+            .expect("fast response");
+        assert_eq!(f_fast["result"]["isError"], json!(false));
+        assert_eq!(f_fast["result"]["content"][0]["text"], json!("fast-ok"));
     }
 }

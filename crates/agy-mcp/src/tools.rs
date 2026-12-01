@@ -271,7 +271,25 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "showDiff": { "type": "boolean" },
                 "syntaxCheck": { "type": "string", "enum": ["off", "warn", "strict"] },
                 "rollbackOnVerifyFail": { "type": "boolean" },
-                "verify": { "type": "string" },
+                "verify": {
+                    "oneOf": [
+                        { "type": "string" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "command": { "type": "string" },
+                                "cwd": { "type": "string" },
+                                "timeoutSec": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": MCP_CALL_BUDGET_SEC
+                                }
+                            },
+                            "required": ["command"],
+                            "additionalProperties": false
+                        }
+                    ]
+                },
                 "verifyTimeoutSec": {
                     "type": "integer",
                     "minimum": 1,

@@ -6,8 +6,8 @@ use crate::commit::fs_ops::{
 };
 use crate::types::{FileEditInput, MergedEditEntry};
 use agy_core::paths::{
-    is_windows_drive_relative_path, is_windows_reserved_device_path, normalize_lexical,
-    normalize_msys_path, rel_posix_under, resolve_path, to_posix_path,
+    is_windows_reserved_device_path, normalize_lexical, rel_posix_under, resolve_checked_path,
+    to_posix_path,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -266,18 +266,17 @@ pub(crate) fn merge_and_validate_entries(
         }
         let raw_path = entry.path;
         let trimmed_path = raw_path.trim();
-        let norm_raw_path = normalize_msys_path(trimmed_path);
-        if is_windows_drive_relative_path(&norm_raw_path) {
-            errors.push(format!(
-                "{trimmed_path}: Windows drive-relative path is not allowed (pass a workspace-relative path or full drive/UNC absolute path)"
-            ));
-            continue;
-        }
-
-        let abs_path = resolve_path(&raw_path, effective_base);
+        let abs_path = match resolve_checked_path(&raw_path, effective_base) {
+            Ok(p) => p,
+            Err(err) => {
+                let detail = err.strip_prefix("Error: ").unwrap_or(&err);
+                errors.push(format!("{trimmed_path}: {detail}"));
+                continue;
+            }
+        };
         let rel_path = format_edit_display_path(effective_base, &abs_path);
 
-        if let Some(ref raw_ren) = entry.rename_to {
+        let resolved_rename_abs = if let Some(ref raw_ren) = entry.rename_to {
             let trimmed_ren = raw_ren.trim();
             if trimmed_ren.is_empty() || raw_ren.contains('\0') {
                 errors.push(format!(
@@ -285,19 +284,25 @@ pub(crate) fn merge_and_validate_entries(
                 ));
                 continue;
             }
-            let norm_raw_ren = normalize_msys_path(trimmed_ren);
-            if is_windows_drive_relative_path(&norm_raw_ren) {
-                errors.push(format!(
-                    "{rel_path}: 'renameTo' cannot be a Windows drive-relative path ({trimmed_ren:?})"
-                ));
-                continue;
+            match resolve_checked_path(raw_ren, effective_base) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    let detail = err
+                        .strip_prefix("Error: ")
+                        .unwrap_or(&err)
+                        .replacen("path ", "'renameTo' ", 1);
+                    errors.push(format!("{rel_path}: {detail}"));
+                    continue;
+                }
             }
-        }
+        } else {
+            None
+        };
 
         let has_create = entry.create.is_some();
         let has_hunks = !entry.hunks.is_empty();
         let has_delete = entry.delete;
-        let has_rename = entry.rename_to.is_some();
+        let has_rename = resolved_rename_abs.is_some();
 
         if !has_create && !has_hunks && !has_delete && !has_rename {
             errors.push(format!(
@@ -364,8 +369,7 @@ pub(crate) fn merge_and_validate_entries(
         let mut rename_to_abs = None;
         let mut rename_target_path = None;
         let mut rename_rel_path = None;
-        if let Some(raw_rename) = entry.rename_to {
-            let ren_abs = resolve_path(&raw_rename, effective_base);
+        if let Some(ren_abs) = resolved_rename_abs {
             match resolve_safe_paths(&ren_abs, &rel_path, true, false, true, boundary) {
                 Ok(ren_link) => {
                     rename_rel_path = Some(format_edit_display_path(effective_base, &ren_abs));

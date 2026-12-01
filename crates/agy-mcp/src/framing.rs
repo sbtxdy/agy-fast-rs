@@ -64,70 +64,72 @@ fn looks_like_header_prefix(buf: &[u8]) -> bool {
 }
 
 fn try_extract_frame(buf: &mut Vec<u8>) -> ParsedFrame {
-    // Strip leading empty lines between frames.
-    while let Some(&first) = buf.first() {
-        if first == b'\r' || first == b'\n' {
-            buf.remove(0);
-        } else {
-            break;
+    loop {
+        // Strip leading empty lines between frames.
+        let leading_newlines = buf
+            .iter()
+            .take_while(|&&b| b == b'\r' || b == b'\n')
+            .count();
+        if leading_newlines > 0 {
+            buf.drain(..leading_newlines);
         }
-    }
-    if buf.is_empty() {
-        return ParsedFrame::Incomplete;
-    }
-
-    if looks_like_header_prefix(buf) {
-        let Some((hdr_end, sep_len)) = find_header_end(buf) else {
+        if buf.is_empty() {
             return ParsedFrame::Incomplete;
-        };
-        let content_len = match parse_content_length(&buf[..hdr_end]) {
-            Ok(Some(n)) => n,
-            _ => {
+        }
+
+        if looks_like_header_prefix(buf) {
+            let Some((hdr_end, sep_len)) = find_header_end(buf) else {
+                return ParsedFrame::Incomplete;
+            };
+            let content_len = match parse_content_length(&buf[..hdr_end]) {
+                Ok(Some(n)) => n,
+                _ => {
+                    buf.drain(..hdr_end + sep_len);
+                    return ParsedFrame::Payload {
+                        bytes: b"{invalid}".to_vec(),
+                        use_content_length: true,
+                    };
+                }
+            };
+            let Some(total) = hdr_end
+                .checked_add(sep_len)
+                .and_then(|n| n.checked_add(content_len))
+            else {
                 buf.drain(..hdr_end + sep_len);
                 return ParsedFrame::Payload {
                     bytes: b"{invalid}".to_vec(),
                     use_content_length: true,
                 };
+            };
+            if buf.len() < total {
+                return ParsedFrame::Incomplete;
             }
-        };
-        let Some(total) = hdr_end
-            .checked_add(sep_len)
-            .and_then(|n| n.checked_add(content_len))
-        else {
-            buf.drain(..hdr_end + sep_len);
+            let body = buf[hdr_end + sep_len..total].to_vec();
+            buf.drain(..total);
             return ParsedFrame::Payload {
-                bytes: b"{invalid}".to_vec(),
+                bytes: body,
                 use_content_length: true,
             };
-        };
-        if buf.len() < total {
-            return ParsedFrame::Incomplete;
         }
-        let body = buf[hdr_end + sep_len..total].to_vec();
-        buf.drain(..total);
-        return ParsedFrame::Payload {
-            bytes: body,
-            use_content_length: true,
-        };
-    }
 
-    // NDJSON line-delimited mode.
-    if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
-        let mut line = buf[..nl_pos].to_vec();
-        buf.drain(..=nl_pos);
-        if line.last() == Some(&b'\r') {
-            line.pop();
+        // NDJSON line-delimited mode.
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let mut line = buf[..nl_pos].to_vec();
+            buf.drain(..=nl_pos);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            return ParsedFrame::Payload {
+                bytes: line,
+                use_content_length: false,
+            };
         }
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
-            return ParsedFrame::Incomplete;
-        }
-        return ParsedFrame::Payload {
-            bytes: line,
-            use_content_length: false,
-        };
-    }
 
-    ParsedFrame::Incomplete
+        return ParsedFrame::Incomplete;
+    }
 }
 
 async fn dispatch_parsed_value(
@@ -449,5 +451,58 @@ mod framing_tests {
             .expect("tool response");
         let text = tool_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
         assert_ne!(text, "none", "pipelined tools/call should have observed roots from initialize");
+    }
+
+    #[tokio::test]
+    async fn ndjson_skips_whitespace_only_lines_without_stalling_buffered_frames() {
+        use serde_json::json;
+
+        let mut buf =
+            b"\n\r\n   \n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+        match try_extract_frame(&mut buf) {
+            ParsedFrame::Payload {
+                bytes,
+                use_content_length,
+            } => {
+                assert!(!use_content_length);
+                let parsed: Value = serde_json::from_slice(&bytes).expect("valid ping json");
+                assert_eq!(parsed["id"], json!(1));
+                assert_eq!(parsed["method"], json!("ping"));
+            }
+            ParsedFrame::Incomplete => {
+                panic!("whitespace-only leading line must not stall buffered NDJSON frame");
+            }
+        }
+        assert!(buf.is_empty(), "remaining buffer should be empty: {buf:?}");
+
+        // Multiple blank/whitespace lines with trailing unterminated spaces must cleanly yield Incomplete.
+        let mut blank_only = b"\n   \r\n\t \n  ".to_vec();
+        assert!(matches!(
+            try_extract_frame(&mut blank_only),
+            ParsedFrame::Incomplete
+        ));
+        assert_eq!(blank_only, b"  ");
+
+        // End-to-end stdio stream with whitespace-only lines before and between frames serves all frames.
+        let server = Arc::new(McpServer::new(Vec::new()));
+        let input = concat!(
+            "\n\r\n   \n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            "\n   \t \r\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n"
+        );
+        let (mut out_reader, out_writer) = tokio::io::duplex(4096);
+        serve_stdio(server, input.as_bytes(), out_writer).await;
+        let mut out = Vec::new();
+        out_reader.read_to_end(&mut out).await.expect("read output");
+        let frames: Vec<Value> = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(frames.len(), 2, "expected 2 ping responses, got: {frames:?}");
+        assert!(frames.iter().any(|f| f["id"] == json!(1)));
+        assert!(frames.iter().any(|f| f["id"] == json!(2)));
     }
 }

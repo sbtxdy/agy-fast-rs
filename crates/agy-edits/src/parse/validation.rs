@@ -19,10 +19,7 @@ use agy_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
     compute_max_verify_chars_upper,
 };
-use agy_core::paths::{
-    is_windows_drive_relative_path, normalize_msys_path, resolve_path, to_posix_path,
-    validate_existing_dir,
-};
+use agy_core::paths::{resolve_checked_path, to_posix_path, validate_existing_dir};
 use agy_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -183,10 +180,16 @@ fn parse_verify_spec_json(
             };
             let cwd = match map.get("cwd") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.clone()),
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                Some(Value::String(_)) => {
+                    return Err(example_error_result(
+                        "Validation failed (0 files modified) [effects: none]:\n- 'verify.cwd' must be a non-empty string (omit or pass null to use workspace cwd).",
+                        max_bytes,
+                    ));
+                }
                 Some(_) => {
                     return Err(example_error_result(
-                        "Validation failed (0 files modified) [effects: none]:\n- 'verify.cwd' must be a string.",
+                        "Validation failed (0 files modified) [effects: none]:\n- 'verify.cwd' must be a non-empty string.",
                         max_bytes,
                     ));
                 }
@@ -343,20 +346,29 @@ pub(crate) fn prepare_request_batch(
                 max_bytes,
             ));
         }
+        if let Some(ref raw_cwd) = v.cwd
+            && raw_cwd.trim().is_empty()
+        {
+            return Err(example_error_result(
+                "Validation failed (0 files modified) [effects: none]:\n- 'verify.cwd' must be a non-empty string (omit or pass null to use workspace cwd).",
+                max_bytes,
+            ));
+        }
         if !request.dry_run
             && let Some(ref raw_cwd) = v.cwd
         {
-            let trimmed_cwd = raw_cwd.trim();
-            let norm_cwd = normalize_msys_path(trimmed_cwd);
-            if is_windows_drive_relative_path(&norm_cwd) {
-                return Err(clamp_output_to_bytes(
-                    ToolOutput::err(format!(
-                        "Validation failed (0 files modified) [effects: none]:\n- Error: 'verify.cwd' cannot be a Windows drive-relative path ({trimmed_cwd:?})."
-                    )),
-                    max_bytes,
-                ));
-            }
-            let resolved = resolve_path(raw_cwd, &norm_base);
+            let resolved = match resolve_checked_path(raw_cwd, &norm_base) {
+                Ok(p) => p,
+                Err(err) => {
+                    let scoped = err.replacen("Error: path ", "Error: 'verify.cwd' ", 1);
+                    return Err(clamp_output_to_bytes(
+                        ToolOutput::err(format!(
+                            "Validation failed (0 files modified) [effects: none]:\n- {scoped}"
+                        )),
+                        max_bytes,
+                    ));
+                }
+            };
             if !allow_outside_cwd {
                 let canon_verify = canonicalize_target_path(&resolved);
                 let canon_ok = is_path_within_dir(&canon_verify, &canon_base);

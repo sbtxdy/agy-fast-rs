@@ -145,6 +145,11 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
     {
         errors.push("'regexFlags' requires 'regex: true'".to_string());
     }
+    if regex && ignore_indentation {
+        errors.push(
+            "'regex: true' cannot be combined with 'ignoreIndentation: true'".to_string(),
+        );
+    }
 
     if !errors.is_empty() {
         return Err(errors);

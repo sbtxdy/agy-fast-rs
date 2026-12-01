@@ -466,6 +466,13 @@ pub(crate) fn plan_hunks_for_content(
             ));
             continue;
         }
+        if hunk.regex && hunk.ignore_indentation {
+            errors.push(format!(
+                "{display_path} hunk #{}: 'regex: true' cannot be combined with 'ignoreIndentation: true'",
+                idx + 1
+            ));
+            continue;
+        }
         let (window_start, window_end) = match get_line_window_offsets(
             normalized_content,
             &line_starts,

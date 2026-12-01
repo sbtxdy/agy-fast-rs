@@ -250,9 +250,7 @@ pub(crate) async fn run_search_cli(
     query.multiline = multiline;
     query.output_mode = parsed_mode;
     query.sort_by = parsed_sort;
-    if let Some(cs) = case_sensitive {
-        query.case_sensitive = cs;
-    }
+    query.case_sensitive = case_sensitive.unwrap_or(parsed_type != SearchQueryType::Glob);
     if let Some(c) = context_lines {
         query.context_lines = c;
     }

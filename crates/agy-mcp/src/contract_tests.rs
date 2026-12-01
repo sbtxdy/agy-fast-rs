@@ -36,6 +36,20 @@ fn schema_property_keys(schema: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+fn apply_edits_verify_object_schema(apply_schema: &Value) -> &Value {
+    let variants = apply_schema["properties"]["verify"]["oneOf"]
+        .as_array()
+        .expect("apply_edits verify oneOf array");
+    assert!(
+        variants.iter().any(|v| v["type"] == "string"),
+        "apply_edits verify oneOf must allow string command"
+    );
+    variants
+        .iter()
+        .find(|v| v["type"] == "object")
+        .expect("apply_edits verify oneOf must allow object spec")
+}
+
 #[test]
 fn registry_tools_filter_and_cli_help_stay_aligned() {
     let registered = register_default_tools(None, None);
@@ -108,6 +122,12 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
     let edits = registered_schema_by_name("apply_edits");
     assert_eq!(edits["properties"]["edits"]["maxItems"], MAX_EDITS_PER_CALL);
     assert_eq!(edits["properties"]["verifyTimeoutSec"]["maximum"], MCP_CALL_BUDGET_SEC);
+    let verify_obj = apply_edits_verify_object_schema(&edits);
+    assert_eq!(verify_obj["properties"]["timeoutSec"]["minimum"], 1);
+    assert_eq!(
+        verify_obj["properties"]["timeoutSec"]["maximum"],
+        MCP_CALL_BUDGET_SEC
+    );
 
     let outline = registered_schema_by_name("quick_outline");
     assert_eq!(outline["properties"]["paths"]["maxItems"], MAX_OUTLINES);
@@ -229,6 +249,16 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("verify", "--verify"),
             ("verifyTimeoutSec", "--verify-timeout"),
             ("maxVerifyChars", "--max-verify-chars"),
+        ],
+    );
+    assert_schema_props_documented_in_help(
+        "apply_edits.verify",
+        "apply",
+        apply_edits_verify_object_schema(&edits),
+        &[
+            ("command", "--verify"),
+            ("cwd", "--verify-cwd"),
+            ("timeoutSec", "--verify-timeout"),
         ],
     );
 
@@ -366,12 +396,12 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    // Compact JSON UTF-8 byte ceilings (~8-10% headroom over verified baselines:
-    // batch_search=1426B, apply_edits=1351B, quick_outline=794B, diff_impact=580B, dep_graph=655B)
+    // Compact JSON UTF-8 byte ceilings (~6-10% headroom over verified baselines:
+    // batch_search=1426B, apply_edits=1558B, quick_outline=794B, diff_impact=580B, dep_graph=655B)
     // to catch accidental schema bloat without trimming parameter contracts.
     let expected_ceilings: &[(&str, usize)] = &[
         ("batch_search", 1_570),
-        ("apply_edits", 1_490),
+        ("apply_edits", 1_650),
         ("quick_outline", 880),
         ("diff_impact", 640),
         ("dep_graph", 725),
@@ -399,8 +429,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
     }
 
     assert!(
-        eager_total <= 3_860,
-        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 3860B)"
+        eager_total <= 4_020,
+        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 4020B)"
     );
     assert!(
         lazy_total <= 1_340,
@@ -574,6 +604,16 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     assert_eq!(
         hunk_schema_keys, hunk_whitelist,
         "apply_edits hunk schema properties drifted from HUNK_KEYS"
+    );
+
+    let verify_obj = apply_edits_verify_object_schema(apply_schema);
+    assert_eq!(verify_obj["additionalProperties"], Value::Bool(false));
+    assert_eq!(verify_obj["required"], serde_json::json!(["command"]));
+    let verify_schema_keys = collect_props(verify_obj);
+    let verify_whitelist: BTreeSet<&str> = agy_edits::VERIFY_SPEC_KEYS.iter().copied().collect();
+    assert_eq!(
+        verify_schema_keys, verify_whitelist,
+        "apply_edits verify object schema properties drifted from VERIFY_SPEC_KEYS"
     );
 }
 

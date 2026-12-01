@@ -24,6 +24,7 @@ pub(crate) async fn run_apply_cli(
     let mut syntax_check: Option<SyntaxCheckMode> = None;
     let mut rollback_on_verify_fail = false;
     let mut verify_cmd: Option<String> = None;
+    let mut verify_cwd: Option<String> = None;
     let mut verify_timeout: Option<u64> = None;
     let mut max_verify_chars: Option<usize> = None;
     let mut i = 0;
@@ -44,6 +45,15 @@ pub(crate) async fn run_apply_cli(
             "--no-syntax-check" => syntax_check = Some(SyntaxCheckMode::Off),
             "--rollback-on-verify-fail" => rollback_on_verify_fail = true,
             "--verify" => verify_cmd = Some(take_value(args, &mut i, inline_val, "--verify")?),
+            "--verify-cwd" => {
+                let raw = take_value(args, &mut i, inline_val, "--verify-cwd")?;
+                if raw.trim().is_empty() {
+                    return Err(CliOutcome::usage_err(
+                        "Error: option '--verify-cwd' cannot be empty.",
+                    ));
+                }
+                verify_cwd = Some(raw);
+            }
             "--verify-timeout" => {
                 let raw = take_value(args, &mut i, inline_val, "--verify-timeout")?;
                 verify_timeout = Some(parse_int_flag(
@@ -73,6 +83,12 @@ pub(crate) async fn run_apply_cli(
             }
         }
         i += 1;
+    }
+
+    if verify_cwd.is_some() && verify_cmd.is_none() {
+        return Err(CliOutcome::usage_err(
+            "Error: '--verify-cwd' requires '--verify <CMD>'.",
+        ));
     }
 
     let (payload, json_cwd) = common
@@ -110,12 +126,15 @@ pub(crate) async fn run_apply_cli(
     if let Some(cmd) = verify_cmd {
         request.verify = Some(VerifySpec {
             command: cmd,
-            cwd: None,
-            timeout_sec: None,
+            cwd: verify_cwd,
+            timeout_sec: verify_timeout,
         });
     }
     if let Some(t) = verify_timeout {
         request.verify_timeout_sec = Some(t);
+        if let Some(ref mut v) = request.verify {
+            v.timeout_sec = Some(t);
+        }
     }
     if let Some(mvc) = max_verify_chars {
         request.max_verify_chars = Some(mvc);

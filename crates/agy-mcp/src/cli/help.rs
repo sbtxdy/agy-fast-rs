@@ -84,8 +84,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --file-type <TYPE>       Language/file type shorthand (e.g. rs, ts, py, md)\n\
                -m, --mode <MODE>        content (default) | files_with_matches | count | summary\n\
                --sort <BY>              path (default) | mtime\n\
-               -i, --ignore-case        Case-insensitive matching\n\
-               -s, --case-sensitive     Case-sensitive matching (default)\n\
+               -i, --ignore-case        Case-insensitive matching (default for glob)\n\
+               -s, --case-sensitive     Case-sensitive matching (default for text/regex)\n\
                -U, --multiline          Enable multiline matching\n\
                -C, --context <N>        Context lines around matches (0..=10)\n\
                --max-results <N>        Max matches/files per query (1..=200, default: 40)\n\
@@ -128,6 +128,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-syntax-check        Shorthand for --syntax-check off\n\
                --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\
                --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
+               --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd)\n\
                --verify-timeout <SEC>   Inline verify timeout in seconds (1..=150)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\

@@ -11,8 +11,8 @@ use crate::parse::validation::{
 use crate::plan::planner::plan_batch_entries;
 use crate::{
     ApplyEditsRequest, EDIT_ENTRY_KEYS, EditHunk, FileEditInput, HUNK_KEYS, TOP_LEVEL_KEYS,
-    VERIFY_SPEC_KEYS, run_apply_edits, run_apply_edits_request, run_apply_edits_with_outside_cwd,
-    run_apply_edits_with_provider,
+    VERIFY_SPEC_KEYS, VerifySpec, run_apply_edits, run_apply_edits_request,
+    run_apply_edits_with_outside_cwd, run_apply_edits_with_provider,
 };
 use agy_core::AstAnalyzer;
 use agy_core::process::find_windows_git_bash;
@@ -915,5 +915,150 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
         !delta_ok.is_error,
         "pre-existing real Tree-sitter error must not fail clean delta edit: {}",
         delta_ok.text
+    );
+}
+
+#[tokio::test]
+async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verify_cwd() {
+    let dir = TestDir::new("strict-mutex-and-verify-cwd");
+    let file = dir.path().join("app.txt");
+    let orig = "hello = 1\n";
+    fs::write(&file, orig).expect("seed app.txt");
+
+    // 1. `regex: true` + `ignoreIndentation: true` rejected in JSON path with zero side effects.
+    let mutex_json = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "app.txt",
+                "hunks": [{
+                    "target": "hello = (\\d+)",
+                    "replacement": "hello = 2",
+                    "regex": true,
+                    "ignoreIndentation": true
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        mutex_json.is_error
+            && mutex_json.text.contains("[effects: none]")
+            && mutex_json.text.contains("regex: true")
+            && mutex_json.text.contains("ignoreIndentation: true"),
+        "expected regex+ignoreIndentation rejection, got: {}",
+        mutex_json.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+
+    // 2. `regex: true` + `ignore_indentation: true` rejected in typed request path too.
+    let mutex_typed = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "app.txt".to_string(),
+                hunks: vec![EditHunk {
+                    target: r"hello = (\d+)".to_string(),
+                    replacement: "hello = 2".to_string(),
+                    regex: true,
+                    ignore_indentation: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        mutex_typed.is_error
+            && mutex_typed.text.contains("[effects: none]")
+            && mutex_typed.text.contains("regex: true")
+            && mutex_typed.text.contains("ignoreIndentation: true"),
+        "expected typed regex+ignoreIndentation rejection, got: {}",
+        mutex_typed.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+
+    // 3. Whitespace-only `verify.cwd` rejected in JSON (both live and dryRun) and typed paths.
+    for blank_cwd in ["", "   \t "] {
+        for dry_run in [false, true] {
+            let blank_json = run_apply_edits(
+                json!({
+                    "dryRun": dry_run,
+                    "verify": { "command": "echo hi", "cwd": blank_cwd },
+                    "edits": [{
+                        "path": "app.txt",
+                        "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }]
+                    }]
+                }),
+                dir.path(),
+                default_cfg(),
+            )
+            .await;
+            assert!(
+                blank_json.is_error
+                    && blank_json.text.contains("verify.cwd")
+                    && blank_json.text.contains("[effects: none]"),
+                "expected blank verify.cwd error (dry_run={dry_run}, cwd={blank_cwd:?}): {}",
+                blank_json.text
+            );
+        }
+    }
+
+    let blank_typed = run_apply_edits_request(
+        ApplyEditsRequest {
+            dry_run: true,
+            verify: Some(VerifySpec {
+                command: "echo hi".to_string(),
+                cwd: Some("  \n ".to_string()),
+                timeout_sec: None,
+            }),
+            edits: vec![FileEditInput {
+                path: "app.txt".to_string(),
+                hunks: vec![EditHunk {
+                    target: "hello = 1".to_string(),
+                    replacement: "hello = 2".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        blank_typed.is_error
+            && blank_typed.text.contains("verify.cwd")
+            && blank_typed.text.contains("[effects: none]"),
+        "expected typed blank verify.cwd rejection, got: {}",
+        blank_typed.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+
+    // 4. `verify.cwd: null` remains accepted as omitted.
+    let null_cwd = run_apply_edits(
+        json!({
+            "dryRun": true,
+            "verify": { "command": "echo hi", "cwd": null },
+            "edits": [{
+                "path": "app.txt",
+                "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !null_cwd.is_error,
+        "verify.cwd: null must remain allowed: {}",
+        null_cwd.text
     );
 }

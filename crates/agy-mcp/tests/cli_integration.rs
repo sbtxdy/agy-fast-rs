@@ -809,6 +809,7 @@ fn cli_mcp_flag_misuse_emits_actionable_hints() {
         (&["search", "--maxResults", "10", "foo"], "'--max-results'"),
         (&["outline", "--exportedOnly", "a.rs"], "'--exported'"),
         (&["apply", "--dryRun"], "'--dry-run'"),
+        (&["apply", "--verifyCwd", "sub"], "'--verify-cwd <DIR>'"),
         (&["apply", "--maxChars", "1000"], "'--max-verify-chars <N>'"),
         (&["snapshot", "--maxChars", "1000"], "'--max-bytes <N>'"),
         (&["diff-impact", "--withCallers"], "'--with-callers'"),
@@ -823,5 +824,147 @@ fn cli_mcp_flag_misuse_emits_actionable_hints() {
             err.contains("Hint:") && err.contains(expected_hint),
             "args={args:?}, expected {expected_hint} in stderr: {err}"
         );
+    }
+}
+
+#[test]
+fn apply_verify_cwd_flag_and_validation() {
+    let parent = TempDirGuard::new("apply-verify-cwd");
+    let ws = parent.path().join("ws");
+    let sub = ws.join("sub");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir_all(&sub).expect("mkdir sub");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    std::fs::write(sub.join("marker.txt"), "ok\n").expect("seed marker");
+    let target = ws.join("hello.txt");
+    std::fs::write(&target, "val = 1\n").expect("seed hello.txt");
+
+    let patch = json!([
+        {
+            "path": "hello.txt",
+            "hunks": [{ "target": "val = 1", "replacement": "val = 2" }]
+        }
+    ])
+    .to_string();
+
+    // 1. `--verify-cwd` without `--verify` fails fast with exit 2.
+    let no_verify = run_bin(
+        &["apply", "--json-stdin", "--verify-cwd", "sub"],
+        Some(&ws),
+        Some(patch.as_bytes()),
+    );
+    assert_eq!(
+        no_verify.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_str(&no_verify)
+    );
+    assert!(
+        stderr_str(&no_verify).contains("--verify-cwd")
+            && stderr_str(&no_verify).contains("--verify"),
+        "stderr: {}",
+        stderr_str(&no_verify)
+    );
+
+    // 2. Blank `--verify-cwd` fails fast with exit 2.
+    let blank_cwd = run_bin(
+        &[
+            "apply",
+            "--json-stdin",
+            "--verify",
+            "echo ok",
+            "--verify-cwd",
+            "   ",
+        ],
+        Some(&ws),
+        Some(patch.as_bytes()),
+    );
+    assert_eq!(
+        blank_cwd.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_str(&blank_cwd)
+    );
+    assert!(stderr_str(&blank_cwd).contains("--verify-cwd"));
+
+    // 3. Escaping `--verify-cwd` is blocked by workspace boundary (exit 1, zero disk writes).
+    let escaped = run_bin_with_env(
+        &[
+            "apply",
+            "--json-stdin",
+            "--verify",
+            "echo ok",
+            "--verify-cwd",
+            "../outside",
+        ],
+        Some(&ws),
+        Some(patch.as_bytes()),
+        &[],
+        &["AGY_FAST_ALLOW_OUTSIDE_CWD"],
+    );
+    assert_eq!(
+        escaped.status.code(),
+        Some(1),
+        "stderr: {}",
+        stderr_str(&escaped)
+    );
+    assert!(
+        stderr_str(&escaped).contains("verify.cwd")
+            && stderr_str(&escaped).contains("escape workspace cwd"),
+        "stderr: {}",
+        stderr_str(&escaped)
+    );
+    assert_eq!(std::fs::read_to_string(&target).expect("unchanged"), "val = 1\n");
+
+    // 4. Valid `--verify` + `--verify-cwd sub` executes inside `sub` and commits edits.
+    let ok = run_bin(
+        &[
+            "apply",
+            "--json-stdin",
+            "--verify",
+            "test -f marker.txt",
+            "--verify-cwd",
+            "sub",
+        ],
+        Some(&ws),
+        Some(patch.as_bytes()),
+    );
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stdout={}, stderr={}",
+        stdout_str(&ok),
+        stderr_str(&ok)
+    );
+    assert!(stdout_str(&ok).contains("Verify [PASS in "), "{}", stdout_str(&ok));
+    assert_eq!(std::fs::read_to_string(&target).expect("updated"), "val = 2\n");
+}
+
+#[test]
+fn non_tty_missing_positionals_return_usage_error_instead_of_reading_stdin() {
+    let ws = TempDirGuard::new("non-tty-usage");
+    let cases: &[(&[&str], &str)] = &[
+        (&["search"], "missing search <PATTERN>"),
+        (&["outline"], "provide at least one file path"),
+        (&["dep-graph"], "provide at least one file or directory path"),
+    ];
+
+    for (args, expected) in cases {
+        for stdin_payload in [None, Some(&b""[..]), Some(&b"{\"ignored\":true}"[..])] {
+            let out = run_bin(args, Some(ws.path()), stdin_payload);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "args={args:?}, stdin={stdin_payload:?}, stderr={}",
+                stderr_str(&out)
+            );
+            let err = stderr_str(&out);
+            assert!(
+                err.contains(expected)
+                    && !err.contains("empty JSON input")
+                    && !err.contains("invalid JSON input"),
+                "args={args:?}, stdin={stdin_payload:?}, expected usage error '{expected}', got: {err}"
+            );
+        }
     }
 }

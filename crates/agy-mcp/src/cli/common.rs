@@ -4,7 +4,7 @@ use agy_core::ToolOutput;
 use agy_core::ToolRuntimeConfig;
 use agy_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use agy_core::limits::{MCP_CALL_BUDGET_SEC, MIN_INLINE_MAX_BYTES, resolve_inline_max_bytes};
-use agy_core::paths::{is_windows_drive_relative_path, resolve_path, validate_existing_dir};
+use agy_core::paths::{resolve_checked_path, resolve_path, validate_existing_dir};
 use serde_json::{Map, Value};
 use std::fmt::Display;
 use std::io::IsTerminal;
@@ -141,8 +141,7 @@ impl CommonCliFlags {
     pub(crate) fn wants_json(&self, has_positionals: bool, stdin_override: Option<&str>) -> bool {
         self.json_file.is_some()
             || self.json_stdin
-            || (!has_positionals
-                && (stdin_override.is_some() || !std::io::stdin().is_terminal()))
+            || (!has_positionals && stdin_override.is_some())
     }
 
     pub(crate) async fn load_json_object(
@@ -262,6 +261,7 @@ fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
         "--rollbackOnVerifyFail" if subcmd == "apply" => {
             Some("Hint: use '--rollback-on-verify-fail'.")
         }
+        "--verifyCwd" if subcmd == "apply" => Some("Hint: use '--verify-cwd <DIR>'."),
         "--verifyTimeoutSec" if subcmd == "apply" => {
             Some("Hint: use '--verify-timeout <SEC>'.")
         }
@@ -366,14 +366,9 @@ pub(crate) fn resolve_cli_cwd(
 
     let target = match chosen {
         None => proc_cwd,
-        Some(raw) => {
-            if is_windows_drive_relative_path(raw) {
-                return Err(CliOutcome::usage_err(format!(
-                    "Error: --cwd cannot be a Windows drive-relative path ({raw:?}). Pass a full drive-letter path (e.g. D:/path/to/repo)."
-                )));
-            }
-            resolve_path(raw, &proc_cwd)
-        }
+        Some(raw) => resolve_checked_path(raw, &proc_cwd).map_err(|err| {
+            CliOutcome::usage_err(err.replacen("Error: path ", "Error: --cwd ", 1))
+        })?,
     };
 
     validate_existing_dir(&target, "cwd").map_err(CliOutcome::usage_err)

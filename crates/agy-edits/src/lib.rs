@@ -100,6 +100,7 @@ async fn run_apply_edits_request_inner(
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     allow_outside_cwd: bool,
 ) -> ToolOutput {
+    let call_started = std::time::Instant::now();
     let max_bytes = config.inline_max_bytes;
     let workspace_engine = config.workspace_engine;
 
@@ -292,13 +293,22 @@ async fn run_apply_edits_request_inner(
     let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
 
     // Phase 3: optional inline verify (only when not dryRun and all writes succeeded).
+    // Reserve cleanup/rollback headroom inside `MCP_CALL_BUDGET_SEC` so process-tree teardown
+    // and `rollbackOnVerifyFail` always finish before an outer MCP timeout can drop the future.
+    const INLINE_VERIFY_CLEANUP_HEADROOM_SECS: u64 = 5;
     if !batch.dry_run
         && let Some(ref verify_spec) = batch.verify
     {
+        let elapsed_secs = call_started.elapsed().as_secs();
+        let safe_budget_cap = agy_core::limits::MCP_CALL_BUDGET_SEC
+            .saturating_sub(INLINE_VERIFY_CLEANUP_HEADROOM_SECS)
+            .saturating_sub(elapsed_secs)
+            .max(1);
+        let effective_verify_timeout_sec = batch.verify_timeout_sec.min(safe_budget_cap);
         let out = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             base_cwd,
-            verify_timeout_sec: batch.verify_timeout_sec,
+            verify_timeout_sec: effective_verify_timeout_sec,
             max_verify_chars: batch.max_verify_chars,
             show_diff: batch.show_diff,
             rollback_on_verify_fail: batch.rollback_on_verify_fail,
