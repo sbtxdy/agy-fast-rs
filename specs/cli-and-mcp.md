@@ -1,6 +1,6 @@
 # 模块规格：双壳入口、校验与启动快照（MCP / CLI / `verify` / `snapshot`）
 
-> 状态：现状基准（v0.4.0）
+> 状态：现状基准（v0.4.1）
 > 负责目录：`crates/agy-mcp/src/`、`crates/agy-verify/src/`、`crates/agy-snapshot/src/`
 
 ## 1. 解决什么问题（Problem）

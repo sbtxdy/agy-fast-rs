@@ -1,7 +1,7 @@
 {
   "name": "agy-fast",
   "displayName": "agy-fast",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "High-performance Rust dual-shell (MCP + CLI) workspace accelerator with live trigram/AST search, 18 Tree-sitter + 12 lightweight symbol outlines, atomic CAS edits, AST diff impact, static dependency graphs, noise-compacted verify, and instant session snapshots.",
   "logo": "assets/logo.svg",
   "author": {

@@ -1,6 +1,6 @@
 # 模块规格：底层工作区引擎与通用底座（`agy-core`）
 
-> 状态：现状基准（v0.4.0）
+> 状态：现状基准（v0.4.1）
 > 负责目录：`crates/agy-core/src/workspace/`、`crates/agy-core/src/{args,budget,encoding,git,lang,lex,lib,limits,paths,process,rayon_bridge,toml}.rs`
 
 ## 1. 解决什么问题（Problem）

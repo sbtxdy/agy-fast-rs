@@ -1,6 +1,6 @@
 # 模块规格：代码结构大纲与 AST 引擎（`quick_outline` / `agy-fast outline`）
 
-> 状态：现状基准（v0.4.0）
+> 状态：现状基准（v0.4.1）
 > 负责目录：`crates/agy-outline/src/`
 
 ## 1. 解决什么问题（Problem）

@@ -1,6 +1,6 @@
 # 模块规格：插件打包、配置模板与本机同步（`plugin/`、`scripts/`、`rules/`、`skills/`）
 
-> 状态：现状基准（v0.4.0）
+> 状态：现状基准（v0.4.1）
 > 负责目录：`plugin/`、`scripts/sync-plugin.ps1`、`scripts/install-plugin.sh`、`rules/AGENTS.md`、`skills/*/SKILL.md`、`.github/workflows/{ci,release}.yml`
 
 ## 1. 解决什么问题（Problem）

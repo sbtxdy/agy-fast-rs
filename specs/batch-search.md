@@ -1,6 +1,6 @@
 # 模块规格：并行搜索工具（`batch_search` / `agy-fast search`）
 
-> 状态：现状基准（v0.4.0）
+> 状态：现状基准（v0.4.1）
 > 负责目录：`crates/agy-search/src/`
 
 ## 1. 解决什么问题（Problem）

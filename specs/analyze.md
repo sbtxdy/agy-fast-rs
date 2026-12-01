@@ -1,6 +1,6 @@
 # 模块规格：改动影响与静态依赖图（`diff_impact`、`dep_graph`）
 
-> 状态：现状基准（v0.4.0）
+> 状态：现状基准（v0.4.1）
 > 负责目录：`crates/agy-analyze/src/`
 
 ## 1. 解决什么问题（Problem）

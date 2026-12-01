@@ -4,6 +4,23 @@ All notable changes to `agy-fast-rs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-02
+
+Stability, monorepo, multi-language outline, MCP/CLI ergonomics, and plugin sync release.
+
+### Added
+- **Default Lockfile Filtering (`agy-search`)**: `text`/`regex` directory scans skip common lockfiles (`is_lockfile_path`) by default when `!includeIgnored` across cold, fused, and indexed paths, while preserving explicit lockfile `glob`/`path`, `includeIgnored: true`, and `type: "glob"` lookups.
+- **Re-export Outlines & Vue/Svelte AST Support (`agy-outline`)**: Added `[reexport]` extraction for TS/JS barrel re-exports (`export { ... } from`, `export type { ... } from`, `export * [as ns] from`) and Rust `pub use`; added Vue/Svelte `<script>` `check_syntax` with accurate line/column offsets and `<template>`/`<style>` comment noise spans.
+- **Release Auto-Detection & Custom Rule Protection (`scripts/`)**: `sync-plugin.ps1` and `install-plugin.sh` auto-detect prebuilt sibling binaries when `Cargo.toml` is absent, preserve customized `rules/` files via `.rules-sha256` unless `-ForceRules`/`--force-rules` is passed, and normalize relative `--plugin-dir` / `-PluginDir` paths.
+- **Object-Form `verify` MCP Schema & CLI `--verify-cwd` (`agy-mcp`, `agy-edits`)**: Exposed `{ command, cwd?, timeoutSec? }` in `apply_edits` MCP schema (locked in `contract_tests` against `VERIFY_SPEC_KEYS`) and added `--verify-cwd <DIR>` to `agy-fast apply`.
+
+### Fixed
+- **Workspace Engine Concurrency, Memory Cap & Hot Refresh (`agy-core`)**: Eliminated split-lock empty/half-built states during `full_catalog_sync` and `populate_content_and_trigrams`; enforced the 256 MiB cross-repo LRU budget (releasing `content_partial` texts, counting trigram memory, and adding `shrink_to_fit()` after trigram deduplication); aligned `MAX_INDEXED_FILE_BYTES` to 2 MiB; routed atomic rename overwrites through incremental dirty paths instead of full rescans; unified `FileAstCache` path-key normalization and Windows case-insensitive delete/event handling; fixed `collapse_compact_ws` potential underflow.
+- **Indexed Search Parity & `glob` Case Default (`agy-search`, `agy-mcp`)**: Fixed MCP index returning false empties when `cwd`/`path` enters hidden, `DEFAULT_IGNORE_DIRS`, or `.gitignore`-excluded subdirectories; aligned `type: "glob"` default `caseSensitive` to `false` across MCP and CLI.
+- **GB18030 Auto Fallback & Multi-Language Outlines (`agy-outline`)**: Enabled UTF-8 -> GB18030 auto fallback in `quick_outline` (eliminating garbled Chinese & `FileAstCache` poisoning); fixed Vue/Svelte/HTML/JSON `signatures: true` truncation, C++/Java/C# container nesting depth (`MAX_CONTAINER_DEPTH = 8`), Kotlin/Swift inline `@Annotation` and indentation handling, `filter` miscompiling code literals (`#[test]`, `operator()`, `(s *Server)`) as regex, and BOM stripping across all `AstAnalyzer` entry points.
+- **Monorepo Dependency Resolution & Cache Safety (`agy-analyze`)**: Discovered subpackage `tsconfig.json`/`jsconfig.json` (with TypeScript 5.5+ `${configDir}`) and subdirectory `go.mod` via `known_files`; promoted JS/TS subpackage `cwd` to enclosing `pnpm-workspace.yaml`/`workspaces` roots; guarded `DepDirection::Deps` cache writebacks against stale content generations; fixed `diff_impact` non-AST untracked file hint.
+- **MCP Timeout Enforcement, Rollback Headroom & Framing (`agy-mcp`, `agy-edits`)**: Enforced `MCP_CALL_BUDGET_SEC` (150s) timeout in `McpServer` with 5s cleanup/rollback headroom for `apply_edits` inline verify so `rollbackOnVerifyFail` is never dropped mid-flight; skipped NDJSON whitespace-only lines without stalling buffered frames; stopped non-TTY CLI commands from implicitly reading stdin without `--json-stdin`; rejected conflicting `regex + ignoreIndentation` and blank `verify.cwd`; aligned `rules/AGENTS.md` `bestEffort` guidance with atomic defaults.
+
 ## [0.4.0] - 2026-12-01
 
 Initial public open-source release.

@@ -17,7 +17,7 @@
 - **响应字节硬上限**：所有工具返回内容必须严格 `<= inline_max_bytes`（默认 `9,800 B`），并在合法 UTF-8 字符边界截断（`agy_core::budget`）。
 - **立即退出防挂死**：`crates/agy-mcp/src/main.rs` 退出前必须刷新 stdio 并调用 `std::process::exit(...)`，防止宿主未关闭的 stdin 或孤儿校验子进程阻塞运行时销毁。
 - **Windows 句柄与文件锁安全**：`WorkspaceEngine` 必须在 `std::env::temp_dir()` 下跳过系统目录监听（改用 stat-diff，防止测试清理触发 `EBUSY`）；`gix_odb::Store` 读完 Git 对象后必须立即释放（防止 Windows packfile mmap 锁死）；`apply_edits` 在 `COMMIT_MUTEX` + 256 槽文件锁下提交，失败零临时/备份文件残留。
-- **强类型请求、四处防漂移与版本锁步**：各功能 crate 须暴露强类型 `*Request` + `run_*_request(...)` 与 `parse_*_from_json(...)`（保留宿主参数序列化损坏诊断）；任何参数或上限改动必须同步更新 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与 `contract_tests.rs`（含 MCP Schema 字节预算）；`Cargo.toml` 版本号必须与 `plugin/plugin.json` 严格一致（当前 `0.4.0`）。
+- **强类型请求、四处防漂移与版本锁步**：各功能 crate 须暴露强类型 `*Request` + `run_*_request(...)` 与 `parse_*_from_json(...)`（保留宿主参数序列化损坏诊断）；任何参数或上限改动必须同步更新 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与 `contract_tests.rs`（含 MCP Schema 字节预算）；`Cargo.toml` 版本号必须与 `plugin/plugin.json` 严格一致（当前 `0.4.1`）。
 
 ## 2. 规格驱动开发（SDD）分级流程
 
