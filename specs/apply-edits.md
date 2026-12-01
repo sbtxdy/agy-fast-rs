@@ -1,57 +1,52 @@
-# Spec: Transactional Multi-File Edits (`apply_edits` / `agy-fast apply`)
+# 模块规格：批量原子改文件（`apply_edits` / `agy-fast apply`）
 
-> Status: Active Baseline (v0.4.0)
-> Domain: `crates/agy-edits/src/`
+> 状态：现状基准（v0.4.0）
+> 负责目录：`crates/agy-edits/src/`
 
-## 1. Problem Statement
+## 1. 解决什么问题（Problem）
 
-Multi-file refactors performed via serial single-file edits leave repositories half-migrated on partial failure, silently corrupt UTF-16/CRLF encodings, race against concurrent writers, or hide syntax/test regressions behind ambiguous failure signals. `apply_edits` provides atomic, CAS-protected multi-file edits with net-new syntax gating, strict input diagnostics, and safe inline verification.
+串行逐个改文件做跨文件重构时，中途失败会让仓库处于改一半的脏状态，还容易悄悄破坏 UTF-16/CRLF 编码、与外部进程撞写，或者在报错后说不清文件到底改没改导致重复套用补丁。本模块提供原子事务级、带 CAS 并发校验、净新增语法门禁、严格入参诊断与安全内联验证的多文件改写能力。
 
-## 2. Success Metrics
+## 2. 可量化达标标准（Success Metrics）
 
-- **Batch scale & bounds**: Atomically plans and commits `1..=50` files per call (`MAX_EDITS_PER_CALL = 50`), up to `10 MiB` per file (`MAX_EDIT_FILE_BYTES`), with parallel Rayon planning/CAS/staging.
-- **Zero-corruption guarantees**: Zero silent partial writes on atomic failure (unless `bestEffort: true` is requested), zero leftover temp/backup files on failure or Windows lock rejection, and lossless UTF-16 BOM / CRLF preservation.
-- **Deterministic effect signaling**: Every aborted, rolled-back, or post-commit verify-failed outcome carries an explicit `[effects: ...]` header so callers never blindly re-apply committed edits.
+- **批量规模上限**：单次原子规划并提交 `1..=50` 个文件（`MAX_EDITS_PER_CALL = 50`），单文件上限 `10 MiB`（`MAX_EDIT_FILE_BYTES`），采用 Rayon 并行规划、CAS 校验与暂存。
+- **零损坏与零残留保证**：默认原子失败零部分落盘（除非显式开启 `bestEffort: true`），失败或遭遇 Windows 文件锁拒绝时零临时/备份文件残留，无损保留 UTF-16LE/BE BOM 与 CRLF 换行。
+- **确定性副作用标记**：每次中止、回滚或提交后校验失败都必须返回明确的 `[effects: ...]` 头部，防止调用方误判后重复修改已落盘文件。
 
-## 3. User Stories
+## 3. 使用场景（User Stories）
 
-- As an agent executing a coordinated rename/refactor across multiple files, I want atomic CAS verification, sharded cross-process locking, and net-new Tree-sitter `syntaxCheck` so a broken edit or concurrent disk modification aborts cleanly with zero side effects.
-- As an agent writing JSON patches via CLI (`--json-file`/`--json-stdin`), I want typos like `dry_run` or `end_target` rejected immediately with `did you mean` hints instead of silently writing to disk.
-- As an agent running a fast `<15s` inline `verify` check after edits, I want a clear distinction between "edits committed, fix test forward" (`rollbackOnVerifyFail: false`) and "edits rolled back" (`rollbackOnVerifyFail: true`).
+- 做跨多文件协调改名或重构时，靠原子 CAS 校验、分片跨进程锁和净新增语法门禁确保任何一处出错或外部同时改盘都能零副作用中止。
+- 通过 CLI（`--json-file`/`--json-stdin`）传 JSON 补丁时，拼错字段（如 `dry_run`、`end_target`）立即被拒并给出 `did you mean` 纠偏提示，绝不静默误写磁盘。
+- 改完顺手跑一条 `<15s` 的快速内联 `verify` 时，能清晰区分“文件已提交、请直接顺着修测试”（`rollbackOnVerifyFail: false`）与“校验失败已全部回滚”（`rollbackOnVerifyFail: true`）。
 
-## 4. Acceptance Criteria (Spec-Anchored)
+## 4. 验收标准（Acceptance Criteria）
 
-- **Strict unknown-key & corrupted-arg rejection**: Unknown keys at top level, `verify`, `edits[i]`, or `hunks[j]` fail with `[effects: none]` and `did you mean` suggestions (allowing host `toolSummary` and legacy hunk aliases `oldText`/`old_string`/`newText`/`new_string`); host serialization collapses (`bool`/`null` corruption) produce clear diagnostics; `null` `hunks`/`renameTo` are treated as omitted.
-  - Anchor: `agy-edits::tests::validation::{unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects, corrupted_arguments_conflicts_and_mismatch_diagnostics}`, `audit_regressions::{strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_verify, real_tree_sitter_syntax_check_and_exported_schema_key_constants}`, `regressions::null_hunks_with_other_ops_and_null_rename_to_are_treated_as_omitted`, `S10` (`#6`)
-- **Workspace `cwd` write boundary (default-on)**: By default, `apply_edits` rejects file writes/renames/deletes and `verify.cwd` targets that escape workspace `cwd` (including `../`, out-of-workspace absolute paths, and symlink/directory-symlink escapes) at Phase 0 with `[effects: none]` (0 files modified), while preserving in-workspace symlinks and `..hidden` filenames. Cross-workspace writes require explicit opt-out via `AGY_FAST_ALLOW_OUTSIDE_CWD=1` (`true`/`yes`/`on`, 0 B MCP schema cost).
-  - Anchor: `agy-edits::tests::audit_regressions::{workspace_cwd_write_boundary_rejects_escapes_by_default, sibling_external_paths_keep_unique_display_identities_across_diff_best_effort_and_cas}`, `agy-mcp::tests::cli_integration::apply_cwd_boundary_blocks_by_default_and_allows_env_opt_out`
-- **File lifecycle & encoding fidelity**: Supports `hunks`, `create`, `overwrite`, `delete`, and `renameTo` (including Windows case-only renames and sibling external path display identities when outside-cwd writes are allowed) while preserving UTF-16LE/BE BOM and CRLF line endings losslessly.
-  - Anchor: `agy-edits::tests::planning::{create_overwrite_delete_and_rename_to_lifecycle, preserves_utf16le_bom_and_crlf_endings}`, `audit_regressions::{sibling_external_paths_keep_unique_display_identities_across_diff_best_effort_and_cas, windows_case_only_rename_without_hunks_rejects_readonly_file}`, `S4`
-- **Matching, anchored ranges, regex & diagnostics**:
-  - All hunks match against original file content; overlapping or forward-dependent hunks fail atomically with explicit original-content and merge-hunk advice.
-  - Self-overlapping literal targets (e.g. `"aa"` in `"aaa"`) are consistently rejected as ambiguous across both primary matching and trailing-whitespace fallback paths (including `startLine`-only single-bound mode when `replaceAll` is `false`).
-  - Whole-line `endTarget` (disambiguated by `endLine`), whole-line `insert: before|after`, `ignoreIndentation` block re-indentation, and `startLine`-only single-bound disambiguation (without weakening bounded `startLine..endLine` checks) work accurately.
-  - `regex: true` expands `$1`/`${name}` and `\1`..`\9` when capture groups exist while preserving non-backref Windows paths and UNC backslashes; literal mode never interprets `$` sequences.
-  - EOF missing trailing newline emits an explicit diff and hint rather than silently mutating EOF; indentation / tab-vs-space mismatches emit an explicit whitespace mismatch diagnostic (with visible `→` tab markers and `ignoreIndentation: true` advice) within bounded scan budgets.
-  - Anchor: `agy-edits::tests::planning::{literal_replacement_never_interprets_dollar_sequences, overlap_guard_rejects_overlapping_hunks_atomically, ignore_indentation_realigns_replacement_and_trailing_ws_tolerates_unique_match, end_target_and_insert_before_after_and_regex_work_accurately}`, `diagnostics_and_regex::{regex_backslash_backreferences_expand_safely_and_preserve_paths, eof_missing_trailing_newline_reports_clear_diff_and_hint, start_line_only_disambiguates_multiple_matches_without_weakening_bounded_ranges, multi_hunk_diagnostics_explain_original_content_matching_and_merge_advice, tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic, self_overlapping_targets_rejected_consistently_with_start_line_and_trailing_ws}`, `audit_regressions::regex_replacement_preserves_windows_paths_and_unc_ips`, `S9` (`B1`, `B2`, `B3`, `U2`), `S10` (`#7`, `#12`)
-- **Net-new syntax gate, CAS locks & Windows lock hygiene**:
-  - `syntaxCheck` (`off` | `warn` [default] | `strict`) checks net-new Tree-sitter errors only (preexisting file syntax errors do not trigger false positives); `strict` aborts with `[effects: none]` (or skips only failing files in `bestEffort: true`).
-  - Commit acquires `COMMIT_MUTEX` + 256-slot sharded cross-process advisory locks, re-verifies CAS disk metadata, swaps atomically, notifies `WorkspaceEngine::notify_paths_mutated`, and leaves zero temp/backup residue on Windows readonly or exclusive handle failures.
-  - Anchor: `agy-edits::tests::validation::atomic_50_file_batch_write_and_limit_guard`, `verify_and_syntax::{syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files, syntax_check_warn_and_off_modes_preserve_output_budget, syntax_check_delta_avoids_false_positives_on_preexisting_errors}`, `transactions::{best_effort_commits_valid_files_and_reports_failed_ones, delete_and_rename_respect_readonly_files_without_leaking_backups}`, `windows_locking::{windows_readonly_file_rejected_with_zero_temp_residue, windows_exclusive_handle_lock_rejected_cleanly, windows_read_share_without_delete_fails_rename_and_cleans_up}`, `S4`
-- **Inline `verify` & `rollbackOnVerifyFail` `is_error` invariant (NON-NEGOTIABLE)**:
-  - Once edits have committed and `rollbackOnVerifyFail` is `false`, a failing inline `verify` MUST return `ToolOutput.is_error == false` with a prominent line-1 `[VERIFY <status> — fix before proceeding]` badge on the summary header AND `[effects: applied — edits committed; do NOT re-apply, fix forward]` on the `Verify` section, strictly within `inline_max_bytes`.
-  - When `rollbackOnVerifyFail` is `true` and `verify` fails, rollback restores all operations in reverse order (removing created directories LIFO before restoring deleted files), re-notifies `WorkspaceEngine::notify_paths_mutated`, and returns `is_error == true` (emitting `[effects: unknown — inspect disk state before retrying]` if rollback itself fails).
-  - Anchor: `agy-edits::tests::transactions::rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pass`, `audit_regressions::rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_file`, `verify_and_syntax::two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code`, `S4`
+- **严格未知字段与损坏参数拦截**：顶层、`verify`、`edits[i]`、`hunks[j]` 出现未知键名时以 `[effects: none]` 拒绝并给出拼写建议（放行宿主 `toolSummary` 与兼容旧别名 `oldText`/`old_string`/`newText`/`new_string`）；宿主序列化坍塌（`bool`/`null`）给出明确诊断；`null` 的 `hunks`/`renameTo` 视作省略。
+  - 挂钩测试：`agy-edits::tests::validation::unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects`、`agy-edits::tests::validation::corrupted_arguments_conflicts_and_mismatch_diagnostics`、`agy-edits::tests::audit_regressions::strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_verify`、`agy-edits::tests::audit_regressions::real_tree_sitter_syntax_check_and_exported_schema_key_constants`、`agy-edits::tests::regressions::null_hunks_with_other_ops_and_null_rename_to_are_treated_as_omitted`、`node tests/run-blackbox-stress.mjs`（`S10`）
+- **默认工作区 `cwd` 写入安全边界**：默认在第 0 阶段以 `[effects: none]` 拒绝任何逃逸 `cwd` 的写/改名/删操作及 `verify.cwd`（含 `../`、越界绝对路径、符号链接及目录符号链接逃逸），同时保留工作区内合法符号链接与 `..hidden` 文件名；仅 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`（`true`/`yes`/`on`）显式放行跨工作区写入。
+  - 挂钩测试：`agy-edits::tests::audit_regressions::workspace_cwd_write_boundary_rejects_escapes_by_default`、`agy-edits::tests::audit_regressions::sibling_external_paths_keep_unique_display_identities_across_diff_best_effort_and_cas`、`agy-mcp::apply_cwd_boundary_blocks_by_default_and_allows_env_opt_out`（`crates/agy-mcp/tests/cli_integration.rs`）
+- **完整文件生命周期与编码保真**：支持 `hunks`、`create`、`overwrite`、`delete`、`renameTo`（含 Windows 仅大小写重命名及跨目录同名外部路径唯一标识），无损保持 UTF-16LE/BE BOM 与 CRLF。
+  - 挂钩测试：`agy-edits::tests::planning::create_overwrite_delete_and_rename_to_lifecycle`、`agy-edits::tests::planning::preserves_utf16le_bom_and_crlf_endings`、`agy-edits::tests::audit_regressions::windows_case_only_rename_without_hunks_rejects_readonly_file`、`node tests/run-blackbox-stress.mjs`（`S4`）
+- **锚点匹配、正则与精准排错诊断**：
+  - 同文件多 hunk 统一基于原始文本匹配，重叠或前向依赖 hunk 原子报错并提示合并；自重叠字面量（如在 `"aaa"` 中找 `"aa"`）在主匹配与尾空白回退路径下统一判为歧义。
+  - 支持整行 `endTarget`（可用 `endLine` 消歧）、整行 `insert: before|after`、`ignoreIndentation` 智能重缩进与仅 `startLine` 单边消歧。
+  - `regex: true` 安全展开 `$1`/`${name}` 与 `\1`..`\9` 且不破坏 Windows 路径与 UNC 反斜杠；字面量模式绝不解释 `$` 序列。
+  - 文件末尾缺换行符给出明确差异与提示；缩进或 Tab/空格不匹配给出可视化 `→` 诊断与 `ignoreIndentation: true` 建议。
+  - 挂钩测试：`agy-edits::tests::planning::literal_replacement_never_interprets_dollar_sequences`、`agy-edits::tests::planning::overlap_guard_rejects_overlapping_hunks_atomically`、`agy-edits::tests::planning::ignore_indentation_realigns_replacement_and_trailing_ws_tolerates_unique_match`、`agy-edits::tests::planning::end_target_and_insert_before_after_and_regex_work_accurately`、`agy-edits::tests::diagnostics_and_regex::regex_backslash_backreferences_expand_safely_and_preserve_paths`、`agy-edits::tests::diagnostics_and_regex::eof_missing_trailing_newline_reports_clear_diff_and_hint`、`agy-edits::tests::diagnostics_and_regex::start_line_only_disambiguates_multiple_matches_without_weakening_bounded_ranges`、`agy-edits::tests::diagnostics_and_regex::multi_hunk_diagnostics_explain_original_content_matching_and_merge_advice`、`agy-edits::tests::diagnostics_and_regex::tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic`、`agy-edits::tests::diagnostics_and_regex::self_overlapping_targets_rejected_consistently_with_start_line_and_trailing_ws`、`agy-edits::tests::audit_regressions::regex_replacement_preserves_windows_paths_and_unc_ips`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
+- **净新增语法门禁、CAS 锁与 Windows 零残留**：`syntaxCheck`（`off`/`warn`/`strict`）仅针对净新增 Tree-sitter 语法错误报警或拦停（不误报旧错误）；提交受 `COMMIT_MUTEX` + 256 槽跨进程锁保护，二次校验 CAS 磁盘元数据并通知 `WorkspaceEngine::notify_paths_mutated`，遭遇只读或独占句柄锁时零临时/备份残留。
+  - 挂钩测试：`agy-edits::tests::validation::atomic_50_file_batch_write_and_limit_guard`、`agy-edits::tests::verify_and_syntax::syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files`、`agy-edits::tests::verify_and_syntax::syntax_check_warn_and_off_modes_preserve_output_budget`、`agy-edits::tests::verify_and_syntax::syntax_check_delta_avoids_false_positives_on_preexisting_errors`、`agy-edits::tests::transactions::best_effort_commits_valid_files_and_reports_failed_ones`、`agy-edits::tests::transactions::cas_conflict_detection_blocks_stale_disk_writes`、`agy-edits::tests::transactions::delete_and_rename_respect_readonly_files_without_leaking_backups`、`agy-edits::tests::windows_locking::windows_readonly_file_rejected_with_zero_temp_residue`、`agy-edits::tests::windows_locking::windows_exclusive_handle_lock_rejected_cleanly`、`agy-edits::tests::windows_locking::windows_read_share_without_delete_fails_rename_and_cleans_up`、`node tests/run-blackbox-stress.mjs`（`S4`）
+- **内联 `verify` 与 `rollbackOnVerifyFail` 不变量（不可变更）**：已提交且 `rollbackOnVerifyFail == false` 时，即使 `verify` 失败也必须返回 `is_error == false`、首行显眼 `[VERIFY <status> — fix before proceeding]` 徽章与 `[effects: applied — edits committed; do NOT re-apply, fix forward]`；`rollbackOnVerifyFail == true` 时按逆序完整回滚（先 LIFO 删新建目录再恢复已删文件）、重新通知引擎并返回 `is_error == true`。
+  - 挂钩测试：`agy-edits::tests::windows_locking::apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure`、`agy-edits::tests::transactions::rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pass`、`agy-edits::tests::audit_regressions::rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_file`、`agy-edits::tests::verify_and_syntax::two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code`、`node tests/run-blackbox-stress.mjs`（`S4`）
 
-## 5. Non-Goals
+## 5. 明确不做什么（Non-Goals）
 
-- **No `sequential` chained-hunk mode**: Hunks always target original file content; chained edits should be merged into one hunk (guided by diagnostics).
-- **No pure line-number replacement mode**: Range edits require text anchors (`target` + optional `endTarget`) so line drift never silently corrupts code.
-- **No inline `verify` execution under `dryRun: true`**: `dryRun` skips `verify` cleanly since disk state is unchanged.
-- **No localization rewrite of OS file-not-found errors**: Underlying OS errors on missing files are surfaced directly.
+- **不提供 `sequential` 链式 hunk 模式**：所有 hunk 均基于原始文件内容匹配，连续改动应合并为单个 hunk。
+- **不提供纯行号盲替换模式**：任何区间编辑都必须锚定文本（`target` + 可选 `endTarget`），杜绝行号漂移导致静默改错。
+- **`dryRun: true` 下不执行内联 `verify`**：预演未改动磁盘，直接跳过校验。
+- **不改写系统底层文件不存在错误文案**：缺文件时直接透出清晰 OS 错误信息。
 
-## 6. Constraints
+## 6. 技术约束（Constraints）
 
-- **Bounds**: `MAX_EDITS_PER_CALL = 50`, `MAX_EDIT_FILE_BYTES = 10 MiB`, `LOCK_SLOTS = 256`, `verify` timeout default `60s`, `maxVerifyChars` floor `300` (default `4_000`).
-- **Schema whitelist lockstep**: `crates/agy-edits/src/parse/diagnostics.rs` key whitelists MUST exactly match `apply_edits` MCP schema properties (verified by `contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly`).
-- **C-grammar isolation**: Consumes Tree-sitter syntax verification solely via `Arc<dyn agy_core::AstAnalyzer>` and shell verification via L1 `agy-verify`.
+- **硬上限**：`MAX_EDITS_PER_CALL = 50`、`MAX_EDIT_FILE_BYTES = 10 MiB`、`LOCK_SLOTS = 256`、`verify` 默认超时 `60s`、`maxVerifyChars` 下限 `300`（默认 `4,000`）。
+- **Schema 白名单锁步**：`crates/agy-edits/src/parse/diagnostics.rs` 中的参数键白名单必须与 `apply_edits` MCP Schema 完全一致（由 `agy-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly` 强制锁死）。
+- **C 语法库与校验隔离**：语法检查仅经 `Arc<dyn agy_core::AstAnalyzer>`，内联校验统一经 L1 `agy-verify`。

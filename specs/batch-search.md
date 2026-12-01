@@ -1,45 +1,51 @@
-# Spec: Parallel Search (`batch_search` / `agy-fast search`)
+# 模块规格：并行搜索工具（`batch_search` / `agy-fast search`）
 
-> Status: Active Baseline (v0.4.0)
-> Domain: `crates/agy-search/src/`
+> 状态：现状基准（v0.4.0）
+> 负责目录：`crates/agy-search/src/`
 
-## 1. Problem Statement
+## 1. 解决什么问题（Problem）
 
-AI agents routinely issue serial `grep`, `find`, and `git` shell calls that flood context windows with noise from comments, strings, lockfiles, and unpruned directories, or silently miss files due to mixed CJK encodings and mismatched path/glob bases. `batch_search` consolidates heterogeneous text, regex, glob, and read-only Git queries into one bounded, AST-aware, coverage-honest call.
+AI 反复串行执行 `grep`、`find`、`git` 会把大量注释、字符串、锁文件和无关目录的噪音灌进上下文，也常因中文旧编码混杂或路径/通配符基准错位而静默漏文件。本模块把文本、正则、文件名通配与只读 Git 查询合并为一次受预算约束、带语法语义过滤且如实汇报覆盖完整度的并行检索。
 
-## 2. Success Metrics
+## 2. 可量化达标标准（Success Metrics）
 
-- **Batch parallelism**: Supports `1..=20` heterogeneous queries per call (`MAX_QUERIES_PER_CALL = 20`) with single-pass fused disk scanning in cold mode and RAM trigram/catalog execution in warm MCP mode.
-- **Budget & safety caps**: Respects `maxChars` (`500..=inline_max_bytes`, default `inline_max_bytes - 500 = 9300`), `maxResults` (`1..=200`, default `40`), `maxLineChars` (`80..=2000`, default `240`), `contextLines` (`0..=10`, default `0`), and `maxDepth` (`1..=32`).
-- **Coverage honesty**: Never misrepresents an incomplete scan as exhaustive, and never falsely flags ordinary `maxResults` truncation as an incomplete scan.
+- **批量并行**：单次调用支持 `1..=20` 条异构查询（`MAX_QUERIES_PER_CALL = 20`）；冷态单趟融合扫盘，常驻 MCP 热态直走内存索引与三元组加速，且结果与冷盘一致。
+- **严格输出与深度上限**：遵守 `maxChars`（`500..=inline_max_bytes`，默认 `inline_max_bytes - 500 = 9300`）、`maxResults`（`1..=200`，默认 `40`）、`maxLineChars`（`80..=2000`，默认 `240`）、`contextLines`（`0..=10`，默认 `0`）与 `maxDepth`（`1..=32`）。
+- **覆盖度诚实承诺**：扫描因超限/超时/超大文件而不完整时必须明示 `[incomplete scan: ...]`；普通的 `maxResults` 截断绝不误报为不完整扫描。
 
-## 3. User Stories
+## 3. 使用场景（User Stories）
 
-- As an agent locating symbol definitions across a large repo, I want `wordBoundary` + `enclosing` + `enclosingRole: "def"` + `excludeComments`/`excludeStrings` to find the real definition even when hundreds of comment or call-site matches appear earlier.
-- As an agent exploring an unfamiliar or external directory, I want `outputMode: "summary"|"count"|"files_with_matches"`, `kind: "directory"`, `maxDepth`, and clear `[Base: "<abs>"]` headers so every returned path is unambiguous and directly readable.
-- As an agent querying mixed UTF-8 / UTF-16 BOM / legacy GB18030 repositories or running read-only `git diff`/`log`/`status`, I want accurate decoding and safe read-only execution in the same batch.
+- 在大型仓库定位真实定义时，通过 `wordBoundary` + `enclosing` + `enclosingRole: "def"` + `excludeComments`/`excludeStrings`，即使前面存在大量注释或调用处命中，也能跳过噪音直达定义。
+- 摸底陌生仓库或外部目录时，用 `outputMode: "summary"|"count"|"files_with_matches"`、`kind: "directory"`、`maxDepth` 和统一 `[Base: "<abs>"]` 头部快速看清布局且每个返回路径都可直接读取。
+- 在混有 UTF-8、UTF-16 BOM 与 GB18030/GBK 的老项目里检索代码，并顺带跑只读 `git status`/`diff`/`log`，一次返回全部结果。
 
-## 4. Acceptance Criteria (Spec-Anchored)
+## 4. 验收标准（Acceptance Criteria）
 
-- **AST enclosing & noise filtering**: `enclosing`, `enclosingRole` (`all` | `def` | `ref`), `excludeComments`, and `excludeStrings` filter matches independently (including mixed comment+code lines), clean orphan context lines, expand candidate pools in-loop so definitions past many comment/ref files are still found, and accurately recount in `count` (per-symbol breakdown), `files_with_matches`, and `summary` modes.
-  - Anchor: `agy-search::tests::ast_enclosing::{enclosing_uses_outline_provider_and_caches_per_file, enclosing_role_def_and_ref_filter_with_orphan_context_cleanup, exclude_comments_and_strings_independent_and_mixed_lines, regex_enclosing_role_def_handles_multiple_matches_on_decl_line}`, `ast_modes_and_caps::{ast_filters_recount_in_count_files_with_matches_and_summary_modes, ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches, count_mode_with_enclosing_renders_per_symbol_breakdown}`, `S2`, `S9` (`B4`)
-- **Mixed-encoding decoding & binary skip**: UTF-16 LE/BE BOM and UTF-8 BOM are always honored before encoding overrides; true NUL binaries are skipped. `auto` falls back strict UTF-8 → strict GB18030 → lossy UTF-8; explicit `gb18030`/`gbk` uses an ASCII fast-path and decodes non-ASCII BOM-less bytes directly as GB18030/GBK (preventing UTF-8-valid GBK byte sequences from misdecoding) while preserving BOM files; explicit `utf-16le`/`utf-16be` decodes BOM-less files directly.
-  - Anchor: `agy-search::tests::audit_regressions::explicit_gb18030_and_gbk_decode_utf8_valid_gbk_words_while_preserving_boms`, `paths_encoding_and_omitted::mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings`, `S10` (`#15`)
-- **External `[Base]` & dual-basis glob pruning**: When `path` targets a directory outside `base_cwd`, all modes preserve subdirectory paths beneath a single `[Base: "<abs POSIX>"]` header (single external files show full POSIX paths). `glob` filters and `!dir/` subtree exclusions match against both `search_root`-relative and `base_cwd`-relative paths, with case-insensitive extension matching and 0-hit hints.
-  - Anchor: `agy-search::tests::paths_encoding_and_omitted::{external_path_dir_preserves_subdirs_with_single_base_header_across_all_modes, external_path_single_file_displays_full_posix_path, path_and_glob_match_both_cwd_and_search_root_bases_with_dir_pruning}`, `audit_regressions::{glob_negated_dir_preserves_regular_files_all_kind_trailing_slash_and_wildcard_pruning, file_type_and_text_glob_match_uppercase_extensions_case_insensitively}`, `glob_filters_depth_and_omitted::{glob_trailing_slash_negation_excludes_dirs_and_subtrees, max_depth_limits_walk_without_false_truncation_and_validates}`, `S9` (`B8`, `F1`), `S10` (`#4`, `#5`)
-- **Coverage honesty & content truncation distribution**: Oversized files, timeouts, or walk limits emit `[incomplete scan: ...; matches are a lower bound]`. Reaching `maxResults` MUST NOT emit `[incomplete scan: ...]`; instead, `content` truncation runs a bounded distribution probe and reports total matched files plus adaptive `omitted dirs` aligned to `[Base]` or `cwd` without polluting skip counts.
-  - Anchor: `agy-search::tests::coverage_and_glob_kind::{oversized_file_reports_incomplete_scan_banner_and_skip_note, summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists, max_results_truncation_does_not_report_incomplete_scan, glob_kind_directory_all_and_validation}`, `audit_regressions::content_truncation_and_omitted_probe_preserve_skip_counts`, `glob_filters_depth_and_omitted::omitted_dirs_uses_base_cwd_relative_paths_with_path_prefix`, `S10` (`#18`, `NF2`)
-- **Read-only Git safety & transient isolation**: `type: "git"` blocks mutating/hostile flags and `--ext-diff`, runs dirty-worktree `diff` cleanly via `--no-ext-diff`, and treats exit code `1` on `check-ignore`/`grep` as clean empty output. Directory walks always exclude transient `apply_edits` temp/backup files even when `includeIgnored: true`.
-  - Anchor: `agy-search::tests::glob_git_budget::{git_security_blocks_hostile_payloads, git_readonly_check_ignore_and_grep_exit_1, enforces_hard_byte_ceiling_and_broad_scan_tip}`, `coverage_and_glob_kind::walk_always_ignores_agy_edits_transient_files_even_with_include_ignored`, `S10` (`#10`)
+- **内存索引与冷盘一致性**：热态索引搜索在 glob 过滤、大小写、UTF-16、路径排序与 `kind: "all"` 等维度与磁盘扫描结果一致。
+  - 挂钩测试：`agy-search::scan::indexed::tests::indexed_search_matches_disk_on_glob_case_utf16_path_sort_and_glob_all`
+- **AST 所属符号与注释/字符串去噪**：`enclosing`、`enclosingRole`（`all`/`def`/`ref`）、`excludeComments`、`excludeStrings` 独立生效（含同行混合注释与代码），自动清理孤立上下文行，循环扩容候选池确保越过大量引用文件找到真实定义，并在 `count`（按符号明细）、`files_with_matches` 与 `summary` 模式下重新准确计数。
+  - 挂钩测试：`agy-search::tests::ast_enclosing::enclosing_uses_outline_provider_and_caches_per_file`、`agy-search::tests::ast_enclosing::enclosing_role_def_and_ref_filter_with_orphan_context_cleanup`、`agy-search::tests::ast_enclosing::exclude_comments_and_strings_independent_and_mixed_lines`、`agy-search::tests::ast_enclosing::regex_enclosing_role_def_handles_multiple_matches_on_decl_line`、`agy-search::tests::ast_modes_and_caps::ast_filters_recount_in_count_files_with_matches_and_summary_modes`、`agy-search::tests::ast_modes_and_caps::ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches`、`agy-search::tests::ast_modes_and_caps::count_mode_with_enclosing_renders_per_symbol_breakdown`、`node tests/run-blackbox-stress.mjs`（`S2`、`S9`）
+- **混合编码解码与二进制跳过**：UTF-16LE/BE BOM 与 UTF-8 BOM 永远优先识别，含 NUL 字节的真二进制直接跳过；`auto` 按严格 UTF-8 → 严格 GB18030 → 有损 UTF-8 回退；显式 `gb18030`/`gbk` 走 ASCII 快路径并直接按 GB 解码无 BOM 非 ASCII 内容（防止恰好符合 UTF-8 字节序列的 GBK 中文被误判），同时仍尊重文件自带 BOM。
+  - 挂钩测试：`agy-search::tests::audit_regressions::explicit_gb18030_and_gbk_decode_utf8_valid_gbk_words_while_preserving_boms`、`agy-search::tests::paths_encoding_and_omitted::mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings`、`node tests/run-blackbox-stress.mjs`（`S10`）
+- **外部 `[Base]` 路径展示与双基准 glob 剪枝**：`path` 指向 `base_cwd` 外部目录时，所有模式均在单个 `[Base: "<abs POSIX>"]` 头下完整保留子目录路径（外部单文件显示完整 POSIX 路径）；`glob` 过滤与 `!dir/` 子树排除同时兼容 `search_root` 与 `base_cwd` 两种相对基准，扩展名匹配忽略大小写。
+  - 挂钩测试：`agy-search::tests::paths_encoding_and_omitted::external_path_dir_preserves_subdirs_with_single_base_header_across_all_modes`、`agy-search::tests::paths_encoding_and_omitted::external_path_single_file_displays_full_posix_path`、`agy-search::tests::paths_encoding_and_omitted::path_and_glob_match_both_cwd_and_search_root_bases_with_dir_pruning`、`agy-search::tests::audit_regressions::glob_negated_dir_preserves_regular_files_all_kind_trailing_slash_and_wildcard_pruning`、`agy-search::tests::audit_regressions::file_type_and_text_glob_match_uppercase_extensions_case_insensitively`、`agy-search::tests::glob_filters_depth_and_omitted::glob_trailing_slash_negation_excludes_dirs_and_subtrees`、`agy-search::tests::glob_filters_depth_and_omitted::max_depth_limits_walk_without_false_truncation_and_validates`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
+- **覆盖度诚实与截断目录分布提示**：超大文件、超时或目录上限触发 `[incomplete scan: ...; matches are a lower bound]`；命中 `maxResults` 不触发该横幅，而是执行有界分布探测并给出总命中文件数与对齐 `[Base]`/`cwd` 的 `omitted dirs`，且不污染跳过计数。
+  - 挂钩测试：`agy-search::tests::coverage_and_glob_kind::oversized_file_reports_incomplete_scan_banner_and_skip_note`、`agy-search::tests::coverage_and_glob_kind::summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists`、`agy-search::tests::coverage_and_glob_kind::max_results_truncation_does_not_report_incomplete_scan`、`agy-search::tests::coverage_and_glob_kind::glob_kind_directory_all_and_validation`、`agy-search::tests::audit_regressions::content_truncation_and_omitted_probe_preserve_skip_counts`、`agy-search::tests::glob_filters_depth_and_omitted::omitted_dirs_uses_base_cwd_relative_paths_with_path_prefix`、`node tests/run-blackbox-stress.mjs`（`S10`）
+- **只读 Git 安全与临时文件隔离**：`type: "git"` 拦截写操作/危险参数与 `--ext-diff`，将 `check-ignore`/`grep` 的退出码 `1` 正常视为空结果；目录遍历即使开启 `includeIgnored: true` 也始终排除 `apply_edits` 的临时/备份文件。
+  - 挂钩测试：`agy-search::tests::glob_git_budget::git_security_blocks_hostile_payloads`、`agy-search::tests::glob_git_budget::git_readonly_check_ignore_and_grep_exit_1`、`agy-search::tests::glob_git_budget::enforces_hard_byte_ceiling_and_broad_scan_tip`、`agy-search::tests::coverage_and_glob_kind::walk_always_ignores_agy_edits_transient_files_even_with_include_ignored`、`node tests/run-blackbox-stress.mjs`（`S10`）
+- **强类型入参校验、多行匹配与按修改时间排序**：强类型 `BatchSearchRequest` 统一校验上下界与错误提示；兼容宿主字符串化参数并诊断损坏输入；支持 `multiline`、`wordBoundary` 与 `sortBy: "mtime"`（跟随符号链接目标时间，按最新修改优先排序）。
+  - 挂钩测试：`agy-search::tests::search_and_parse::typed_batch_search_request_executes_normalizes_and_clamps`、`agy-search::tests::search_and_parse::typed_batch_search_request_validates_limits_and_errors`、`agy-search::tests::search_and_parse::corrupted_args_and_stringified_queries`、`agy-search::tests::search_and_parse::multiline_and_word_boundary_semantics`、`agy-search::tests::glob_git_budget::glob_sort_by_mtime_orders_newest_first`、`agy-search::tests::audit_regressions::sort_by_mtime_follows_symlink_target_mtime`
+- **非 ASCII Windows 路径安全**：计算相对路径前缀在 Windows 含中文或非 ASCII 路径下绝不 panic。
+  - 挂钩测试：`agy-search::parse::types::types_tests::relative_prefix_never_panics_on_windows_non_ascii_paths`
 
-## 5. Non-Goals
+## 5. 明确不做什么（Non-Goals）
 
-- **No custom non-word boundary rules for `wordBoundary` (`-w`)**: Leading/trailing non-word characters (such as `foo(`) keep standard ripgrep `\b` boundary semantics.
-- **No mutating Git commands**: `type: "git"` is strictly read-only; write operations belong in a shell tool.
-- **No full-repo unbounded scans on huge files**: Directory search skips files above `2 MiB` (`DIR_SEARCH_MAX_FILE_BYTES`) and caps per-file matches at `50` (`DIR_PER_FILE_CAP`) rather than risking OOM or latency spikes.
+- **不为 `wordBoundary`（`-w`）发明非标准词边界**：对含标点的词首/词尾（如 `foo(`）保持标准 ripgrep `\b` 语义。
+- **不执行任何写操作的 Git 命令**：`type: "git"` 严格只读，提交/变基等写操作一律由外部终端承担。
+- **不做无上限的大文件全盘暴力扫**：目录扫描跳过大于 `2 MiB` 的文件（`DIR_SEARCH_MAX_FILE_BYTES`），单文件命中封顶 `50` 条（`DIR_PER_FILE_CAP`），避免 OOM 与延迟飙升。
 
-## 6. Constraints
+## 6. 技术约束（Constraints）
 
-- **Operational ceilings**: `DIR_SEARCH_MAX_FILE_BYTES = 2 MiB`, `SINGLE_FILE_SEARCH_MAX_BYTES = 50 MiB`, `DIR_PER_FILE_CAP = 50`, `DEFAULT_WITH_STATS_MAX_SCAN_BYTES = 16 MiB`, `DEFAULT_WALK_TIMEOUT_MS = 12_000`, `DEFAULT_WALK_MAX_DIRS = 20_000`.
-- **Indexed activation scope**: RAM `WorkspaceEngine` path activates for directory targets with `!include_ignored` (and `auto`/`utf-8` on `text`/`regex`); other modes fall back transparently to parallel/fused disk walks with identical output contracts.
-- **C-grammar isolation**: `agy-search` MUST consume AST capabilities solely via `Arc<dyn agy_core::AstAnalyzer>` (never depend on `agy-outline` in `[dependencies]`).
+- **运行硬上限**：`DIR_SEARCH_MAX_FILE_BYTES = 2 MiB`、`SINGLE_FILE_SEARCH_MAX_BYTES = 50 MiB`、`DIR_PER_FILE_CAP = 50`、`DEFAULT_WITH_STATS_MAX_SCAN_BYTES = 16 MiB`、`DEFAULT_WALK_TIMEOUT_MS = 12,000`、`DEFAULT_WALK_MAX_DIRS = 20,000`。
+- **索引路径激活范围**：仅在目标是目录且 `!include_ignored`（文本/正则且编码为 `auto`/`utf-8`）时走内存 `WorkspaceEngine`，其余条件透明降级为并行/融合扫盘且保持输出契约一致。
+- **C 语法库隔离**：`agy-search` 仅通过 `Arc<dyn agy_core::AstAnalyzer>` 使用 AST 过滤，严禁在 `[dependencies]` 中依赖 `agy-outline`。

@@ -1,52 +1,52 @@
-# Spec: Diff Impact & Static Dependency Graph (`diff_impact`, `dep_graph`)
+# 模块规格：改动影响与静态依赖图（`diff_impact`、`dep_graph`）
 
-> Status: Active Baseline (v0.4.0)
-> Domain: `crates/agy-analyze/src/`
+> 状态：现状基准（v0.4.0）
+> 负责目录：`crates/agy-analyze/src/`
 
-## 1. Problem Statement
+## 1. 解决什么问题（Problem）
 
-Before refactoring a module or merging a branch, agents need to know two things without booting an LSP: (1) which symbols changed signatures and who calls them across the repo (`diff_impact`), and (2) what a file depends on, what depends on it, and whether it participates in a circular dependency (`dep_graph`). Ad-hoc `git diff` + regex greps miss constructors, Rust qualified paths, JS/TS monorepo workspaces, and untracked new files while drowning output in unrelated noise.
+在重构模块或合并分支前，如果不开重型 LSP，传统做法只能手工看 `git diff` 再拿正则满仓搜，既容易漏掉构造函数、Rust 限定路径、JS/TS monorepo 工作区和未跟踪新文件，又容易被无关噪音淹没。本模块提供两项零 LSP 静态分析：一是精准识别签名破坏性改动与跨文件调用方波及面（`diff_impact`），二是解析双向文件依赖并定位焦点相关循环依赖（`dep_graph`）。
 
-## 2. Success Metrics
+## 2. 可量化达标标准（Success Metrics）
 
-- **Bounded inputs & output**:
-  - `diff_impact`: `paths <= 40`, `maxCallersPerSymbol` `1..=30` (default `8`), `MAX_AST_FILES = 80`, `maxChars >= 1_000`.
-  - `dep_graph`: `paths <= 20`, `depth` `1..=5` (default `1`), `MAX_FOCUS_FILES = 60`, `MAX_SCAN_FILES = 10_000`, `MAX_KNOWN_FILES = 20_000`, `maxChars >= 1_000`.
-- **Warm MCP speed**: Repeated `diff_impact` hits verified Git-state fingerprint cache; `dep_graph` reuses incremental per-repo graph & generation-keyed rendered cache in `RepoHandle::dep_graph_extension`.
-- **Zero Windows packfile lock leaks**: Pure-Rust `gix-odb` blob stores are dropped immediately after reading so subsequent `git gc`/temp cleanup never hits Windows mmap locks.
+- **输入与输出硬上限**：
+  - `diff_impact`：`paths <= 40`、`maxCallersPerSymbol` `1..=30`（默认 `8`）、`MAX_AST_FILES = 80`、`maxChars >= 1,000`。
+  - `dep_graph`：`paths <= 20`、`depth` `1..=5`（默认 `1`）、`MAX_FOCUS_FILES = 60`、`MAX_SCAN_FILES = 10,000`、`MAX_KNOWN_FILES = 20,000`、`maxChars >= 1,000`。
+- **常驻热态加速**：`diff_impact` 命中基于 Git 状态指纹的验证缓存；`dep_graph` 在 `RepoHandle::dep_graph_extension` 中增量复用图数据与按代际键缓存的渲染结果，且无并发死锁。
+- **Windows 零 packfile 句柄锁泄漏**：纯 Rust `gix-odb` 对象库在读完所需 blob 后立即释放，避免后续 `git gc` 或清理临时仓库遭遇 Windows mmap 锁。
 
-## 3. User Stories
+## 3. 使用场景（User Stories）
 
-- As an agent reviewing a branch or uncommitted worktree before handoff, I want `diff_impact --base main...WORKTREE` to summarize added/removed/`[SIG CHANGED]` symbols (including untracked new code files) and list real cross-file callers (including constructors) prioritized under tight budgets.
-- As an agent planning a cross-module refactor, I want `dep_graph` to resolve Rust qualified paths, JS/TS workspaces and `tsconfig.json` `references`/`extends`, Python/Go/C/C++, and show `Focus Nodes` before focus-scoped `Cycles`.
+- 代码评审或交接前，执行 `diff_impact --base main...WORKTREE`，一眼看清新增、删除与 `[SIG CHANGED]` 破坏性签名改动（含未跟踪新源码文件），并在紧预算下优先展示高风险改动与真实跨文件调用方。
+- 规划跨模块重构前，运行 `dep_graph` 看清某个文件依赖谁、被谁依赖，支持 Rust 限定路径、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Python/Go/C/C++，并在输出顶部优先展示 `## Focus Nodes` 再给焦点作用域内的 `## Cycles`。
 
-## 4. Acceptance Criteria (Spec-Anchored)
+## 4. 验收标准（Acceptance Criteria）
 
 ### `diff_impact`
-- **Base range validation & Git safety**: Supports `ref`, `a..b`, `a...b`, and `<ref>...WORKTREE`; blocks Git flag injection; rejects `staged: true` combined with range or `...WORKTREE` syntax; handles `diff.mnemonicPrefix=true`.
-  - Anchor: `agy-analyze::tests::diff_impact::validates_git_base_refs_and_blocks_flag_injection`, `diff_impact_ext::{validates_three_dot_worktree_base_ref_and_lockfile_pathspecs, diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_warning}`, `S9` (`B9`, `F2`)
-- **ODB reads, fingerprint cache & untracked synthesis**: Loads diff blobs via `gix-odb` (dropping `Store` immediately) with transparent `git cat-file --batch` fallback; caches verified outputs by Git state fingerprint; synthesizes untracked non-binary, non-lockfile code files as `+` added symbols while skipping lockfiles and non-code docs/configs in caller scans.
-  - Anchor: `agy-analyze::tests::diff_impact::{diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_hostile_base, diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans}`, `S5`, `S10` (`NF1`)
-- **Accurate signature vs body classification & constructor callers**: Body-only edits (including Rust lifetime annotations and Python multi-line decorators) are NOT misclassified as `[SIG CHANGED]`. Tracks constructor callers (`Type::new`, Python `ClassName.__init__` via `ClassName(`, TS/JS `ClassName.constructor` via `new ClassName(`), excludes `kind == "path"` imports from import-line suppression, marks noise-skipped breaking symbols `[skipped: noise name]`, and prioritizes breaking changes + callers under tight budgets.
-  - Anchor: `agy-analyze::tests::diff_impact::diff_impact_preserves_breaking_changes_and_callers_under_tight_budget`, `diff_impact_ext::diff_impact_rust_lifetime_body_edit_is_not_sig_changed_and_python_multiline_decorator_works`, `S9` (`B6-part2`), `S10` (`#1`)
+- **基准范围校验与 Git 安全**：支持 `ref`、`a..b`、`a...b` 与 `<ref>...WORKTREE`；拦截 Git 参数注入；拒绝 `staged: true` 与区间/`...WORKTREE` 混用；兼容 `diff.mnemonicPrefix=true` 及大锁文件跳过。
+  - 挂钩测试：`agy-analyze::tests::diff_impact::validates_git_base_refs_and_blocks_flag_injection`、`agy-analyze::tests::diff_impact_ext::validates_three_dot_worktree_base_ref_and_lockfile_pathspecs`、`agy-analyze::tests::diff_impact_ext::diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_warning`、`node tests/run-blackbox-stress.mjs`（`S9`）
+- **ODB 读取、指纹缓存与未跟踪新文件合成**：优先用 `gix-odb` 读历史 blob（读完立即释放句柄）并在必要时透明回退 `git cat-file --batch`；按 Git 状态指纹缓存结果；把未跟踪的非二进制、非锁文件源码自动合成为 `+` 新增符号，同时在调用方扫描中排除锁文件与非代码文档/配置。
+  - 挂钩测试：`agy-analyze::tests::diff_impact::diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_hostile_base`、`agy-analyze::tests::diff_impact::diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans`、`agy-analyze::tests::diff_impact_new::diff_impact_includes_untracked_code_files_in_changed_symbols`、`agy-analyze::diff_impact::odb::tests::git_state_fingerprint_tracks_branch_updates_and_rejects_complex_refs`、`node tests/run-blackbox-stress.mjs`（`S5`、`S10`）
+- **精确签名 vs 函数体区分与构造函数调用追踪**：仅改函数体（含 Rust 生命周期标注与 Python 多行装饰器场景）绝不误报 `[SIG CHANGED]`；准确追踪构造函数调用（`Type::new`、Python `ClassName(`、TS/JS `new ClassName(`），`kind == "path"` 不误被导入行压制，高频噪音破坏符号标记 `[skipped: noise name]`，紧预算下优先保住破坏性改动与调用方。
+  - 挂钩测试：`agy-analyze::tests::diff_impact::diff_impact_preserves_breaking_changes_and_callers_under_tight_budget`、`agy-analyze::tests::diff_impact_ext::diff_impact_rust_lifetime_body_edit_is_not_sig_changed_and_python_multiline_decorator_works`、`agy-analyze::tests::diff_impact_new::diff_impact_scans_rust_python_ts_constructors_and_marks_noise_skipped`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
 
 ### `dep_graph`
-- **Multi-language & monorepo resolution**: Resolves JS/TS (`package.json` workspaces, `pnpm-workspace.yaml`, `tsconfig.json` `references`/`extends`, `.d.ts`), Rust (`mod`, `crate`, workspace crates, and `kind: "path"` qualified paths without polluting `External`), Python, Go, C/C++, Vue/Svelte.
-  - Anchor: `agy-analyze::tests::dep_resolve::{resolves_tsconfig_references_extends_and_dts_files, dep_graph_resolves_js_ts_monorepo_workspaces_and_pnpm_workspace, resolves_rust_qualified_path_imports_without_polluting_externals}`, `S6`, `S9` (`B10`), `S10` (`#2`)
-- **On-demand `deps` & focus-scoped cycles**: `direction: "deps"` parses only the forward-reachable subgraph. Tarjan SCC cycle detection retains cycles through focus nodes (and forward-reachable cycles within `depth` when `deps` is included, never unrelated cycles in `rdeps`); `## Focus Nodes` ALWAYS renders before `## Cycles`.
-  - Anchor: `agy-analyze::tests::dep_graph::{tarjan_scc_identifies_cycles_and_singletons, dep_graph_handles_ts_cycles_paths_depth_and_external_deps}`, `dep_graph_ext::{dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycles, dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles}`, `S9` (`U1`, `F5`), `S10` (`#16`)
+- **多语言与 Monorepo 依赖解析**：支持 JS/TS（`package.json` workspaces、`pnpm-workspace.yaml`、`tsconfig.json` `references`/`extends`、`.d.ts`）、Rust（`mod`/`crate`/workspace 跨 crate 及 `kind: "path"` 限定路径且不污染 `External`）、Python、Go、C/C++、Vue/Svelte。
+  - 挂钩测试：`agy-analyze::tests::dep_resolve::resolves_tsconfig_references_extends_and_dts_files`、`agy-analyze::tests::dep_resolve::dep_graph_resolves_js_ts_monorepo_workspaces_and_pnpm_workspace`、`agy-analyze::tests::dep_resolve::resolves_rust_qualified_path_imports_without_polluting_externals`、`node tests/run-blackbox-stress.mjs`（`S6`、`S9`、`S10`）
+- **按需正向扫图、焦点环路与无死锁缓存**：`direction: "deps"` 仅解析前向可达子图；Tarjan SCC 环路检测严格限定在焦点相关范围内（`rdeps` 模式不输出无关环），且 `## Focus Nodes` 永远排在 `## Cycles` 之前；全局 Rayon 线程池内并发访问缓存无死锁。
+  - 挂钩测试：`agy-analyze::tests::dep_graph::tarjan_scc_identifies_cycles_and_singletons`、`agy-analyze::tests::dep_graph::dep_graph_handles_ts_cycles_paths_depth_and_external_deps`、`agy-analyze::tests::dep_graph_ext::dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycles`、`agy-analyze::tests::dep_graph_ext::dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles`、`agy-analyze::dep_graph::cache::tests::concurrent_dep_graph_cached_on_global_rayon_pool_never_deadlocks`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
 
-### Shared Cross-Repo Guard
-- **External absolute-path inference & multi-repo rejection**: When all target paths are absolute and outside `base_cwd`, both tools infer the target repo root via `infer_common_existing_dir`, refusing filesystem roots/HOME/Temp and rejecting cross-repo mixes with `Pass 'cwd' pointing to the target repository root.`.
-  - Anchor: `agy-analyze::tests::dep_graph_ext::dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`, `diff_impact::diff_impact_request_enforces_constraints_and_runs_typed_request`, `S10` (`#17`)
+### 共享跨仓库保护
+- **外部绝对路径推断与跨仓混传拦截**：所有目标路径均为 `base_cwd` 外部绝对路径时，通过 `infer_common_existing_dir` 安全推断目标仓库根（拒绝根目录/HOME/Temp），混传多个不同仓库路径时明确报错提示 `Pass 'cwd' pointing to the target repository root.`。
+  - 挂钩测试：`agy-analyze::tests::dep_graph_ext::dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agy-analyze::tests::diff_impact_new::diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agy-analyze::tests::diff_impact::diff_impact_request_enforces_constraints_and_runs_typed_request`、`node tests/run-blackbox-stress.mjs`（`S10`）
 
-## 5. Non-Goals
+## 5. 明确不做什么（Non-Goals）
 
-- **No compiler/LSP type-checked call graphs**: Caller and dependency edges are syntactic + AST-assisted; dynamic dispatch, reflection, and proc-macro-generated code are out of scope.
-- **No suppression of legitimate cycles**: Genuine mutual module imports (such as mutually importing Rust sibling modules) MUST be reported when within focus/depth scope.
+- **不做编译器/LSP 级类型推导调用图**：调用方与依赖边基于语法和 AST 静态分析，动态派发、反射及过程宏生成代码不在覆盖范围内。
+- **不隐藏真实的双向循环依赖**：焦点与深度范围内的真实模块互引（如 Rust 兄弟模块互相导入）必须如实报告。
 
-## 6. Constraints
+## 6. 技术约束（Constraints）
 
-- **C-grammar isolation**: `agy-analyze` MUST NOT add `agy-outline` to `[dependencies]`; all AST extraction uses `Arc<dyn agy_core::AstAnalyzer>`.
-- **Typed request parity**: `DiffImpactRequest` and `DepGraphRequest` are the SSOT shared by MCP JSON parsing and CLI subcommands.
-- **Windows handle safety**: Drop `gix_odb::Store` immediately after blob retrieval; never hold long-lived packfile mmaps across requests.
+- **C 语法库隔离**：`agy-analyze` 严禁在 `[dependencies]` 依赖 `agy-outline`，全部 AST 能力通过 `Arc<dyn agy_core::AstAnalyzer>` 获取。
+- **强类型请求单一真源**：`DiffImpactRequest` 与 `DepGraphRequest` 由 MCP JSON 解析与 CLI 子命令共同复用。
+- **Windows 句柄安全**：`gix_odb::Store` 读完即丢弃，严禁跨请求持有长生命周期 packfile 内存映射。

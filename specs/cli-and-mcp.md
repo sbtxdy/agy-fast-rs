@@ -1,51 +1,53 @@
-# Spec: Dual-Shell MCP/CLI, Standalone Verify & Workspace Snapshot
+# 模块规格：双壳入口、校验与启动快照（MCP / CLI / `verify` / `snapshot`）
 
-> Status: Active Baseline (v0.4.0)
-> Domain: `crates/agy-mcp/src/`, `crates/agy-verify/src/`, `crates/agy-snapshot/src/`
+> 状态：现状基准（v0.4.0）
+> 负责目录：`crates/agy-mcp/src/`、`crates/agy-verify/src/`、`crates/agy-snapshot/src/`
 
-## 1. Problem Statement
+## 1. 解决什么问题（Problem）
 
-One native `agy-fast` binary must serve three distinct runtime profiles cleanly: (1) a long-lived concurrent MCP stdio server with strict tool-schema token budgets, (2) a fast one-shot CLI for subagents/scripts with predictable exit codes, and (3) a `<50 ms` fail-open `SessionStart` workspace snapshot hook plus a noise-compacted `verify` runner. Any drift between MCP schemas, CLI flags, help docs, or plugin manifests breaks agent routing and wastes context.
+单个原生 `agy-fast` 可执行文件需要同时优雅支撑三种截然不同的运行形态：（1）长生命周期、高并发、严格控制工具 Schema 体积的 MCP stdio 服务；（2）给子代理和脚本使用的零开销一次性 CLI（退出码确定、无卡死）；（3）`<50 ms` 且故障降级不拦路的 `SessionStart` 启动快照钩子，以及自动压噪保根因的 `verify` 校验器。一旦 MCP Schema、CLI 参数、帮助文案或校验/快照契约发生漂移，就会直接破坏工具调用与上下文预算。
 
-## 2. Success Metrics
+## 2. 可量化达标标准（Success Metrics）
 
-- **MCP schema byte budgets** (enforced in `contract_tests.rs`):
-  - Eager tools: `batch_search <= 1570 B`, `apply_edits <= 1490 B`, `quick_outline <= 880 B` (eager total `<= 3860 B`).
-  - Lazy tools: `diff_impact <= 640 B`, `dep_graph <= 725 B` (lazy total `<= 1340 B`).
-- **Startup & exit guarantees**: `--version`, `--help`, and usage errors skip Tokio entirely; CLI and `session-start` exit immediately after flushing stdio without hanging on unclosed pipes; `session-start` stays `<= 2_800 B` UTF-8 (`MAX_SNAPSHOT_BYTES`) with `800 ms` Git timeout (`DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS`).
-- **Verify capture & retention**: Captures up to `8 MiB` (`VERIFY_MAX_CAPTURE_BYTES`) with `CI=1 NO_COLOR=1`; preserves passing outputs verbatim up to `20` lines and `2_000` chars (`PASS_VERBATIM_MAX_LINES`, `PASS_VERBATIM_MAX_CHARS`).
+- **MCP Schema 字节预算（由 `contract_tests` 硬校验）**：
+  - Eager 工具：`batch_search <= 1570 B`、`apply_edits <= 1490 B`、`quick_outline <= 880 B`（Eager 总计 `<= 3860 B`）。
+  - Lazy 工具：`diff_impact <= 640 B`、`dep_graph <= 725 B`（Lazy 总计 `<= 1340 B`）。
+- **启动速度与无挂死退出**：`--version`、`--help` 与参数用法错误完全不初始化 Tokio；CLI 与 `session-start` 刷新输出后立即退出；`session-start` 严格 `<= 2,800 B` UTF-8（`MAX_SNAPSHOT_BYTES`）且 Git 超时默认 `800 ms`（`DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS`）。
+- **校验日志捕获与原样保留**：`agy-verify` 捕获上限 `8 MiB`（`VERIFY_MAX_CAPTURE_BYTES`），缺省注入 `CI=1 NO_COLOR=1`；短通过日志（`<= 20` 行且 `<= 2,000` 字符）原样保留（`PassVerbatim`）。
 
-## 3. User Stories
+## 3. 使用场景（User Stories）
 
-- As an MCP host loading `agy-fast`, I want compact schemas within strict byte budgets, NDJSON + `Content-Length` framing recovery, concurrent tool execution, and clear diagnostics if my host corrupts nested JSON arguments.
-- As an agent or script running `agy-fast` via CLI, I want strict `0`/`1`/`2` exit codes, MSYS `/d/...` path acceptance, and identical behavior to MCP tools via shared typed `*Request` structs.
-- As an agent starting a fresh session or verifying builds/tests, I want an instant sanitized project snapshot (`Modified` vs `Untracked` split) and a `verify` runner that preserves short outputs verbatim and summarizes Cargo multi-target counts accurately.
+- 作为 MCP 宿主加载 `agy-fast`，希望工具定义精简可控、同时兼容 NDJSON 与 `Content-Length` 帧协议并能从畸形帧中恢复、支持高并发且单个工具 panic 不拖垮整个服务。
+- 作为脚本或子代理调用 CLI，希望严格遵守 `0`（成功）/ `1`（业务失败）/ `2`（用法错误）退出码，支持 MSYS `/d/...` 路径，且与 MCP 工具行为 100% 一致。
+- 作为每次新对话的开场钩子或构建校验助手，希望瞬间拿到去毒后的项目快照（区分已改与未跟踪文件、超 24KB 规则文件预警），并在构建测试失败时直接看到根因而不是满屏通过进度条。
 
-## 4. Acceptance Criteria (Spec-Anchored)
+## 4. 验收标准（Acceptance Criteria）
 
-### Dual-Shell MCP & CLI (`agy-mcp`)
-- **Four-place anti-drift contract**: `TOOL_SPECS` (`tools.rs`), CLI parsers (`cli/*.rs`), CLI help (`cli/help.rs`), and `contract_tests.rs` stay strictly aligned on tool names, field names, domain SSOT bounds, and `apply_edits` unknown-key whitelists.
-  - Anchor: `agy-mcp::contract_tests::{registry_tools_filter_and_cli_help_stay_aligned, mcp_schema_bounds_match_domain_ssot_constants, mcp_schema_fields_are_covered_by_cli_help, mcp_schema_byte_budgets_stay_bounded, apply_edits_schema_keys_match_validator_whitelists_exactly}`
-- **Runtime profile & immediate process exit (NON-NEGOTIABLE)**: Sync `fn main()` skips Tokio for `--version`/`--help`/usage errors, uses `current_thread` + `workspace_engine: None` for `session-start` and CLI subcommands, and uses bounded `multi_thread` (`2..=8` workers) + `WorkspaceEngine::global()` for `mcp`. Before exit, stdio is flushed and `std::process::exit(...)` is invoked so unclosed host stdin or orphaned `verify` grandchild pipes never hang `Runtime::drop`.
-  - Anchor: `agy-mcp::tests::cli_integration::{help_version_and_unknown_subcommand_exit_codes, verify_pass_and_fail_exit_codes}`, `S1`, `S8`
-- **MCP framing & strict CLI exit codes**: MCP supports NDJSON and `Content-Length` framing with malformed-input recovery and 40-way concurrency. CLI exits `0` (success on stdout), `1` (tool/business failure on stderr), `2` (usage error, invalid enum/range, JSON parse error, or mixing query/path flags with `--json-file`/`--json-stdin`), and emits actionable CLI-flag hints when callers mistakenly pass MCP camelCase option names (e.g. `--outputMode`, `--maxResults`, `--dryRun`).
-  - Anchor: `agy-mcp::tests::cli_integration::{snapshot_and_outline_subcommands, search_single_flags_and_bom_json_stdin_batch, apply_dry_run_commit_and_failure_rollback, cli_usage_errors_return_exit_code_2_consistently, cli_mcp_flag_misuse_emits_actionable_hints}`, `S1`, `S8`, `S9` (`B11`)
+### 双壳 MCP 与 CLI（`agy-mcp`）
+- **四处防漂移契约**：`TOOL_SPECS`（`crates/agy-mcp/src/tools.rs`）、CLI 解析（`crates/agy-mcp/src/cli/*.rs`）、CLI 帮助（`crates/agy-mcp/src/cli/help.rs`）与 `crates/agy-mcp/src/contract_tests.rs` 在工具名、参数名、领域上限常量、`apply_edits` 键白名单与 Schema 字节预算上严格一致。
+  - 挂钩测试：`agy-mcp::contract_tests::registry_tools_filter_and_cli_help_stay_aligned`、`agy-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants`、`agy-mcp::contract_tests::mcp_schema_fields_are_covered_by_cli_help`、`agy-mcp::contract_tests::mcp_schema_byte_budgets_stay_bounded`、`agy-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly`
+- **运行时形态与立即退出不变量（不可变更）**：同步 `fn main()` 对 `--version`/`--help`/用法错误零 Tokio 启动；`session-start` 与 CLI 子命令用 `current_thread` + `workspace_engine: None`；`mcp` 用有界 `multi_thread`（`2..=8` 线程）+ `WorkspaceEngine::global()`；退出前刷新 stdio 并调 `std::process::exit(...)`。
+  - 挂钩测试：`agy-mcp::help_version_and_unknown_subcommand_exit_codes`（`crates/agy-mcp/tests/cli_integration.rs`）、`agy-mcp::verify_pass_and_fail_exit_codes`（`crates/agy-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S1`、`S8`）
+- **MCP 帧协议、并发隔离与 CLI 严格退出码**：支持 NDJSON 与 `Content-Length`、畸形帧恢复、40 路并发与工具 panic 隔离；CLI 严格遵守 `0`/`1`/`2` 退出码，误传 MCP 驼峰参数（如 `--outputMode`/`--dryRun`）时给出可执行的正确 CLI 参数提示。
+  - 挂钩测试：`agy-mcp::contract_snapshot_tests::public_contract_snapshot_initialize_and_tools_list`、`agy-mcp::contract_snapshot_tests::supports_content_length_batch_and_malformed_frame_recovery`、`agy-mcp::framing::framing_tests::isolates_tool_panic_and_keeps_serving_subsequent_requests`、`agy-mcp::framing::framing_tests::pipelined_initialize_completes_before_following_tool_call`、`agy-mcp::snapshot_and_outline_subcommands`、`agy-mcp::search_single_flags_and_bom_json_stdin_batch`、`agy-mcp::apply_dry_run_commit_and_failure_rollback`、`agy-mcp::cli_usage_errors_return_exit_code_2_consistently`、`agy-mcp::cli_mcp_flag_misuse_emits_actionable_hints`（以上 5 项均位于 `crates/agy-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S1`、`S8`、`S9`）
+- **MCP 单次调用超时熔断**：单次 MCP 工具调用超过 `MCP_CALL_BUDGET_SEC`（`150s`）时强制中止且不阻断后续请求。
+  - 挂钩测试：Schema 上限值由 `agy-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants` 覆盖；超时实际触发与服务恢复的直接单元测试：`[待补测试]`
 
-### Standalone & Shared Verify (`agy-verify`)
-- **Pass retention, Cargo aggregation & root-cause compaction**: Sets `CI=1` and `NO_COLOR=1` if unset. Short passing outputs (`<= 20` lines, `<= 2_000` chars within `maxChars`) are preserved verbatim (`PassVerbatim`). Long Cargo workspace passes aggregate all `test result:` lines while excluding `Doc-tests` headers. Non-Cargo passing summaries expand up to `maxChars.min(1_200)`. Failure compaction prioritizes panic/root-cause lines and folds noisy green phases (including pytest verbose nested-bracket `PASSED` lines and pure-dot `.py .... [N%]` passing progress lines without folding `F`/`E`/`x`/`s` markers) within UTF-8 byte limits.
-  - Anchor: `agy-verify::compactor::tests::{short_multiline_passing_output_is_preserved_verbatim, cargo_workspace_test_output_aggregates_targets_and_ignores_doc_test_headers, non_cargo_long_test_outputs_keep_full_summaries_beyond_320_chars, root_cause_panic_takes_priority_over_earlier_test_failed_progress_tick, pass_verbatim_boundaries_and_node_test_summary_are_accurate}`, `agy-verify::log_rules::tests::folds_pytest_dot_and_nested_verbose_passes_while_preserving_failures`, `runner::tests::standalone_verify_reports_pass_fail_and_validation_errors`, `S10` (`#11`)
+### 独立与共享校验器（`agy-verify`）
+- **通过日志保留、Cargo 多目标汇总与失败根因压噪**：缺省注入 `CI=1 NO_COLOR=1`；短通过日志原样保留；长 Cargo workspace 通过日志汇总所有 `test result:` 并排除 `Doc-tests` 标题；非 Cargo 通过摘要可扩展至 `maxChars.min(1_200)`；失败时优先保留 panic/根因行并折叠绿灯阶段（含 pytest 嵌套括号 `PASSED` 与纯点号 `.py .... [N%]` 行，不折叠 `F`/`E`/`x`/`s`）。
+  - 挂钩测试：`agy-verify::compactor::tests::short_multiline_passing_output_is_preserved_verbatim`、`agy-verify::compactor::tests::cargo_workspace_test_output_aggregates_targets_and_ignores_doc_test_headers`、`agy-verify::compactor::tests::non_cargo_long_test_outputs_keep_full_summaries_beyond_320_chars`、`agy-verify::compactor::tests::root_cause_panic_takes_priority_over_earlier_test_failed_progress_tick`、`agy-verify::compactor::tests::pass_verbatim_boundaries_and_node_test_summary_are_accurate`、`agy-verify::log_rules::tests::folds_pytest_dot_and_nested_verbose_passes_while_preserving_failures`、`agy-verify::runner::tests::standalone_verify_reports_pass_fail_and_validation_errors`、`node tests/run-blackbox-stress.mjs`（`S10`）
 
-### Workspace Snapshot (`agy-snapshot`)
-- **Fail-open, safe boundaries & sanitized output**: `session-start` fails open on empty/malformed stdin; rejects filesystem roots, HOME, and installed plugin directories; normalizes MSYS `/<drive>/...` paths; reads recent commits via `gix-odb` (with `git log` fallback) concurrently with `git status`; splits `Modified` vs `Untracked` status groups; shares one `read_dir` pass across tree and manifest parsers; runs `<1 ms` pure-`stat` detection against Antigravity's `24,000 B` workspace rule-file truncation cap (`AGENTS.md`/`GEMINI.md`/`CLAUDE.md` and `.agent/rules`, `.agents/rules`, `.gemini/rules/*.md`, emitting `0 B` when under limit); strips ANSI escapes, control chars, and Unicode bidi overrides; stays `<= 2_800 B` UTF-8 even under CJK/emoji paths.
-  - Anchor: `agy-snapshot::lib::tests::{fails_open_on_empty_malformed_and_non_object_stdin, rejects_filesystem_root_home_and_installed_plugin_dirs, builds_project_snapshot_with_manifests_tree_and_ignores_noisy_dirs, enforces_utf8_byte_budget_under_heavy_cjk_and_emoji_filenames, warns_only_when_workspace_rule_files_exceed_24kb_cap}`, `git_summary::tests::formats_modified_and_untracked_status_separately`, `workspace::tests::resolves_msys_git_bash_drive_paths_for_workspace_and_plugin_roots`, `sanitize::tests::strips_ansi_controls_and_bidi_overrides`, `S7`, `S10` (`#14`, `#19`)
+### 工作区启动快照（`agy-snapshot`）
+- **故障放行、安全边界、超 24KB 规则预警与输出去毒**：空或畸形 stdin 直接安全放行（fail-open）；拒绝系统根目录、HOME 与已安装插件目录；规范化 MSYS `/<drive>/...` 路径；并发获取 `gix-odb` 最近提交与 `git status` 并分开展示 `Modified`/`Untracked`；对 `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` 及规则目录做 `<1 ms` 纯 `stat` 检查，仅在超过 `24,000 B` 时发出截断预警；剥离 ANSI 转义、控制字符与 Unicode 双向覆盖符，中文/Emoji 路径下仍严守 `<= 2,800 B` UTF-8。
+  - 挂钩测试：`agy-snapshot::tests::fails_open_on_empty_malformed_and_non_object_stdin`、`agy-snapshot::tests::rejects_filesystem_root_home_and_installed_plugin_dirs`、`agy-snapshot::tests::builds_project_snapshot_with_manifests_tree_and_ignores_noisy_dirs`、`agy-snapshot::tests::enforces_utf8_byte_budget_under_heavy_cjk_and_emoji_filenames`、`agy-snapshot::tests::warns_only_when_workspace_rule_files_exceed_24kb_cap`、`agy-snapshot::git_summary::tests::formats_modified_and_untracked_status_separately`、`agy-snapshot::workspace::tests::resolves_msys_git_bash_drive_paths_for_workspace_and_plugin_roots`、`agy-snapshot::sanitize::tests::strips_ansi_controls_and_bidi_overrides`、`node tests/run-blackbox-stress.mjs`（`S7`、`S10`）
 
-## 5. Non-Goals
+## 5. 明确不做什么（Non-Goals）
 
-- **No timestamp-interleaved stdout/stderr in `verify`**: On verification failure, stderr is appended after stdout; root-cause lines remain intact.
-- **No background daemonization for CLI**: CLI invocations must remain stateless, short-lived processes.
+- **`verify` 不做按时间戳穿插交错的 stdout/stderr 合并**：校验失败时将 stderr 附在 stdout 之后，保证堆栈与根因行完整不被拆碎。
+- **CLI 不拉起后台常驻进程**：所有 CLI 子命令必须保持无状态、短生命周期。
 
-## 6. Constraints
+## 6. 技术约束（Constraints）
 
-- **Version lockstep**: Workspace `Cargo.toml` version MUST stay aligned with `plugin/plugin.json` (and local installed plugin manifest when synced via `scripts/sync-plugin.ps1` / `scripts/install-plugin.sh`).
-- **Call ceiling**: MCP individual tool call budget is bounded by `MCP_CALL_BUDGET_SEC = 150`.
-- **Single SSOT binary**: All MCP tools, CLI subcommands, `session-start`, and `verify` ship in one static binary with zero external runtime dependencies.
+- **版本号锁步**：工作区 `Cargo.toml` 版本必须与 `plugin/plugin.json` 严格一致。
+- **单次调用超时上限**：MCP 工具单次调用预算上限 `MCP_CALL_BUDGET_SEC = 150`。
+- **单二进制零运行依赖交付**：MCP 服务、全部 CLI 子命令、`session-start` 与 `verify` 编译为单一静态可执行文件交付，无需外部运行时。
