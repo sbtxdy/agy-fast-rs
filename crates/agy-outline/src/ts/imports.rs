@@ -37,7 +37,8 @@ pub(crate) fn collect_imports_from_root(
 }
 
 pub(crate) fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule> {
-    if source.is_empty() || source.len() > MAX_AST_ANALYSIS_BYTES {
+    let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    if clean.is_empty() || clean.len() > MAX_AST_ANALYSIS_BYTES {
         return Vec::new();
     }
     let Some(lang) = detect_file_lang(path) else {
@@ -46,7 +47,7 @@ pub(crate) fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule> 
 
     if matches!(lang, FileLang::Vue | FileLang::Svelte) {
         let mut out = Vec::new();
-        for block in extract_sfc_script_blocks(source) {
+        for block in extract_sfc_script_blocks(clean) {
             if let Some(tree) = parse_tree_for_lang(block.lang, block.content) {
                 collect_ts_js_imports(
                     tree.root_node(),
@@ -60,10 +61,10 @@ pub(crate) fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule> 
         return out;
     }
 
-    let Some(tree) = parse_tree_for_lang(lang, source) else {
+    let Some(tree) = parse_tree_for_lang(lang, clean) else {
         return Vec::new();
     };
-    collect_imports_from_root(lang, tree.root_node(), source.as_bytes())
+    collect_imports_from_root(lang, tree.root_node(), clean.as_bytes())
 }
 
 fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {

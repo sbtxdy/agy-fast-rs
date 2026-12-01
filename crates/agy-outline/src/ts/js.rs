@@ -1,6 +1,7 @@
 //! Tree-sitter AST extractor for TypeScript, TSX, and JavaScript.
 
 use agy_core::OutlineSymbol;
+use agy_core::budget::slice_safe_chars;
 use tree_sitter::Node;
 
 use super::extract::{
@@ -149,12 +150,13 @@ fn collect_ts_js_statement<'tree>(
                     return;
                 }
                 collect_ts_default_value(val, ctx, export_span, &outer_decorators, stmt_ctx.depth, out);
+            } else if let Some(source_node) = node.child_by_field_name("source") {
+                emit_ts_js_reexport(node, source_node, ctx, export_span, out);
             } else {
-                let has_source = node.child_by_field_name("source").is_some();
                 let mut c = node.walk();
                 let mut emitted_clause = false;
                 for ch in node.named_children(&mut c) {
-                    if !has_source && ch.kind() == "export_clause" {
+                    if ch.kind() == "export_clause" {
                         emit_renamed_export_clause(ch, ctx, stmt_ctx.scope, out);
                         emitted_clause = true;
                     } else if !emitted_clause
@@ -344,6 +346,143 @@ fn collect_ts_js_statement<'tree>(
             }
         }
         _ => {}
+    }
+}
+
+const MAX_REEXPORT_NAME_CHARS: usize = 80;
+
+fn has_direct_anon_token(node: Node<'_>, token: &str) -> bool {
+    let mut c = node.walk();
+    node.children(&mut c)
+        .any(|ch| !ch.is_named() && ch.kind() == token)
+}
+
+fn format_reexport_clause(is_type_only: bool, items: &[String], src_display: &str) -> String {
+    let type_prefix = if is_type_only { "type " } else { "" };
+    if items.is_empty() {
+        let empty = format!("{type_prefix}{{}} from {src_display}");
+        return clean_name(&empty, MAX_REEXPORT_NAME_CHARS);
+    }
+    let full = format!("{type_prefix}{{ {} }} from {src_display}", items.join(", "));
+    if full.chars().count() <= MAX_REEXPORT_NAME_CHARS {
+        return full;
+    }
+
+    let suffix_base = format!(" }} from {src_display}");
+    let head_prefix = format!("{type_prefix}{{ ");
+    for count in (1..items.len()).rev() {
+        let omitted = items.len() - count;
+        let cand = format!(
+            "{head_prefix}{}, ... +{omitted}{suffix_base}",
+            items[..count].join(", ")
+        );
+        if cand.chars().count() <= MAX_REEXPORT_NAME_CHARS {
+            return cand;
+        }
+    }
+
+    let omitted = items.len().saturating_sub(1);
+    let tail = if omitted > 0 {
+        format!(", ... +{omitted}{suffix_base}")
+    } else {
+        format!("...{suffix_base}")
+    };
+    let avail = MAX_REEXPORT_NAME_CHARS.saturating_sub(head_prefix.chars().count() + tail.chars().count());
+    if avail >= 3 {
+        let first_cut = slice_safe_chars(&items[0], avail).trim_end_matches([' ', ',']);
+        return format!("{head_prefix}{first_cut}{tail}");
+    }
+    let cut = slice_safe_chars(&full, MAX_REEXPORT_NAME_CHARS.saturating_sub(3))
+        .trim_end_matches([' ', ',', '.']);
+    format!("{cut}...")
+}
+
+fn emit_ts_js_reexport(
+    node: Node<'_>,
+    source_node: Node<'_>,
+    ctx: &TsCtx<'_>,
+    span: (usize, usize),
+    out: &mut Vec<OutlineSymbol>,
+) {
+    let src_display = clean_name(ctx.text(source_node), 48);
+    if src_display.is_empty() {
+        return;
+    }
+    let is_type_only = has_direct_anon_token(node, "type");
+    let type_prefix = if is_type_only { "type " } else { "" };
+
+    let mut clause_node = None;
+    let mut namespace_node = None;
+    let mut direct_alias_ident = None;
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if ch.id() == source_node.id() {
+            continue;
+        }
+        match ch.kind() {
+            "export_clause" => clause_node = Some(ch),
+            "namespace_export" => namespace_node = Some(ch),
+            "identifier" => direct_alias_ident = Some(ch),
+            _ => {}
+        }
+    }
+
+    let name = if let Some(clause) = clause_node {
+        let mut items = Vec::new();
+        let mut ec = clause.walk();
+        for spec in clause.named_children(&mut ec) {
+            if spec.kind() == "export_specifier" {
+                let text = clean_name(ctx.text(spec), 48);
+                if !text.is_empty() {
+                    items.push(text);
+                }
+            }
+        }
+        format_reexport_clause(is_type_only, &items, &src_display)
+    } else if let Some(ns_node) = namespace_node {
+        let raw_ns = clean_name(ctx.text(ns_node), 48);
+        let head = if raw_ns.starts_with('*') {
+            raw_ns
+        } else if raw_ns.starts_with("as ") {
+            format!("* {raw_ns}")
+        } else if raw_ns.is_empty() {
+            "*".to_string()
+        } else {
+            format!("* as {raw_ns}")
+        };
+        clean_name(
+            &format!("{type_prefix}{head} from {src_display}"),
+            MAX_REEXPORT_NAME_CHARS,
+        )
+    } else if has_direct_anon_token(node, "*") {
+        let head = match direct_alias_ident {
+            Some(id) => {
+                let alias = clean_name(ctx.text(id), 40);
+                if alias.is_empty() {
+                    "*".to_string()
+                } else {
+                    format!("* as {alias}")
+                }
+            }
+            None => "*".to_string(),
+        };
+        clean_name(
+            &format!("{type_prefix}{head} from {src_display}"),
+            MAX_REEXPORT_NAME_CHARS,
+        )
+    } else {
+        let raw = ctx.text(node).trim();
+        let stripped = raw
+            .strip_prefix("export")
+            .unwrap_or(raw)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        clean_name(stripped, MAX_REEXPORT_NAME_CHARS)
+    };
+
+    if !name.is_empty() {
+        out.push(make_symbol("reexport", name, span, true, None, Vec::new()));
     }
 }
 

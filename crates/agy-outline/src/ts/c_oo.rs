@@ -3,7 +3,7 @@
 use agy_core::OutlineSymbol;
 use tree_sitter::Node;
 
-use super::extract::{TsCtx, clean_name, make_symbol};
+use super::extract::{MAX_CONTAINER_DEPTH, TsCtx, clean_name, make_symbol};
 use super::fields::{extract_c_cpp_type_fields, extract_oo_type_fields};
 
 // ---------- C / C++ ----------
@@ -152,7 +152,7 @@ fn collect_c_cpp_node(
                 .field_text(node, "name")
                 .unwrap_or_else(|| "<anonymous>".to_string());
             let mut children = Vec::new();
-            if depth == 0
+            if depth < MAX_CONTAINER_DEPTH
                 && let Some(body) = node.child_by_field_name("body")
             {
                 collect_c_cpp_items(body, ctx, false, true, depth + 1, &mut children);
@@ -198,7 +198,7 @@ fn collect_c_cpp_node(
                 emit_c_callable(node, decl, ctx, in_class, current_public, span, out);
                 return;
             }
-            if !in_class
+            if (!in_class || node.child_by_field_name("declarator").is_none())
                 && let Some(ty) = node.child_by_field_name("type")
                 && matches!(
                     ty.kind(),
@@ -239,7 +239,8 @@ fn emit_c_cpp_type_spec(
         _ => return,
     };
     let mut children = Vec::new();
-    if depth < 2 && matches!(node.kind(), "class_specifier" | "struct_specifier") {
+    if depth < MAX_CONTAINER_DEPTH && matches!(node.kind(), "class_specifier" | "struct_specifier")
+    {
         let member_default_pub = node.kind() == "struct_specifier";
         collect_c_cpp_items(body, ctx, true, member_default_pub, depth + 1, &mut children);
     }
@@ -366,7 +367,7 @@ fn collect_oo_nodes(
             "namespace_declaration" | "file_scoped_namespace_declaration" => {
                 if let Some(name) = ctx.field_text(node, "name") {
                     let mut children = Vec::new();
-                    if depth < 2 {
+                    if depth < MAX_CONTAINER_DEPTH {
                         let body = if node.kind() == "file_scoped_namespace_declaration" {
                             Some(node)
                         } else {
@@ -402,10 +403,8 @@ fn collect_oo_nodes(
                 };
                 let exported = dialect.member_exported(node, ctx, is_iface, vis);
                 let mut children = Vec::new();
-                let descend = match dialect {
-                    OoDialect::Java => depth == 0 || (depth == 1 && is_iface),
-                    OoDialect::CSharp => depth < 2 && node.kind() != "enum_declaration",
-                };
+                let descend = depth < MAX_CONTAINER_DEPTH
+                    && !(dialect == OoDialect::CSharp && node.kind() == "enum_declaration");
                 if descend && let Some(body) = node.child_by_field_name("body") {
                     let child_vis = InterfaceVis {
                         in_interface: is_iface,
@@ -494,7 +493,7 @@ fn collect_php_nodes(
                     .field_text(node, "name")
                     .unwrap_or_else(|| "global".to_string());
                 let mut children = Vec::new();
-                if depth == 0
+                if depth < MAX_CONTAINER_DEPTH
                     && let Some(body) = node.child_by_field_name("body")
                 {
                     collect_php_nodes(body, ctx, depth + 1, &mut children);
@@ -514,7 +513,7 @@ fn collect_php_nodes(
                         _ => "type",
                     };
                     let mut children = Vec::new();
-                    if depth < 2
+                    if depth < MAX_CONTAINER_DEPTH
                         && let Some(body) = node.child_by_field_name("body")
                     {
                         collect_php_nodes(body, ctx, depth + 1, &mut children);
@@ -600,7 +599,7 @@ fn collect_ruby_nodes(
                 };
                 if let Some(name) = name {
                     let mut children = Vec::new();
-                    if depth < 2
+                    if depth < MAX_CONTAINER_DEPTH
                         && let Some(body) = node.child_by_field_name("body")
                     {
                         collect_ruby_nodes(body, ctx, true, depth + 1, &mut children);

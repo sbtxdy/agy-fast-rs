@@ -387,6 +387,18 @@ pub(crate) struct SfcScriptBlock<'a> {
     pub line_offset: usize,
 }
 
+pub(crate) struct SfcStyleBlock<'a> {
+    pub content: &'a str,
+    pub byte_offset: usize,
+    pub allow_line_comment: bool,
+}
+
+pub(crate) struct SfcSections<'a> {
+    pub scripts: Vec<SfcScriptBlock<'a>>,
+    pub styles: Vec<SfcStyleBlock<'a>>,
+    pub markup_ranges: Vec<(usize, usize)>,
+}
+
 struct SfcRawTag<'a> {
     tag_lower: String,
     raw_attrs: &'a str,
@@ -481,27 +493,69 @@ fn scan_sfc_top_tags(text: &str, include_svelte_landmarks: bool) -> Vec<SfcRawTa
     tags
 }
 
-pub(crate) fn extract_sfc_script_blocks(source: &str) -> Vec<SfcScriptBlock<'_>> {
-    let mut blocks = Vec::new();
+pub(crate) fn extract_sfc_sections(source: &str) -> SfcSections<'_> {
+    let mut scripts = Vec::new();
+    let mut styles = Vec::new();
+    let mut markup_ranges = Vec::new();
+    let mut cursor = 0usize;
+
     for tag in scan_sfc_top_tags(source, false) {
-        if tag.tag_lower != "script" || tag.self_closing || attr_has_word(tag.raw_attrs, "src") {
+        if !matches!(tag.tag_lower.as_str(), "script" | "style") {
+            continue;
+        }
+        if tag.tag_start > cursor {
+            markup_ranges.push((cursor, tag.tag_start));
+        }
+        cursor = tag.close_end.max(cursor);
+
+        if tag.self_closing {
             continue;
         }
         let inner_start = tag.gt_pos + 1;
-        if tag.inner_end > inner_start {
-            let content = &source[inner_start..tag.inner_end];
-            if !content.trim().is_empty() {
+        if tag.inner_end <= inner_start {
+            continue;
+        }
+        let content = &source[inner_start..tag.inner_end];
+        if content.trim().is_empty() {
+            continue;
+        }
+        if tag.tag_lower == "script" {
+            if !attr_has_word(tag.raw_attrs, "src") {
                 let line_offset = source[..inner_start].bytes().filter(|&b| b == b'\n').count();
-                blocks.push(SfcScriptBlock {
+                scripts.push(SfcScriptBlock {
                     lang: detect_sfc_script_lang(tag.raw_attrs),
                     content,
                     byte_offset: inner_start,
                     line_offset,
                 });
             }
+        } else {
+            let allow_line_comment = attr_has_word(tag.raw_attrs, "scss")
+                || attr_has_word(tag.raw_attrs, "less")
+                || attr_has_word(tag.raw_attrs, "sass")
+                || attr_has_word(tag.raw_attrs, "stylus")
+                || attr_has_word(tag.raw_attrs, "pcss");
+            styles.push(SfcStyleBlock {
+                content,
+                byte_offset: inner_start,
+                allow_line_comment,
+            });
         }
     }
-    blocks
+
+    if cursor < source.len() {
+        markup_ranges.push((cursor, source.len()));
+    }
+
+    SfcSections {
+        scripts,
+        styles,
+        markup_ranges,
+    }
+}
+
+pub(crate) fn extract_sfc_script_blocks(source: &str) -> Vec<SfcScriptBlock<'_>> {
+    extract_sfc_sections(source).scripts
 }
 
 pub(crate) fn extract_sfc_symbols(lines: &[&str], is_svelte: bool) -> Vec<OutlineSymbol> {

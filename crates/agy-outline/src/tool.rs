@@ -6,12 +6,12 @@ use agy_core::args::{
 };
 use agy_core::encoding::{
     BoundedTextRead, RequestedEncoding, normalize_crlf_cow, normalize_requested_encoding,
-    read_text_file_bounded,
+    read_text_file_bounded_auto_gb,
 };
 use agy_core::lang::detect_file_lang;
 use agy_core::paths::{
-    extract_common_base_dir, is_windows_drive_relative_path, is_windows_reserved_device_path,
-    resolve_path, to_display_rel_path, validate_existing_dir,
+    extract_common_base_dir, is_windows_reserved_device_path, resolve_checked_path,
+    to_display_rel_path, validate_existing_dir,
 };
 use agy_core::rayon_bridge::spawn_rayon;
 use agy_core::workspace::{FileFingerprint, WorkspaceEngine};
@@ -64,12 +64,16 @@ pub struct QuickOutlineRequest {
     pub max_chars: Option<usize>,
 }
 
+const INCLUDE_BODY_PRECEDENCE_NOTE: &str =
+    "[note: includeBody takes precedence over signatures]\n";
+
 struct OutlineExecutionOpts {
     base_cwd: PathBuf,
     paths: Vec<String>,
     encoding: RequestedEncoding,
     exported_only: bool,
     mode: OutlineRenderMode,
+    note_include_body_precedence: bool,
     raw_filter: Option<String>,
     filter_matcher: Option<SymbolFilter>,
     max_chars: usize,
@@ -110,16 +114,13 @@ fn render_outline_section(
             true,
         );
     }
-    if is_windows_drive_relative_path(raw_path) {
-        return static_outcome(
-            format!(
-                "## Outline: {raw_path}\nERROR: Windows drive-relative path is not allowed: {raw_path:?}"
-            ),
-            true,
-        );
-    }
-
-    let abs_path = resolve_path(raw_path, &opts.base_cwd);
+    let abs_path = match resolve_checked_path(raw_path, &opts.base_cwd) {
+        Ok(path) => path,
+        Err(err) => {
+            let msg = err.strip_prefix("Error: ").unwrap_or(&err);
+            return static_outcome(format!("## Outline: {raw_path}\nERROR: {msg}"), true);
+        }
+    };
     let display_path: Cow<'_, str> = match display_path_override {
         Some(path) => Cow::Borrowed(path),
         None => Cow::Owned(to_display_rel_path(&opts.base_cwd, &abs_path)),
@@ -155,7 +156,7 @@ fn render_outline_section(
         if let Some(hit) = cached_hit {
             (hit.source_text, hit.symbols)
         } else {
-            let decoded = match read_text_file_bounded(
+            let decoded = match read_text_file_bounded_auto_gb(
                 &abs_path,
                 MAX_OUTLINE_FILE_BYTES,
                 opts.encoding,
@@ -333,21 +334,31 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         .paths
         .iter()
         .map(|raw_path| {
-            if raw_path.contains(['\0', '\r', '\n']) || is_windows_drive_relative_path(raw_path) {
-                None
-            } else {
-                let abs_path = resolve_path(raw_path, &opts.base_cwd);
-                Some(to_display_rel_path(&opts.base_cwd, &abs_path))
+            if raw_path.contains(['\0', '\r', '\n']) {
+                return None;
             }
+            let abs_path = resolve_checked_path(raw_path, &opts.base_cwd).ok()?;
+            Some(to_display_rel_path(&opts.base_cwd, &abs_path))
         })
         .collect();
+
+    let note_line = if opts.note_include_body_precedence
+        && opts.max_chars > INCLUDE_BODY_PRECEDENCE_NOTE.chars().count() + 64
+        && opts.max_bytes > INCLUDE_BODY_PRECEDENCE_NOTE.len() + 64
+    {
+        INCLUDE_BODY_PRECEDENCE_NOTE
+    } else {
+        ""
+    };
+    let rem_chars_after_note = opts.max_chars.saturating_sub(note_line.chars().count());
+    let rem_bytes_after_note = opts.max_bytes.saturating_sub(note_line.len());
 
     let base_compact: Option<(String, Vec<&str>)> = if rel_paths.iter().all(Option::is_some) {
         let valid_rels: Vec<&str> = rel_paths.iter().filter_map(Option::as_deref).collect();
         extract_common_base_dir(&valid_rels).and_then(|(base_prefix, stripped)| {
             let candidate = format!("[Base: \"{base_prefix}\"]\n");
-            (opts.max_chars > candidate.chars().count() + 64
-                && opts.max_bytes > candidate.len() + 64)
+            (rem_chars_after_note > candidate.chars().count() + 64
+                && rem_bytes_after_note > candidate.len() + 64)
                 .then_some((candidate, stripped))
         })
     } else {
@@ -371,10 +382,10 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
     let sections: Vec<RenderedSection> = outcomes.into_iter().map(|o| o.section).collect();
     let (body_max_chars, body_max_bytes) = match &base_compact {
         Some((base_line, _)) => (
-            opts.max_chars.saturating_sub(base_line.chars().count()),
-            opts.max_bytes.saturating_sub(base_line.len()),
+            rem_chars_after_note.saturating_sub(base_line.chars().count()),
+            rem_bytes_after_note.saturating_sub(base_line.len()),
         ),
-        None => (opts.max_chars, opts.max_bytes),
+        None => (rem_chars_after_note, rem_bytes_after_note),
     };
     let body = assemble_budgeted_sections(
         &sections,
@@ -382,9 +393,12 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         body_max_chars,
         body_max_bytes,
     );
-    let text = match base_compact {
-        Some((base_line, _)) => format!("{base_line}{body}"),
-        None => body,
+    let emit_note = !note_line.is_empty() && !all_failed;
+    let text = match (emit_note, base_compact) {
+        (true, Some((base_line, _))) => format!("{note_line}{base_line}{body}"),
+        (true, None) => format!("{note_line}{body}"),
+        (false, Some((base_line, _))) => format!("{base_line}{body}"),
+        (false, None) => body,
     };
 
     ToolOutput {
@@ -457,10 +471,11 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
     })
 }
 
-pub async fn run_quick_outline_request(
+async fn run_quick_outline_request_inner(
     request: QuickOutlineRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
+    note_include_body_precedence: bool,
 ) -> ToolOutput {
     if request.paths.is_empty() {
         return missing_paths_error();
@@ -503,6 +518,7 @@ pub async fn run_quick_outline_request(
         encoding: request.encoding,
         exported_only: request.exported_only,
         mode: request.mode,
+        note_include_body_precedence,
         raw_filter,
         filter_matcher,
         max_chars,
@@ -515,14 +531,26 @@ pub async fn run_quick_outline_request(
         .unwrap_or_else(|| ToolOutput::err("Internal error: quick_outline worker panicked"))
 }
 
+pub async fn run_quick_outline_request(
+    request: QuickOutlineRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+) -> ToolOutput {
+    run_quick_outline_request_inner(request, base_cwd, config, false).await
+}
+
 pub async fn run_quick_outline(
     args: Value,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
 ) -> ToolOutput {
+    let both_sigs_and_body = args.as_object().is_some_and(|obj| {
+        parse_optional_bool(obj.get("signatures")).unwrap_or(false)
+            && parse_optional_bool(obj.get("includeBody")).unwrap_or(false)
+    });
     let request = match parse_quick_outline_from_json(&args) {
         Ok(req) => req,
         Err(err) => return err,
     };
-    run_quick_outline_request(request, base_cwd, config).await
+    run_quick_outline_request_inner(request, base_cwd, config, both_sigs_and_body).await
 }

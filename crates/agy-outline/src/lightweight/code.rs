@@ -4,7 +4,7 @@ use agy_core::OutlineSymbol;
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::ts::extract::make_symbol;
+use crate::ts::extract::{MAX_CONTAINER_DEPTH, make_symbol};
 
 // ---------- GDScript ----------
 
@@ -435,6 +435,16 @@ pub(crate) fn extract_gdscript_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
 
 // ---------- Kotlin / Swift ----------
 
+fn kt_companion_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:(?:public|private|protected|internal)\s+)*companion\s+object(?:\s+([A-Za-z_]\w*))?(?:\s*[:{]|$)",
+        )
+        .expect("valid kotlin companion regex")
+    })
+}
+
 fn kt_type_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -459,7 +469,7 @@ fn kt_swift_fn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^(?:(?:public|private|protected|internal|fileprivate|open|static|class|final|abstract|override|inline|suspend|mutating|nonmutating|operator|infix|tailrec|async|nonisolated)\s+)*(?:fun|func)\s+(?:<[^>]*>\s+)?([A-Za-z_][\w.]*)",
+            r"^(?:(?:public|private|protected|internal|fileprivate|open|static|class|final|abstract|override|inline|suspend|mutating|nonmutating|operator|infix|tailrec|external|expect|actual|async|nonisolated)\s+)*(?:fun|func)\s+(?:<[^>]*>\s+)?([A-Za-z_][\w.]*)",
         )
         .expect("valid kt/swift fn regex")
     })
@@ -473,6 +483,76 @@ fn swift_init_re() -> &'static Regex {
         )
         .expect("valid swift init regex")
     })
+}
+
+fn strip_kt_swift_annotations(mut text: &str) -> &str {
+    while text.starts_with('@') {
+        let bytes = text.as_bytes();
+        let mut idx = 1usize;
+        while idx < bytes.len()
+            && (bytes[idx].is_ascii_alphanumeric() || matches!(bytes[idx], b'_' | b'.' | b':'))
+        {
+            idx += 1;
+        }
+        if idx == 1 {
+            break;
+        }
+        let after_name = idx;
+        let mut ws = idx;
+        while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+            ws += 1;
+        }
+        if bytes.get(ws) == Some(&b'(') {
+            idx = ws;
+            let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
+            while idx < bytes.len() {
+                let b = bytes[idx];
+                if let Some(q) = quote {
+                    if b == b'\\' {
+                        idx = (idx + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        idx += 1;
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+        } else {
+            idx = after_name;
+        }
+        if idx < bytes.len() && !matches!(bytes[idx], b' ' | b'\t') {
+            break;
+        }
+        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+            idx += 1;
+        }
+        text = &text[idx.min(text.len())..];
+    }
+    text
+}
+
+fn get_symbol_mut<'a>(
+    roots: &'a mut [OutlineSymbol],
+    path: &[usize],
+) -> Option<&'a mut OutlineSymbol> {
+    let (&first, rest) = path.split_first()?;
+    let mut cur = roots.get_mut(first)?;
+    for &idx in rest {
+        cur = cur.children.get_mut(idx)?;
+    }
+    Some(cur)
 }
 
 #[derive(Default)]
@@ -552,17 +632,19 @@ fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
     let mut state = BraceLexState::default();
     let mut depth = 0isize;
     let mut seen_open = false;
+    let mut last_code_line = start_idx + 1;
     let header_limit = (start_idx + 12).min(lines.len());
 
     for (idx, &line) in lines.iter().enumerate().skip(start_idx) {
         if !seen_open && idx > start_idx {
-            let trimmed = line.trim();
-            if kt_type_re().is_match(trimmed)
+            let trimmed = strip_kt_swift_annotations(line.trim());
+            if kt_companion_re().is_match(trimmed)
+                || kt_type_re().is_match(trimmed)
                 || swift_type_re().is_match(trimmed)
                 || kt_swift_fn_re().is_match(trimmed)
                 || swift_init_re().is_match(trimmed)
             {
-                return idx;
+                return last_code_line;
             }
         }
         let (open, close) = scan_brace_line(line, &mut state);
@@ -573,11 +655,18 @@ fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
         if seen_open && depth <= 0 {
             return idx + 1;
         }
+        if !seen_open && depth < 0 {
+            return last_code_line;
+        }
         if !seen_open && idx >= header_limit {
             return start_idx + 1;
         }
-        if !seen_open && idx > start_idx && line.trim().ends_with(';') {
+        let trimmed_line = line.trim();
+        if !seen_open && idx > start_idx && trimmed_line.ends_with(';') {
             return idx + 1;
+        }
+        if !trimmed_line.is_empty() && !trimmed_line.starts_with("//") {
+            last_code_line = idx + 1;
         }
     }
     if seen_open {
@@ -597,51 +686,66 @@ fn is_kt_swift_public(trimmed: &str) -> bool {
 pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> Vec<OutlineSymbol> {
     let mut symbols: Vec<OutlineSymbol> = Vec::new();
     let mut state = BraceLexState::default();
-    let mut type_stack: Vec<(usize, usize)> = Vec::new(); // (end_line, sym_idx)
+    let mut type_stack: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut current_fn_end = 0usize;
 
     for (i, &line) in lines.iter().enumerate() {
         let line_no = i + 1;
         while type_stack
             .last()
-            .is_some_and(|&(end_line, _)| end_line < line_no)
+            .is_some_and(|(end_line, _)| *end_line < line_no)
         {
             type_stack.pop();
         }
         let was_in_multiline = state.block_comment_depth > 0 || state.in_triple_quote;
         scan_brace_line(line, &mut state);
-        if was_in_multiline {
+        if was_in_multiline || line_no <= current_fn_end {
             continue;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('*') {
             continue;
         }
-        if indent_width(line) > 8 {
+        if indent_width(line) > 64 {
+            continue;
+        }
+        let decl_text = strip_kt_swift_annotations(trimmed);
+        if decl_text.is_empty() || decl_text.starts_with("//") || decl_text.starts_with('*') {
             continue;
         }
 
         let type_match = if is_kotlin {
-            kt_type_re().captures(trimmed).map(|c| {
-                let raw_k = c.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let is_enum = raw_k == "class"
-                    && trimmed
-                        .split_whitespace()
-                        .take_while(|&w| w != "class")
-                        .any(|w| w == "enum");
-                let kind = if is_enum {
-                    "enum"
-                } else if raw_k.ends_with("interface") {
-                    "interface"
-                } else if raw_k == "typealias" {
-                    "type"
-                } else {
-                    raw_k
-                };
-                (kind, c[2].to_string())
-            })
+            kt_companion_re()
+                .captures(decl_text)
+                .map(|c| {
+                    let name = c
+                        .get(1)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| "companion".to_string());
+                    ("object", name)
+                })
+                .or_else(|| {
+                    kt_type_re().captures(decl_text).map(|c| {
+                        let raw_k = c.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+                        let is_enum = raw_k == "class"
+                            && decl_text
+                                .split_whitespace()
+                                .take_while(|&w| w != "class")
+                                .any(|w| w == "enum");
+                        let kind = if is_enum {
+                            "enum"
+                        } else if raw_k.ends_with("interface") {
+                            "interface"
+                        } else if raw_k == "typealias" {
+                            "type"
+                        } else {
+                            raw_k
+                        };
+                        (kind, c[2].to_string())
+                    })
+                })
         } else {
-            swift_type_re().captures(trimmed).and_then(|c| {
+            swift_type_re().captures(decl_text).and_then(|c| {
                 let raw_k = c.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                 let name = &c[2];
                 if raw_k == "class" && matches!(name, "func" | "var" | "let") {
@@ -658,29 +762,35 @@ pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> V
             } else {
                 find_brace_end(lines, i)
             };
-            let exported = is_kt_swift_public(trimmed);
+            let exported = is_kt_swift_public(decl_text);
             let sym = make_symbol(kind, name, (line_no, end_line), exported, None, Vec::new());
-            if let Some(&(_, parent_idx)) = type_stack.last() {
-                symbols[parent_idx].children.push(sym);
+            let new_path = if let Some((_, parent_path)) = type_stack.last()
+                && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
+            {
+                parent.children.push(sym);
+                let mut child_path = parent_path.clone();
+                child_path.push(parent.children.len() - 1);
+                child_path
             } else {
                 symbols.push(sym);
-                if end_line > line_no {
-                    type_stack.push((end_line, symbols.len() - 1));
-                }
+                vec![symbols.len() - 1]
+            };
+            if end_line > line_no && type_stack.len() < MAX_CONTAINER_DEPTH {
+                type_stack.push((end_line, new_path));
             }
             continue;
         }
 
-        if line_no <= current_fn_end {
-            continue;
-        }
-
         let fn_name = kt_swift_fn_re()
-            .captures(trimmed)
+            .captures(decl_text)
             .map(|c| c[1].to_string())
             .or_else(|| {
                 (!is_kotlin)
-                    .then(|| swift_init_re().captures(trimmed).map(|c| c[1].to_string()))
+                    .then(|| {
+                        swift_init_re()
+                            .captures(decl_text)
+                            .map(|c| c[1].to_string())
+                    })
                     .flatten()
             });
 
@@ -688,10 +798,12 @@ pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> V
             let end_line = find_brace_end(lines, i);
             let in_type = !type_stack.is_empty();
             let kind = if in_type { "method" } else { "function" };
-            let exported = is_kt_swift_public(trimmed);
+            let exported = is_kt_swift_public(decl_text);
             let sym = make_symbol(kind, name, (line_no, end_line), exported, None, Vec::new());
-            if let Some(&(_, parent_idx)) = type_stack.last() {
-                symbols[parent_idx].children.push(sym);
+            if let Some((_, parent_path)) = type_stack.last()
+                && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
+            {
+                parent.children.push(sym);
             } else {
                 symbols.push(sym);
             }

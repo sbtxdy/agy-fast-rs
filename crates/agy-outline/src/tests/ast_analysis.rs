@@ -1,7 +1,7 @@
 //! Unit tests for AST syntax checking, noise span extraction, and static import extraction.
 
 use crate::TreeSitterAstAnalyzer;
-use agy_core::{AstAnalyzer, ImportedModule, NoiseKind, NoiseSpan};
+use agy_core::{AstAnalyzer, AstBundleRequest, ImportedModule, NoiseKind, NoiseSpan};
 use std::path::Path;
 
 fn assert_span_exact(
@@ -465,4 +465,194 @@ mod inline_tests {
             "false positive qualified path {forbidden} should be filtered: {imps:?}"
         );
     }
+}
+
+#[test]
+fn ast_analyzer_handles_utf8_bom_across_syntax_noise_imports_and_bundle() {
+    let analyzer = TreeSitterAstAnalyzer;
+
+    // 1. Clean & broken syntax with leading UTF-8 BOM
+    let rs_bom_ok = "\u{FEFF}use crate::cfg::Settings;\n// 顶部注释\npub fn ok() -> &'static str { \"hello\" }\n";
+    let rs_clean = analyzer.check_syntax(Path::new("ok.rs"), rs_bom_ok);
+    assert!(rs_clean.supported && rs_clean.issues.is_empty(), "{rs_clean:?}");
+
+    let json_bom_ok = "\u{FEFF}{\"ok\": true}\n";
+    let json_clean = analyzer.check_syntax(Path::new("data.json"), json_bom_ok);
+    assert!(json_clean.supported && json_clean.issues.is_empty(), "{json_clean:?}");
+
+    let rs_bom_bad = "\u{FEFF}pub fn bad() {\n    let x = ;\n}\n";
+    let rs_bad = analyzer.check_syntax(Path::new("bad.rs"), rs_bom_bad);
+    assert!(rs_bad.supported && !rs_bad.issues.is_empty(), "{rs_bad:?}");
+    assert_eq!(rs_bad.issues[0].line, 2);
+
+    // 2. extract_imports with leading UTF-8 BOM on line 1
+    let rs_imps = analyzer.extract_imports(Path::new("ok.rs"), rs_bom_ok);
+    assert_import(&rs_imps, "crate::cfg::Settings", "use", Some(false), Some(1));
+
+    // 3. extract_noise_spans preserves exact 3-byte BOM offset on line 1 for caller slicing
+    let ts_bom = "\u{FEFF}// lead comment\nlet s = \"你好\"; // tail\n";
+    let ts_lines: Vec<&str> = ts_bom.split('\n').collect();
+    let ts_spans = analyzer.extract_noise_spans(Path::new("bom.ts"), ts_bom);
+    assert_span_exact(&ts_spans, &ts_lines, 1, NoiseKind::Comment, "// lead comment");
+    assert_span_exact(&ts_spans, &ts_lines, 2, NoiseKind::StringLiteral, "\"你好\"");
+    assert_span_exact(&ts_spans, &ts_lines, 2, NoiseKind::Comment, "// tail");
+    let line1_comment = ts_spans
+        .iter()
+        .find(|s| s.line == 1 && s.kind == NoiseKind::Comment)
+        .expect("line 1 comment span");
+    assert_eq!(line1_comment.start_byte, 3, "must offset past 3-byte UTF-8 BOM");
+
+    // 4. analyze_bundle single-pass consistency with BOM
+    let bundle_src = "\u{FEFF}import { foo } from './foo'; // imp comment\nexport function run() { return \"ok\"; }\n";
+    let bundle_lines: Vec<&str> = bundle_src.split('\n').collect();
+    let bundle = analyzer.analyze_bundle(
+        Path::new("bundle.ts"),
+        bundle_src,
+        AstBundleRequest {
+            symbols: true,
+            noise_spans: true,
+            imports: true,
+        },
+    );
+    assert!(bundle.symbols.iter().any(|s| s.kind == "function" && s.name == "run"));
+    assert_import(&bundle.imports, "./foo", "import", Some(false), Some(1));
+    assert_span_exact(&bundle.noise_spans, &bundle_lines, 1, NoiseKind::Comment, "// imp comment");
+    assert_span_exact(&bundle.noise_spans, &bundle_lines, 2, NoiseKind::StringLiteral, "\"ok\"");
+    assert_eq!(
+        bundle.noise_spans,
+        analyzer.extract_noise_spans(Path::new("bundle.ts"), bundle_src)
+    );
+}
+
+#[test]
+fn vue_and_svelte_check_syntax_and_extract_noise_spans_across_script_template_and_style() {
+    let analyzer = TreeSitterAstAnalyzer;
+
+    // 1. Clean Vue & Svelte pass check_syntax
+    let vue_ok = "\
+<template>
+  <div>ok</div>
+</template>
+<script setup lang=\"ts\">
+export const count: number = 1;
+</script>
+";
+    let vue_ok_rep = analyzer.check_syntax(Path::new("Ok.vue"), vue_ok);
+    assert!(vue_ok_rep.supported && vue_ok_rep.issues.is_empty(), "{vue_ok_rep:?}");
+
+    let svelte_ok = "<script lang=\"ts\">\nlet count: number = 0;\n</script>\n<main>{count}</main>\n";
+    let svelte_ok_rep = analyzer.check_syntax(Path::new("Ok.svelte"), svelte_ok);
+    assert!(svelte_ok_rep.supported && svelte_ok_rep.issues.is_empty(), "{svelte_ok_rep:?}");
+
+    // 2. Broken Vue (plain + UTF-8 BOM) reports exact original SFC line number
+    let vue_broken = "\
+<template>
+  <div>hi</div>
+</template>
+<script setup lang=\"ts\">
+const ok = 1;
+export function broken(a: number {
+  return a;
+}
+</script>
+";
+    for src in [vue_broken.to_string(), format!("\u{FEFF}{vue_broken}")] {
+        let rep = analyzer.check_syntax(Path::new("Broken.vue"), &src);
+        assert!(rep.supported && !rep.issues.is_empty(), "{rep:?}");
+        assert_eq!(rep.issues[0].line, 6, "expected shifted SFC line 6: {rep:?}");
+        assert!(rep.issues[0].snippet.contains("broken"), "{rep:?}");
+    }
+
+    // 3. Broken Svelte reports exact original SFC line number
+    let svelte_broken = "\
+<script lang=\"ts\">
+let count = 0;
+function inc(x: number {
+  return x + 1;
+}
+</script>
+<main>{count}</main>
+";
+    let svelte_rep = analyzer.check_syntax(Path::new("Broken.svelte"), svelte_broken);
+    assert!(svelte_rep.supported && !svelte_rep.issues.is_empty(), "{svelte_rep:?}");
+    assert_eq!(svelte_rep.issues[0].line, 3, "expected shifted Svelte line 3: {svelte_rep:?}");
+
+    // 4. Vue noise spans cover <template> HTML comments, <script> TS noise, and <style> CSS noise
+    let vue_noise_src = "\
+<template>
+  <!-- tpl comment -->
+  <div title=\"<!-- attr not comment -->\">ok</div>
+  <!-- multi
+       tpl -->
+</template>
+<script lang=\"ts\">
+// script comment
+const msg = \"<!-- not html -->\";
+</script>
+<style scoped>
+/* css comment */
+.btn::after { content: \"css string\"; }
+</style>
+";
+    let vue_lines: Vec<&str> = vue_noise_src.split('\n').collect();
+    let vue_spans = analyzer.extract_noise_spans(Path::new("Noise.vue"), vue_noise_src);
+    assert!(
+        vue_spans
+            .windows(2)
+            .all(|w| (w[0].line, w[0].start_byte) <= (w[1].line, w[1].start_byte)),
+        "spans must be sorted: {vue_spans:?}"
+    );
+    assert_span_exact(&vue_spans, &vue_lines, 2, NoiseKind::Comment, "<!-- tpl comment -->");
+    assert!(
+        !vue_spans.iter().any(|s| s.line == 3 && s.kind == NoiseKind::Comment),
+        "attribute-quoted `<!--` must not be treated as HTML comment: {vue_spans:?}"
+    );
+    assert_span_exact(&vue_spans, &vue_lines, 4, NoiseKind::Comment, "<!-- multi");
+    assert_span_exact(&vue_spans, &vue_lines, 5, NoiseKind::Comment, "       tpl -->");
+    assert_span_exact(&vue_spans, &vue_lines, 8, NoiseKind::Comment, "// script comment");
+    assert_span_exact(&vue_spans, &vue_lines, 9, NoiseKind::StringLiteral, "\"<!-- not html -->\"");
+    assert!(
+        !vue_spans.iter().any(|s| s.line == 9 && s.kind == NoiseKind::Comment),
+        "JS string containing `<!--` must stay StringLiteral, not Comment: {vue_spans:?}"
+    );
+    assert_span_exact(&vue_spans, &vue_lines, 12, NoiseKind::Comment, "/* css comment */");
+    assert_span_exact(&vue_spans, &vue_lines, 13, NoiseKind::StringLiteral, "\"css string\"");
+
+    let vue_bundle = analyzer.analyze_bundle(
+        Path::new("Noise.vue"),
+        vue_noise_src,
+        AstBundleRequest {
+            symbols: true,
+            noise_spans: true,
+            imports: false,
+        },
+    );
+    assert_eq!(vue_bundle.noise_spans, vue_spans);
+
+    // 5. Svelte noise spans cover top-level HTML comments (no <template> wrapper), <script>, and <style>
+    let svelte_noise_src = "\
+<script lang=\"ts\">
+// svelte js comment
+const title = \"hello\";
+</script>
+<!-- svelte top html comment -->
+<main>ok</main>
+<style>
+/* svelte css comment */
+main { content: 'styled'; }
+</style>
+";
+    let svelte_lines: Vec<&str> = svelte_noise_src.split('\n').collect();
+    let svelte_spans = analyzer.extract_noise_spans(Path::new("Noise.svelte"), svelte_noise_src);
+    assert_span_exact(&svelte_spans, &svelte_lines, 2, NoiseKind::Comment, "// svelte js comment");
+    assert_span_exact(&svelte_spans, &svelte_lines, 3, NoiseKind::StringLiteral, "\"hello\"");
+    assert_span_exact(
+        &svelte_spans,
+        &svelte_lines,
+        5,
+        NoiseKind::Comment,
+        "<!-- svelte top html comment -->",
+    );
+    assert_span_exact(&svelte_spans, &svelte_lines, 8, NoiseKind::Comment, "/* svelte css comment */");
+    assert_span_exact(&svelte_spans, &svelte_lines, 9, NoiseKind::StringLiteral, "'styled'");
 }

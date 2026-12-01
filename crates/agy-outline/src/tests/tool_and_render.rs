@@ -6,7 +6,9 @@ use crate::{
     parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
 };
 use agy_core::encoding::{DetectedEncoding, RequestedEncoding, encode_text_buffer};
+use agy_core::workspace::{FileFingerprint, WorkspaceEngine};
 use serde_json::json;
+use std::sync::OnceLock;
 
 #[test]
 fn quick_outline_tool_handles_filter_exported_only_utf16_and_validation() {
@@ -224,6 +226,13 @@ def run_job(job_id: int) -> str:
     assert!(
         !body_filtered.is_error,
         "unexpected error: {}",
+        body_filtered.text
+    );
+    assert!(
+        body_filtered
+            .text
+            .starts_with("[note: includeBody takes precedence over signatures]\n"),
+        "expected precedence notice when both signatures and includeBody are true:\n{}",
         body_filtered.text
     );
     assert!(
@@ -658,4 +667,74 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
         "expected omission footer under tiny cap:\n{}",
         prioritized.text
     );
+}
+
+#[test]
+fn quick_outline_auto_decodes_gb18030_and_preserves_chinese_through_workspace_ast_cache() {
+    let ws = TempWorkspace::new("gb18030_auto_cache");
+    let src = "\
+/** 计算订单总金额 */
+export function 计算总价(单价: number, 数量: number): number {
+  return 单价 * 数量;
+}
+";
+    let gb_bytes = encode_text_buffer(src, DetectedEncoding::Gb18030, false);
+    ws.write_bytes("order.ts", &gb_bytes);
+
+    // 1. Direct (uncached) path with default encoding: "auto" decodes GB18030 without U+FFFD
+    let uncached = block_on(run_quick_outline(
+        json!({ "paths": ["order.ts"] }),
+        &ws.dir,
+        OutlineRuntimeConfig::default(),
+    ));
+    assert!(!uncached.is_error, "unexpected error: {}", uncached.text);
+    assert!(uncached.text.contains("计算总价"), "{}", uncached.text);
+    assert!(!uncached.text.contains('\u{FFFD}'), "garbled output:\n{}", uncached.text);
+
+    // 2. Cached path via WorkspaceEngine::ast_cache(): both cold miss and warm hit stay clean
+    static TEST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = TEST_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cached_cfg = OutlineRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    let abs_path = ws.dir.join("order.ts");
+    let fp = FileFingerprint::from_path(&abs_path).expect("stat gb18030 file");
+
+    let first = block_on(run_quick_outline(
+        json!({ "paths": ["order.ts"] }),
+        &ws.dir,
+        cached_cfg,
+    ));
+    assert!(!first.is_error, "{}", first.text);
+    assert!(first.text.contains("计算总价"), "{}", first.text);
+    assert!(!first.text.contains('\u{FFFD}'), "{}", first.text);
+
+    let cached_entry = engine
+        .ast_cache()
+        .get_outline(&abs_path, fp)
+        .expect("expected FileAstCache entry populated after cold miss");
+    assert!(cached_entry.source_text.contains("计算总价"));
+    assert!(!cached_entry.source_text.contains('\u{FFFD}'));
+
+    // Second call (warm cache hit via alternate relative path + signatures mode)
+    let second = block_on(run_quick_outline(
+        json!({ "paths": ["./order.ts"], "signatures": true }),
+        &ws.dir,
+        cached_cfg,
+    ));
+    assert!(!second.is_error, "{}", second.text);
+    assert!(second.text.contains("计算订单总金额"), "{}", second.text);
+    assert!(second.text.contains("计算总价(单价: number, 数量: number)"), "{}", second.text);
+    assert!(!second.text.contains('\u{FFFD}'), "{}", second.text);
+
+    // Explicit gb18030 still works cleanly
+    let explicit_gb = block_on(run_quick_outline(
+        json!({ "paths": ["order.ts"], "encoding": "gb18030" }),
+        &ws.dir,
+        cached_cfg,
+    ));
+    assert!(!explicit_gb.is_error, "{}", explicit_gb.text);
+    assert!(explicit_gb.text.contains("计算总价"), "{}", explicit_gb.text);
+    assert!(!explicit_gb.text.contains('\u{FFFD}'), "{}", explicit_gb.text);
+
+    engine.ast_cache().invalidate_path(&abs_path);
 }

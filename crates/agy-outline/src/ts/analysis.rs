@@ -14,7 +14,7 @@ use super::extract::{TsCtx, extract_code_symbols_from_root, parse_tree_for_lang}
 use super::imports;
 use super::markup_config::extract_markup_config_symbols_from_root;
 use crate::lang::{count_source_lines, extract_outline_symbols_from_str};
-use crate::lightweight::markup::extract_sfc_script_blocks;
+use crate::lightweight::markup::{SfcSections, extract_sfc_script_blocks, extract_sfc_sections};
 
 pub(crate) const MAX_AST_ANALYSIS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SYNTAX_ISSUES: usize = 20;
@@ -343,37 +343,31 @@ fn refine_error_node(
     }
 }
 
-pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
-    if source.len() > MAX_AST_ANALYSIS_BYTES
-        || is_jsonc_path(path)
-        || is_approximate_dialect_path(path)
-    {
-        return SyntaxCheckReport::unsupported();
+fn strip_utf8_bom(source: &str) -> (&str, usize) {
+    match source.strip_prefix('\u{FEFF}') {
+        Some(rest) => (rest, '\u{FEFF}'.len_utf8()),
+        None => (source, 0),
     }
-    let Some(lang) = detect_file_lang(path) else {
-        return SyntaxCheckReport::unsupported();
-    };
-    let Some(tree) = parse_tree_for_lang(lang, source) else {
-        return SyntaxCheckReport::unsupported();
-    };
-    let root = tree.root_node();
-    if !root.has_error() {
-        return SyntaxCheckReport::clean();
-    }
+}
 
-    let line_index = build_line_index(source);
-    let mut issues = Vec::new();
-
+fn collect_syntax_issues(
+    root: Node<'_>,
+    lang: FileLang,
+    source: &str,
+    line_index: &[LineByteSpan],
+    max_issues: usize,
+    issues: &mut Vec<SyntaxIssue>,
+) {
     walk_tree_preorder(root, |node| {
-        if issues.len() >= MAX_SYNTAX_ISSUES {
+        if issues.len() >= max_issues {
             return WalkControl::Stop;
         }
         if node.is_error() {
             if has_descendant_syntax_error(node) {
                 return WalkControl::Continue;
             }
-            issues.push(refine_error_node(node, lang, source, &line_index));
-            return if issues.len() >= MAX_SYNTAX_ISSUES {
+            issues.push(refine_error_node(node, lang, source, line_index));
+            return if issues.len() >= max_issues {
                 WalkControl::Stop
             } else {
                 WalkControl::SkipChildren
@@ -390,9 +384,9 @@ pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
                 line: pos.row + 1,
                 column: pos.column + 1,
                 kind: format!("missing {display_kind}"),
-                snippet: line_snippet(source, &line_index, pos.row),
+                snippet: line_snippet(source, line_index, pos.row),
             });
-            return if issues.len() >= MAX_SYNTAX_ISSUES {
+            return if issues.len() >= max_issues {
                 WalkControl::Stop
             } else {
                 WalkControl::SkipChildren
@@ -403,6 +397,76 @@ pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
         }
         WalkControl::Continue
     });
+}
+
+pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
+    let (clean, _) = strip_utf8_bom(source);
+    if clean.len() > MAX_AST_ANALYSIS_BYTES
+        || is_jsonc_path(path)
+        || is_approximate_dialect_path(path)
+    {
+        return SyntaxCheckReport::unsupported();
+    }
+    let Some(lang) = detect_file_lang(path) else {
+        return SyntaxCheckReport::unsupported();
+    };
+    if matches!(lang, FileLang::Vue | FileLang::Svelte) {
+        let full_line_index = build_line_index(clean);
+        let mut issues = Vec::new();
+        for block in extract_sfc_script_blocks(clean) {
+            if issues.len() >= MAX_SYNTAX_ISSUES {
+                break;
+            }
+            let Some(tree) = parse_tree_for_lang(block.lang, block.content) else {
+                continue;
+            };
+            let root = tree.root_node();
+            if !root.has_error() {
+                continue;
+            }
+            let block_line_index = build_line_index(block.content);
+            let before = issues.len();
+            collect_syntax_issues(
+                root,
+                block.lang,
+                block.content,
+                &block_line_index,
+                MAX_SYNTAX_ISSUES,
+                &mut issues,
+            );
+            let first_line_col_shift = full_line_index
+                .get(block.line_offset)
+                .map_or(0, |l| block.byte_offset.saturating_sub(l.start));
+            for issue in &mut issues[before..] {
+                if issue.line == 1 {
+                    issue.column += first_line_col_shift;
+                }
+                issue.line += block.line_offset;
+                if let Some(orig_row) = issue.line.checked_sub(1) {
+                    let full_snip = line_snippet(clean, &full_line_index, orig_row);
+                    if !full_snip.is_empty() {
+                        issue.snippet = full_snip;
+                    }
+                }
+            }
+        }
+        return SyntaxCheckReport {
+            supported: true,
+            issues,
+        };
+    }
+
+    let Some(tree) = parse_tree_for_lang(lang, clean) else {
+        return SyntaxCheckReport::unsupported();
+    };
+    let root = tree.root_node();
+    if !root.has_error() {
+        return SyntaxCheckReport::clean();
+    }
+
+    let line_index = build_line_index(clean);
+    let mut issues = Vec::new();
+    collect_syntax_issues(root, lang, clean, &line_index, MAX_SYNTAX_ISSUES, &mut issues);
 
     SyntaxCheckReport {
         supported: true,
@@ -609,8 +673,169 @@ fn finalize_noise_spans(mut spans: Vec<NoiseSpan>) -> Vec<NoiseSpan> {
     merged
 }
 
+fn scan_css_noise_spans(
+    content: &str,
+    allow_line_comment: bool,
+    base_byte_offset: usize,
+    line_index: &[LineByteSpan],
+    out: &mut Vec<NoiseSpan>,
+) {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            let end = if i + 1 < bytes.len() {
+                i += 2;
+                i
+            } else {
+                i = bytes.len();
+                bytes.len()
+            };
+            push_byte_range_as_line_spans(
+                base_byte_offset + start,
+                base_byte_offset + end,
+                NoiseKind::Comment,
+                line_index,
+                out,
+            );
+            continue;
+        }
+        if allow_line_comment && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let after_colon = i > 0 && bytes[i - 1] == b':';
+            if !after_colon {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                push_byte_range_as_line_spans(
+                    base_byte_offset + start,
+                    base_byte_offset + i,
+                    NoiseKind::Comment,
+                    line_index,
+                    out,
+                );
+                continue;
+            }
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            push_byte_range_as_line_spans(
+                base_byte_offset + start,
+                base_byte_offset + i,
+                NoiseKind::StringLiteral,
+                line_index,
+                out,
+            );
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn scan_html_comments(
+    content: &str,
+    base_byte_offset: usize,
+    line_index: &[LineByteSpan],
+    out: &mut Vec<NoiseSpan>,
+) {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel_lt) = content[i..].find('<') else {
+            break;
+        };
+        i += rel_lt;
+        if content[i..].starts_with("<!--") {
+            let start = i;
+            let end = match content[i + 4..].find("-->") {
+                Some(rel_end) => i + 4 + rel_end + 3,
+                None => bytes.len(),
+            };
+            push_byte_range_as_line_spans(
+                base_byte_offset + start,
+                base_byte_offset + end,
+                NoiseKind::Comment,
+                line_index,
+                out,
+            );
+            i = end;
+            continue;
+        }
+        if bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
+        {
+            let mut j = i + 2;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    i = j + 1;
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn collect_sfc_non_script_noise(
+    clean: &str,
+    sections: &SfcSections<'_>,
+    bom_bytes: usize,
+    line_index: &[LineByteSpan],
+    out: &mut Vec<NoiseSpan>,
+) {
+    for style in &sections.styles {
+        scan_css_noise_spans(
+            style.content,
+            style.allow_line_comment,
+            bom_bytes + style.byte_offset,
+            line_index,
+            out,
+        );
+    }
+    for &(start, end) in &sections.markup_ranges {
+        scan_html_comments(&clean[start..end], bom_bytes + start, line_index, out);
+    }
+}
+
 pub(crate) fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan> {
-    if source.is_empty() || source.len() > MAX_AST_ANALYSIS_BYTES {
+    let (clean, bom_bytes) = strip_utf8_bom(source);
+    if clean.is_empty() || clean.len() > MAX_AST_ANALYSIS_BYTES {
         return Vec::new();
     }
     let Some(lang) = detect_file_lang(path) else {
@@ -621,19 +846,21 @@ pub(crate) fn extract_noise_spans(path: &Path, source: &str) -> Vec<NoiseSpan> {
     let mut spans = Vec::new();
 
     if matches!(lang, FileLang::Vue | FileLang::Svelte) {
-        for block in extract_sfc_script_blocks(source) {
+        let sections = extract_sfc_sections(clean);
+        for block in &sections.scripts {
             if let Some(tree) = parse_tree_for_lang(block.lang, block.content) {
                 collect_noise_spans_from_root(
                     tree.root_node(),
                     block.lang,
-                    block.byte_offset,
+                    bom_bytes + block.byte_offset,
                     &line_index,
                     &mut spans,
                 );
             }
         }
-    } else if let Some(tree) = parse_tree_for_lang(lang, source) {
-        collect_noise_spans_from_root(tree.root_node(), lang, 0, &line_index, &mut spans);
+        collect_sfc_non_script_noise(clean, &sections, bom_bytes, &line_index, &mut spans);
+    } else if let Some(tree) = parse_tree_for_lang(lang, clean) {
+        collect_noise_spans_from_root(tree.root_node(), lang, bom_bytes, &line_index, &mut spans);
     }
 
     finalize_noise_spans(spans)
@@ -644,19 +871,20 @@ pub(crate) fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule> 
 }
 
 pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
-    if source.is_empty() || (!req.symbols && !req.noise_spans && !req.imports) {
+    let (clean, bom_bytes) = strip_utf8_bom(source);
+    if clean.is_empty() || (!req.symbols && !req.noise_spans && !req.imports) {
         return AstBundle::default();
     }
     let Some(lang) = detect_file_lang(path) else {
         return AstBundle::default();
     };
-    let within_ast_limit = source.len() <= MAX_AST_ANALYSIS_BYTES;
+    let within_ast_limit = clean.len() <= MAX_AST_ANALYSIS_BYTES;
     let want_noise = req.noise_spans && within_ast_limit;
     let want_imports = req.imports && within_ast_limit;
 
     if matches!(lang, FileLang::Vue | FileLang::Svelte) {
         let symbols = if req.symbols {
-            extract_outline_symbols_from_str(path, source)
+            extract_outline_symbols_from_str(path, clean)
         } else {
             Vec::new()
         };
@@ -664,14 +892,15 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
         let mut imp_out = Vec::new();
         if want_noise || want_imports {
             let line_index = want_noise.then(|| build_line_index(source));
-            for block in extract_sfc_script_blocks(source) {
+            let sections = extract_sfc_sections(clean);
+            for block in &sections.scripts {
                 if let Some(tree) = parse_tree_for_lang(block.lang, block.content) {
                     let root = tree.root_node();
                     if let Some(ref idx) = line_index {
                         collect_noise_spans_from_root(
                             root,
                             block.lang,
-                            block.byte_offset,
+                            bom_bytes + block.byte_offset,
                             idx,
                             &mut raw_noise,
                         );
@@ -687,6 +916,9 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
                     }
                 }
             }
+            if let Some(ref idx) = line_index {
+                collect_sfc_non_script_noise(clean, &sections, bom_bytes, idx, &mut raw_noise);
+            }
         }
         return AstBundle {
             symbols,
@@ -698,7 +930,7 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
     if tree_sitter_language(lang).is_none() {
         return AstBundle {
             symbols: if req.symbols {
-                extract_outline_symbols_from_str(path, source)
+                extract_outline_symbols_from_str(path, clean)
             } else {
                 Vec::new()
             },
@@ -707,38 +939,17 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
         };
     }
 
-    if source.starts_with('\u{FEFF}') && req.symbols && (want_noise || want_imports) {
-        return AstBundle {
-            symbols: extract_outline_symbols_from_str(path, source),
-            noise_spans: if want_noise {
-                extract_noise_spans(path, source)
-            } else {
-                Vec::new()
-            },
-            imports: if want_imports {
-                extract_imports(path, source)
-            } else {
-                Vec::new()
-            },
-        };
-    }
-
     if !req.symbols && !want_noise && !want_imports {
         return AstBundle::default();
     }
 
-    let parse_src = if req.symbols {
-        source.strip_prefix('\u{FEFF}').unwrap_or(source)
-    } else {
-        source
-    };
-    let Some(tree) = parse_tree_for_lang(lang, parse_src) else {
+    let Some(tree) = parse_tree_for_lang(lang, clean) else {
         return AstBundle::default();
     };
     let root = tree.root_node();
 
     let symbols = if req.symbols {
-        let ctx = TsCtx::new(parse_src, count_source_lines(parse_src));
+        let ctx = TsCtx::new(clean, count_source_lines(clean));
         match lang {
             FileLang::Html
             | FileLang::Css
@@ -753,16 +964,16 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
     };
 
     let noise_spans = if want_noise {
-        let line_index = build_line_index(parse_src);
+        let line_index = build_line_index(source);
         let mut raw = Vec::new();
-        collect_noise_spans_from_root(root, lang, 0, &line_index, &mut raw);
+        collect_noise_spans_from_root(root, lang, bom_bytes, &line_index, &mut raw);
         finalize_noise_spans(raw)
     } else {
         Vec::new()
     };
 
     let imp_out = if want_imports {
-        imports::collect_imports_from_root(lang, root, parse_src.as_bytes())
+        imports::collect_imports_from_root(lang, root, clean.as_bytes())
     } else {
         Vec::new()
     };

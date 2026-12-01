@@ -127,8 +127,10 @@ pub(crate) fn format_compact_tag(raw: &str, max_chars: usize) -> String {
             if matches!(first, b')' | b']') && compact.ends_with(',') {
                 compact.pop();
             }
-            let prev = compact.as_bytes()[compact.len() - 1];
-            let tight = matches!(prev, b'(' | b'[' | b'#')
+            let tight = compact
+                .as_bytes()
+                .last()
+                .is_some_and(|&prev| matches!(prev, b'(' | b'[' | b'#'))
                 || matches!(first, b')' | b']' | b',' | b';');
             if !tight {
                 compact.push(' ');
@@ -335,6 +337,59 @@ fn rust_item_meta(node: Node<'_>, ctx: &TsCtx<'_>) -> ((usize, usize), usize, Op
     ((start_line, end_line), decl_line, summarize_tag_list(&tags), has_macro_export)
 }
 
+fn format_rust_use_argument(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_was_ws = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/' && chars.peek() == Some(&'/') {
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            prev_was_ws = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            prev_was_ws = true;
+            continue;
+        }
+        if ch == '}' {
+            while out.ends_with([' ', ',']) {
+                out.pop();
+            }
+            out.push('}');
+            prev_was_ws = false;
+            continue;
+        }
+        if ch == ',' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(',');
+            prev_was_ws = true;
+            continue;
+        }
+        if prev_was_ws && !out.is_empty() {
+            let last = out.as_bytes()[out.len() - 1];
+            if !matches!(last, b'{' | b':') && ch != ':' {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+        prev_was_ws = false;
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let suffix = if trimmed.contains('{') { "...}" } else { "..." };
+    let keep = max_chars.saturating_sub(suffix.len());
+    let cut = slice_safe_chars(trimmed, keep).trim_end_matches([' ', ',', ':', '{']);
+    format!("{cut}{suffix}")
+}
+
 fn collect_rust_items(
     container: Node<'_>,
     ctx: &TsCtx<'_>,
@@ -356,11 +411,22 @@ fn collect_rust_items(
             "const_item" => "const",
             "static_item" => "static",
             "macro_definition" => "macro",
+            "use_declaration" if rust_is_pub(node) => "reexport",
             _ => continue,
         };
         let (span, decl_line, detail, has_macro_export) = rust_item_meta(node, ctx);
 
         let mut sym = match node.kind() {
+            "use_declaration" => {
+                let Some(arg) = node.child_by_field_name("argument") else {
+                    continue;
+                };
+                let name = format_rust_use_argument(ctx.text(arg), 80);
+                if name.is_empty() {
+                    continue;
+                }
+                make_symbol("reexport", name, span, true, detail, Vec::new())
+            }
             "impl_item" => {
                 let ty = ctx.field_text(node, "type").unwrap_or_default();
                 let trait_name = ctx.field_text(node, "trait");

@@ -120,3 +120,68 @@ export function greet(name: string) {
     assert_eq!(kt[1].children.len(), 1);
     assert_eq!(kt[1].children[0].name, "findAll");
 }
+
+#[test]
+fn extracts_kotlin_and_swift_inline_annotations_and_deeply_indented_methods() {
+    let kt_src = "\
+@Composable fun Header(title: String) {
+    fun localHelper() {}
+}
+
+class Outer {
+    class Inner {
+        companion object {
+            @JvmStatic fun create(): Inner = Inner()
+        }
+
+        @Suppress(\"UNCHECKED_CAST\") fun deeplyNested(): Int {
+            fun localIgnored(): Int {
+                return 0
+            }
+            return 1
+        }
+    }
+}
+";
+    let kt = extract("Ui.kt", kt_src);
+    assert!(kt.iter().any(|s| s.kind == "function" && s.name == "Header" && s.exported));
+    assert!(!kt.iter().any(|s| s.name == "localHelper"), "local fn leaked: {kt:?}");
+    let outer = kt.iter().find(|s| s.kind == "class" && s.name == "Outer").expect("Outer");
+    let inner = outer.children.iter().find(|s| s.kind == "class" && s.name == "Inner").expect("Inner");
+    let comp = inner.children.iter().find(|s| s.kind == "object" && s.name == "companion").expect("companion");
+    assert!(
+        comp.children.iter().any(|m| m.kind == "method" && m.name == "create" && m.exported),
+        "missing @JvmStatic create in companion: {comp:?}"
+    );
+    assert!(
+        inner.children.iter().any(|m| m.kind == "method" && m.name == "deeplyNested" && m.exported),
+        "missing deeply indented @Suppress method: {inner:?}"
+    );
+    assert!(
+        !inner.children.iter().any(|m| m.name == "localIgnored"),
+        "function-local Kotlin fn leaked: {inner:?}"
+    );
+
+    let swift_src = "\
+@MainActor final class Screen {
+    struct Section {
+        struct Row {
+            @MainActor func render() {
+                func innerIgnored() {}
+            }
+            @objc(handleTap:) public func handleTap() {}
+        }
+    }
+}
+";
+    let swift = extract("Screen.swift", swift_src);
+    let screen = swift.iter().find(|s| s.kind == "class" && s.name == "Screen").expect("Screen");
+    let section = screen.children.iter().find(|s| s.kind == "struct" && s.name == "Section").expect("Section");
+    let row = section.children.iter().find(|s| s.kind == "struct" && s.name == "Row").expect("Row");
+    assert!(row.children.iter().any(|m| m.kind == "method" && m.name == "render" && m.exported));
+    assert!(row.children.iter().any(|m| m.kind == "method" && m.name == "handleTap" && m.exported));
+    assert!(
+        !row.children.iter().any(|m| m.name == "innerIgnored"),
+        "function-local Swift fn leaked: {row:?}"
+    );
+}

@@ -421,3 +421,194 @@ pub fn demo() {
         );
     }
 }
+
+#[test]
+fn signatures_handle_vue_svelte_ts_generics_html_scripts_and_multiline_json() {
+    let ws = TempWorkspace::new("sigs_vue_svelte_html_json");
+    ws.write(
+        "App.vue",
+        "\
+<template>
+  <div class=\"app\">Hello</div>
+</template>
+<script setup lang=\"ts\">
+export function loadItem<T extends { id: string }>(
+  item: T,
+  opts: { strict: boolean },
+): {
+  ok: boolean;
+  id: string;
+} {
+  const hidden_vue_body = item.id;
+  return { ok: opts.strict, id: hidden_vue_body };
+}
+</script>
+",
+    );
+    ws.write(
+        "Panel.svelte",
+        "\
+<script lang=\"ts\">
+export function formatRecord<T extends { name: string }>(
+  rec: T,
+): Promise<{ label: string }> {
+  const hidden_svelte_body = rec.name;
+  return Promise.resolve({ label: hidden_svelte_body });
+}
+</script>
+<main><p>ok</p></main>
+",
+    );
+    ws.write(
+        "index.html",
+        "\
+<html>
+<body>
+<main id=\"root\"><h1>App</h1></main>
+<script>
+function fetchItems(
+  url,
+  opts = { method: \"GET\" }
+) {
+  const hidden_html_body = url;
+  return fetch(hidden_html_body, opts);
+}
+</script>
+</body>
+</html>
+",
+    );
+    ws.write(
+        "package.json",
+        "\
+{
+  \"name\": \"demo-app\",
+  \"dependencies\": {
+    \"alpha\": \"1.0.0\",
+    \"beta\": \"2.0.0\"
+  },
+  \"files\": [
+    \"dist/a.js\",
+    \"dist/b.js\",
+    \"dist/c.js\"
+  ]
+}
+",
+    );
+
+    let out = block_on(run_quick_outline(
+        json!({
+            "paths": ["App.vue", "Panel.svelte", "index.html", "package.json"],
+            "signatures": true
+        }),
+        &ws.dir,
+        OutlineRuntimeConfig::default(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+
+    // Vue <script lang="ts"> multiline generics + inline return type without leaking body
+    assert!(out.text.contains("export function loadItem<T extends { id: string }>("), "{}", out.text);
+    assert!(out.text.contains("ok: boolean;") && out.text.contains("id: string;"), "{}", out.text);
+    assert!(!out.text.contains("hidden_vue_body"), "{}", out.text);
+
+    // Svelte <script lang="ts"> multiline generics without leaking body
+    assert!(out.text.contains("export function formatRecord<T extends { name: string }>("), "{}", out.text);
+    assert!(out.text.contains("): Promise<{ label: string }>"), "{}", out.text);
+    assert!(!out.text.contains("hidden_svelte_body"), "{}", out.text);
+
+    // HTML embedded <script> multiline function without leaking body
+    assert!(out.text.contains("function fetchItems("), "{}", out.text);
+    assert!(out.text.contains("opts = { method: \"GET\" }"), "{}", out.text);
+    assert!(!out.text.contains("hidden_html_body"), "{}", out.text);
+
+    // Multiline JSON keys stay single-line summaries without flattening array/object bodies
+    assert!(out.text.contains("\"name\": \"demo-app\","), "{}", out.text);
+    assert!(out.text.contains("\"dependencies\": { ... }"), "{}", out.text);
+    assert!(out.text.contains("\"files\": [ ... ]"), "{}", out.text);
+    assert!(!out.text.contains("dist/b.js"), "multiline JSON array leaked into signature:\n{}", out.text);
+}
+
+#[test]
+fn filter_matches_code_symbol_literals_without_regex_misinterpretation() {
+    let ws = TempWorkspace::new("filter_code_literals");
+    ws.write(
+        "unit.rs",
+        "#[test]\nfn unit_case() {}\nfn hash_t_name() {}\n",
+    );
+    ws.write(
+        "functor.cpp",
+        "struct Functor {\n  int operator()(int x);\n  int operator_plain(int x);\n};\n",
+    );
+    ws.write(
+        "server.go",
+        "package srv\ntype Server struct{}\nfunc (s *Server) Start() {}\nfunc (s Server) Stop() {}\n",
+    );
+    ws.write(
+        "steps.md",
+        "# Step (1)\n# Step 1\n# Engine\n# start\n# stop\n# getUser\n# setUser\n# Route /api/ui\n",
+    );
+    let cfg = OutlineRuntimeConfig::default();
+
+    let rs_test = block_on(run_quick_outline(
+        json!({ "paths": ["unit.rs"], "filter": "#[test]" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!rs_test.is_error, "{}", rs_test.text);
+    assert!(rs_test.text.contains("unit_case"), "{}", rs_test.text);
+    assert!(!rs_test.text.contains("hash_t_name"), "{}", rs_test.text);
+
+    let cpp_op = block_on(run_quick_outline(
+        json!({ "paths": ["functor.cpp"], "filter": "operator()" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!cpp_op.is_error, "{}", cpp_op.text);
+    assert!(cpp_op.text.contains("operator()"), "{}", cpp_op.text);
+    assert!(!cpp_op.text.contains("operator_plain"), "{}", cpp_op.text);
+
+    let go_recv = block_on(run_quick_outline(
+        json!({ "paths": ["server.go"], "filter": "(s *Server)" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!go_recv.is_error, "{}", go_recv.text);
+    assert!(go_recv.text.contains("Start"), "{}", go_recv.text);
+    assert!(!go_recv.text.contains("Stop"), "{}", go_recv.text);
+
+    let md_step = block_on(run_quick_outline(
+        json!({ "paths": ["steps.md"], "filter": "Step (1)" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!md_step.is_error, "{}", md_step.text);
+    assert!(md_step.text.contains("Step (1)"), "{}", md_step.text);
+    assert!(!md_step.text.contains("Step 1"), "{}", md_step.text);
+
+    let bare_alt = block_on(run_quick_outline(
+        json!({ "paths": ["steps.md"], "filter": "Engine|start|stop" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!bare_alt.is_error, "{}", bare_alt.text);
+    assert!(bare_alt.text.contains("Engine") && bare_alt.text.contains("start") && bare_alt.text.contains("stop"), "{}", bare_alt.text);
+    assert!(!bare_alt.text.contains("Step (1)"), "{}", bare_alt.text);
+
+    let slash_re = block_on(run_quick_outline(
+        json!({ "paths": ["steps.md"], "filter": "/^get/i" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!slash_re.is_error, "{}", slash_re.text);
+    assert!(slash_re.text.contains("getUser"), "{}", slash_re.text);
+    assert!(!slash_re.text.contains("setUser"), "{}", slash_re.text);
+
+    let path_lit = block_on(run_quick_outline(
+        json!({ "paths": ["steps.md"], "filter": "/api/ui" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!path_lit.is_error, "{}", path_lit.text);
+    assert!(path_lit.text.contains("Route /api/ui"), "{}", path_lit.text);
+    assert!(!path_lit.text.contains("Engine"), "{}", path_lit.text);
+}

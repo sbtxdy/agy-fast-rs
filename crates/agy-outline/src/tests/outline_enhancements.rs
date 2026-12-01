@@ -521,3 +521,92 @@ pub fn tiny_two() -> i32 {{
     assert!(footer2.contains("huge_lead"), "{}", res2.text);
     assert!(!footer2.contains("tiny_one") && !footer2.contains("tiny_two"), "{}", res2.text);
 }
+
+#[test]
+fn extracts_ts_js_barrel_reexports_and_rust_pub_use_without_private_use() {
+    let ts_src = "\
+export { a, b as c } from './x';
+export type { T, U as V } from './types';
+export * from './all';
+export * as ns from './ns';
+export {
+  veryLongSymbolNameOne,
+  veryLongSymbolNameTwo,
+  veryLongSymbolNameThree,
+  veryLongSymbolNameFour,
+} from './very-long-module-path';
+";
+    let ts = extract("index.ts", ts_src);
+    assert_eq!(ts.len(), 5, "expected 5 reexport symbols: {ts:?}");
+    assert!(ts.iter().all(|s| s.kind == "reexport" && s.exported));
+    assert_eq!(ts[0].name, "{ a, b as c } from './x'");
+    assert_eq!(ts[1].name, "type { T, U as V } from './types'");
+    assert_eq!(ts[2].name, "* from './all'");
+    assert_eq!(ts[3].name, "* as ns from './ns'");
+    assert!(
+        ts[4].name.chars().count() <= 80
+            && ts[4].name.contains("...")
+            && ts[4].name.contains("./very-long-module-path"),
+        "long barrel reexport should truncate cleanly: {:?}",
+        ts[4].name
+    );
+
+    let js_src = "\
+export { a, b as c } from './x';
+export * from './all';
+export * as ns from './ns';
+";
+    let js = extract("index.js", js_src);
+    assert_eq!(js.len(), 3, "expected 3 JS reexport symbols: {js:?}");
+    assert!(js.iter().all(|s| s.kind == "reexport" && s.exported));
+    assert_eq!(js[0].name, "{ a, b as c } from './x'");
+    assert_eq!(js[1].name, "* from './all'");
+    assert_eq!(js[2].name, "* as ns from './ns'");
+
+    let rs_src = "\
+use std::collections::HashMap;
+use crate::internal::Secret;
+
+pub use crate::foo::Bar;
+pub use crate::multi::{
+    Alpha,
+    Beta as B,
+};
+pub(crate) use self::inner::*;
+
+#[cfg(feature = \"extra\")]
+pub use crate::opt::Opt;
+";
+    let rs = extract("lib.rs", rs_src);
+    assert_eq!(rs.len(), 4, "private `use` must be excluded: {rs:?}");
+    assert!(rs.iter().all(|s| s.kind == "reexport" && s.exported));
+    assert_eq!(rs[0].name, "crate::foo::Bar");
+    assert_eq!(rs[1].name, "crate::multi::{Alpha, Beta as B}");
+    assert_eq!(rs[2].name, "self::inner::*");
+    assert_eq!(rs[3].name, "crate::opt::Opt");
+    assert_eq!(rs[3].start_line, 11);
+    assert_eq!(rs[3].decl_line, 12);
+    assert_eq!(rs[3].detail.as_deref(), Some("#[cfg(feature = \"extra\")]"));
+    assert!(
+        !rs.iter().any(|s| s.name.contains("HashMap") || s.name.contains("Secret")),
+        "private use leaked into outline: {rs:?}"
+    );
+
+    // E2E: exportedOnly preserves both TS barrel and Rust pub use reexports
+    let ws = TempWorkspace::new("reexports_e2e");
+    ws.write("index.ts", ts_src);
+    ws.write("lib.rs", rs_src);
+    let out = block_on(run_quick_outline(
+        json!({ "paths": ["index.ts", "lib.rs"], "exportedOnly": true }),
+        &ws.dir,
+        OutlineRuntimeConfig::default(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("[reexport] { a, b as c } from './x'"), "{}", out.text);
+    assert!(out.text.contains("[reexport] type { T, U as V } from './types'"), "{}", out.text);
+    assert!(out.text.contains("[reexport] * from './all'"), "{}", out.text);
+    assert!(out.text.contains("[reexport] * as ns from './ns'"), "{}", out.text);
+    assert!(out.text.contains("[reexport] crate::foo::Bar"), "{}", out.text);
+    assert!(out.text.contains("[reexport] crate::multi::{Alpha, Beta as B}"), "{}", out.text);
+    assert!(!out.text.contains("HashMap"), "{}", out.text);
+}

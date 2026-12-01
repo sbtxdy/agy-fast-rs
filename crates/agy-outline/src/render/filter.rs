@@ -36,6 +36,7 @@ pub(crate) fn count_symbols(symbols: &[OutlineSymbol]) -> usize {
 pub(crate) enum SymbolFilter {
     Regex(Regex),
     Substring(String),
+    AnySubstring(Vec<String>),
     QualifiedPath {
         raw_lower: String,
         segments: Vec<String>,
@@ -71,11 +72,8 @@ impl SymbolFilter {
             }));
         }
 
-        if has_regex_metachar(trimmed) {
-            if let Ok(re) = RegexBuilder::new(trimmed).case_insensitive(true).build() {
-                return Ok(Some(Self::Regex(re)));
-            }
-            return Ok(Some(Self::Substring(trimmed.to_lowercase())));
+        if let Some(terms) = parse_bare_alternation(trimmed) {
+            return Ok(Some(Self::AnySubstring(terms)));
         }
 
         Ok(Some(Self::Substring(trimmed.to_lowercase())))
@@ -103,6 +101,20 @@ impl SymbolFilter {
                         .as_deref()
                         .is_some_and(|d| d.to_lowercase().contains(needle))
                 {
+                    MatchRank::ExactBoth
+                } else {
+                    MatchRank::None
+                }
+            }
+            Self::AnySubstring(needles) => {
+                let name_lower = sym.name.to_lowercase();
+                let combined_lower = format!("{} {}", sym.kind, sym.name).to_lowercase();
+                let detail_lower = sym.detail.as_deref().map(str::to_lowercase);
+                if needles.iter().any(|needle| {
+                    name_lower.contains(needle)
+                        || combined_lower.contains(needle)
+                        || detail_lower.as_deref().is_some_and(|d| d.contains(needle))
+                }) {
                     MatchRank::ExactBoth
                 } else {
                     MatchRank::None
@@ -338,8 +350,37 @@ fn has_non_dot_regex_metachar(s: &str) -> bool {
     })
 }
 
-fn has_regex_metachar(s: &str) -> bool {
-    s.as_bytes().contains(&b'.') || has_non_dot_regex_metachar(s)
+fn parse_bare_alternation(raw: &str) -> Option<Vec<String>> {
+    if !raw.contains('|') {
+        return None;
+    }
+    if raw.bytes().any(|b| {
+        matches!(
+            b,
+            b'^' | b'$'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'\\'
+                | b'.'
+                | b'#'
+                | b'<'
+                | b'>'
+                | b' '
+                | b'\t'
+        )
+    }) || raw.contains("->")
+    {
+        return None;
+    }
+    let parts: Vec<String> = raw.split('|').map(str::to_lowercase).collect();
+    (parts.len() >= 2 && parts.iter().all(|p| !p.is_empty())).then_some(parts)
 }
 
 fn split_qualified_delim(raw: &str, reject_empty: bool) -> Option<Vec<&str>> {

@@ -521,3 +521,74 @@ private:
     assert!(engine.children.iter().any(|m| m.name == "start_safe" && m.exported));
     assert!(engine.children.iter().any(|m| m.name == "secret" && !m.exported));
 }
+
+#[test]
+fn extracts_deeply_nested_cpp_namespaces_and_java_csharp_nested_classes() {
+    let cpp_src = "\
+namespace a {
+namespace b {
+namespace c {
+class Engine {
+public:
+  void start();
+  class Inner {
+  public:
+    void ping();
+  };
+private:
+  void secret() {}
+};
+}
+}
+}
+";
+    let cpp = extract("deep.hpp", cpp_src);
+    assert_eq!(cpp.len(), 1);
+    let ns_a = &cpp[0];
+    assert_eq!((ns_a.kind.as_str(), ns_a.name.as_str()), ("namespace", "a"));
+    let ns_b = ns_a.children.iter().find(|s| s.name == "b").expect("namespace b");
+    let ns_c = ns_b.children.iter().find(|s| s.name == "c").expect("namespace c");
+    let engine = ns_c.children.iter().find(|s| s.kind == "class" && s.name == "Engine").expect("class Engine");
+    assert!(engine.children.iter().any(|m| m.kind == "method" && m.name == "start" && m.exported));
+    assert!(engine.children.iter().any(|m| m.kind == "method" && m.name == "secret" && !m.exported));
+    let inner = engine.children.iter().find(|s| s.kind == "class" && s.name == "Inner").expect("nested class Inner");
+    assert!(inner.children.iter().any(|m| m.kind == "method" && m.name == "ping" && m.exported));
+
+    let java_src = "\
+public class L1 {
+  public class L2 {
+    public class L3 {
+      public void run() {}
+      private void hide() {}
+    }
+  }
+}
+";
+    let java = extract("L1.java", java_src);
+    let l1 = java.iter().find(|s| s.name == "L1").expect("L1");
+    let l2 = l1.children.iter().find(|s| s.name == "L2").expect("L2");
+    let l3 = l2.children.iter().find(|s| s.name == "L3").expect("L3");
+    assert!(l3.children.iter().any(|m| m.kind == "method" && m.name == "run" && m.exported));
+    assert!(l3.children.iter().any(|m| m.kind == "method" && m.name == "hide" && !m.exported));
+
+    let cs_src = "\
+namespace N1 {
+  namespace N2 {
+    public class C1 {
+      public class C2 {
+        public class C3 {
+          public void Execute() {}
+        }
+      }
+    }
+  }
+}
+";
+    let cs = extract("Deep.cs", cs_src);
+    let n1 = cs.iter().find(|s| s.name == "N1").expect("N1");
+    let n2 = n1.children.iter().find(|s| s.name == "N2").expect("N2");
+    let c1 = n2.children.iter().find(|s| s.name == "C1").expect("C1");
+    let c2 = c1.children.iter().find(|s| s.name == "C2").expect("C2");
+    let c3 = c2.children.iter().find(|s| s.name == "C3").expect("C3");
+    assert!(c3.children.iter().any(|m| m.kind == "method" && m.name == "Execute" && m.exported));
+}

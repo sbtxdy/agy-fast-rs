@@ -14,21 +14,28 @@ use super::filter::FlatSymbol;
 const MAX_SIGNATURE_LINES: usize = 24;
 const MAX_COMPACT_SIG_CHARS: usize = 120;
 
-fn is_single_line_heading_lang(lang: Option<FileLang>) -> bool {
-    matches!(
-        lang,
+fn is_single_line_signature(lang: Option<FileLang>, sym_kind: &str) -> bool {
+    match lang {
         Some(
             FileLang::Markdown
-                | FileLang::Csv
-                | FileLang::Tsv
-                | FileLang::Diff
-                | FileLang::Makefile
-                | FileLang::Dockerfile
-                | FileLang::Html
-                | FileLang::Toml
-                | FileLang::Yaml
-        )
-    )
+            | FileLang::Csv
+            | FileLang::Tsv
+            | FileLang::Diff
+            | FileLang::Makefile
+            | FileLang::Dockerfile
+            | FileLang::Toml
+            | FileLang::Yaml,
+        ) => true,
+        Some(FileLang::Vue | FileLang::Svelte) => matches!(
+            sym_kind,
+            "template" | "script" | "style" | "tag" | "section" | "block"
+        ),
+        Some(FileLang::Html) => matches!(
+            sym_kind,
+            "tag" | "template" | "script" | "style" | "section" | "block"
+        ),
+        _ => false,
+    }
 }
 
 fn advance_in_quote(bytes: &[u8], i: usize, quote: &mut Option<u8>) -> Option<usize> {
@@ -88,7 +95,14 @@ impl LineScanState {
         }
         if matches!(
             opts.lang,
-            Some(FileLang::TypeScript | FileLang::Tsx | FileLang::JavaScript)
+            Some(
+                FileLang::TypeScript
+                    | FileLang::Tsx
+                    | FileLang::JavaScript
+                    | FileLang::Vue
+                    | FileLang::Svelte
+                    | FileLang::Html
+            )
         ) {
             if opts.is_type_alias {
                 return self.last_was_fat_arrow || matches!(self.last_non_ws, Some(b'|' | b'&'));
@@ -295,8 +309,25 @@ fn extract_signature_lines(
     let e_idx = sym.end_line.clamp(start_line, lines.len()) - 1;
     let limit_idx = e_idx.min(s_idx + MAX_SIGNATURE_LINES - 1);
 
-    if is_single_line_heading_lang(lang) {
+    if is_single_line_signature(lang, sym.kind.as_str()) {
         return (vec![lines[s_idx].trim_end().to_string()], s_idx);
+    }
+
+    if lang == Some(FileLang::Json) {
+        let head = lines[s_idx].trim_end();
+        if e_idx > s_idx {
+            let summary = if head.ends_with('{') {
+                format!("{head} ... }}")
+            } else if head.ends_with('[') {
+                format!("{head} ... ]")
+            } else if !head.ends_with("...") {
+                format!("{head} ...")
+            } else {
+                head.to_string()
+            };
+            return (vec![summary], s_idx);
+        }
+        return (vec![head.to_string()], s_idx);
     }
 
     let mut sig_lines = Vec::new();
@@ -365,7 +396,12 @@ fn extract_signature_lines(
     let scan_opts = BraceScanOpts {
         lang,
         single_quote_is_string: !lang_uses_char_single_quote(lang),
-        angle_generics: lang_has_angle_generics(lang),
+        angle_generics: lang_has_angle_generics(lang)
+            || (lang == Some(FileLang::Html)
+                && matches!(
+                    sym.kind.as_str(),
+                    "function" | "method" | "class" | "interface" | "type" | "const" | "var"
+                )),
         allow_inline_type_brace: matches!(
             sym.kind.as_str(),
             "function" | "method" | "fn" | "const" | "var"
