@@ -1,17 +1,17 @@
 ---
-name: agy-fast-recon
-description: Token-budgeted codebase reconnaissance and blast-radius mapping using `agy-fast` (MCP or CLI). Use when onboarding to an unfamiliar repository or module, tracing symbol definitions and references, or scoping affected files before planning a refactor or feature.
+name: agyrs-recon
+description: Token-budgeted codebase reconnaissance and blast-radius mapping using `agyrs` (MCP or CLI). Use when onboarding to an unfamiliar repository or module, tracing symbol definitions and references, or scoping affected files before planning a refactor or feature.
 ---
 
-# Codebase Recon & Blast-Radius Mapping (`agy-fast`)
+# Codebase Recon & Blast-Radius Mapping (`agyrs`)
 
-Use this workflow before planning or editing unfamiliar code. It works identically with **`agy-fast` MCP tools** (preferred when loaded) or **`agy-fast` CLI** (fallback in no-MCP environments).
+Use this workflow before planning or editing unfamiliar code. It works identically with **`agyrs` MCP tools** (preferred when loaded) or **`agyrs` CLI** (fallback in no-MCP environments).
 
 ## 4-Step Recon Protocol
 
 ### 1. Orient Once (Zero Shell Churn)
 - **MCP**: Read the injected `SessionStart` snapshot already in context.
-- **CLI**: Run `agy-fast snapshot [DIR]`.
+- **CLI**: Run `agyrs snapshot [DIR]`.
 - Extract: repo language/tooling, build/test scripts, top-level module layout, and current Git branch/dirty files. Do **not** run redundant `ls`, `find`, `git status`, or `cat package.json` calls.
 
 ### 2. Broad-to-Narrow File & Hit Discovery
@@ -24,10 +24,10 @@ Use this workflow before planning or editing unfamiliar code. It works identical
 
 ### 3. AST-Guided Navigation (`outline` + `enclosing` + `dep_graph` + `diff_impact`)
 - **Files `<=800` lines**: Read directly in full (in parallel for related files).
-- **Unknown files `>800` lines**: Run `quick_outline` / `agy-fast outline <files...> --exported --signatures` to inspect API skeletons (including compact single-line field/variant previews for `struct`/`interface`/`enum`/object `type`), or pass `filter` (`Parent.member` / `Parent::member`, `/regex/`, or path literals like `/api/users`) + `includeBody: true` (`--body`) to pull exact single-method or merged symbol bodies in 1 turn.
-- **Tracing a symbol across the repo**: Run `batch_search` / `agy-fast search -w --enclosing <symbol>` with `enclosingRole: "def"|"ref"` (`--role`) and `excludeComments`/`excludeStrings` (`--code-only`) to isolate definitions vs real code callers without comment/string noise.
-- **Mapping cross-file architecture & cycles**: Call `dep_graph` (lazy MCP or `agy-fast dep-graph <paths>`) to inspect upstream dependencies (including JS/TS monorepo `package.json` `workspaces` / `pnpm-workspace.yaml` and `tsconfig.json` `references`/`extends`/`.d.ts`), downstream reverse imports, and focus-scoped circular dependencies (filtering Rust parent-child `mod`/`super::` pairs) without spinning up an LSP; use `direction: "deps"` to parse only the forward-reachable subgraph on demand.
-- **Scoping active git changes / PRs**: Call `diff_impact` (lazy MCP or `agy-fast diff-impact`; `base` accepts `ref`, `a..b`, `a...b`, or `main...WORKTREE` for merge-base to worktree) to see added/removed/modified AST symbols, `[SIG CHANGED]` alerts, and impacted cross-file callers in one call.
+- **Unknown files `>800` lines**: Run `quick_outline` / `agyrs outline <files...> --exported --signatures` to inspect API skeletons (including compact single-line field/variant previews for `struct`/`interface`/`enum`/object `type`), or pass `filter` (`Parent.member` / `Parent::member`, `/regex/`, or path literals like `/api/users`) + `includeBody: true` (`--body`) to pull exact single-method or merged symbol bodies in 1 turn.
+- **Tracing a symbol across the repo**: Run `batch_search` / `agyrs search -w --enclosing <symbol>` with `enclosingRole: "def"|"ref"` (`--role`) and `excludeComments`/`excludeStrings` (`--code-only`) to isolate definitions vs real code callers without comment/string noise.
+- **Mapping cross-file architecture & cycles**: Call `dep_graph` (lazy MCP or `agyrs dep-graph <paths>`) to inspect upstream dependencies (including JS/TS monorepo `package.json` `workspaces` / `pnpm-workspace.yaml` and `tsconfig.json` `references`/`extends`/`.d.ts`), downstream reverse imports, and focus-scoped circular dependencies (filtering Rust parent-child `mod`/`super::` pairs) without spinning up an LSP; use `direction: "deps"` to parse only the forward-reachable subgraph on demand.
+- **Scoping active git changes / PRs**: Call `diff_impact` (lazy MCP or `agyrs diff-impact`; `base` accepts `ref`, `a..b`, `a...b`, or `main...WORKTREE` for merge-base to worktree) to see added/removed/modified AST symbols, `[SIG CHANGED]` alerts, and impacted cross-file callers in one call.
 
 ### 4. Produce a Blast-Radius Map Before Any Edit
 Before writing code, summarize your verified findings concisely:

@@ -1,15 +1,15 @@
 {
-  "name": "agy-fast",
-  "displayName": "agy-fast",
-  "version": "0.4.1",
-  "description": "High-performance Rust dual-shell (MCP + CLI) workspace accelerator with live trigram/AST search, 18 Tree-sitter + 12 lightweight symbol outlines, atomic CAS edits, AST diff impact, static dependency graphs, noise-compacted verify, and instant session snapshots.",
+  "name": "agyrs",
+  "displayName": "agyrs",
+  "version": "0.5.0",
+  "description": "High-performance Rust dual-engine (MCP + CLI) AI coding workbench: cross-platform workspace code accelerator (trigram/AST search, 18 Tree-sitter + 12 lightweight outlines, atomic CAS edits, AST diff impact, static dep graph, noise-compacted verify, instant snapshots) plus native Windows shell & diagnostics (Git Bash, PowerShell 7, Python, WSL 2, batch jobs, port listeners & file locks).",
   "logo": "assets/logo.svg",
   "author": {
     "name": "sbtxdy",
     "url": "https://github.com/sbtxdy"
   },
-  "homepage": "https://github.com/sbtxdy/agy-fast-rs",
-  "repository": "https://github.com/sbtxdy/agy-fast-rs",
+  "homepage": "https://github.com/sbtxdy/agyrs",
+  "repository": "https://github.com/sbtxdy/agyrs",
   "suggestedPrompts": [
     "Search for all route handlers across the codebase and summarize their symbols",
     "Apply related edits across multiple files and run a quick verification command in one call",

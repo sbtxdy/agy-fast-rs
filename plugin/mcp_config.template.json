@@ -1,13 +1,13 @@
 {
   "mcpServers": {
-    "fast": {
-      "command": "__AGY_FAST_BIN__",
+    "code": {
+      "command": "__AGYRS_BIN__",
       "args": [
         "--tools",
         "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"
       ],
       "env": {
-        "AGY_FAST_MAX_INLINE_BYTES": "9800"
+        "AGYRS_MAX_INLINE_BYTES": "9800"
       },
       "tools": {
         "batch_search": {

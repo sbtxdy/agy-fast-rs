@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Self-contained black-box regression & performance stress suite for `agy-fast-rs`.
+ * Self-contained black-box regression & performance stress suite for `agyrs`.
  *
  * Zero external repo or npm dependencies — exercises the compiled release binary
- * (`target/release/agy-fast.exe` or `target/release/agy-fast`) end-to-end across:
+ * (`target/release/agyrs.exe` or `target/release/agyrs`) end-to-end across:
  *   S1: MCP stdio framing (NDJSON + Content-Length + malformed recovery + 40-way concurrency)
  *   S2: `batch_search` 20-query parallel mix + AST def/ref & comment/string noise filtering
  *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + `includeBody`
@@ -37,7 +37,7 @@ function parseArgs(argv) {
     RUST_ROOT,
     "target",
     "release",
-    process.platform === "win32" ? "agy-fast.exe" : "agy-fast",
+    process.platform === "win32" ? "agyrs.exe" : "agyrs",
   );
   let jsonMode = false;
   for (let i = 0; i < argv.length; i++) {
@@ -66,7 +66,7 @@ if (!fs.existsSync(RUST_BIN)) {
 }
 
 function makeTmpDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `agy-fast-bb-${prefix}-`));
+  return fs.mkdtempSync(path.join(os.tmpdir(), `agyrs-bb-${prefix}-`));
 }
 
 function writeFile(root, rel, content) {
@@ -157,7 +157,7 @@ class McpClient {
       capabilities: {},
       clientInfo: { name: "blackbox-stress", version: "1.0" },
     });
-    assert.equal(res.result.serverInfo.name, "agy-fast");
+    assert.equal(res.result.serverInfo.name, "agyrs");
     this.notify("notifications/initialized");
     return res;
   }
@@ -559,7 +559,7 @@ function s8CliDualShellContracts() {
 
     const ver = runBin(["--version"], { cwd: dir });
     assert.equal(ver.status, 0);
-    assert.match(ver.stdout.trim(), /^agy-fast \d+\.\d+\.\d+$/);
+    assert.match(ver.stdout.trim(), /^agyrs \d+\.\d+\.\d+$/);
 
     const snap = runBin(["snapshot", "."], { cwd: dir });
     assert.equal(snap.status, 0);
@@ -768,9 +768,14 @@ async function main() {
 
   const s7 = s7SessionStartHook();
   const s8 = s8CliDualShellContracts();
+  const shellBinPath =
+    process.platform === "win32"
+      ? path.join(path.dirname(RUST_BIN), "agyrs-shell.exe")
+      : "";
   const s11 = await s11PluginPackagingAndSync({
     repoRoot: RUST_ROOT,
     binPath: RUST_BIN,
+    shellBinPath,
     makeTmpDir,
   });
 

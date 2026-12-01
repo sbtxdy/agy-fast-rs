@@ -1,32 +1,31 @@
 <#
 .SYNOPSIS
-    Installs or syncs the `agy-fast` Antigravity plugin on Windows (with optional
-    bundled `gitbash-mcp.exe` Windows shell & diagnostics companion).
+    Installs or syncs the unified `agyrs` Antigravity plugin on Windows
+    (`agyrs.exe` code engine + `agyrs-shell.exe` native Windows shell & diagnostics).
 
 .DESCRIPTION
-    Verifies workspace vs plugin.json version alignment, runs quality gates (unless
-    -SkipChecks), builds release `agy-fast.exe` (or uses -BinaryPath, or auto-detects
-    a sibling `agy-fast.exe` in a prebuilt release archive without `Cargo.toml`),
-    safely swaps installed Windows binaries even while older MCP processes hold file
-    locks, syncs `plugin.json`, `assets/`, `LICENSE`, `skills/`, and `rules/`
-    (preserving locally customized rules via `.rules-sha256` unless -ForceRules),
-    renders `mcp_config.json` and `hooks.json` from `plugin/*.template.json` on first
-    install (preserving existing user configs unless -ForceTemplates), and runs smoke checks.
+    Verifies Cargo.toml vs plugin/plugin.json version alignment, runs quality gates
+    (unless -SkipChecks), builds release `agyrs.exe` and `agyrs-shell.exe` (or uses
+    -BinaryPath / -ShellBinaryPath, or auto-detects sibling prebuilt binaries in a
+    release archive without Cargo.toml), safely hot-swaps installed Windows binaries
+    even while older MCP processes hold file locks, syncs `plugin.json`, `assets/`,
+    `LICENSE`, `skills/`, and `rules/AGENTS.md` (preserving locally customized rules
+    via `.rules-sha256` unless -ForceRules), renders `mcp_config.json` and `hooks.json`
+    on first install (preserving existing user configs unless -ForceTemplates), and
+    runs smoke checks against installed binaries.
 
-    Pass -GitbashBinaryPath to bundle slimmed-down `gitbash-mcp.exe` into the same
-    plugin (`bin/gitbash-mcp.exe`, `mcpServers.gitbash`, `skills/gitbash-mcp/`, and
-    `plugin/AGENTS.gitbash.md`). Subsequent standalone `agy-fast` upgrades preserve
-    the already-bundled `gitbash-mcp` binary, skill, and unified rule source.
+    Pass -SkipShell to install code-only (`agyrs.exe` + `plugin/rules/AGENTS.unix.md`,
+    omitting `mcpServers.shell` and `skills/agyrs-shell`).
 #>
 [CmdletBinding()]
 param(
-    [string]$PluginDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-fast"),
+    [string]$PluginDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\agyrs"),
     [string]$BinaryPath = "",
-    [string]$GitbashBinaryPath = "",
-    [string]$GitbashSkillPath = "",
-    [string]$GitbashTools = "",
-    [string]$GitbashEagerTools = "exec,exec_batch,log_read",
-    [string]$GitbashBashPath = "",
+    [string]$ShellBinaryPath = "",
+    [string]$ShellTools = "",
+    [string]$ShellEagerTools = "exec,exec_batch,log_read",
+    [string]$ShellBashPath = "",
+    [switch]$SkipShell,
     [switch]$SkipChecks,
     [switch]$SkipSkills,
     [switch]$SkipRules,
@@ -38,12 +37,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ValidGitbashTools = @(
+$ValidShellTools = @(
     "exec", "exec_batch", "log_read",
     "job_start", "job_wait", "job_list", "job_kill",
     "doctor", "wsl_doctor", "port_listeners", "file_locks"
 )
-$GitbashBundleDescriptionSuffix = " Bundled with native Windows gitbash-mcp (Git Bash / PowerShell 7 / Python / WSL 2 shell, batch jobs & Windows diagnostics)."
 
 function Resolve-CallerAbsolutePath {
     param(
@@ -73,14 +71,14 @@ function Split-UniqueCsv {
     return ,$result.ToArray()
 }
 
-function Assert-ValidGitbashToolNames {
+function Assert-ValidShellToolNames {
     param(
         [string[]]$Names,
         [string]$ParamName
     )
     foreach ($name in $Names) {
-        if ($ValidGitbashTools -notcontains $name) {
-            throw "Unknown gitbash-mcp tool '$name' in -$ParamName. Valid tools: $($ValidGitbashTools -join ', ')"
+        if ($ValidShellTools -notcontains $name) {
+            throw "Unknown agyrs-shell tool '$name' in -$ParamName. Valid tools: $($ValidShellTools -join ', ')"
         }
     }
 }
@@ -90,14 +88,11 @@ $PluginDir = Resolve-CallerAbsolutePath -InputPath $PluginDir -BaseDir $CallerCw
 if ($BinaryPath) {
     $BinaryPath = Resolve-CallerAbsolutePath -InputPath $BinaryPath -BaseDir $CallerCwd
 }
-if ($GitbashBinaryPath) {
-    $GitbashBinaryPath = Resolve-CallerAbsolutePath -InputPath $GitbashBinaryPath -BaseDir $CallerCwd
+if ($ShellBinaryPath) {
+    $ShellBinaryPath = Resolve-CallerAbsolutePath -InputPath $ShellBinaryPath -BaseDir $CallerCwd
 }
-if ($GitbashSkillPath) {
-    $GitbashSkillPath = Resolve-CallerAbsolutePath -InputPath $GitbashSkillPath -BaseDir $CallerCwd
-}
-if ($GitbashBashPath) {
-    $GitbashBashPath = Resolve-CallerAbsolutePath -InputPath $GitbashBashPath -BaseDir $CallerCwd
+if ($ShellBashPath) {
+    $ShellBashPath = Resolve-CallerAbsolutePath -InputPath $ShellBashPath -BaseDir $CallerCwd
 }
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
@@ -107,108 +102,87 @@ $SourceManifestPath = Join-Path $SourcePluginDir "plugin.json"
 $SourceAssetsDir = Join-Path $SourcePluginDir "assets"
 $SourceMcpTemplate = Join-Path $SourcePluginDir "mcp_config.template.json"
 $SourceHooksTemplate = Join-Path $SourcePluginDir "hooks.template.json"
-$SourceGitbashRulePath = Join-Path $SourcePluginDir "AGENTS.gitbash.md"
+$SourceRulesDir = Join-Path $SourcePluginDir "rules"
+$SourceUnixRulePath = Join-Path $SourceRulesDir "AGENTS.unix.md"
+$SourceWindowsRulePath = Join-Path $SourceRulesDir "AGENTS.windows.md"
 $SourceLicensePath = Join-Path $RepoRoot "LICENSE"
-$SiblingReleaseExe = Join-Path $RepoRoot "agy-fast.exe"
-$SiblingGitbashExe = Join-Path $RepoRoot "gitbash-mcp.exe"
+$SiblingReleaseExe = Join-Path $RepoRoot "agyrs.exe"
+$SiblingShellExe = Join-Path $RepoRoot "agyrs-shell.exe"
 
+$HasCargoToml = Test-Path -LiteralPath $CargoTomlPath -PathType Leaf
 $AutoDetectedSiblingBinary = $false
 if ($BinaryPath) {
     $ReleaseExe = $BinaryPath
-} elseif (-not (Test-Path -LiteralPath $CargoTomlPath) -and (Test-Path -LiteralPath $SiblingReleaseExe -PathType Leaf)) {
+} elseif (-not $HasCargoToml -and (Test-Path -LiteralPath $SiblingReleaseExe -PathType Leaf)) {
     $ReleaseExe = $SiblingReleaseExe
     $AutoDetectedSiblingBinary = $true
 } else {
-    $ReleaseExe = Join-Path $RepoRoot "target\release\agy-fast.exe"
+    $ReleaseExe = Join-Path $RepoRoot "target\release\agyrs.exe"
 }
 
-$AutoDetectedSiblingGitbash = $false
-$SourceGitbashExe = ""
-if ($GitbashBinaryPath) {
-    $SourceGitbashExe = $GitbashBinaryPath
-} elseif (-not (Test-Path -LiteralPath $CargoTomlPath) -and (Test-Path -LiteralPath $SiblingGitbashExe -PathType Leaf)) {
-    $SourceGitbashExe = $SiblingGitbashExe
-    $AutoDetectedSiblingGitbash = $true
+$AutoDetectedSiblingShell = $false
+$SourceShellExe = ""
+$NeedCargoBuild = (-not $BinaryPath) -and (-not $AutoDetectedSiblingBinary)
+if (-not $SkipShell) {
+    if ($ShellBinaryPath) {
+        $SourceShellExe = $ShellBinaryPath
+    } elseif ($NeedCargoBuild -and $HasCargoToml) {
+        $SourceShellExe = Join-Path $RepoRoot "target\release\agyrs-shell.exe"
+    } elseif (-not $HasCargoToml -and (Test-Path -LiteralPath $SiblingShellExe -PathType Leaf)) {
+        $SourceShellExe = $SiblingShellExe
+        $AutoDetectedSiblingShell = $true
+    } elseif ($BinaryPath) {
+        $binSiblingShell = Join-Path (Split-Path -Parent $BinaryPath) "agyrs-shell.exe"
+        if (Test-Path -LiteralPath $binSiblingShell -PathType Leaf) {
+            $SourceShellExe = $binSiblingShell
+            $AutoDetectedSiblingShell = $true
+        }
+    }
 }
 
 $PluginBinDir = Join-Path $PluginDir "bin"
-$TargetExe = Join-Path $PluginBinDir "agy-fast.exe"
-$TargetGitbashExe = Join-Path $PluginBinDir "gitbash-mcp.exe"
+$TargetExe = Join-Path $PluginBinDir "agyrs.exe"
+$TargetShellExe = Join-Path $PluginBinDir "agyrs-shell.exe"
 $TargetManifestPath = Join-Path $PluginDir "plugin.json"
 $TargetAssetsDir = Join-Path $PluginDir "assets"
 $TargetMcpConfig = Join-Path $PluginDir "mcp_config.json"
 $TargetHooksConfig = Join-Path $PluginDir "hooks.json"
 $SourceSkillsDir = Join-Path $RepoRoot "skills"
 $TargetSkillsDir = Join-Path $PluginDir "skills"
-$SourceRulesDir = Join-Path $RepoRoot "rules"
 $TargetRulesDir = Join-Path $PluginDir "rules"
 $TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
 
-# Validate optional companion gitbash-mcp inputs upfront before mutating disk state.
-$InstallingGitbash = -not [string]::IsNullOrWhiteSpace($SourceGitbashExe)
-if ($InstallingGitbash -and -not (Test-Path -LiteralPath $SourceGitbashExe -PathType Leaf)) {
-    throw "Expected gitbash-mcp binary not found: $SourceGitbashExe"
+# Validate shell inputs upfront before mutating disk state.
+$InstallingShell = (-not $SkipShell) -and (-not [string]::IsNullOrWhiteSpace($SourceShellExe))
+if ($ShellBinaryPath -and (-not $SkipShell) -and -not (Test-Path -LiteralPath $ShellBinaryPath -PathType Leaf)) {
+    throw "Expected agyrs-shell binary not found: $ShellBinaryPath"
 }
 
-$ResolvedGitbashSkill = ""
-if ($GitbashSkillPath) {
-    if (-not (Test-Path -LiteralPath $GitbashSkillPath)) {
-        throw "Expected gitbash-mcp skill path not found: $GitbashSkillPath"
-    }
-    if ((Test-Path -LiteralPath $GitbashSkillPath -PathType Container) -and -not (Test-Path -LiteralPath (Join-Path $GitbashSkillPath "SKILL.md") -PathType Leaf)) {
-        throw "GitbashSkillPath directory does not contain SKILL.md: $GitbashSkillPath"
-    }
-    $ResolvedGitbashSkill = $GitbashSkillPath
-} elseif ($InstallingGitbash) {
-    $gbBinDir = Split-Path -Parent $SourceGitbashExe
-    $candidateSkills = New-Object System.Collections.Generic.List[string]
-    if ($gbBinDir) {
-        $candidateSkills.Add((Join-Path $gbBinDir "SKILL.md"))
-        $candidateSkills.Add((Join-Path $gbBinDir "assets\SKILL.md"))
-        $gbParent1 = Split-Path -Parent $gbBinDir
-        if ($gbParent1) {
-            $gbParent2 = Split-Path -Parent $gbParent1
-            if ($gbParent2) {
-                $candidateSkills.Add((Join-Path $gbParent2 "assets\SKILL.md"))
-            }
-        }
-    }
-    foreach ($cand in $candidateSkills) {
-        if (Test-Path -LiteralPath $cand -PathType Leaf) {
-            $ResolvedGitbashSkill = $cand
-            break
-        }
-    }
+$ShellToolList = Split-UniqueCsv -Csv $ShellTools
+if ($PSBoundParameters.ContainsKey("ShellTools") -and $ShellToolList.Count -eq 0) {
+    throw "-ShellTools requires at least one valid tool name (got '$ShellTools'). Valid tools: $($ValidShellTools -join ', ')"
 }
+Assert-ValidShellToolNames -Names $ShellToolList -ParamName "ShellTools"
 
-$GitbashToolList = Split-UniqueCsv -Csv $GitbashTools
-if ($PSBoundParameters.ContainsKey("GitbashTools") -and $GitbashToolList.Count -eq 0) {
-    throw "-GitbashTools requires at least one valid tool name (got '$GitbashTools'). Valid tools: $($ValidGitbashTools -join ', ')"
-}
-Assert-ValidGitbashToolNames -Names $GitbashToolList -ParamName "GitbashTools"
-
-$GitbashEagerTrimmed = $GitbashEagerTools.Trim()
-$GitbashEagerList = @()
-if ($GitbashEagerTrimmed -and ($GitbashEagerTrimmed.ToLowerInvariant() -ne "none")) {
-    $GitbashEagerList = Split-UniqueCsv -Csv $GitbashEagerTrimmed
-    Assert-ValidGitbashToolNames -Names $GitbashEagerList -ParamName "GitbashEagerTools"
-    if ($GitbashToolList.Count -gt 0) {
-        if ($PSBoundParameters.ContainsKey("GitbashEagerTools")) {
-            foreach ($eagerName in $GitbashEagerList) {
-                if ($GitbashToolList -notcontains $eagerName) {
-                    throw "Tool '$eagerName' in -GitbashEagerTools is not included in -GitbashTools ($($GitbashToolList -join ','))"
+$ShellEagerTrimmed = $ShellEagerTools.Trim()
+$ShellEagerList = @()
+if ($ShellEagerTrimmed -and ($ShellEagerTrimmed.ToLowerInvariant() -ne "none")) {
+    $ShellEagerList = Split-UniqueCsv -Csv $ShellEagerTrimmed
+    Assert-ValidShellToolNames -Names $ShellEagerList -ParamName "ShellEagerTools"
+    if ($ShellToolList.Count -gt 0) {
+        if ($PSBoundParameters.ContainsKey("ShellEagerTools")) {
+            foreach ($eagerName in $ShellEagerList) {
+                if ($ShellToolList -notcontains $eagerName) {
+                    throw "Tool '$eagerName' in -ShellEagerTools is not included in -ShellTools ($($ShellToolList -join ','))"
                 }
             }
         } else {
-            $GitbashEagerList = @($GitbashEagerList | Where-Object { $GitbashToolList -contains $_ })
+            $ShellEagerList = @($ShellEagerList | Where-Object { $ShellToolList -contains $_ })
         }
     }
 }
 
-$HasBundledGitbash = $InstallingGitbash -or (Test-Path -LiteralPath $TargetGitbashExe -PathType Leaf)
-if ($PSBoundParameters.ContainsKey("GitbashSkillPath") -and -not $HasBundledGitbash) {
-    throw "-GitbashSkillPath requires -GitbashBinaryPath (or an already-installed bin/gitbash-mcp.exe in $PluginDir)."
-}
+$HasShell = (-not $SkipShell) -and ($InstallingShell -or (Test-Path -LiteralPath $TargetShellExe -PathType Leaf))
 
 function Invoke-Step {
     param(
@@ -347,7 +321,7 @@ function Install-BinaryWithHotSwap {
     }
 }
 
-function Format-GitbashMcpServerJson {
+function Format-ShellMcpServerJson {
     param(
         [string]$BinPath,
         [string[]]$ToolsFilter,
@@ -371,17 +345,17 @@ function Format-GitbashMcpServerJson {
     $argsLines = @($argsList | ForEach-Object { "        `"$(ConvertTo-JsonStringContent -Value $_)`"" }) -join ",`n"
 
     $envEntries = New-Object System.Collections.Generic.List[string]
-    $envEntries.Add('        "GITBASH_COMPACT_DEFAULT": "1"')
-    $envEntries.Add('        "GITBASH_STRUCTURED_CONTENT": "0"')
-    $envEntries.Add('        "GITBASH_REQUIRE_CWD": "1"')
-    $envEntries.Add('        "GITBASH_DEFAULT_PREVIEW_BYTES": "4096"')
+    $envEntries.Add('        "AGYRS_SHELL_COMPACT_DEFAULT": "1"')
+    $envEntries.Add('        "AGYRS_SHELL_STRUCTURED_CONTENT": "0"')
+    $envEntries.Add('        "AGYRS_SHELL_REQUIRE_CWD": "1"')
+    $envEntries.Add('        "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES": "4096"')
     if ($BashPath) {
-        $envEntries.Add("        `"GITBASH_BASH`": `"$(ConvertTo-JsonStringContent -Value $BashPath)`"")
+        $envEntries.Add("        `"AGYRS_SHELL_BASH`": `"$(ConvertTo-JsonStringContent -Value $BashPath)`"")
     }
     $envBlock = ($envEntries.ToArray()) -join ",`n"
 
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('    "gitbash": {')
+    $lines.Add('    "shell": {')
     $lines.Add("      `"command`": `"$escapedBin`",")
     $lines.Add('      "args": [')
     $lines.Add($argsLines)
@@ -407,78 +381,48 @@ function Format-GitbashMcpServerJson {
 function Render-McpConfigJson {
     param(
         [string]$TemplateContent,
-        [string]$FastBinPath,
-        [bool]$IncludeGitbash,
-        [string]$GitbashBinPath,
+        [string]$CodeBinPath,
+        [bool]$IncludeShell,
+        [string]$ShellBinPath,
         [string[]]$ToolsFilter,
         [string[]]$EagerTools,
         [string]$BashPath
     )
-    $jsonFastBin = ConvertTo-JsonStringContent -Value $FastBinPath
-    $rendered = $TemplateContent.Replace("__AGY_FAST_BIN__", $jsonFastBin)
-    if (-not $IncludeGitbash) {
+    $jsonCodeBin = ConvertTo-JsonStringContent -Value $CodeBinPath
+    $rendered = $TemplateContent.Replace("__AGYRS_BIN__", $jsonCodeBin)
+    if (-not $IncludeShell) {
         return $rendered
     }
 
-    $gitbashBlock = Format-GitbashMcpServerJson -BinPath $GitbashBinPath -ToolsFilter $ToolsFilter -EagerTools $EagerTools -BashPath $BashPath
+    $shellBlock = Format-ShellMcpServerJson -BinPath $ShellBinPath -ToolsFilter $ToolsFilter -EagerTools $EagerTools -BashPath $BashPath
     $normalized = $rendered.Replace("`r`n", "`n")
     $closingMatch = [regex]::Match($normalized, '(?m)\n  \}\n\}\s*$')
     if ($closingMatch.Success) {
         # Splice by index rather than [regex]::Replace so `$` sequences (e.g. `$$`, `$&`) in Windows paths stay literal.
-        $combined = $normalized.Substring(0, $closingMatch.Index) + ",`n$gitbashBlock`n  }`n}`n"
+        $combined = $normalized.Substring(0, $closingMatch.Index) + ",`n$shellBlock`n  }`n}`n"
         $null = $combined | ConvertFrom-Json
         return $combined
     }
 
-    # Fallback if template formatting changes unexpectedly.
     $doc = $normalized | ConvertFrom-Json
-    $gbObj = ("{$gitbashBlock}" | ConvertFrom-Json).gitbash
-    $doc.mcpServers | Add-Member -NotePropertyName "gitbash" -NotePropertyValue $gbObj -Force
+    $shellObj = ("{$shellBlock}" | ConvertFrom-Json).shell
+    $doc.mcpServers | Add-Member -NotePropertyName "shell" -NotePropertyValue $shellObj -Force
     $fallback = ($doc | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
     $null = $fallback | ConvertFrom-Json
     return $fallback
 }
 
-function Write-PluginManifest {
-    param(
-        [string]$SourcePath,
-        [string]$TargetPath,
-        [bool]$BundledWithGitbash
-    )
-    if (-not $BundledWithGitbash) {
-        Copy-Item -LiteralPath $SourcePath -Destination $TargetPath -Force
-        return
-    }
-    $raw = (Get-Content -LiteralPath $SourcePath -Raw -Encoding UTF8).Replace("`r`n", "`n")
-    $parsed = $raw | ConvertFrom-Json
-    $origDesc = [string]$parsed.description
-    if ($origDesc -match 'gitbash-mcp') {
-        Write-Utf8NoBom -Path $TargetPath -Content $raw
-        return
-    }
-    $newDesc = $origDesc + $GitbashBundleDescriptionSuffix
-    $oldEscaped = ConvertTo-JsonStringContent -Value $origDesc
-    $newEscaped = ConvertTo-JsonStringContent -Value $newDesc
-    $updated = $raw.Replace("`"description`": `"$oldEscaped`"", "`"description`": `"$newEscaped`"")
-    $verified = $updated | ConvertFrom-Json
-    if ([string]$verified.description -ne $newDesc) {
-        $parsed.description = $newDesc
-        $updated = ($parsed | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
-    }
-    Write-Utf8NoBom -Path $TargetPath -Content $updated
-}
-
-$ResolvedGitbashBash = $GitbashBashPath
-if ($HasBundledGitbash -and -not $ResolvedGitbashBash) {
+$ResolvedShellBash = $ShellBashPath
+if ($HasShell -and -not $ResolvedShellBash) {
     $defaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
     if (Test-Path -LiteralPath $defaultGitBash -PathType Leaf) {
-        $ResolvedGitbashBash = $defaultGitBash
+        $ResolvedShellBash = $defaultGitBash
     }
 }
 
 Push-Location -LiteralPath $RepoRoot
 try {
-    if (Test-Path -LiteralPath $CargoTomlPath) {
+    if ($HasCargoToml) {
         $cargoRaw = Get-Content -LiteralPath $CargoTomlPath -Raw -Encoding UTF8
         $wsVerMatch = [regex]::Match($cargoRaw, '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"')
         if (-not $wsVerMatch.Success) {
@@ -499,7 +443,7 @@ try {
     if ($AutoDetectedSiblingBinary) {
         Write-Host "==> Auto-detected prebuilt binary: $ReleaseExe" -ForegroundColor Cyan
     } elseif (-not $BinaryPath) {
-        if (-not (Test-Path -LiteralPath $CargoTomlPath)) {
+        if (-not $HasCargoToml) {
             throw "Neither Cargo.toml nor prebuilt sibling binary ($SiblingReleaseExe) was found in $RepoRoot. Pass -BinaryPath explicitly."
         }
         if (-not $SkipChecks) {
@@ -511,8 +455,14 @@ try {
             }
         }
 
-        Invoke-Step "cargo build --release" {
-            cargo build --release
+        if ($SkipShell) {
+            Invoke-Step "cargo build --release -p agyrs-mcp" {
+                cargo build --release -p agyrs-mcp
+            }
+        } else {
+            Invoke-Step "cargo build --release" {
+                cargo build --release
+            }
         }
     }
 
@@ -520,8 +470,17 @@ try {
         throw "Expected release binary not found: $ReleaseExe"
     }
 
-    if ($AutoDetectedSiblingGitbash) {
-        Write-Host "==> Auto-detected sibling gitbash-mcp binary: $SourceGitbashExe" -ForegroundColor Cyan
+    if ($AutoDetectedSiblingShell) {
+        Write-Host "==> Auto-detected sibling agyrs-shell binary: $SourceShellExe" -ForegroundColor Cyan
+    }
+    if ($InstallingShell -and -not (Test-Path -LiteralPath $SourceShellExe -PathType Leaf)) {
+        throw "Expected agyrs-shell release binary not found: $SourceShellExe"
+    }
+
+    $EffectiveRulePath = if ($HasShell -and (Test-Path -LiteralPath $SourceWindowsRulePath -PathType Leaf)) {
+        $SourceWindowsRulePath
+    } else {
+        $SourceUnixRulePath
     }
 
     if ($DryRun) {
@@ -529,34 +488,26 @@ try {
             Write-Host "[DryRun] Auto-detected prebuilt sibling binary: $ReleaseExe" -ForegroundColor Yellow
         }
         Write-Host "[DryRun] Would swap $ReleaseExe -> $TargetExe" -ForegroundColor Yellow
-        if ($InstallingGitbash) {
-            Write-Host "[DryRun] Would swap $SourceGitbashExe -> $TargetGitbashExe" -ForegroundColor Yellow
+        if ($InstallingShell) {
+            Write-Host "[DryRun] Would swap $SourceShellExe -> $TargetShellExe" -ForegroundColor Yellow
         }
         Write-Host "[DryRun] Would sync plugin manifest/assets/LICENSE -> $PluginDir" -ForegroundColor Yellow
         if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetMcpConfig)) {
-            if ($HasBundledGitbash) {
-                Write-Host "[DryRun] Would render $SourceMcpTemplate (with gitbash companion) -> $TargetMcpConfig" -ForegroundColor Yellow
-            } else {
-                Write-Host "[DryRun] Would render $SourceMcpTemplate -> $TargetMcpConfig" -ForegroundColor Yellow
-            }
+            $modeNote = if ($HasShell) { " (code + shell)" } else { " (code only)" }
+            Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
         }
         if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)) {
             Write-Host "[DryRun] Would render $SourceHooksTemplate -> $TargetHooksConfig" -ForegroundColor Yellow
         }
         if (-not $SkipSkills) {
             Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
-            if ($ResolvedGitbashSkill) {
-                Write-Host "[DryRun] Would sync gitbash-mcp skill ($ResolvedGitbashSkill) -> $(Join-Path $TargetSkillsDir 'gitbash-mcp')" -ForegroundColor Yellow
-            } elseif ($HasBundledGitbash) {
-                Write-Host "[DryRun] Would preserve bundled skill: gitbash-mcp" -ForegroundColor Yellow
-            }
         }
         if (-not $SkipRules) {
-            $ruleModeNote = if ($HasBundledGitbash -and (Test-Path -LiteralPath $SourceGitbashRulePath -PathType Leaf)) { " using plugin/AGENTS.gitbash.md" } else { "" }
+            $ruleLabel = Split-Path -Leaf $EffectiveRulePath
             if ($ForceRules) {
-                Write-Host "[DryRun] Would sync $SourceRulesDir -> $TargetRulesDir$ruleModeNote (forcing overwrite of customized rules)" -ForegroundColor Yellow
+                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (forcing overwrite of customized rules)" -ForegroundColor Yellow
             } else {
-                Write-Host "[DryRun] Would sync $SourceRulesDir -> $TargetRulesDir$ruleModeNote (preserving customized rules via .rules-sha256)" -ForegroundColor Yellow
+                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (preserving customized rules via .rules-sha256)" -ForegroundColor Yellow
             }
         }
         return
@@ -565,17 +516,16 @@ try {
     [System.IO.Directory]::CreateDirectory($PluginBinDir) | Out-Null
 
     Install-BinaryWithHotSwap -SourceExe $ReleaseExe -TargetPath $TargetExe -BinDir $PluginBinDir
-    if ($InstallingGitbash) {
-        Install-BinaryWithHotSwap -SourceExe $SourceGitbashExe -TargetPath $TargetGitbashExe -BinDir $PluginBinDir
-    } elseif ($HasBundledGitbash) {
-        # Best-effort cleanup of stale renamed gitbash-mcp backups on standalone agy-fast syncs.
-        Get-ChildItem -LiteralPath $PluginBinDir -Filter "gitbash-mcp.exe.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($InstallingShell) {
+        Install-BinaryWithHotSwap -SourceExe $SourceShellExe -TargetPath $TargetShellExe -BinDir $PluginBinDir
+    } elseif ($HasShell) {
+        Get-ChildItem -LiteralPath $PluginBinDir -Filter "agyrs-shell.exe.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
             Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
         }
     }
 
     if (Test-Path -LiteralPath $SourceManifestPath) {
-        Write-PluginManifest -SourcePath $SourceManifestPath -TargetPath $TargetManifestPath -BundledWithGitbash $HasBundledGitbash
+        Copy-Item -LiteralPath $SourceManifestPath -Destination $TargetManifestPath -Force
     }
     if (Test-Path -LiteralPath $SourceLicensePath) {
         Copy-Item -LiteralPath $SourceLicensePath -Destination (Join-Path $PluginDir "LICENSE") -Force
@@ -592,23 +542,23 @@ try {
         $tplRaw = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8
         $rendered = Render-McpConfigJson `
             -TemplateContent $tplRaw `
-            -FastBinPath $TargetExe `
-            -IncludeGitbash $HasBundledGitbash `
-            -GitbashBinPath $TargetGitbashExe `
-            -ToolsFilter $GitbashToolList `
-            -EagerTools $GitbashEagerList `
-            -BashPath $ResolvedGitbashBash
+            -CodeBinPath $TargetExe `
+            -IncludeShell $HasShell `
+            -ShellBinPath $TargetShellExe `
+            -ToolsFilter $ShellToolList `
+            -EagerTools $ShellEagerList `
+            -BashPath $ResolvedShellBash
         Write-Utf8NoBom -Path $TargetMcpConfig -Content $rendered
-    } elseif ($InstallingGitbash -and (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf)) {
+    } elseif ($InstallingShell -and (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf)) {
         $existingMcpRaw = Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8
-        if ($existingMcpRaw -notmatch '"gitbash"\s*:') {
-            Write-Host "Note: existing mcp_config.json preserved (missing 'gitbash' entry); pass -ForceTemplates to re-render with gitbash." -ForegroundColor Yellow
+        if ($existingMcpRaw -notmatch '"shell"\s*:') {
+            Write-Host "Note: existing mcp_config.json preserved (missing 'shell' entry); pass -ForceTemplates to re-render with shell." -ForegroundColor Yellow
         }
     }
 
     if ((Test-Path -LiteralPath $SourceHooksTemplate) -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig))) {
         Write-Host "==> Rendering hooks.json -> $TargetHooksConfig" -ForegroundColor Cyan
-        $rendered = (Get-Content -LiteralPath $SourceHooksTemplate -Raw -Encoding UTF8).Replace("__AGY_FAST_BIN_CMD__", $jsonHookBin)
+        $rendered = (Get-Content -LiteralPath $SourceHooksTemplate -Raw -Encoding UTF8).Replace("__AGYRS_BIN_CMD__", $jsonHookBin)
         Write-Utf8NoBom -Path $TargetHooksConfig -Content $rendered
     }
 
@@ -617,27 +567,12 @@ try {
         [System.IO.Directory]::CreateDirectory($TargetSkillsDir) | Out-Null
         $sourceSkillNames = @{}
         Get-ChildItem -LiteralPath $SourceSkillsDir -Directory | ForEach-Object {
+            if ((-not $HasShell) -and ($_.Name -eq "agyrs-shell")) {
+                return
+            }
             $sourceSkillNames[$_.Name] = $true
             $destSkill = Join-Path $TargetSkillsDir $_.Name
             Sync-DirectoryInPlace -SourceDir $_.FullName -DestDir $destSkill
-        }
-        if ($ResolvedGitbashSkill) {
-            $sourceSkillNames["gitbash-mcp"] = $true
-            $destGitbashSkill = Join-Path $TargetSkillsDir "gitbash-mcp"
-            Write-Host "    Syncing companion skill: gitbash-mcp" -ForegroundColor Cyan
-            if (Test-Path -LiteralPath $ResolvedGitbashSkill -PathType Container) {
-                Sync-DirectoryInPlace -SourceDir $ResolvedGitbashSkill -DestDir $destGitbashSkill
-            } else {
-                [System.IO.Directory]::CreateDirectory($destGitbashSkill) | Out-Null
-                Copy-Item -LiteralPath $ResolvedGitbashSkill -Destination (Join-Path $destGitbashSkill "SKILL.md") -Force
-                Get-ChildItem -LiteralPath $destGitbashSkill -Force | ForEach-Object {
-                    if ($_.Name -ne "SKILL.md") {
-                        Remove-Item -LiteralPath $_.FullName -Recurse -Force
-                    }
-                }
-            }
-        } elseif ($HasBundledGitbash) {
-            $sourceSkillNames["gitbash-mcp"] = $true
         }
         Get-ChildItem -LiteralPath $TargetSkillsDir -Directory | ForEach-Object {
             if (-not $sourceSkillNames.ContainsKey($_.Name)) {
@@ -647,53 +582,44 @@ try {
         }
     }
 
-    if (-not $SkipRules -and (Test-Path -LiteralPath $SourceRulesDir)) {
+    if (-not $SkipRules -and (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf)) {
         Write-Host "==> Syncing rules/ -> $TargetRulesDir" -ForegroundColor Cyan
         [System.IO.Directory]::CreateDirectory($TargetRulesDir) | Out-Null
         $oldHashes = Read-RulesHashManifest -Path $TargetRulesManifest
         $newHashes = @{}
-        $sourceRuleNames = @{}
-        $useGitbashRule = $HasBundledGitbash -and (Test-Path -LiteralPath $SourceGitbashRulePath -PathType Leaf)
-        Get-ChildItem -LiteralPath $SourceRulesDir | ForEach-Object {
-            $name = $_.Name
-            $sourceRuleNames[$name] = $true
-            $destRule = Join-Path $TargetRulesDir $name
-            if ($_.PSIsContainer) {
-                Sync-DirectoryInPlace -SourceDir $_.FullName -DestDir $destRule
-                return
-            }
+        $ruleName = "AGENTS.md"
+        $destRule = Join-Path $TargetRulesDir $ruleName
+        $srcHash = Get-FileSha256Hex -Path $EffectiveRulePath
 
-            $effectiveSrcPath = if ($useGitbashRule -and ($name -eq "AGENTS.md")) { $SourceGitbashRulePath } else { $_.FullName }
-            $srcHash = Get-FileSha256Hex -Path $effectiveSrcPath
-            if (-not (Test-Path -LiteralPath $destRule)) {
-                Copy-Item -LiteralPath $effectiveSrcPath -Destination $destRule -Force
-                $newHashes[$name] = $srcHash
-            } elseif (Test-Path -LiteralPath $destRule -PathType Container) {
-                Remove-Item -LiteralPath $destRule -Recurse -Force
-                Copy-Item -LiteralPath $effectiveSrcPath -Destination $destRule -Force
-                $newHashes[$name] = $srcHash
+        if (-not (Test-Path -LiteralPath $destRule)) {
+            Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
+            $newHashes[$ruleName] = $srcHash
+        } elseif (Test-Path -LiteralPath $destRule -PathType Container) {
+            Remove-Item -LiteralPath $destRule -Recurse -Force
+            Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
+            $newHashes[$ruleName] = $srcHash
+        } else {
+            $dstHash = Get-FileSha256Hex -Path $destRule
+            if ($dstHash -eq $srcHash) {
+                $newHashes[$ruleName] = $srcHash
+            } elseif ($ForceRules) {
+                Write-Host "    Overwriting rule (-ForceRules): $ruleName" -ForegroundColor DarkYellow
+                Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
+                $newHashes[$ruleName] = $srcHash
+            } elseif ($oldHashes.ContainsKey($ruleName) -and $oldHashes[$ruleName] -eq $dstHash) {
+                Write-Host "    Upgrading unmodified default rule: $ruleName" -ForegroundColor Cyan
+                Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
+                $newHashes[$ruleName] = $srcHash
             } else {
-                $dstHash = Get-FileSha256Hex -Path $destRule
-                if ($dstHash -eq $srcHash) {
-                    $newHashes[$name] = $srcHash
-                } elseif ($ForceRules) {
-                    Write-Host "    Overwriting rule (-ForceRules): $name" -ForegroundColor DarkYellow
-                    Copy-Item -LiteralPath $effectiveSrcPath -Destination $destRule -Force
-                    $newHashes[$name] = $srcHash
-                } elseif ($oldHashes.ContainsKey($name) -and $oldHashes[$name] -eq $dstHash) {
-                    Write-Host "    Upgrading unmodified default rule: $name" -ForegroundColor Cyan
-                    Copy-Item -LiteralPath $effectiveSrcPath -Destination $destRule -Force
-                    $newHashes[$name] = $srcHash
-                } else {
-                    Write-Host "    Preserving customized rule: $name (pass -ForceRules to overwrite)" -ForegroundColor Yellow
-                    if ($oldHashes.ContainsKey($name)) {
-                        $newHashes[$name] = $oldHashes[$name]
-                    }
+                Write-Host "    Preserving customized rule: $ruleName (pass -ForceRules to overwrite)" -ForegroundColor Yellow
+                if ($oldHashes.ContainsKey($ruleName)) {
+                    $newHashes[$ruleName] = $oldHashes[$ruleName]
                 }
             }
         }
+
         Get-ChildItem -LiteralPath $TargetRulesDir | ForEach-Object {
-            if (-not $sourceRuleNames.ContainsKey($_.Name)) {
+            if ($_.Name -ne $ruleName) {
                 Write-Host "    Removing stale rule entry: $($_.Name)" -ForegroundColor DarkYellow
                 Remove-Item -LiteralPath $_.FullName -Recurse -Force
             }
@@ -701,24 +627,24 @@ try {
         Write-RulesHashManifest -Path $TargetRulesManifest -Hashes $newHashes
     }
 
-    Write-Host "==> Running smoke checks against installed binary" -ForegroundColor Cyan
+    Write-Host "==> Running smoke checks against installed binaries" -ForegroundColor Cyan
     $ver = & $TargetExe --version
     if ($LASTEXITCODE -ne 0) {
-        throw "Smoke check failed: --version exited with $LASTEXITCODE"
+        throw "Smoke check failed: agyrs --version exited with $LASTEXITCODE"
     }
     Write-Host "    $ver" -ForegroundColor Green
 
     $null = & $TargetExe snapshot $RepoRoot --max-bytes 1200
     if ($LASTEXITCODE -ne 0) {
-        throw "Smoke check failed: snapshot exited with $LASTEXITCODE"
+        throw "Smoke check failed: agyrs snapshot exited with $LASTEXITCODE"
     }
 
-    if ($InstallingGitbash) {
-        $gbVer = & $TargetGitbashExe --version
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($gbVer -join ""))) {
-            throw "Smoke check failed: gitbash-mcp --version exited with $LASTEXITCODE"
+    if ($InstallingShell) {
+        $shellVer = & $TargetShellExe --version
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($shellVer -join ""))) {
+            throw "Smoke check failed: agyrs-shell --version exited with $LASTEXITCODE"
         }
-        Write-Host "    $($gbVer -join ' ')" -ForegroundColor Green
+        Write-Host "    $($shellVer -join ' ')" -ForegroundColor Green
     }
 
     Write-Host "Plugin sync completed cleanly." -ForegroundColor Green

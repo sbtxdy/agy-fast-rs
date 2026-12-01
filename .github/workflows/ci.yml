@@ -66,13 +66,21 @@ jobs:
           GIT_COMMITTER_EMAIL: ci@example.com
         run: cargo test --workspace
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release
 
-      - name: Run black-box E2E regression suite (S1-S11)
+      - name: Run code engine E2E black-box suite (S1-S11)
         env:
           GIT_AUTHOR_NAME: CI Test
           GIT_AUTHOR_EMAIL: ci@example.com
           GIT_COMMITTER_NAME: CI Test
           GIT_COMMITTER_EMAIL: ci@example.com
         run: node tests/run-blackbox-stress.mjs
+
+      - name: Run Windows shell engine E2E black-box suite
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          AGYRS_SHELL_BIN: "./target/release/agyrs-shell.exe"
+          AGYRS_SHELL_SKIP_WSL_TESTS: "1"
+        run: node --test tests/shell-blackbox/run.mjs

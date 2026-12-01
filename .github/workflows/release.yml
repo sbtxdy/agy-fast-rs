@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag label for dry-run packaging (e.g. v0.4.1)"
+        description: "Release tag label for dry-run packaging (e.g. v0.5.0)"
         required: false
-        default: "v0.4.1"
+        default: "v0.5.0"
 
 permissions:
   contents: write
@@ -29,22 +29,26 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_suffix: windows-x86_64
-            bin_name: agy-fast.exe
+            bin_name: agyrs.exe
+            shell_bin_name: agyrs-shell.exe
             archive_ext: zip
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset_suffix: linux-x86_64
-            bin_name: agy-fast
+            bin_name: agyrs
+            shell_bin_name: ""
             archive_ext: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_suffix: macos-aarch64
-            bin_name: agy-fast
+            bin_name: agyrs
+            shell_bin_name: ""
             archive_ext: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
             asset_suffix: macos-x86_64
-            bin_name: agy-fast
+            bin_name: agyrs
+            shell_bin_name: ""
             archive_ext: tar.gz
 
     steps:
@@ -85,18 +89,21 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package release archive
         shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          PKG_DIR="agy-fast-${TAG}-${{ matrix.asset_suffix }}"
+          PKG_DIR="agyrs-${TAG}-${{ matrix.asset_suffix }}"
           mkdir -p "dist/${PKG_DIR}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${PKG_DIR}/${{ matrix.bin_name }}"
-          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "dist/${PKG_DIR}/"
-          cp -R plugin rules skills scripts "dist/${PKG_DIR}/"
+          if [[ -n "${{ matrix.shell_bin_name }}" ]]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.shell_bin_name }}" "dist/${PKG_DIR}/${{ matrix.shell_bin_name }}"
+          fi
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md SECURITY.md "dist/${PKG_DIR}/"
+          cp -R plugin skills scripts "dist/${PKG_DIR}/"
 
           if [[ "${{ matrix.archive_ext }}" == "zip" ]]; then
             pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${PKG_DIR}' -DestinationPath 'dist/${PKG_DIR}.zip' -Force"
@@ -140,5 +147,5 @@ jobs:
             artifacts/*.tar.gz \
             artifacts/*.zip \
             artifacts/SHA256SUMS.txt \
-            --title "agy-fast ${GITHUB_REF_NAME}" \
+            --title "agyrs ${GITHUB_REF_NAME}" \
             --generate-notes

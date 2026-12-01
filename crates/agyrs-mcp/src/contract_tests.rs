@@ -643,10 +643,15 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         (text, len)
     };
 
-    // 1. plugin/plugin.json matches Cargo workspace version & logo asset exists.
+    // 1. plugin/plugin.json matches Cargo workspace version, brand name & logo asset exists.
     let (manifest_raw, _) = read_utf8_no_bom("plugin/plugin.json");
     let manifest: Value =
         serde_json::from_str(&manifest_raw).expect("plugin/plugin.json valid JSON");
+    assert_eq!(
+        manifest["name"].as_str(),
+        Some("agyrs"),
+        "plugin/plugin.json name must be 'agyrs'"
+    );
     assert_eq!(
         manifest["version"].as_str(),
         Some(env!("CARGO_PKG_VERSION")),
@@ -664,10 +669,10 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     let (mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.template.json");
     let mcp_tpl: Value =
         serde_json::from_str(&mcp_tpl_raw).expect("plugin/mcp_config.template.json valid JSON");
-    let fast_srv = &mcp_tpl["mcpServers"]["fast"];
-    assert_eq!(fast_srv["command"].as_str(), Some("__AGY_FAST_BIN__"));
+    let code_srv = &mcp_tpl["mcpServers"]["code"];
+    assert_eq!(code_srv["command"].as_str(), Some("__AGYRS_BIN__"));
 
-    let args = fast_srv["args"]
+    let args = code_srv["args"]
         .as_array()
         .expect("mcp_config.template.json args array");
     let tools_flag_idx = args
@@ -689,7 +694,7 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     );
 
     let spec_names: BTreeSet<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
-    let eager_tools: BTreeSet<&str> = fast_srv["tools"]
+    let eager_tools: BTreeSet<&str> = code_srv["tools"]
         .as_object()
         .expect("mcp_config.template.json tools map")
         .iter()
@@ -708,30 +713,34 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "plugin/mcp_config.template.json eager tool set drifted"
     );
 
-    let max_inline_env = fast_srv["env"]["AGY_FAST_MAX_INLINE_BYTES"]
+    let max_inline_env = code_srv["env"]["AGYRS_MAX_INLINE_BYTES"]
         .as_str()
-        .expect("AGY_FAST_MAX_INLINE_BYTES env string")
+        .expect("AGYRS_MAX_INLINE_BYTES env string")
         .parse::<usize>()
-        .expect("AGY_FAST_MAX_INLINE_BYTES numeric");
+        .expect("AGYRS_MAX_INLINE_BYTES numeric");
     assert_eq!(max_inline_env, DEFAULT_INLINE_MAX_BYTES);
 
     // 3. plugin/hooks.template.json stays valid and targets `session-start`.
     let (hooks_tpl_raw, _) = read_utf8_no_bom("plugin/hooks.template.json");
     let hooks_tpl: Value =
         serde_json::from_str(&hooks_tpl_raw).expect("plugin/hooks.template.json valid JSON");
-    let hook = &hooks_tpl["agy-fast-snapshot"]["SessionStart"][0];
+    let hook = &hooks_tpl["agyrs-snapshot"]["SessionStart"][0];
     assert_eq!(hook["type"].as_str(), Some("command"));
     assert_eq!(
         hook["command"].as_str(),
-        Some("__AGY_FAST_BIN_CMD__ session-start")
+        Some("__AGYRS_BIN_CMD__ session-start")
     );
     assert!(
         hook["timeout"].as_u64().is_some_and(|t| t >= 1),
         "plugin/hooks.template.json SessionStart timeout must be >= 1"
     );
 
-    // 4. Root AGENTS.md, plugin rules/AGENTS.md, Windows companion rule, and all skills/*/SKILL.md stay under 24,000 B.
-    for rel in ["AGENTS.md", "rules/AGENTS.md", "plugin/AGENTS.gitbash.md"] {
+    // 4. Root AGENTS.md, plugin/rules/AGENTS.{unix,windows}.md, and all skills/*/SKILL.md stay under 24,000 B.
+    for rel in [
+        "AGENTS.md",
+        "plugin/rules/AGENTS.unix.md",
+        "plugin/rules/AGENTS.windows.md",
+    ] {
         let (_, bytes) = read_utf8_no_bom(rel);
         assert!(
             bytes < ANTIGRAVITY_RULE_CAP_BYTES,
@@ -739,34 +748,39 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         );
     }
 
-    let (gitbash_rule, _) = read_utf8_no_bom("plugin/AGENTS.gitbash.md");
-    for required in ["agy-fast_fast", "agy-fast_gitbash", "agy-fast verify", "file_locks"] {
+    let (win_rule, _) = read_utf8_no_bom("plugin/rules/AGENTS.windows.md");
+    for required in ["agyrs_code", "agyrs_shell", "agyrs verify", "file_locks"] {
         assert!(
-            gitbash_rule.contains(required),
-            "plugin/AGENTS.gitbash.md missing expected routing token '{required}'"
+            win_rule.contains(required),
+            "plugin/rules/AGENTS.windows.md missing expected routing token '{required}'"
         );
     }
-    for removed in ["compact_mode", "request_status", "request_id"] {
+    for removed in ["compact_mode", "request_status", "request_id", "agy-fast", "gitbash-mcp"] {
         assert!(
-            !gitbash_rule.contains(removed),
-            "plugin/AGENTS.gitbash.md must not reference removed gitbash-mcp parameter '{removed}'"
+            !win_rule.contains(removed),
+            "plugin/rules/AGENTS.windows.md must not reference removed/legacy token '{removed}'"
         );
     }
 
     let skills_dir = repo_root.join("skills");
-    let mut skill_count = 0usize;
+    let mut skill_names = BTreeSet::new();
     for entry in std::fs::read_dir(&skills_dir).expect("read skills/") {
         let entry = entry.expect("skill dir entry");
         if entry.file_type().expect("file_type").is_dir() {
-            skill_count += 1;
-            let name = entry.file_name();
-            let rel = format!("skills/{}/SKILL.md", name.to_string_lossy());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = format!("skills/{name}/SKILL.md");
             let (_, bytes) = read_utf8_no_bom(&rel);
             assert!(
                 bytes < ANTIGRAVITY_RULE_CAP_BYTES,
                 "{rel} is {bytes} B, exceeding Antigravity's {ANTIGRAVITY_RULE_CAP_BYTES} B cap"
             );
+            skill_names.insert(name);
         }
     }
-    assert!(skill_count >= 1, "expected at least one skill under skills/");
+    for expected_skill in ["agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell"] {
+        assert!(
+            skill_names.contains(expected_skill),
+            "expected skill directory skills/{expected_skill} missing (found: {skill_names:?})"
+        );
+    }
 }

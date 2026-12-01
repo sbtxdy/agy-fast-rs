@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs or syncs the `agy-fast` Antigravity plugin on macOS / Linux.
+# Installs or syncs the `agyrs` Antigravity plugin on macOS / Linux.
 #
 # Usage:
 #   bash scripts/install-plugin.sh [options]
 #
 # Options:
-#   --plugin-dir <DIR>    Target plugin directory (default: ~/.gemini/config/plugins/agy-fast)
-#   --binary <PATH>       Use a prebuilt `agy-fast` binary instead of compiling
-#                         (auto-detects sibling `./agy-fast` in release archives without Cargo.toml)
+#   --plugin-dir <DIR>    Target plugin directory (default: ~/.gemini/config/plugins/agyrs)
+#   --binary <PATH>       Use a prebuilt `agyrs` binary instead of compiling
+#                         (auto-detects sibling `./agyrs` in release archives without Cargo.toml)
 #   --skip-checks         Skip cargo clippy & cargo test
 #   --skip-skills         Do not sync skills/
 #   --skip-rules          Do not sync rules/
@@ -17,7 +17,7 @@ set -euo pipefail
 #   --force-rules         Overwrite locally customized rules/ files
 #   --dry-run             Print planned actions without writing files
 
-PLUGIN_DIR="${HOME}/.gemini/config/plugins/agy-fast"
+PLUGIN_DIR="${HOME}/.gemini/config/plugins/agyrs"
 BINARY_PATH=""
 SKIP_CHECKS=0
 SKIP_SKILLS=0
@@ -137,10 +137,10 @@ SOURCE_MANIFEST="${REPO_ROOT}/plugin/plugin.json"
 SOURCE_ASSETS="${REPO_ROOT}/plugin/assets"
 SOURCE_MCP_TEMPLATE="${REPO_ROOT}/plugin/mcp_config.template.json"
 SOURCE_HOOKS_TEMPLATE="${REPO_ROOT}/plugin/hooks.template.json"
+SOURCE_RULE="${REPO_ROOT}/plugin/rules/AGENTS.unix.md"
 SOURCE_LICENSE="${REPO_ROOT}/LICENSE"
 SOURCE_SKILLS="${REPO_ROOT}/skills"
-SOURCE_RULES="${REPO_ROOT}/rules"
-SIBLING_BIN="${REPO_ROOT}/agy-fast"
+SIBLING_BIN="${REPO_ROOT}/agyrs"
 
 cd "${REPO_ROOT}"
 
@@ -179,9 +179,9 @@ else
     echo "==> cargo test --workspace"
     cargo test --workspace
   fi
-  echo "==> cargo build --release"
-  cargo build --release
-  RELEASE_BIN="${REPO_ROOT}/target/release/agy-fast"
+  echo "==> cargo build --release -p agyrs-mcp"
+  cargo build --release -p agyrs-mcp
+  RELEASE_BIN="${REPO_ROOT}/target/release/agyrs"
 fi
 
 if [[ ! -f "${RELEASE_BIN}" ]]; then
@@ -190,7 +190,7 @@ if [[ ! -f "${RELEASE_BIN}" ]]; then
 fi
 
 PLUGIN_BIN_DIR="${PLUGIN_DIR}/bin"
-TARGET_BIN="${PLUGIN_BIN_DIR}/agy-fast"
+TARGET_BIN="${PLUGIN_BIN_DIR}/agyrs"
 TARGET_MCP="${PLUGIN_DIR}/mcp_config.json"
 TARGET_HOOKS="${PLUGIN_DIR}/hooks.json"
 RULES_MANIFEST="${PLUGIN_DIR}/.rules-sha256"
@@ -210,9 +210,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   [[ "${SKIP_SKILLS}" -eq 0 ]] && echo "[DryRun] Would sync ${SOURCE_SKILLS} -> ${PLUGIN_DIR}/skills"
   if [[ "${SKIP_RULES}" -eq 0 ]]; then
     if [[ "${FORCE_RULES}" -eq 1 ]]; then
-      echo "[DryRun] Would sync ${SOURCE_RULES} -> ${PLUGIN_DIR}/rules (forcing overwrite of customized rules)"
+      echo "[DryRun] Would sync ${SOURCE_RULE} -> ${PLUGIN_DIR}/rules/AGENTS.md (forcing overwrite of customized rules)"
     else
-      echo "[DryRun] Would sync ${SOURCE_RULES} -> ${PLUGIN_DIR}/rules (preserving customized rules via .rules-sha256)"
+      echo "[DryRun] Would sync ${SOURCE_RULE} -> ${PLUGIN_DIR}/rules/AGENTS.md (preserving customized rules via .rules-sha256)"
     fi
   fi
   exit 0
@@ -261,19 +261,24 @@ fi
 
 if [[ -f "${SOURCE_MCP_TEMPLATE}" && ( "${FORCE_TEMPLATES}" -eq 1 || ! -f "${TARGET_MCP}" ) ]]; then
   echo "==> Rendering mcp_config.json -> ${TARGET_MCP}"
-  render_template "${SOURCE_MCP_TEMPLATE}" "${TARGET_MCP}" "__AGY_FAST_BIN__" "${JSON_BIN}"
+  render_template "${SOURCE_MCP_TEMPLATE}" "${TARGET_MCP}" "__AGYRS_BIN__" "${JSON_BIN}"
 fi
 
 if [[ -f "${SOURCE_HOOKS_TEMPLATE}" && ( "${FORCE_TEMPLATES}" -eq 1 || ! -f "${TARGET_HOOKS}" ) ]]; then
   echo "==> Rendering hooks.json -> ${TARGET_HOOKS}"
-  render_template "${SOURCE_HOOKS_TEMPLATE}" "${TARGET_HOOKS}" "__AGY_FAST_BIN_CMD__" "${JSON_HOOK_BIN}"
+  render_template "${SOURCE_HOOKS_TEMPLATE}" "${TARGET_HOOKS}" "__AGYRS_BIN_CMD__" "${JSON_HOOK_BIN}"
 fi
 
 if [[ "${SKIP_SKILLS}" -eq 0 && -d "${SOURCE_SKILLS}" ]]; then
   echo "==> Syncing skills/ -> ${PLUGIN_DIR}/skills"
   rm -rf "${PLUGIN_DIR}/skills"
   mkdir -p "${PLUGIN_DIR}/skills"
-  cp -R "${SOURCE_SKILLS}/." "${PLUGIN_DIR}/skills/"
+  for skill_dir in "${SOURCE_SKILLS}"/*; do
+    [[ -d "${skill_dir}" ]] || continue
+    skill_name="$(basename "${skill_dir}")"
+    [[ "${skill_name}" == "agyrs-shell" ]] && continue
+    cp -R "${skill_dir}" "${PLUGIN_DIR}/skills/${skill_name}"
+  done
 fi
 
 sha256_file() {
@@ -305,64 +310,55 @@ lookup_recorded_rule_hash() {
   ' "${manifest}"
 }
 
-if [[ "${SKIP_RULES}" -eq 0 && -d "${SOURCE_RULES}" ]]; then
+if [[ "${SKIP_RULES}" -eq 0 && -f "${SOURCE_RULE}" ]]; then
   echo "==> Syncing rules/ -> ${PLUGIN_DIR}/rules"
   mkdir -p "${PLUGIN_DIR}/rules"
   TMP_MANIFEST="${RULES_MANIFEST}.tmp.$$"
   : > "${TMP_MANIFEST}"
 
-  for src_entry in "${SOURCE_RULES}"/*; do
-    [[ -e "${src_entry}" ]] || continue
-    name="$(basename "${src_entry}")"
-    dst_entry="${PLUGIN_DIR}/rules/${name}"
-    if [[ -d "${src_entry}" ]]; then
-      rm -rf "${dst_entry}"
-      cp -R "${src_entry}" "${dst_entry}"
-      continue
-    fi
-
-    src_hash="$(sha256_file "${src_entry}")"
+  name="AGENTS.md"
+  dst_entry="${PLUGIN_DIR}/rules/${name}"
+  src_hash="$(sha256_file "${SOURCE_RULE}")"
+  old_hash=""
+  if old_hash="$(lookup_recorded_rule_hash "${RULES_MANIFEST}" "${name}" 2>/dev/null)"; then
+    :
+  else
     old_hash=""
-    if old_hash="$(lookup_recorded_rule_hash "${RULES_MANIFEST}" "${name}" 2>/dev/null)"; then
-      :
-    else
-      old_hash=""
-    fi
+  fi
 
-    if [[ ! -e "${dst_entry}" ]]; then
-      cp "${src_entry}" "${dst_entry}"
+  if [[ ! -e "${dst_entry}" ]]; then
+    cp "${SOURCE_RULE}" "${dst_entry}"
+    printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+  elif [[ -d "${dst_entry}" ]]; then
+    rm -rf "${dst_entry}"
+    cp "${SOURCE_RULE}" "${dst_entry}"
+    printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+  else
+    dst_hash="$(sha256_file "${dst_entry}")"
+    if [[ "${dst_hash}" == "${src_hash}" ]]; then
       printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
-    elif [[ -d "${dst_entry}" ]]; then
-      rm -rf "${dst_entry}"
-      cp "${src_entry}" "${dst_entry}"
+    elif [[ "${FORCE_RULES}" -eq 1 ]]; then
+      echo "    Overwriting rule (--force-rules): ${name}"
+      cp "${SOURCE_RULE}" "${dst_entry}"
+      printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+    elif [[ -n "${old_hash}" && "${dst_hash}" == "${old_hash}" ]]; then
+      echo "    Upgrading unmodified default rule: ${name}"
+      cp "${SOURCE_RULE}" "${dst_entry}"
       printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
     else
-      dst_hash="$(sha256_file "${dst_entry}")"
-      if [[ "${dst_hash}" == "${src_hash}" ]]; then
-        printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
-      elif [[ "${FORCE_RULES}" -eq 1 ]]; then
-        echo "    Overwriting rule (--force-rules): ${name}"
-        cp "${src_entry}" "${dst_entry}"
-        printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
-      elif [[ -n "${old_hash}" && "${dst_hash}" == "${old_hash}" ]]; then
-        echo "    Upgrading unmodified default rule: ${name}"
-        cp "${src_entry}" "${dst_entry}"
-        printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
-      else
-        echo "    Preserving customized rule: ${name} (pass --force-rules to overwrite)"
-        if [[ -n "${old_hash}" ]]; then
-          printf '%s  %s\n' "${old_hash}" "${name}" >> "${TMP_MANIFEST}"
-        fi
+      echo "    Preserving customized rule: ${name} (pass --force-rules to overwrite)"
+      if [[ -n "${old_hash}" ]]; then
+        printf '%s  %s\n' "${old_hash}" "${name}" >> "${TMP_MANIFEST}"
       fi
     fi
-  done
+  fi
 
-  for dst_entry in "${PLUGIN_DIR}/rules"/*; do
-    [[ -e "${dst_entry}" ]] || continue
-    name="$(basename "${dst_entry}")"
-    if [[ ! -e "${SOURCE_RULES}/${name}" ]]; then
-      echo "    Removing stale rule entry: ${name}"
-      rm -rf "${dst_entry}"
+  for dst_other in "${PLUGIN_DIR}/rules"/*; do
+    [[ -e "${dst_other}" ]] || continue
+    other_name="$(basename "${dst_other}")"
+    if [[ "${other_name}" != "${name}" ]]; then
+      echo "    Removing stale rule entry: ${other_name}"
+      rm -rf "${dst_other}"
     fi
   done
 

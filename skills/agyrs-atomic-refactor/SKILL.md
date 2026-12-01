@@ -1,11 +1,11 @@
 ---
-name: agy-fast-atomic-refactor
-description: Safe multi-file atomic refactoring and noise-compacted TDD verification loop using `agy-fast` (MCP or CLI). Use when applying coordinated edits, renames, or deletions across 2–50 files, or running tight red-green refactor cycles with CAS protection and rollback.
+name: agyrs-atomic-refactor
+description: Safe multi-file atomic refactoring and noise-compacted TDD verification loop using `agyrs` (MCP or CLI). Use when applying coordinated edits, renames, or deletions across 2–50 files, or running tight red-green refactor cycles with CAS protection and rollback.
 ---
 
-# Atomic Multi-File Refactor & Compact Verify Loop (`agy-fast`)
+# Atomic Multi-File Refactor & Compact Verify Loop (`agyrs`)
 
-Use this workflow for coordinated multi-file changes, API/symbol refactors, or TDD red-green cycles. Works with **`agy-fast` MCP** (`apply_edits`) or **`agy-fast` CLI** (`agy-fast apply` + `agy-fast verify`).
+Use this workflow for coordinated multi-file changes, API/symbol refactors, or TDD red-green cycles. Works with **`agyrs` MCP** (`apply_edits`) or **`agyrs` CLI** (`agyrs apply` + `agyrs verify`).
 
 ## 4-Step Execution Protocol
 
@@ -17,21 +17,21 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 ### 2. Dry-Run Diff Gate & Pre-Commit Syntax Check (Mandatory for High-Risk Batches)
 - For **`>=3` files**, **file renames/deletes**, or **structural refactors**, validate the batch before touching disk:
   - **MCP**: `apply_edits({ edits, dryRun: true, showDiff: true, syntaxCheck: "strict" })`
-  - **CLI**: `agy-fast apply --dry-run --show-diff --syntax-check strict --json-file patch.json`
+  - **CLI**: `agyrs apply --dry-run --show-diff --syntax-check strict --json-file patch.json`
 - Confirm: zero hunk match failures, zero newly introduced Tree-sitter syntax errors (`syntaxCheck` defaults to `"warn"` with delta filtering against preexisting file errors; use `"strict"` to block writes on broken syntax), and clean rename/collision checks.
 
 ### 3. Atomic CAS Commit (+ Narrow Fast Check & Optional Auto-Rollback)
 - Commit all coordinated files in **one** transaction so two-phase CAS + reverse rollback prevents half-applied states:
   - Default (`bestEffort: false`): all-or-nothing atomicity for tightly coupled edits.
   - Set `bestEffort: true` only when editing `>=3` largely independent files where preserving valid progress outweighs all-or-nothing rollback.
-- Attach inline `verify` **only** for a single deterministic `<15s` check (e.g. `cargo test -p <crate>`, `tsc --noEmit`, or one test file). Add `rollbackOnVerifyFail: true` (`--rollback-on-verify-fail`) on speculative/high-risk edits to automatically restore pre-edit disk state if `verify` fails. Hand off multi-step pipelines or slow suites to standalone `agy-fast verify` (or a host shell tool with built-in log compaction).
+- Attach inline `verify` **only** for a single deterministic `<15s` check (e.g. `cargo test -p <crate>`, `tsc --noEmit`, or one test file). Add `rollbackOnVerifyFail: true` (`--rollback-on-verify-fail`) on speculative/high-risk edits to automatically restore pre-edit disk state if `verify` fails. Hand off multi-step pipelines or slow suites to standalone `agyrs verify` (or a host shell tool with built-in log compaction).
 
 ### 4. Noise-Compacted Red-Green Verification & Semantic Self-Check
 - Run the narrowest failing test first, fix exact `file:line`, and re-run until green:
   ```bash
-  agy-fast verify --timeout 120 cargo test -p <crate> <test_name>
+  agyrs verify --timeout 120 cargo test -p <crate> <test_name>
   ```
-- Before final handoff on multi-file refactors, run `diff_impact` (lazy MCP or `agy-fast diff-impact`, e.g. `base: "main...WORKTREE"` on feature branches) to confirm no unintended signature breaks or un-updated callers remain, then run **one** full regression pass and stop.
+- Before final handoff on multi-file refactors, run `diff_impact` (lazy MCP or `agyrs diff-impact`, e.g. `base: "main...WORKTREE"` on feature branches) to confirm no unintended signature breaks or un-updated callers remain, then run **one** full regression pass and stop.
 
 ## End-to-End Refactor Trajectory
 
@@ -66,7 +66,7 @@ diff_impact({ cwd: "/abs/path/to/repo", base: "HEAD" })
 
 ## Failure Recovery & Red Flags
 
-Always read the `[effects: ...]` header returned by `apply_edits` / `agy-fast apply` before deciding whether to retry:
+Always read the `[effects: ...]` header returned by `apply_edits` / `agyrs apply` before deciding whether to retry:
 
 | Output Header | Disk State & Status | Recovery Action |
 | :--- | :--- | :--- |
