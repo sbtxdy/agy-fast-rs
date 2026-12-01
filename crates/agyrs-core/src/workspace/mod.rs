@@ -2,6 +2,8 @@
 //! fingerprint-verified AST cache, and bounded verified-result cache (256 MiB ceiling).
 
 pub mod ast_cache;
+mod catalog;
+mod dirty;
 pub mod repo;
 mod sync;
 pub mod trigram;
