@@ -1,0 +1,13 @@
+[test-groups]
+# MSYS2 / Git Bash cold starts contend for CPU and shared sections across concurrent processes.
+msys2-serial = { max-threads = 1 }
+# Real Windows process-spawn / TCP table probes degrade under 32-way cross-process contention.
+win32-process-probes = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = 'package(agyrs-shell) & test(/real_.*bash/)'
+test-group = 'msys2-serial'
+
+[[profile.default.overrides]]
+filter = 'package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))'
+test-group = 'win32-process-probes'
