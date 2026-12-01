@@ -1,0 +1,246 @@
+//! Isolated short-lived helper subprocess for sending `CTRL_BREAK_EVENT` to a command job's consoles.
+//!
+//! Safety invariant: the MCP server main process must NEVER call `FreeConsole()` or `AttachConsole()`,
+//! which would detach the host terminal or race across concurrent `job_kill` calls. Instead,
+//! `CommandJob::graceful_stop` spawns `current_exe()` with [`CONSOLE_BREAK_HELPER_ARG`] so console
+//! attachment is isolated to a dedicated short-lived child process.
+
+use std::io;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{FALSE, TRUE};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList,
+    SetConsoleCtrlHandler,
+};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcessId};
+
+/// Internal CLI sentinel argument handled at the top of `main.rs` via [`run_console_break_helper`].
+pub const CONSOLE_BREAK_HELPER_ARG: &str = "__win32-console-break";
+
+static BREAK_SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+unsafe extern "system" fn observe_break_handler(ctrl_type: u32) -> i32 {
+    if ctrl_type != CTRL_BREAK_EVENT {
+        return FALSE;
+    }
+    if let Some((lock, cvar)) = BREAK_SIGNAL.get()
+        && let Ok(mut seq) = lock.lock()
+    {
+        *seq = seq.saturating_add(1);
+        cvar.notify_all();
+    }
+    // Returning TRUE suppresses default termination so the helper can finish observing
+    // its own BREAK before detaching or moving to another console in the same job.
+    TRUE
+}
+
+fn parse_helper_args(args: &[String]) -> Option<(u64, Vec<u32>)> {
+    let rest = args
+        .first()
+        .is_some_and(|first| first == CONSOLE_BREAK_HELPER_ARG)
+        .then(|| &args[1..])?;
+    let (grace_str, pid_strs) = rest.split_first()?;
+    let grace_ms: u64 = grace_str.parse().ok()?;
+    let mut pids = Vec::with_capacity(pid_strs.len());
+    for raw in pid_strs {
+        let pid: u32 = raw.parse().ok()?;
+        if pid == 0 {
+            return None;
+        }
+        pids.push(pid);
+    }
+    Some((grace_ms, pids))
+}
+
+/// Spawns `current_exe()` in helper mode (`__win32-console-break`) with a hidden window and null stdio.
+pub(crate) fn send_ctrl_break_via_helper(target_pids: &[u32], grace_ms: u64) -> io::Result<()> {
+    if grace_ms == 0 || target_pids.is_empty() {
+        return Ok(());
+    }
+    let mut unique_pids = Vec::with_capacity(target_pids.len());
+    for &pid in target_pids {
+        if pid != 0 && !unique_pids.contains(&pid) {
+            unique_pids.push(pid);
+        }
+    }
+    if unique_pids.is_empty() {
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg(CONSOLE_BREAK_HELPER_ARG)
+        .arg(grace_ms.to_string())
+        .args(unique_pids.iter().map(u32::to_string))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + Duration::from_millis(grace_ms.saturating_add(500));
+    loop {
+        match child.try_wait()? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => {
+                return Err(io::Error::other(format!(
+                    "console break helper exited with {status}"
+                )));
+            }
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "console break helper timed out",
+                    ));
+                }
+                let step = Duration::from_millis(20).min(deadline.saturating_duration_since(now));
+                std::thread::sleep(step);
+            }
+        }
+    }
+}
+
+fn console_process_list() -> Option<Vec<u32>> {
+    let mut buf = vec![0u32; 64];
+    for _ in 0..4 {
+        // SAFETY: `buf` is writable for `buf.len()` `u32` elements.
+        let count = unsafe { GetConsoleProcessList(buf.as_mut_ptr(), buf.len() as u32) };
+        if count == 0 {
+            return None;
+        }
+        let count = count as usize;
+        if count <= buf.len() {
+            buf.truncate(count);
+            return Some(buf);
+        }
+        if count > 4_096 {
+            return None;
+        }
+        buf.resize(count.saturating_add(16), 0);
+    }
+    None
+}
+
+/// Entrypoint invoked by `main.rs` when spawned with [`CONSOLE_BREAK_HELPER_ARG`].
+///
+/// Expects `["__win32-console-break", "<grace_ms>", "<pid1>", ...]`.
+/// Returns `0` on completion and `2` on invalid arguments.
+pub fn run_console_break_helper(args: &[String]) -> i32 {
+    let Some((grace_ms, mut pending)) = parse_helper_args(args) else {
+        return 2;
+    };
+
+    super::suppress_wer_dialogs();
+    if grace_ms == 0 || pending.is_empty() {
+        return 0;
+    }
+
+    let (lock, cvar) = BREAK_SIGNAL.get_or_init(|| (Mutex::new(0u64), Condvar::new()));
+    // SAFETY: GetCurrentProcessId takes no arguments and returns this process's PID.
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let start = Instant::now();
+    let budget = Duration::from_millis(grace_ms);
+
+    while !pending.is_empty() && start.elapsed() < budget {
+        let pid = pending.remove(0);
+
+        // SAFETY: Isolated short-lived helper process; detaching and attaching a target
+        // console cannot affect the parent MCP server process.
+        unsafe {
+            FreeConsole();
+            if AttachConsole(pid) == 0 {
+                continue;
+            }
+            if SetConsoleCtrlHandler(Some(observe_break_handler), TRUE) == 0 {
+                continue;
+            }
+        }
+
+        let members = console_process_list().map(|mut list| {
+            list.retain(|&m| m != self_pid);
+            list
+        });
+
+        let before_seq = *lock.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `CTRL_BREAK_EVENT` targets process group 0 on the attached child console.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) };
+        if sent != 0 {
+            if let Some(members) = members {
+                pending.retain(|p| !members.contains(p));
+            }
+            // Detaching resets the console handler; wait until we observe our own BREAK
+            // before switching to another console or exiting.
+            let remaining = budget.saturating_sub(start.elapsed());
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, remaining, |seq| *seq == before_seq)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == before_seq {
+                // Timed out before observing our own BREAK; stop switching consoles.
+                return 0;
+            }
+        }
+
+        // SAFETY: Remove our handler before detaching so handlers never stack across iterations.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(observe_break_handler), FALSE);
+        }
+    }
+
+    // SAFETY: Cleanly detach from the last attached console before helper exit.
+    unsafe {
+        FreeConsole();
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_helper_args_with_sentinel() {
+        let with_sentinel = vec![
+            CONSOLE_BREAK_HELPER_ARG.to_string(),
+            "1500".to_string(),
+            "100".to_string(),
+            "200".to_string(),
+        ];
+        assert_eq!(parse_helper_args(&with_sentinel), Some((1500, vec![100, 200])));
+    }
+
+    #[test]
+    fn rejects_invalid_helper_args() {
+        assert_eq!(parse_helper_args(&[]), None);
+        assert_eq!(parse_helper_args(&["500".to_string(), "42".to_string()]), None);
+        assert_eq!(
+            parse_helper_args(&[CONSOLE_BREAK_HELPER_ARG.to_string(), "not-a-number".to_string()]),
+            None
+        );
+        assert_eq!(
+            parse_helper_args(&[
+                CONSOLE_BREAK_HELPER_ARG.to_string(),
+                "100".to_string(),
+                "0".to_string()
+            ]),
+            None
+        );
+        assert_eq!(
+            parse_helper_args(&[
+                CONSOLE_BREAK_HELPER_ARG.to_string(),
+                "100".to_string(),
+                "abc".to_string()
+            ]),
+            None
+        );
+        assert_eq!(run_console_break_helper(&[]), 2);
+    }
+}

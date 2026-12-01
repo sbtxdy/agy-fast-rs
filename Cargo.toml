@@ -9,6 +9,7 @@ members = [
   "crates/agyrs-snapshot",
   "crates/agyrs-analyze",
   "crates/agyrs-mcp",
+  "crates/agyrs-shell",
 ]
 
 [workspace.package]

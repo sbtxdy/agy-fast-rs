@@ -1,0 +1,509 @@
+//! 4 KiB compact-screen log retention, deferred screen retention, and head/tail screen fitting.
+
+use super::{
+    CompletedResultContext, active_streams, effective_preview_budget, set_stream_tail, set_stream_text,
+    stream_channel,
+};
+use crate::exec::{ExitSnapshot, ProcessHandle};
+use crate::jobs::{
+    JobRegistry, ReadTarget, RetainedLogRecord, RetainedLogRegistration, StreamPair, suggested_log_page_bytes,
+};
+use crate::output::{ReadHintArgs, ReadHintHandle, build_read_hint, preview_head_and_tail};
+use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
+use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const MIN_FIT_BUDGET: usize = 64;
+const FIT_SEARCH_TOLERANCE: usize = 32;
+
+/// Parameters describing stream offsets and unread status for [`DeferredScreenLog::from_completed`].
+pub(super) struct DeferredScreenSpec {
+    pub(super) use_head_offsets: bool,
+    pub(super) fitted_within_screen: bool,
+    pub(super) head_next_offsets: (Option<u64>, Option<u64>),
+    pub(super) clipped_starts: (Option<u64>, Option<u64>),
+    pub(super) unread_streams: Vec<&'static str>,
+}
+
+/// Deferred screen-fit retainer allowing `exec_batch` to retain (or reuse) a foreground log
+/// handle once the full outer envelope size is known.
+#[derive(Debug, Clone)]
+pub struct DeferredScreenLog {
+    handle: Arc<ProcessHandle>,
+    reg: RetainedLogRegistration,
+    strip_ansi: bool,
+    compact_preference: Option<bool>,
+    fit_read_hints: bool,
+    head_offsets: (Option<u64>, Option<u64>),
+    clipped_starts: (Option<u64>, Option<u64>),
+    unread_streams: Vec<&'static str>,
+}
+
+impl DeferredScreenLog {
+    pub(super) fn from_completed(
+        handle: &Arc<ProcessHandle>,
+        ctx: &CompletedResultContext<'_>,
+        snapshot: &ExitSnapshot,
+        spec: DeferredScreenSpec,
+    ) -> Self {
+        Self {
+            handle: Arc::clone(handle),
+            reg: build_retained_log_reg(handle, ctx, snapshot),
+            strip_ansi: ctx.req.options.effective_strip_ansi(),
+            compact_preference: ctx.req.compact,
+            fit_read_hints: ctx.compact_screen_budget().is_some(),
+            head_offsets: (
+                deferred_head_offset(
+                    spec.use_head_offsets,
+                    spec.fitted_within_screen,
+                    spec.head_next_offsets.0,
+                    handle.stdout().total_bytes(),
+                ),
+                deferred_head_offset(
+                    spec.use_head_offsets,
+                    spec.fitted_within_screen,
+                    spec.head_next_offsets.1,
+                    handle.stderr().total_bytes(),
+                ),
+            ),
+            clipped_starts: spec.clipped_starts,
+            unread_streams: spec.unread_streams,
+        }
+    }
+    /// Retain or reuse the log handle in `registry` and attach `log_id` + `read_hint` to `target`.
+    pub fn retain_into(&self, registry: &JobRegistry, target: &mut Value) {
+        let Some(obj) = target.as_object_mut() else {
+            return;
+        };
+        let existing_id = obj.get("log_id").and_then(Value::as_str);
+        if existing_id.is_some() && obj.get("read_hint").and_then(Value::as_str).is_some() {
+            return;
+        }
+        let fallback_streams;
+        let streams: &[&str] = if !self.unread_streams.is_empty() {
+            self.unread_streams.as_slice()
+        } else {
+            fallback_streams = captured_streams(&self.handle);
+            fallback_streams.as_slice()
+        };
+        if streams.is_empty() {
+            return;
+        }
+        let has_existing_id = existing_id.is_some();
+        let Some(log_rec) = ensure_log_record(registry, existing_id, || self.reg.clone()) else {
+            return;
+        };
+        let hint = build_hint_for_log(
+            &log_rec,
+            streams,
+            self.head_offsets,
+            self.clipped_starts,
+            self.fit_read_hints,
+            self.strip_ansi,
+            self.compact_preference,
+        );
+        if !has_existing_id {
+            obj.insert("log_id".to_string(), json!(log_rec.log_id));
+        }
+        obj.insert("read_hint".to_string(), json!(hint));
+    }
+}
+
+pub(super) fn build_retained_log_reg(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+) -> RetainedLogRegistration {
+    RetainedLogRegistration {
+        audit_id: Some(ctx.admitted.audit_id.clone()),
+        runtime: ctx.admitted.runtime,
+        cwd: ctx.admitted.cwd_display.clone(),
+        merge_stderr: handle.merge_stderr(),
+        stdout: handle.stdout().clone(),
+        stderr: handle.stderr().clone(),
+        exit_code: snapshot.exit_code,
+        failed: snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out,
+        timed_out: snapshot.timed_out,
+        killed_by: snapshot.killed_by,
+    }
+}
+
+pub(super) fn captured_streams(handle: &ProcessHandle) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(2);
+    if handle.stdout().total_bytes() > 0 {
+        out.push("stdout");
+    }
+    if !handle.merge_stderr() && handle.stderr().total_bytes() > 0 {
+        out.push("stderr");
+    }
+    out
+}
+
+/// Raw byte offset marking the end of the continuous head prefix actually shown in compact mode.
+/// When `preview_overlap` is present, compact formatting trims the overlapping tail range from
+/// `head`, so the continuous head stops at `tail_offset.min(head_next_offset)`.
+pub(super) fn effective_head_end_offset(
+    head_next_offset: u64,
+    tail_offset: Option<u64>,
+    has_overlap: bool,
+) -> u64 {
+    if has_overlap {
+        tail_offset.map_or(head_next_offset, |tail_off| tail_off.min(head_next_offset))
+    } else {
+        head_next_offset
+    }
+}
+
+pub(super) fn deferred_head_offset(
+    use_head_offsets: bool,
+    fitted_within_screen: bool,
+    offset: Option<u64>,
+    total_bytes: u64,
+) -> Option<u64> {
+    if use_head_offsets
+        && fitted_within_screen
+        && let Some(off) = offset
+        && off > 0
+        && off < total_bytes
+    {
+        Some(off)
+    } else {
+        Some(0)
+    }
+}
+
+pub(super) struct HeadTailRender {
+    pub(super) overlap: PreviewOverlap,
+    pub(super) head_next_offsets: (Option<u64>, Option<u64>),
+    pub(super) truncated: bool,
+    pub(super) exceeded_streams: Vec<&'static str>,
+    pub(super) gap_unread_streams: Vec<&'static str>,
+}
+
+/// Render head+tail previews for `streams` into `outcome`, tracking overlap ranges, continuous
+/// head end offsets, truncation flags, and unread streams for both initial assembly and screen fit.
+pub(super) fn render_head_tail_streams(
+    handle: &ProcessHandle,
+    streams: &[&'static str],
+    budget: usize,
+    failed: bool,
+    strip_ansi_out: bool,
+    outcome: &mut ExecOutcome,
+    mut spill_errors: Option<&mut StreamPair<String>>,
+) -> HeadTailRender {
+    let mut render = HeadTailRender {
+        overlap: PreviewOverlap::default(),
+        head_next_offsets: (None, None),
+        truncated: false,
+        exceeded_streams: Vec::with_capacity(streams.len()),
+        gap_unread_streams: Vec::with_capacity(streams.len()),
+    };
+
+    for &stream in streams {
+        let ch = stream_channel(handle, stream);
+        let total = ch.total_bytes();
+        let (slot_off, slot_ov) = if stream == "stdout" {
+            (&mut render.head_next_offsets.0, &mut render.overlap.stdout)
+        } else {
+            (&mut render.head_next_offsets.1, &mut render.overlap.stderr)
+        };
+        if total == 0 {
+            set_stream_text(outcome, stream, String::new());
+            set_stream_tail(outcome, stream, None);
+            *slot_off = Some(0);
+            if let Some(ref mut errs) = spill_errors
+                && let Some(err) = ch.spill_error()
+            {
+                errs.set(stream, err);
+            }
+            continue;
+        }
+
+        let prev = preview_head_and_tail(ch, budget, failed, strip_ansi_out);
+        set_stream_text(outcome, stream, prev.head);
+        set_stream_tail(outcome, stream, prev.tail);
+        let head_end = effective_head_end_offset(
+            prev.head_next_offset,
+            prev.tail_offset,
+            prev.preview_overlap.is_some(),
+        );
+        *slot_off = Some(if head_end > 0 && head_end < total {
+            head_end
+        } else {
+            0
+        });
+        *slot_ov = prev.preview_overlap.map(|(f, t)| [f, t]);
+        render.truncated |= prev.truncated || total > budget as u64;
+        if let Some(ref mut errs) = spill_errors
+            && let Some(err) = prev.spill_error
+        {
+            errs.set(stream, err);
+        }
+        if total > budget as u64 || prev.log_truncated {
+            render.exceeded_streams.push(stream);
+        }
+        let has_gap = prev.log_truncated
+            || match prev.tail_offset {
+                Some(tail_off) => prev.head_next_offset < tail_off,
+                None => prev.truncated || head_end < total,
+            };
+        if has_gap {
+            render.gap_unread_streams.push(stream);
+        }
+    }
+
+    render
+}
+
+fn screen_measure_value(
+    outcome: &ExecOutcome,
+    overlap: &PreviewOverlap,
+    ctx: &CompletedResultContext<'_>,
+) -> Value {
+    let mut val = serde_json::to_value(outcome).expect("ExecOutcome serialization is infallible");
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(ref wsl) = ctx.admitted.wsl_context {
+            obj.insert("shell".to_string(), json!("wsl"));
+            obj.insert("distro".to_string(), json!(wsl.distro));
+            obj.insert("cwd".to_string(), json!(ctx.admitted.cwd_display));
+        }
+        if let Some(ov) = overlap.clone().into_option() {
+            obj.insert("previewOverlap".to_string(), json!(ov));
+        }
+    }
+    val
+}
+
+fn compact_screen_outcome_len(
+    outcome: &ExecOutcome,
+    overlap: &PreviewOverlap,
+    ctx: &CompletedResultContext<'_>,
+) -> usize {
+    compact_wire_len(&screen_measure_value(outcome, overlap, ctx), false)
+}
+
+pub(super) fn exceeds_compact_screen_outcome(
+    outcome: &ExecOutcome,
+    overlap: &PreviewOverlap,
+    ctx: &CompletedResultContext<'_>,
+    budget: usize,
+) -> bool {
+    exceeds_screen_budget(&screen_measure_value(outcome, overlap, ctx), budget, false)
+}
+
+fn build_hint_for_log(
+    log_rec: &Arc<RetainedLogRecord>,
+    selected_streams: &[&str],
+    head_offsets: (Option<u64>, Option<u64>),
+    clipped_starts: (Option<u64>, Option<u64>),
+    fit_read_hints: bool,
+    strip_ansi_out: bool,
+    compact_preference: Option<bool>,
+) -> String {
+    let page_bytes = fit_read_hints
+        .then(|| suggested_log_page_bytes(&ReadTarget::Log(Arc::clone(log_rec)), selected_streams));
+    let include_stdout = selected_streams.contains(&"stdout");
+    let include_stderr = selected_streams.contains(&"stderr");
+    build_read_hint(&ReadHintArgs {
+        handle: ReadHintHandle::LogId(log_rec.log_id.clone()),
+        include_stdout,
+        include_stderr,
+        stdout_offset: include_stdout.then(|| head_offsets.0.unwrap_or(0)),
+        stderr_offset: include_stderr.then(|| head_offsets.1.unwrap_or(0)),
+        stdout_clipped_line_start: include_stdout.then_some(clipped_starts.0).flatten(),
+        stderr_clipped_line_start: include_stderr.then_some(clipped_starts.1).flatten(),
+        page_bytes,
+        strip_ansi: strip_ansi_out,
+        compact: compact_preference,
+    })
+}
+
+fn ensure_log_record(
+    registry: &JobRegistry,
+    existing_log_id: Option<&str>,
+    make_reg: impl FnOnce() -> RetainedLogRegistration,
+) -> Option<Arc<RetainedLogRecord>> {
+    match existing_log_id {
+        Some(existing) => registry.get_log(existing),
+        None => Some(registry.register_log(make_reg())),
+    }
+}
+
+fn ensure_retained_log(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+    existing_log_id: Option<&str>,
+) -> Option<Arc<RetainedLogRecord>> {
+    ensure_log_record(ctx.registry, existing_log_id, || {
+        build_retained_log_reg(handle, ctx, snapshot)
+    })
+}
+
+pub(super) fn retain_completed_log(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+    outcome: &mut ExecOutcome,
+    selected_streams: &[&str],
+    head_offsets: (Option<u64>, Option<u64>),
+    clipped_starts: (Option<u64>, Option<u64>),
+) {
+    if selected_streams.is_empty() {
+        return;
+    }
+    let existing = outcome.log_id.as_deref();
+    let Some(log_rec) = ensure_retained_log(handle, ctx, snapshot, existing) else {
+        return;
+    };
+    let hint = build_hint_for_log(
+        &log_rec,
+        selected_streams,
+        head_offsets,
+        clipped_starts,
+        ctx.compact_screen_budget().is_some(),
+        ctx.req.options.effective_strip_ansi(),
+        ctx.req.compact,
+    );
+    if existing.is_none() {
+        outcome.log_id = Some(log_rec.log_id.clone());
+    }
+    outcome.read_hint = Some(hint);
+}
+
+struct FitCandidate {
+    outcome: ExecOutcome,
+    overlap: PreviewOverlap,
+    head_next_offsets: (Option<u64>, Option<u64>),
+    gap_unread_streams: Vec<&'static str>,
+    wire_len: usize,
+}
+
+fn try_fit_candidate(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    base_outcome: &ExecOutcome,
+    log_rec: &Arc<RetainedLogRecord>,
+    failed: bool,
+    fit_budget: usize,
+) -> Option<FitCandidate> {
+    let streams = active_streams(handle.merge_stderr());
+    let captured = captured_streams(handle);
+    let strip_ansi_out = ctx.req.options.effective_strip_ansi();
+    let budget = ctx.compact_screen_budget()?;
+
+    let mut candidate = base_outcome.clone();
+    let rendered = render_head_tail_streams(
+        handle,
+        streams,
+        fit_budget,
+        failed,
+        strip_ansi_out,
+        &mut candidate,
+        None,
+    );
+    candidate.truncated = rendered.truncated;
+    let hint_streams: &[&str] = if rendered.gap_unread_streams.is_empty() {
+        &captured
+    } else {
+        &rendered.gap_unread_streams
+    };
+    candidate.log_id = Some(log_rec.log_id.clone());
+    candidate.read_hint = Some(build_hint_for_log(
+        log_rec,
+        hint_streams,
+        rendered.head_next_offsets,
+        (None, None),
+        true,
+        strip_ansi_out,
+        ctx.req.compact,
+    ));
+
+    let wire_len = compact_screen_outcome_len(&candidate, &rendered.overlap, ctx);
+    if wire_len > budget {
+        return None;
+    }
+
+    Some(FitCandidate {
+        outcome: candidate,
+        overlap: rendered.overlap,
+        head_next_offsets: rendered.head_next_offsets,
+        gap_unread_streams: rendered.gap_unread_streams,
+        wire_len,
+    })
+}
+
+/// Shrink head+tail previews in memory so the compact JSON response (including `log_id` and
+/// `read_hint`) fits within the screen budget without host clipping, advancing `read_hint`
+/// offsets to the exact raw byte end of the shown head prefix.
+pub(super) fn fit_outcome_to_compact_screen(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+    outcome: &mut ExecOutcome,
+    overlap: &mut PreviewOverlap,
+    head_next_offsets: &mut (Option<u64>, Option<u64>),
+) -> Option<Vec<&'static str>> {
+    let streams = active_streams(handle.merge_stderr());
+    let preview_budget = effective_preview_budget(&ctx.req.options);
+    let max_stream_bytes = streams
+        .iter()
+        .map(|&s| usize::try_from(stream_channel(handle, s).total_bytes()).unwrap_or(usize::MAX))
+        .max()
+        .unwrap_or(0);
+    let mut hi = max_stream_bytes.min(preview_budget).saturating_sub(1);
+    if hi < MIN_FIT_BUDGET {
+        return None;
+    }
+
+    // Retain or reuse a single log handle so every probe measures the exact final `log_id` and
+    // `read_hint` wire size without creating duplicate registry entries.
+    let log_rec = ensure_retained_log(handle, ctx, snapshot, outcome.log_id.as_deref())?;
+    if outcome.log_id.is_none() {
+        outcome.log_id = Some(log_rec.log_id.clone());
+    }
+
+    let failed = snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out;
+    let base_outcome = outcome.clone();
+    let mut lo = MIN_FIT_BUDGET;
+    let mut best = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, lo)?;
+
+    // Jump close to the exact screen fit in 1–2 probes using the measured envelope overhead at `lo`,
+    // then refine any remaining range with standard binary search.
+    if let Some(budget) = ctx.compact_screen_budget()
+        && hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE
+    {
+        let slack = budget.saturating_sub(best.wire_len);
+        let active_count = captured_streams(handle).len().max(1);
+        let est = (lo + slack / active_count)
+            .saturating_sub(FIT_SEARCH_TOLERANCE)
+            .clamp(lo + 1, hi);
+        if let Some(cand) = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, est) {
+            best = cand;
+            lo = est;
+        } else {
+            hi = est.saturating_sub(1);
+        }
+    }
+
+    while hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(cand) = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, mid) {
+            best = cand;
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    if hi > lo
+        && let Some(cand) = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, hi)
+    {
+        best = cand;
+    }
+
+    *outcome = best.outcome;
+    *overlap = best.overlap;
+    *head_next_offsets = best.head_next_offsets;
+    Some(best.gap_unread_streams)
+}

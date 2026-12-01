@@ -1,0 +1,426 @@
+//! Block-level SIMD regex prefilter and zero-allocation preceding-context ring
+//! primitives used by `log_lines`.
+
+use crate::output::ansi::{AnsiState, VisibleText, has_ansi_introducer, visible_line_with_byte_map};
+use crate::output::encoding::{
+    StreamEncoding, bytes_through_text_with_fallback, decode_bytes_with_fallback, starts_with_utf8_bom,
+    starts_with_utf16_bom,
+};
+use crate::output::line_scan::{RawReader, index_at_byte, newline_backward};
+use crate::shared::limits::{MAX_PATTERN_LENGTH, MAX_REGEX_LINE};
+use encoding_rs::Encoding;
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
+const OVERLONG_STEP_BYTES: usize = MAX_REGEX_LINE / 2;
+
+/// Parameters controlling line selection and filtering over an `OutputChannel`.
+#[derive(Debug, Clone)]
+pub struct LineSelectParams {
+    pub filter_regex: Option<Regex>,
+    pub tail_lines: Option<usize>,
+    pub tail_bytes: Option<usize>,
+    pub context_lines: usize,
+    pub max_matches: usize,
+    pub offset: Option<u64>,
+    pub strip_ansi: bool,
+}
+
+impl Default for LineSelectParams {
+    fn default() -> Self {
+        Self {
+            filter_regex: None,
+            tail_lines: None,
+            tail_bytes: None,
+            context_lines: 0,
+            max_matches: 100,
+            offset: None,
+            strip_ansi: true,
+        }
+    }
+}
+
+/// Output and pagination cursors returned by `select_log_lines`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineSelectResult {
+    pub text: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub match_count: usize,
+    pub selection_truncated: bool,
+    pub long_lines_skipped: usize,
+    pub clipped_line_start: Option<u64>,
+    pub spill_error: Option<String>,
+}
+
+/// Validate and compile a log filter regular expression (linear-time Rust `regex`).
+pub fn compile_log_pattern(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
+    let utf16_len = pattern.encode_utf16().count();
+    if pattern.is_empty() || utf16_len > MAX_PATTERN_LENGTH {
+        return Err(format!(
+            "log regex must be a string of 1 to {MAX_PATTERN_LENGTH} characters."
+        ));
+    }
+    let validated = RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| format!("log regex: {e}"))?;
+    if case_insensitive {
+        let wrapped = format!("(?i:{pattern})");
+        if let Ok(re) = RegexBuilder::new(&wrapped).build() {
+            return Ok(re);
+        }
+    }
+    Ok(validated)
+}
+
+pub(crate) fn find_tail_lines_start(
+    reader: &mut RawReader<'_>,
+    snapshot_end: u64,
+    mut lines: usize,
+    wide: bool,
+) -> u64 {
+    if lines == 0 || snapshot_end == 0 {
+        return snapshot_end;
+    }
+    let unit = if wide { 2u64 } else { 1u64 };
+    let mut end = snapshot_end - if wide { snapshot_end % 2 } else { 0 };
+    let mut chunk_size: u64 = 16 * 1024;
+    let mut raw = Vec::new();
+    while end > 0 {
+        let begin = end.saturating_sub(chunk_size);
+        reader.read_into(begin, (end - begin) as usize, &mut raw);
+        if raw.len() as u64 != end - begin {
+            return 0;
+        }
+        if raw.len() < unit as usize {
+            end = begin;
+            chunk_size = (chunk_size.saturating_mul(4)).min(256 * 1024);
+            continue;
+        }
+        let mut pos = raw.len() - unit as usize;
+        while let Some(lf) = newline_backward(&raw, pos, wide) {
+            let after = begin + lf as u64 + unit;
+            if after != snapshot_end {
+                lines -= 1;
+                if lines == 0 {
+                    return after;
+                }
+            }
+            if lf < unit as usize {
+                break;
+            }
+            pos = lf - unit as usize;
+        }
+        end = begin;
+        chunk_size = (chunk_size.saturating_mul(4)).min(256 * 1024);
+    }
+    0
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeSpec {
+    pub encoding: StreamEncoding,
+    pub fallback: &'static Encoding,
+    pub wide: bool,
+}
+
+pub(crate) struct DecodedLine {
+    raw: Vec<u8>,
+    pub raw_line: String,
+    pub visible: VisibleText,
+    pub start: u64,
+    pub end: u64,
+    pub from: usize,
+    pub begin: u64,
+    encoding: StreamEncoding,
+    fallback: &'static Encoding,
+    signature: u64,
+}
+
+impl DecodedLine {
+    pub fn from_raw(
+        raw_slice: &[u8],
+        start: u64,
+        end: u64,
+        spec: DecodeSpec,
+        strip_ansi_line: bool,
+        ansi_before: AnsiState,
+    ) -> Self {
+        let encoding = spec.encoding;
+        let fallback = spec.fallback;
+        let wide = spec.wide;
+        let raw_line = if encoding == StreamEncoding::Auto {
+            let slice = if start == 0 && starts_with_utf8_bom(raw_slice) {
+                &raw_slice[3..]
+            } else {
+                raw_slice
+            };
+            match std::str::from_utf8(slice) {
+                Ok(s) => s.to_string(),
+                Err(_) => decode_bytes_with_fallback(raw_slice, encoding, start == 0, fallback),
+            }
+        } else {
+            decode_bytes_with_fallback(raw_slice, encoding, start == 0, fallback)
+        };
+        let visible = if strip_ansi_line && (!ansi_before.is_normal() || has_ansi_introducer(&raw_line)) {
+            let mut st = ansi_before;
+            visible_line_with_byte_map(&raw_line, &mut st)
+        } else {
+            VisibleText::identity(&raw_line)
+        };
+        let signature = if start == 0 && wide && starts_with_utf16_bom(raw_slice) {
+            2
+        } else if start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw_slice) {
+            3
+        } else {
+            0
+        };
+        Self {
+            raw: raw_slice.to_vec(),
+            raw_line,
+            visible,
+            start,
+            end,
+            from: 0,
+            begin: start,
+            encoding,
+            fallback,
+            signature,
+        }
+    }
+
+    pub fn align_to_start(&mut self, sel_start: u64) {
+        self.from = if sel_start > self.start {
+            self.index_at_byte(sel_start)
+        } else {
+            0
+        };
+        self.begin = if sel_start > self.start && sel_start >= self.byte_at(0) {
+            self.byte_at(self.from)
+        } else {
+            self.start
+        };
+    }
+
+    pub fn byte_at(&self, text_idx: usize) -> u64 {
+        if text_idx == 0 {
+            self.start + self.signature
+        } else {
+            self.start
+                + bytes_through_text_with_fallback(
+                    &self.raw,
+                    &self.raw_line,
+                    text_idx,
+                    self.start == 0,
+                    self.encoding,
+                    self.fallback,
+                ) as u64
+        }
+    }
+
+    pub fn index_at_byte(&self, target_offset: u64) -> usize {
+        index_at_byte(&self.raw_line, self.end, target_offset, &|idx| self.byte_at(idx))
+    }
+}
+
+pub(crate) fn next_char_index(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    idx + s[idx..].chars().next().map_or(0, char::len_utf8)
+}
+
+pub(crate) struct BlockPrefilter {
+    ml_re: Regex,
+    crlf_re: Option<Regex>,
+    has_dollar: bool,
+}
+
+/// Returns `true` if `pat` contains an inline flag group (e.g. `(?-m)`, `(?i-m)`, `(?m)`)
+/// that explicitly mentions `m` or disables any flag via `-`, which could override `.multi_line(true)`.
+fn has_inline_multiline_or_negated_flag(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b':' | b')' => break,
+                    b'm' | b'-' => return true,
+                    b'i' | b's' | b'U' | b'u' | b'x' | b'R' => j += 1,
+                    _ => break,
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+impl BlockPrefilter {
+    pub fn from_regex(re: &Regex) -> Option<Self> {
+        let pat = re.as_str();
+        if pat.contains(r"\A")
+            || pat.contains(r"\z")
+            || pat.contains(r"\Z")
+            || has_inline_multiline_or_negated_flag(pat)
+        {
+            return None;
+        }
+        let ml_re = RegexBuilder::new(pat).multi_line(true).build().ok()?;
+        let has_dollar = pat.contains('$');
+        let crlf_re = if has_dollar && !pat.contains('.') {
+            RegexBuilder::new(pat).multi_line(true).crlf(true).build().ok()
+        } else {
+            None
+        };
+        Some(Self {
+            ml_re,
+            crlf_re,
+            has_dollar,
+        })
+    }
+
+    pub fn pick_for_bytes(&self, bytes: &[u8]) -> Option<&Regex> {
+        if !self.has_dollar || memchr::memchr(b'\r', bytes).is_none() {
+            Some(&self.ml_re)
+        } else {
+            self.crlf_re.as_ref()
+        }
+    }
+}
+
+/// Sound O(len / 8192) step check proving no `\n`-delimited line in `bytes` exceeds `MAX_REGEX_LINE`.
+/// Any span > `2 * OVERLONG_STEP_BYTES` without `\n` must completely cover at least one aligned window.
+pub(crate) fn no_overlong_lines(bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos + OVERLONG_STEP_BYTES <= bytes.len() {
+        if memchr::memchr(b'\n', &bytes[pos..pos + OVERLONG_STEP_BYTES]).is_none() {
+            return false;
+        }
+        pos += OVERLONG_STEP_BYTES;
+    }
+    true
+}
+
+pub(crate) struct PendingLine {
+    pub raw: Vec<u8>,
+    pub start: u64,
+    pub end: u64,
+    pub ansi_before: AnsiState,
+    pub strip_ansi_line: bool,
+}
+
+/// Fixed-capacity ring reusing slot buffers so non-matching lines with `context_lines > 0`
+/// perform zero heap allocations in steady state.
+pub(crate) struct PrecedingRing {
+    slots: Vec<PendingLine>,
+    head: usize,
+    pub len: usize,
+}
+
+impl PrecedingRing {
+    pub fn new(cap: usize) -> Self {
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(PendingLine {
+                raw: Vec::new(),
+                start: 0,
+                end: 0,
+                ansi_before: AnsiState::default(),
+                strip_ansi_line: false,
+            });
+        }
+        Self {
+            slots,
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn cap(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    pub fn front(&self) -> Option<&PendingLine> {
+        (self.len > 0).then(|| &self.slots[self.head])
+    }
+
+    pub fn push(&mut self, raw: &[u8], start: u64, end: u64, ansi_before: AnsiState, strip_ansi_line: bool) {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return;
+        }
+        let idx = if self.len < cap {
+            let i = (self.head + self.len) % cap;
+            self.len += 1;
+            i
+        } else {
+            let i = self.head;
+            self.head = (self.head + 1) % cap;
+            i
+        };
+        let slot = &mut self.slots[idx];
+        slot.raw.clear();
+        slot.raw.extend_from_slice(raw);
+        slot.start = start;
+        slot.end = end;
+        slot.ansi_before = ansi_before;
+        slot.strip_ansi_line = strip_ansi_line;
+    }
+
+    pub fn get(&self, offset: usize) -> &PendingLine {
+        &self.slots[(self.head + offset) % self.slots.len()]
+    }
+}
+
+/// Push the last `<= cap` complete LF-terminated lines from `slice[from..to]` into `ring`,
+/// clearing `ring` first when `slice[from..to]` itself contains at least `cap` lines.
+pub(crate) fn push_tail_context_lines(
+    ring: &mut PrecedingRing,
+    slice: &[u8],
+    base_offset: u64,
+    from: usize,
+    to: usize,
+) {
+    let cap = ring.cap();
+    if cap == 0 || from >= to {
+        return;
+    }
+    let mut ends: Vec<(usize, usize)> = Vec::with_capacity(cap);
+    let mut cur_end = to;
+    while ends.len() < cap && cur_end > from {
+        let search_end = cur_end - 1;
+        let l_start = if search_end > from {
+            memchr::memrchr(b'\n', &slice[from..search_end]).map_or(from, |r| from + r + 1)
+        } else {
+            from
+        };
+        ends.push((l_start, cur_end));
+        cur_end = l_start;
+    }
+    if ends.len() >= cap {
+        ring.clear();
+    }
+    for &(ls, le) in ends.iter().rev() {
+        ring.push(
+            &slice[ls..le],
+            base_offset + ls as u64,
+            base_offset + le as u64,
+            AnsiState::default(),
+            false,
+        );
+    }
+}

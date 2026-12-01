@@ -1,0 +1,416 @@
+//! Compact `log_read` continuation hints and per-screen page size estimation.
+
+use crate::output::channel::OutputChannel;
+use crate::output::encoding::{StreamEncoding, complete_utf16_end, decode_bytes};
+use crate::shared::limits::COMPACT_SCREEN_BYTES;
+use crate::shared::settings::is_compact_default_enabled;
+use serde_json::{Map, Value, json};
+
+/// Maximum payload bytes reserved for stream text within one 4 KiB compact screen.
+const BODY_BUDGET_CAP_BYTES: usize = 3072;
+const SAMPLE_SCAN_BYTES: usize = 4096;
+/// Safety margin (`108 / 100` = +8%) applied on top of measured JSON escape expansion.
+const ESCAPE_SAFETY_NUM: u128 = 108;
+const ESCAPE_SAFETY_DEN: u128 = 100;
+
+/// Handle identifier targeted by a `log_read` continuation hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadHintHandle {
+    JobId(String),
+    LogId(String),
+}
+
+/// Inputs used to construct an actionable `log_read {...}` continuation hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadHintArgs {
+    pub handle: ReadHintHandle,
+    pub include_stdout: bool,
+    pub include_stderr: bool,
+    pub stdout_offset: Option<u64>,
+    pub stderr_offset: Option<u64>,
+    /// When tail line selection clipped the head of the first returned stdout line,
+    /// jump directly to its original byte start instead of `stdout_offset`.
+    pub stdout_clipped_line_start: Option<u64>,
+    /// When tail line selection clipped the head of the first returned stderr line,
+    /// jump directly to its original byte start instead of `stderr_offset`.
+    pub stderr_clipped_line_start: Option<u64>,
+    /// Suggested `options.tail_bytes` page size; defaults to `COMPACT_SCREEN_BYTES`.
+    pub page_bytes: Option<usize>,
+    /// Caller's `strip_ansi` setting; `false` emits `"strip_ansi": false`.
+    pub strip_ansi: bool,
+    /// Explicit caller `compact` preference (`Some(true)` / `Some(false)` preserved verbatim).
+    pub compact: Option<bool>,
+}
+
+fn json_escaped_len(text: &str) -> usize {
+    let mut extra_bytes = 0usize;
+    for c in text.chars() {
+        extra_bytes += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0C' | '\u{FFFD}' => 1,
+            '\x00'..='\x1F' => 5,
+            _ => 0,
+        };
+    }
+    text.len() + extra_bytes
+}
+
+fn channel_expansion_ratio(ch: &OutputChannel) -> (u128, u128) {
+    let sample = ch.memory_head_range(0, SAMPLE_SCAN_BYTES);
+    if ch.encoding() == StreamEncoding::Utf16Le {
+        if sample.is_empty() {
+            return (1, 1);
+        }
+        let aligned = &sample[..complete_utf16_end(&sample)];
+        if aligned.is_empty() {
+            return (2, 1);
+        }
+        let decoded = decode_bytes(aligned, StreamEncoding::Utf16Le, true);
+        let base = aligned.len() as u128;
+        let num = (json_escaped_len(&decoded) as u128) * ESCAPE_SAFETY_NUM;
+        let den = base * ESCAPE_SAFETY_DEN;
+        return if num <= den { (1, 1) } else { (num, den) };
+    }
+
+    let text = match std::str::from_utf8(&sample) {
+        Ok(s) => s,
+        // A 4 KiB head slice may bisect a trailing multi-byte UTF-8 character; measure the
+        // valid prefix and reserve the conservative 2x fallback for genuine non-UTF-8 bytes.
+        Err(err) if err.error_len().is_none() && err.valid_up_to() > 0 => {
+            match std::str::from_utf8(&sample[..err.valid_up_to()]) {
+                Ok(prefix) => prefix,
+                Err(_) => return (2, 1),
+            }
+        }
+        Err(_) => return (2, 1),
+    };
+    if text.is_empty() {
+        return (1, 1);
+    }
+
+    let base = text.len() as u128;
+    let escaped = json_escaped_len(text) as u128;
+    if escaped == base {
+        return (1, 1);
+    }
+
+    (escaped * ESCAPE_SAFETY_NUM, base * ESCAPE_SAFETY_DEN)
+}
+
+/// Estimate a practical per-stream page size for a 4 KiB compact screen using at most a 4 KiB
+/// sample from each channel (measured JSON escape expansion + safety margin for settled valid
+/// UTF-8 streams, conservative 2x for unsettled or non-UTF-8 streams).
+pub fn screen_page_bytes_for_channels(
+    channels: &[&OutputChannel],
+    settled: bool,
+    metadata_bytes: usize,
+) -> usize {
+    let streams = channels.len().max(1);
+    let body_bytes = BODY_BUDGET_CAP_BYTES.min(COMPACT_SCREEN_BYTES.saturating_sub(metadata_bytes));
+    let per_stream_cap = (body_bytes / streams).max(1);
+    let per_stream_for_ratio = |num: u128, den: u128| -> usize {
+        let est = ((body_bytes as u128) * den) / (num * streams as u128);
+        (est as usize).clamp(1, per_stream_cap)
+    };
+
+    if !settled {
+        return per_stream_for_ratio(2, 1);
+    }
+
+    let mut max_num = 1u128;
+    let mut max_den = 1u128;
+    for ch in channels {
+        let (num, den) = channel_expansion_ratio(ch);
+        if num * max_den > max_num * den {
+            max_num = num;
+            max_den = den;
+        }
+    }
+    per_stream_for_ratio(max_num, max_den)
+}
+
+/// Build an executable `log_read {...}` hint string prioritizing `clipped_line_start`
+/// and preserving explicit `compact` and `strip_ansi: false` caller settings.
+pub fn build_read_hint(args: &ReadHintArgs) -> String {
+    build_read_hint_with_compact_default(args, is_compact_default_enabled())
+}
+
+pub fn build_read_hint_with_compact_default(args: &ReadHintArgs, compact_default: bool) -> String {
+    let mut root = Map::new();
+    match &args.handle {
+        ReadHintHandle::JobId(id) => {
+            root.insert("job_id".to_string(), json!(id));
+        }
+        ReadHintHandle::LogId(id) => {
+            root.insert("log_id".to_string(), json!(id));
+        }
+    }
+
+    if args.include_stdout && args.include_stderr {
+        root.insert("stream".to_string(), json!("both"));
+    } else if args.include_stdout {
+        root.insert("stream".to_string(), json!("stdout"));
+    } else if args.include_stderr {
+        root.insert("stream".to_string(), json!("stderr"));
+    }
+
+    if args.include_stdout {
+        let offset = args.stdout_clipped_line_start.or(args.stdout_offset).unwrap_or(0);
+        root.insert("offset_bytes".to_string(), json!(offset));
+    }
+    if args.include_stderr {
+        let offset = args.stderr_clipped_line_start.or(args.stderr_offset).unwrap_or(0);
+        root.insert("stderr_offset_bytes".to_string(), json!(offset));
+    }
+
+    let compact_override = match args.compact {
+        Some(explicit) => Some(explicit),
+        None if args.page_bytes.is_some() && !compact_default => Some(true),
+        None => None,
+    };
+    if let Some(c) = compact_override {
+        root.insert("compact".to_string(), json!(c));
+    }
+
+    let mut options = Map::new();
+    options.insert(
+        "tail_bytes".to_string(),
+        json!(args.page_bytes.unwrap_or(COMPACT_SCREEN_BYTES)),
+    );
+    if !args.strip_ansi {
+        options.insert("strip_ansi".to_string(), json!(false));
+    }
+    root.insert("options".to_string(), Value::Object(options));
+
+    format!("log_read {}", Value::Object(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimates_page_bytes_for_plain_escaped_live_and_metadata() {
+        let plain = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        plain.push(b"plain ascii text");
+        plain.finish();
+        assert_eq!(screen_page_bytes_for_channels(&[&plain], true, 0), 3072);
+        assert_eq!(screen_page_bytes_for_channels(&[&plain, &plain], true, 0), 1536);
+        assert_eq!(screen_page_bytes_for_channels(&[&plain], false, 0), 1536);
+        assert_eq!(screen_page_bytes_for_channels(&[&plain, &plain], false, 0), 768);
+
+        let multiline = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        multiline.push(b"line1\nline2");
+        multiline.finish();
+        assert_eq!(screen_page_bytes_for_channels(&[&multiline], true, 0), 2607);
+        assert_eq!(
+            screen_page_bytes_for_channels(&[&multiline, &multiline], true, 0),
+            1303
+        );
+        assert_eq!(screen_page_bytes_for_channels(&[&multiline], true, 2096), 1697);
+        assert_eq!(
+            screen_page_bytes_for_channels(&[&multiline, &multiline], false, 5000),
+            1
+        );
+    }
+
+    #[test]
+    fn estimates_page_bytes_from_measured_escape_density_and_utf8_boundaries() {
+        // 1. Typical multi-line log (~50 B + '\n' per line): nearly double the legacy 1536 B.
+        let normal_log = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        let line = "2026-12-01 INFO request completed in 12ms ok=true!\n";
+        assert_eq!(line.len(), 51);
+        for _ in 0..90 {
+            normal_log.push(line.as_bytes());
+        }
+        normal_log.finish();
+        let normal_page = screen_page_bytes_for_channels(&[&normal_log], true, 512);
+        assert_eq!(normal_page, 2789);
+        let raw_normal = normal_log.memory_head_range(0, normal_page);
+        let normal_json = serde_json::to_string(std::str::from_utf8(&raw_normal).unwrap()).unwrap();
+        assert!(normal_json.len() + 512 <= COMPACT_SCREEN_BYTES);
+
+        // 2. Dense control characters ('\x00' -> \u0000, 6x expansion) tighten below 500 B.
+        let ctrl = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        ctrl.push(&vec![0u8; 256]);
+        ctrl.finish();
+        let ctrl_page = screen_page_bytes_for_channels(&[&ctrl], true, 512);
+        assert_eq!(ctrl_page, 474);
+        let ctrl_text = "\0".repeat(ctrl_page);
+        let ctrl_json = serde_json::to_string(&ctrl_text).unwrap();
+        assert!(ctrl_json.len() + 512 <= COMPACT_SCREEN_BYTES);
+
+        // 3. Dense JSON quotes/backslashes stay safely inside the 4 KiB budget.
+        let dense_json = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        let row = "{\"path\":\"C:\\\\Users\\\\dev\\\\file.txt\",\"msg\":\"hello\\\"world\\\"\"}\n";
+        for _ in 0..80 {
+            dense_json.push(row.as_bytes());
+        }
+        dense_json.finish();
+        let dense_page = screen_page_bytes_for_channels(&[&dense_json], true, 512);
+        assert!(dense_page > 1900 && dense_page < 2600, "dense_page={dense_page}");
+        let raw_dense = dense_json.memory_head_range(0, dense_page);
+        let dense_serialized = serde_json::to_string(std::str::from_utf8(&raw_dense).unwrap()).unwrap();
+        assert!(dense_serialized.len() + 512 <= COMPACT_SCREEN_BYTES);
+
+        // 4. >4096 B multi-line Chinese UTF-8 log whose 4096 B head slice bisects a 3-byte Hanzi.
+        let cjk = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        let cjk_line = "日志记录：正常完成处理任务\n";
+        assert_eq!(cjk_line.len(), 40);
+        for _ in 0..120 {
+            cjk.push(cjk_line.as_bytes());
+        }
+        cjk.finish();
+        let cjk_sample = cjk.memory_head_range(0, SAMPLE_SCAN_BYTES);
+        let split_err = std::str::from_utf8(&cjk_sample).unwrap_err();
+        assert!(split_err.error_len().is_none());
+        let cjk_page = screen_page_bytes_for_channels(&[&cjk], true, 512);
+        assert!(cjk_page > 2700, "cjk_page={cjk_page}");
+        let raw_cjk = cjk.memory_head_range(0, cjk_page);
+        let valid_cjk = match std::str::from_utf8(&raw_cjk) {
+            Ok(s) => s,
+            Err(e) => std::str::from_utf8(&raw_cjk[..e.valid_up_to()]).unwrap(),
+        };
+        assert!(serde_json::to_string(valid_cjk).unwrap().len() + 512 <= COMPACT_SCREEN_BYTES);
+
+        // 5. Genuine non-UTF-8 bytes (GB18030) fall back to conservative 2x expansion.
+        let gb = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        gb.push(b"\xb0\xa1\xb0\xa2\xb0\xa3\n");
+        gb.finish();
+        assert_eq!(screen_page_bytes_for_channels(&[&gb], true, 0), 1536);
+
+        // 6. Mixed channels take the maximum expansion ratio across streams.
+        let plain = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
+        plain.push(b"plain ascii");
+        plain.finish();
+        assert_eq!(screen_page_bytes_for_channels(&[&plain, &ctrl], true, 0), 237);
+    }
+
+    #[test]
+    fn builds_read_hint_prioritizing_clipped_line_start_and_preserving_flags() {
+        let hint = build_read_hint_with_compact_default(
+            &ReadHintArgs {
+                handle: ReadHintHandle::LogId("log-42".to_string()),
+                include_stdout: true,
+                include_stderr: false,
+                stdout_offset: Some(0),
+                stderr_offset: None,
+                stdout_clipped_line_start: Some(12_345),
+                stderr_clipped_line_start: None,
+                page_bytes: Some(1536),
+                strip_ansi: false,
+                compact: Some(true),
+            },
+            true,
+        );
+        assert_eq!(
+            hint,
+            r#"log_read {"log_id":"log-42","stream":"stdout","offset_bytes":12345,"compact":true,"options":{"tail_bytes":1536,"strip_ansi":false}}"#
+        );
+
+        let both = build_read_hint_with_compact_default(
+            &ReadHintArgs {
+                handle: ReadHintHandle::JobId("job-7".to_string()),
+                include_stdout: true,
+                include_stderr: true,
+                stdout_offset: Some(4096),
+                stderr_offset: Some(0),
+                stdout_clipped_line_start: None,
+                stderr_clipped_line_start: Some(800),
+                page_bytes: None,
+                strip_ansi: true,
+                compact: None,
+            },
+            false,
+        );
+        assert_eq!(
+            both,
+            r#"log_read {"job_id":"job-7","stream":"both","offset_bytes":4096,"stderr_offset_bytes":800,"options":{"tail_bytes":4096}}"#
+        );
+
+        // Running handoff without explicit stream offsets omits stream/offset keys and sets compact: true when page_bytes is specified and compact_default is false.
+        let handoff = build_read_hint_with_compact_default(
+            &ReadHintArgs {
+                handle: ReadHintHandle::JobId("job-9".to_string()),
+                include_stdout: false,
+                include_stderr: false,
+                stdout_offset: None,
+                stderr_offset: None,
+                stdout_clipped_line_start: None,
+                stderr_clipped_line_start: None,
+                page_bytes: Some(512),
+                strip_ansi: true,
+                compact: None,
+            },
+            false,
+        );
+        assert_eq!(
+            handoff,
+            r#"log_read {"job_id":"job-9","compact":true,"options":{"tail_bytes":512}}"#
+        );
+    }
+
+    #[test]
+    fn estimates_page_bytes_accurately_for_utf16le_ascii_and_cjk() {
+        let to_utf16le = |s: &str, with_bom: bool| -> Vec<u8> {
+            let mut out = Vec::with_capacity(s.len() * 2 + 2);
+            if with_bom {
+                out.extend_from_slice(&[0xFF, 0xFE]);
+            }
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Pure ASCII UTF-16LE with CRLF and BOM must NOT treat NUL high bytes as 6x `\u0000`.
+        let ascii = OutputChannel::new(StreamEncoding::Utf16Le, true);
+        let ascii_line = "2026-12-01 INFO cmd /u status=ok elapsed=12ms\r\n";
+        ascii.push(&to_utf16le(&ascii_line.repeat(60), true));
+        ascii.finish();
+        let ascii_page = screen_page_bytes_for_channels(&[&ascii], true, 512);
+        assert_eq!(ascii_page, 3072, "ASCII UTF-16LE should use full body cap");
+        let raw_ascii = ascii.memory_head_range(0, ascii_page);
+        let decoded_ascii = decode_bytes(
+            &raw_ascii[..complete_utf16_end(&raw_ascii)],
+            StreamEncoding::Utf16Le,
+            true,
+        );
+        assert!(serde_json::to_string(&decoded_ascii).unwrap().len() + 512 <= COMPACT_SCREEN_BYTES);
+
+        // 2. Pure CJK UTF-16LE (2 raw bytes -> 3 UTF-8 bytes, ~1.5x * 1.08 = 1.62x) fits safely in 4 KiB.
+        let cjk = OutputChannel::new(StreamEncoding::Utf16Le, true);
+        let cjk_line = "中文日志输出状态正常完成任务\r\n";
+        cjk.push(&to_utf16le(&cjk_line.repeat(180), false));
+        cjk.finish();
+        let cjk_page = screen_page_bytes_for_channels(&[&cjk], true, 512);
+        assert!(
+            (1700..=2100).contains(&cjk_page),
+            "CJK UTF-16LE page estimate should reflect ~1.62x expansion, got {cjk_page}"
+        );
+        let raw_cjk = cjk.memory_head_range(0, cjk_page);
+        let decoded_cjk = decode_bytes(
+            &raw_cjk[..complete_utf16_end(&raw_cjk)],
+            StreamEncoding::Utf16Le,
+            true,
+        );
+        assert!(serde_json::to_string(&decoded_cjk).unwrap().len() + 512 <= COMPACT_SCREEN_BYTES);
+
+        // 3. Mixed ASCII + CJK + Emoji surrogate pairs stay accurate and within the 4 KiB screen budget.
+        let mixed = OutputChannel::new(StreamEncoding::Utf16Le, true);
+        let mixed_line = "task=42 状态=\"完成\" path=\"C:\\\\dev\\\\日志\" 🚀\r\n";
+        mixed.push(&to_utf16le(&mixed_line.repeat(90), false));
+        mixed.finish();
+        let mixed_page = screen_page_bytes_for_channels(&[&mixed], true, 512);
+        assert!(
+            mixed_page > 2000 && mixed_page <= 3072,
+            "mixed UTF-16LE page estimate unexpectedly small: {mixed_page}"
+        );
+        let raw_mixed = mixed.memory_head_range(0, mixed_page);
+        let decoded_mixed = decode_bytes(
+            &raw_mixed[..complete_utf16_end(&raw_mixed)],
+            StreamEncoding::Utf16Le,
+            true,
+        );
+        assert!(serde_json::to_string(&decoded_mixed).unwrap().len() + 512 <= COMPACT_SCREEN_BYTES);
+    }
+}

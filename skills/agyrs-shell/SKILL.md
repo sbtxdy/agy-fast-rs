@@ -1,0 +1,63 @@
+---
+name: agyrs-shell
+description: Native Rust Windows shell server (Git Bash, PowerShell 7, Python and WSL 2) with foreground handoff, bounded paging, background jobs and native Windows diagnostics.
+---
+
+# agyrs-shell
+
+Native Windows shell server for Git, builds, tests, scripts and native programs. Runs outside any sandbox with full user permissions (no filesystem sandbox). One-shot CLI runs (`agyrs-shell exec --stdin-json`) execute directly from the terminal without MCP confirmation.
+
+## Runtime Selection
+
+| Scenario | Call shape | Notes |
+| :--- | :--- | :--- |
+| Windows project: Git, builds, tests, native CLI | `{"command":"git status --short","cwd":"D:/projects/demo"}` | Default `shell: "bash"`. Write Bash directly (no `env` param); pass `login: true` at top level. |
+| PowerShell 7, COM/CIM, bulk file walks/stats | `{"shell":"pwsh","cwd":"D:/repo","command":"..."}` | Prefer `pwsh`, `python`, or `rg`/`fd` over subprocesses in Bash loops. |
+| Python scripts, structured text/data transforms | `{"shell":"python","cwd":"D:/repo","command":"..."}` | Runs with `-X utf8 -u`; pass up to 1 MiB UTF-8 via `stdin` (pipe closes after write). |
+| Linux filesystem, Linux toolchains, explicit WSL | `{"shell":"wsl","cwd":"/home/me/app","command":"..."}` | Check guest first with `wsl_doctor`. Wait for services via `ready.text`; collect shutdown logs via `job_kill` with `graceful_ms` then `log_read` on original `job_id`. |
+
+**Path & env rules**:
+- Each call starts a fresh process; set `cwd` to the project and use relative paths.
+- Native switches like `/probe` pass literally (`MSYS_NO_PATHCONV=1` by default); convert Windows paths for native tools with `cygpath -m` / `cygpath -w`.
+- Host children inherit credentials by default; set `AGYRS_SHELL_SCRUB_ENV=1` to scrub credential-shaped vars and `AGYRS_SHELL_PRESERVE_ENV` for exceptions.
+
+## Output & Filtering
+
+- Inspect `exit_code`, plus optional `error_code`, `hint`, and `read_hint`. On truncated failures, check `stderr_tail` / `stdout_tail`.
+- Set `AGYRS_SHELL_COMPACT_DEFAULT=1` to default to compact replies; pass `compact: false` for full fields.
+- Put preview/decoding/filtering flags under `options`: `output_encoding` / `stdout_encoding` / `stderr_encoding` (`auto`, `utf-16le`, `gb18030`), `merge_stderr`, `strip_ansi`, `max_output_bytes`, `tail_bytes`, `tail_lines`, `filter_regex`, `context_lines`, `case_insensitive`.
+
+| Goal | Exact `options` shape | Notes |
+| :--- | :--- | :--- |
+| Search newest matching lines | `{"options":{"tail_lines":200,"filter_regex":"ERR","max_matches":50}}` | Omit stream byte cursor for latest matches; pass an explicit cursor (including `0`) to search forward from that offset. |
+| Page a 4 KiB text-only retained log | `log_read` `{"log_id":"...","stream":"stdout","offset_bytes":0,"options":{"tail_bytes":512}}` | Follow `read_hint` when present (including `offset_bytes` line-start jumps). Use `stderr_offset_bytes` for separate stderr; merged output uses `stdout`. |
+
+## Batches & Background Jobs
+
+| Need | Tool & key parameters |
+| :--- | :--- |
+| Combine 2–8 independent commands (up to 4 concurrent) or sequential gates | `exec_batch` (1–8 `commands[]`) with `omit_passing_output: true` (suppress clean stdout while keeping `log_id`) and `fail_fast`. For sequential gates, pass `concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`. Check `failure_summary`, `success_log_summary`, `not_started_summary` (`{ index, error_code }`), and `handoff_summary` by 0-based `index`. |
+| Chain dependent short steps or control foreground handoff | `exec` chaining dependent steps with `&&` or multi-line scripts in one call; set `foreground_wait_ms` (`0`–`45000`) before background handoff. On handoff, call `job_wait` `{"job_id":"..."}` instead of rerunning. |
+| Explicit background service (up to 16 concurrent) | `job_start` with optional `ready.text` or Windows `ready.port`. |
+| Observe running job | `job_wait` with `wait_for_output: true` (incremental bytes), `ready` + `search_resume` (continue marker search). |
+| Inspect or stop owned process trees | `job_list` (includes `active_total` for live descendants) and `job_kill` (`job_id` or `job_ids`, optional `graceful_ms`, `discard`). |
+
+## Diagnostics & One-Shot CLI
+
+- **MCP tools** (all return JSON; `doctor` and `wsl_doctor` return `{ ok: false, hint }` on cwd lookup timeout): `doctor` (`which`, `which_shell`), `wsl_doctor`, `port_listeners` (`check_excluded`), `file_locks`.
+- **Tool subsetting**: Start the MCP server with `--tools <comma-list>` and/or `--eager-tools <comma-list|none>` to expose only a subset of tools or customize `anthropic/alwaysLoad`.
+- **Direct CLI** (no MCP session): `agyrs-shell doctor`, `wsl-doctor`, `port-listeners <PORT>`, `file-locks <PATH>` (all accept `--json`), or pipe one UTF-8 JSON object into `agyrs-shell exec --stdin-json` (add `--log-dir DIR` to stream full raw stdout/stderr).
+
+## High-Yield Patterns & Anti-Patterns
+
+**High-yield workflows**:
+1. **Minimize round-trips (batch or chain)**: combine 2–8 independent commands into one `exec_batch` (`omit_passing_output: true`); chain dependent short steps with `&&` or multi-line scripts in one `exec`.
+2. **Sequential multi-stage gates**: run ordered checks in one `exec_batch` with `concurrency: 1`, `fail_fast: true`, `omit_passing_output: true` so passing stages stay compact, later stages skip on failure, and `log_id` handles stay retained.
+3. **Bounded large-output reads**: follow `read_hint` byte offsets/page budgets on truncated logs.
+4. **Managed background services**: `job_start` with `ready.text` (or Windows `ready.port`) -> run client/test calls -> `job_kill` with `graceful_ms` -> `log_read` on the original `job_id` to inspect shutdown logs.
+
+**Anti-patterns**:
+- Do not issue many back-to-back single-command `exec` calls when commands can be batched in `exec_batch` or chained with `&&` / multi-line scripts in one `exec`.
+- Do not poll running background jobs with standalone `sleep` / `Start-Sleep`; wait with `job_wait` on the `job_id`.
+- Do not blindly replay mutating commands (or switch shells to re-run) after a spawned process times out, is cancelled, or crashes (e.g. Windows `0xC0000142`); inspect filesystem/git/service state first.
+- Do not rerun a command after foreground handoff (`job_id` returned); continue with `job_wait` or `log_read`.

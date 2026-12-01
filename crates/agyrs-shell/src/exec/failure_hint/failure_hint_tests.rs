@@ -1,0 +1,282 @@
+use super::*;
+
+fn base_ctx<'a>(command: &'a str, stderr: &'a str) -> FailureHintContext<'a> {
+    FailureHintContext {
+        exit_code: 1,
+        command,
+        runtime: Runtime::Bash,
+        merge_stderr: false,
+        stdout: "",
+        stderr,
+        stdout_tail: None,
+        stderr_tail: None,
+        stdout_channel: None,
+        stderr_channel: None,
+        one_shot: false,
+        known_python_dir: None,
+    }
+}
+
+#[test]
+fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
+    let mut unknown = base_ctx(
+        "totally_custom_tool",
+        "bash: line 1: totally_custom_tool: command not found\n",
+    );
+    unknown.exit_code = 127;
+    assert_eq!(diagnose_failure_hint(&unknown), None);
+
+    // apply_patch hint
+    let mut patch = base_ctx("apply_patch", "bash: apply_patch: command not found\n");
+    patch.exit_code = 127;
+    assert!(diagnose_failure_hint(&patch).unwrap().contains("git apply"));
+}
+
+#[test]
+fn skips_tap_subtest_and_ok_lines_when_diagnosing() {
+    let tap_only = "# Subtest: handles EBUSY sharing violation and EADDRINUSE :8080\nok 1 - handles EBUSY and EADDRINUSE :8080\nactual failure without known code\n";
+    let ctx = base_ctx("node --test", tap_only);
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+
+    let tap_with_real_err = "# Subtest: lock test\nok 1 - setup\nError: EBUSY: resource busy or locked\n";
+    let ctx_real = base_ctx("node --test", tap_with_real_err);
+    assert!(diagnose_failure_hint(&ctx_real).unwrap().contains("file_locks"));
+}
+
+#[test]
+fn requires_same_line_listen_or_bind_for_10013_hint() {
+    // Bare 10013 without listen/bind -> None
+    let bare = base_ctx(
+        "app.exe",
+        "OSError: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions",
+    );
+    assert_eq!(diagnose_failure_hint(&bare), None);
+
+    // `bind` on a different line -> None
+    let split_lines = base_ctx("app.exe", "starting bind phase\nError: os error 10013\n");
+    assert_eq!(diagnose_failure_hint(&split_lines), None);
+
+    // Same line with `listen` + 10013 -> excluded port range hint
+    let same_line = base_ctx(
+        "node server.js",
+        "Error: listen EACCES: permission denied 0.0.0.0:3000",
+    );
+    let hint = diagnose_failure_hint(&same_line).unwrap();
+    assert!(hint.contains("check_excluded: true"));
+
+    let zh_same_line = base_ctx(
+        "go run .",
+        "listen tcp :5000: bind: 以一种访问权限不允许的方式做了一个访问套接字的尝试。",
+    );
+    assert!(
+        diagnose_failure_hint(&zh_same_line)
+            .unwrap()
+            .contains("excludedportrange")
+    );
+}
+
+#[test]
+fn extracts_tcp_udp_and_named_pipe_10048_conflicts() {
+    // IPv4
+    let ipv4 = base_ctx(
+        "node srv.js",
+        "Error: listen EADDRINUSE: address already in use 127.0.0.1:8080",
+    );
+    assert!(diagnose_failure_hint(&ipv4).unwrap().contains("(port 8080)"));
+
+    // IPv6 dual-stack :::3000
+    let ipv6 = base_ctx(
+        "node srv.js",
+        "Error: listen EADDRINUSE: address already in use :::3000",
+    );
+    assert!(diagnose_failure_hint(&ipv6).unwrap().contains("(port 3000)"));
+
+    // Bracketed IPv6 [::1]:9090 and Chinese WinError 10048
+    let zh = base_ctx(
+        "app.exe",
+        "listen tcp [::1]:9090: bind: 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。",
+    );
+    assert!(diagnose_failure_hint(&zh).unwrap().contains("(port 9090)"));
+
+    // Bare `:5173`
+    let bare_port = base_ctx("go run .", "listen tcp :5173: bind: os error 10048");
+    let bare_hint = diagnose_failure_hint(&bare_port).unwrap();
+    assert!(bare_hint.contains("(port 5173)"));
+    assert!(bare_hint.contains("port_listeners"));
+}
+
+#[test]
+fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
+    // Store Python alias
+    let mut py = base_ctx(
+        "python -c 'print(1)'",
+        "Python was not found; run without arguments to install from the Microsoft Store",
+    );
+    py.exit_code = 9009;
+    py.known_python_dir = Some(Path::new(r"C:\Python312"));
+    let py_hint = diagnose_failure_hint(&py).unwrap();
+    assert!(py_hint.contains(r"C:\Python312"));
+
+    // WSL CRLF
+    let mut wsl = base_ctx("echo hi\r\necho bye\r\n", "bash: line 1: syntax error\n");
+    wsl.runtime = Runtime::Wsl;
+    wsl.exit_code = 2;
+    assert!(diagnose_failure_hint(&wsl).unwrap().contains("CRLF"));
+
+    // Encoding override hint: split stream with non-zero stderr hints stderr_encoding,
+    // and only hints stdout_encoding when stderr has 0 bytes!
+    // Line 1 is valid UTF-8 containing U+FFFD (so Auto line-by-line decoding preserves U+FFFD
+    // regardless of the host Windows ANSI code page, e.g. CP936 or CP1252); line 2 is invalid UTF-8.
+    let bad_bytes: &[u8] = b"\xEF\xBF\xBD\n\xFF\xFE\x80\x81";
+    let stdout_ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let stderr_ch = OutputChannel::new(StreamEncoding::Auto, true);
+    stdout_ch.push(bad_bytes);
+    stdout_ch.finish();
+    stderr_ch.finish();
+
+    // Check with stderr == 0 bytes: triggers stdout_encoding only when Auto decode produces U+FFFD
+    let decoded_stdout = decode_bytes(&stdout_ch.memory_head(), StreamEncoding::Auto, true);
+    assert!(
+        decoded_stdout.contains('\u{FFFD}'),
+        "expected replacement char for invalid raw bytes, got {decoded_stdout:?}"
+    );
+    let ctx_out = FailureHintContext {
+        exit_code: 1,
+        command: "legacy.exe",
+        runtime: Runtime::Bash,
+        merge_stderr: false,
+        stdout: &decoded_stdout,
+        stderr: "",
+        stdout_tail: None,
+        stderr_tail: None,
+        stdout_channel: Some(&stdout_ch),
+        stderr_channel: Some(&stderr_ch),
+        one_shot: false,
+        known_python_dir: None,
+    };
+    let out_hint = diagnose_failure_hint(&ctx_out).expect("stdout encoding hint expected");
+    assert!(out_hint.contains("options.stdout_encoding"));
+
+    // If stderr has bytes (even plain ASCII), must NOT hint stdout_encoding
+    let stderr_nonempty = OutputChannel::new(StreamEncoding::Auto, true);
+    stderr_nonempty.push(b"plain ascii error");
+    stderr_nonempty.finish();
+    let ctx_err_nonempty = FailureHintContext {
+        stderr: "plain ascii error",
+        stderr_channel: Some(&stderr_nonempty),
+        ..ctx_out
+    };
+    assert_eq!(diagnose_failure_hint(&ctx_err_nonempty), None);
+
+    // If stderr itself contains U+FFFD from invalid non-UTF-8 bytes, hints stderr_encoding
+    let stderr_bad = OutputChannel::new(StreamEncoding::Auto, true);
+    stderr_bad.push(bad_bytes);
+    stderr_bad.finish();
+    let ctx_err_bad = FailureHintContext {
+        exit_code: 1,
+        command: "legacy.exe",
+        runtime: Runtime::Bash,
+        merge_stderr: false,
+        stdout: "",
+        stderr: "broken \u{FFFD} msg",
+        stdout_tail: None,
+        stderr_tail: None,
+        stdout_channel: Some(&stdout_ch),
+        stderr_channel: Some(&stderr_bad),
+        one_shot: false,
+        known_python_dir: None,
+    };
+    assert!(
+        diagnose_failure_hint(&ctx_err_bad)
+            .unwrap()
+            .contains("options.stderr_encoding")
+    );
+}
+
+#[test]
+fn diagnoses_windows_dll_init_and_msys_shared_section_crashes() {
+    let dll_init = FailureHintContext {
+        exit_code: -1_073_741_502, // 0xC0000142
+        command: "git status",
+        runtime: Runtime::Bash,
+        merge_stderr: false,
+        stdout: "",
+        stderr: "",
+        stdout_tail: None,
+        stderr_tail: None,
+        stdout_channel: None,
+        stderr_channel: None,
+        one_shot: false,
+        known_python_dir: None,
+    };
+    let hint = diagnose_failure_hint(&dll_init).expect("0xC0000142 must produce crash hint");
+    assert!(hint.contains("0xC0000142"));
+    assert!(hint.contains("Prior side effects may exist"));
+
+    let shm_conflict = FailureHintContext {
+        exit_code: 1,
+        command: "bash -c 'echo hi'",
+        runtime: Runtime::Bash,
+        merge_stderr: false,
+        stdout: "",
+        stderr: "      0 [main] bash 1234 C:\\Program Files\\Git\\usr\\bin\\bash.exe: *** fatal error - CreateFileMapping S-1-5-21-12345, Win32 error 5.  Terminating.",
+        stdout_tail: None,
+        stderr_tail: None,
+        stdout_channel: None,
+        stderr_channel: None,
+        one_shot: false,
+        known_python_dir: None,
+    };
+    let shm_hint = diagnose_failure_hint(&shm_conflict).expect("MSYS shared section error must match");
+    assert!(shm_hint.contains("MSYS"));
+    assert!(shm_hint.contains("do not switch shells"));
+
+    // Sentinel -1 (pre-launch / admission failure) must not be misdiagnosed as a child crash.
+    let sentinel = FailureHintContext {
+        exit_code: -1,
+        stderr: "CreateFileMapping S-1-5-21-12345, Win32 error 5",
+        ..shm_conflict
+    };
+    assert_eq!(diagnose_failure_hint(&sentinel), None);
+
+    // Other negative Windows NTSTATUS crash codes are still inspected for stderr rules (e.g. file lock).
+    let access_violation_with_lock = FailureHintContext {
+        exit_code: -1_073_741_819, // 0xC0000005
+        stderr: "EBUSY: resource busy",
+        ..dll_init
+    };
+    assert!(
+        diagnose_failure_hint(&access_violation_with_lock)
+            .unwrap()
+            .contains("file_locks")
+    );
+}
+
+#[test]
+fn detects_only_long_standalone_sleep_commands() {
+    assert!(is_long_standalone_sleep("sleep 20", Runtime::Bash));
+    assert!(is_long_standalone_sleep("  /usr/bin/sleep 30s ", Runtime::Bash));
+    assert!(is_long_standalone_sleep("sleep.exe 1m", Runtime::Bash));
+    assert!(is_long_standalone_sleep("sleep 0.5m", Runtime::Wsl));
+    assert!(is_long_standalone_sleep("Start-Sleep -Seconds 25", Runtime::Pwsh));
+    assert!(is_long_standalone_sleep(
+        "start-sleep -Milliseconds 20000",
+        Runtime::Pwsh
+    ));
+    assert!(is_long_standalone_sleep("Start-Sleep 20", Runtime::Pwsh));
+
+    assert!(!is_long_standalone_sleep("sleep 19", Runtime::Bash));
+    assert!(!is_long_standalone_sleep("sleep 30 && echo done", Runtime::Bash));
+    assert!(!is_long_standalone_sleep("sleep 30; ls", Runtime::Bash));
+    assert!(!is_long_standalone_sleep("sleep $DELAY", Runtime::Bash));
+    assert!(!is_long_standalone_sleep("sleep 30\necho next", Runtime::Bash));
+    assert!(!is_long_standalone_sleep(
+        "Start-Sleep -Seconds 10",
+        Runtime::Pwsh
+    ));
+    assert!(!is_long_standalone_sleep(
+        "Start-Sleep -Milliseconds 19999",
+        Runtime::Pwsh
+    ));
+    assert!(!is_long_standalone_sleep("sleep 30", Runtime::Python));
+}

@@ -1,0 +1,570 @@
+//! Shared job/log service types, payload rendering helpers, working-directory
+//! normalization, and re-exports for the read, wait, list, and kill services.
+
+use crate::exec::{ProcessHandle, Runtime};
+use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
+use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
+use crate::output::{
+    OutputChannel, probe_silence, read_retained_tail_text, read_window, screen_page_bytes_for_channels,
+};
+use crate::shared::limits::{COMPACT_SCREEN_BYTES, FAILURE_TAIL_BYTES};
+use crate::shared::settings::{configured_preview_bytes, is_strip_ansi_default};
+use crate::shared::win_path::{collapse_windows_segments, split_windows_root};
+use chrono::SecondsFormat;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+pub(crate) const UNKNOWN_JOB_HINT: &str =
+    "unknown job id. Job ids live only in this server process: call job_list to see the jobs it is running.";
+
+/// Output stream filter used across `log_read`, `job_wait`, and readiness specs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamSelection {
+    Stdout,
+    Stderr,
+    #[default]
+    Both,
+}
+
+impl StreamSelection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::Both => "both",
+        }
+    }
+
+    pub const fn includes_stdout(self) -> bool {
+        matches!(self, Self::Stdout | Self::Both)
+    }
+
+    pub const fn includes_stderr(self) -> bool {
+        matches!(self, Self::Stderr | Self::Both)
+    }
+
+    pub fn includes_name(self, stream: &str) -> bool {
+        match stream {
+            "stdout" => self.includes_stdout(),
+            "stderr" => self.includes_stderr(),
+            _ => false,
+        }
+    }
+}
+
+fn deserialize_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
+/// Readiness specification supplied to `job_wait` or `job_start`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadySpec {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub regex: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub case_insensitive: bool,
+    #[serde(default)]
+    pub line_end: Option<bool>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub stream: Option<StreamSelection>,
+    #[serde(default)]
+    pub abort_on_text: Option<Vec<String>>,
+}
+
+/// Output paging, line selection, and ANSI options for `log_read` / `job_wait`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadOptions {
+    #[serde(default)]
+    pub tail_bytes: Option<usize>,
+    #[serde(default)]
+    pub tail_lines: Option<usize>,
+    #[serde(default)]
+    pub filter_regex: Option<String>,
+    #[serde(default)]
+    pub context_lines: Option<usize>,
+    #[serde(default)]
+    pub max_matches: Option<usize>,
+    #[serde(default)]
+    pub case_insensitive: Option<bool>,
+    #[serde(default)]
+    pub strip_ansi: Option<bool>,
+}
+
+impl ReadOptions {
+    pub fn effective_strip_ansi(&self) -> bool {
+        self.strip_ansi.unwrap_or_else(is_strip_ansi_default)
+    }
+}
+
+/// Target resolved by [`prepare_read`].
+#[derive(Debug, Clone)]
+pub enum ReadTarget {
+    Job(Arc<JobRecord>),
+    Log(Arc<RetainedLogRecord>),
+    Missing,
+}
+
+impl ReadTarget {
+    pub(crate) fn merge_stderr(&self) -> bool {
+        match self {
+            Self::Job(job) => job.handle.merge_stderr(),
+            Self::Log(log) => log.merge_stderr,
+            Self::Missing => false,
+        }
+    }
+
+    pub(crate) fn channels(&self) -> Option<(&OutputChannel, &OutputChannel)> {
+        match self {
+            Self::Job(job) => Some((job.handle.stdout(), job.handle.stderr())),
+            Self::Log(log) => Some((&log.stdout, &log.stderr)),
+            Self::Missing => None,
+        }
+    }
+}
+
+/// Options controlling [`job_payload`] rendering.
+#[derive(Debug, Clone)]
+pub struct PayloadRenderOptions {
+    pub offset_bytes: Option<u64>,
+    pub stderr_offset_bytes: Option<u64>,
+    pub tail_bytes: Option<usize>,
+    pub stream: Option<StreamSelection>,
+    pub include_command: bool,
+    pub summary: bool,
+    pub strip_ansi: bool,
+    pub skip_spill_stat: bool,
+}
+
+impl Default for PayloadRenderOptions {
+    fn default() -> Self {
+        Self {
+            offset_bytes: None,
+            stderr_offset_bytes: None,
+            tail_bytes: None,
+            stream: None,
+            include_command: true,
+            summary: false,
+            strip_ansi: true,
+            skip_spill_stat: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedStreamPage {
+    pub(crate) text: String,
+    pub(crate) offset: u64,
+    pub(crate) next_offset: u64,
+    pub(crate) bytes_total: u64,
+    pub(crate) readable_bytes: u64,
+    pub(crate) error: Option<String>,
+    pub(crate) log_truncated: bool,
+    pub(crate) match_count: Option<usize>,
+    pub(crate) selection_truncated: bool,
+    pub(crate) long_lines_skipped: usize,
+    pub(crate) clipped_line_start: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SelectedPages {
+    pub(crate) stdout: Option<SelectedStreamPage>,
+    pub(crate) stderr: Option<SelectedStreamPage>,
+}
+
+/// Build the full JSON map for a job (metadata + channel statistics/pages).
+pub fn job_payload(job: &JobRecord, opts: &PayloadRenderOptions) -> Map<String, Value> {
+    job_payload_with_snapshot(job, opts, None).0
+}
+
+pub(crate) fn job_payload_with_snapshot(
+    job: &JobRecord,
+    opts: &PayloadRenderOptions,
+    pages: Option<&SelectedPages>,
+) -> (Map<String, Value>, JobStateSnapshot) {
+    let snap = job.state_snapshot();
+    let running = snap.status == JobStatus::Running;
+
+    let mut map = to_json_map(&JobMetadataPayload {
+        job_id: &job.job_id,
+        status: snap.status.as_str(),
+        still_running: running,
+        mode: job.mode.as_str(),
+        shell: job.runtime.as_str(),
+        distro: job.distro.as_deref(),
+        command: opts.include_command.then_some(job.command.as_str()),
+        cwd: &job.cwd,
+        pid: job.pid(),
+        started_at: job.started_at().to_rfc3339_opts(SecondsFormat::Millis, true),
+        ended_at: snap
+            .ended_at
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        duration_ms: snap.duration_ms,
+        exit_code: if running { None } else { snap.exit_code },
+        error_code: snap.error_code,
+        hint: (snap.error_code.is_some() || snap.kill_failed)
+            .then_some(snap.hint.as_deref())
+            .flatten(),
+        timed_out: snap.timed_out,
+        killed_by: snap.killed_by,
+        kill_failed: snap.kill_failed,
+        timeout_ms: job.timeout_ms(),
+        audit_id: job.audit_id.as_deref(),
+        warnings: &job.warnings,
+    });
+
+    let channel_map = channel_payload_inner(
+        job.handle.stdout(),
+        job.handle.stderr(),
+        running,
+        snap.exit_code.unwrap_or(0) != 0 || snap.kill_failed,
+        opts,
+        pages,
+    );
+    map.extend(channel_map);
+    (map, snap)
+}
+
+fn channel_payload_inner(
+    stdout: &OutputChannel,
+    stderr: &OutputChannel,
+    running: bool,
+    failed: bool,
+    opts: &PayloadRenderOptions,
+    pages: Option<&SelectedPages>,
+) -> Map<String, Value> {
+    let stdout_log = stdout.spill_path().map(|p| p.to_string_lossy().into_owned());
+    let stderr_log = stderr.spill_path().map(|p| p.to_string_lossy().into_owned());
+
+    let mut result = Map::new();
+    result.insert("log_truncated".to_string(), json!(false));
+    result.insert(
+        "log_path".to_string(),
+        json!(stdout_log.clone().or_else(|| stderr_log.clone())),
+    );
+    result.insert("stdout_log_path".to_string(), json!(stdout_log));
+    result.insert("stderr_log_path".to_string(), json!(stderr_log));
+
+    let sel = opts.stream.unwrap_or(StreamSelection::Both);
+    let tail_budget = opts.tail_bytes.unwrap_or_else(configured_preview_bytes);
+    let failure_tail =
+        !running && failed && opts.offset_bytes.is_none() && opts.stderr_offset_bytes.is_none();
+
+    let mut match_counts = Map::new();
+    let mut selection_truncated = Map::new();
+    let mut long_lines_skipped = Map::new();
+    let mut spill_errors = Map::new();
+    let mut any_log_truncated = false;
+
+    for (stream_name, channel, preselected, req_offset) in [
+        (
+            "stdout",
+            stdout,
+            pages.and_then(|p| p.stdout.as_ref()),
+            opts.offset_bytes,
+        ),
+        (
+            "stderr",
+            stderr,
+            pages.and_then(|p| p.stderr.as_ref()),
+            opts.stderr_offset_bytes,
+        ),
+    ] {
+        let selected = sel.includes_name(stream_name);
+        let mut page_bytes_total = None;
+        let mut page_readable = None;
+        let mut page_error = None;
+        let mut page_log_truncated = false;
+
+        if !opts.summary && selected {
+            let (text, offset, next_offset, bytes_total, readable, error, log_truncated) =
+                if let Some(pre) = preselected {
+                    if let Some(mc) = pre.match_count {
+                        match_counts.insert(stream_name.to_string(), json!(mc));
+                    }
+                    if pre.selection_truncated {
+                        selection_truncated.insert(stream_name.to_string(), json!(true));
+                    }
+                    if pre.long_lines_skipped > 0 {
+                        long_lines_skipped.insert(stream_name.to_string(), json!(pre.long_lines_skipped));
+                    }
+                    (
+                        Cow::Borrowed(pre.text.as_str()),
+                        pre.offset,
+                        pre.next_offset,
+                        pre.bytes_total,
+                        pre.readable_bytes,
+                        pre.error.clone(),
+                        pre.log_truncated,
+                    )
+                } else {
+                    let win = read_window(
+                        channel,
+                        req_offset,
+                        tail_budget,
+                        req_offset.is_none(),
+                        opts.strip_ansi,
+                    );
+                    (
+                        Cow::Owned(win.text),
+                        win.offset,
+                        win.next_offset,
+                        win.total_bytes,
+                        win.readable_bytes,
+                        win.spill_error,
+                        win.log_truncated,
+                    )
+                };
+            let next_key = if stream_name == "stdout" {
+                "next_offset"
+            } else {
+                "next_stderr_offset"
+            };
+            result.insert(stream_name.to_string(), json!(text));
+            result.insert(format!("{stream_name}_offset"), json!(offset));
+            result.insert(next_key.to_string(), json!(next_offset));
+            page_bytes_total = Some(bytes_total);
+            page_readable = Some(readable);
+            page_error = error;
+            page_log_truncated = log_truncated;
+
+            if failure_tail && readable < channel.total_bytes() {
+                let limit = tail_budget.min(FAILURE_TAIL_BYTES);
+                if let Some(tail) = read_retained_tail_text(channel, limit, opts.strip_ansi) {
+                    result.insert(format!("{stream_name}_tail"), json!(tail));
+                }
+            }
+        }
+
+        let probed = if opts.summary && !opts.skip_spill_stat && !running && channel.spill_path().is_some() {
+            match channel.probe_readable_bytes() {
+                Ok(r) => (Some(r), None),
+                Err(err) => (Some(channel.head_bytes() as u64), Some(err)),
+            }
+        } else {
+            (None, None)
+        };
+
+        let stream_error = page_error.or(probed.1).or_else(|| channel.spill_error());
+        let bytes_total = page_bytes_total.unwrap_or_else(|| channel.total_bytes());
+        let readable_bytes = page_readable
+            .or(probed.0)
+            .unwrap_or_else(|| channel.readable_bytes());
+        let missing_bytes = !running && readable_bytes < bytes_total;
+        let stream_truncated =
+            missing_bytes || page_log_truncated || channel.log_truncated() || stream_error.is_some();
+
+        result.insert(format!("{stream_name}_bytes"), json!(bytes_total));
+        result.insert(format!("{stream_name}_readable_bytes"), json!(readable_bytes));
+        result.insert(format!("{stream_name}_log_truncated"), json!(stream_truncated));
+        any_log_truncated |= stream_truncated;
+
+        if let Some(err) = stream_error {
+            spill_errors.insert(stream_name.to_string(), json!(err));
+        }
+    }
+
+    if !match_counts.is_empty() {
+        result.insert("match_count".to_string(), Value::Object(match_counts));
+    }
+    if !selection_truncated.is_empty() {
+        result.insert(
+            "selection_truncated".to_string(),
+            Value::Object(selection_truncated),
+        );
+    }
+    if !long_lines_skipped.is_empty() {
+        result.insert(
+            "long_lines_skipped".to_string(),
+            Value::Object(long_lines_skipped),
+        );
+    }
+    result.insert("log_truncated".to_string(), json!(any_log_truncated));
+    if !spill_errors.is_empty() {
+        result.insert("spill_error".to_string(), Value::Object(spill_errors));
+    }
+
+    result
+}
+
+pub(crate) fn build_target_payload(
+    target: &ReadTarget,
+    opts: &PayloadRenderOptions,
+    pages: Option<&SelectedPages>,
+) -> Map<String, Value> {
+    match target {
+        ReadTarget::Log(log) => {
+            let mut map = Map::new();
+            map.insert("log_id".to_string(), json!(log.log_id));
+            map.insert("audit_id".to_string(), json!(log.audit_id));
+            map.insert("exit_code".to_string(), json!(log.exit_code));
+            let failed = log.failed || log.timed_out || log.exit_code != 0;
+            map.extend(channel_payload_inner(
+                &log.stdout,
+                &log.stderr,
+                false,
+                failed,
+                opts,
+                pages,
+            ));
+            map
+        }
+        ReadTarget::Job(job) => {
+            let (mut map, snap) = job_payload_with_snapshot(job, opts, pages);
+            if snap.status == JobStatus::Running {
+                attach_silence_report(&mut map, &job.handle);
+            }
+            if let Some(hint) = snap.hint {
+                map.insert("hint".to_string(), json!(hint));
+            }
+            map
+        }
+        ReadTarget::Missing => Map::new(),
+    }
+}
+
+pub(crate) fn attach_silence_report(map: &mut Map<String, Value>, handle: &ProcessHandle) {
+    let (age_ms, diag) = probe_silence(handle.stdout(), Some(handle.stderr()), handle.merge_stderr());
+    if let Some(age) = age_ms {
+        map.insert("last_output_age_ms".to_string(), json!(age));
+    }
+    if let Some(diag) = diag {
+        map.insert("interactive_prompt".to_string(), json!(diag.kind));
+        map.insert("hint".to_string(), json!(diag.hint));
+    }
+}
+
+/// Estimate safe raw-byte page size for follow-up `log_read` calls within the 4 KiB screen budget.
+pub fn suggested_log_page_bytes(target: &ReadTarget, streams: &[&str]) -> usize {
+    let opts = PayloadRenderOptions {
+        include_command: false,
+        summary: true,
+        skip_spill_stat: true,
+        ..PayloadRenderOptions::default()
+    };
+    let mut meta = build_target_payload(target, &opts, None);
+    let settled = match target {
+        ReadTarget::Job(job) => !job.is_running(),
+        ReadTarget::Log(_) | ReadTarget::Missing => true,
+    };
+    let Some((stdout, stderr)) = target.channels() else {
+        return COMPACT_SCREEN_BYTES;
+    };
+
+    let mut ch_refs = Vec::with_capacity(streams.len());
+    for &stream in streams {
+        let ch = if stream == "stdout" { stdout } else { stderr };
+        ch_refs.push(ch);
+        let end = if !settled {
+            9_007_199_254_740_991u64
+        } else {
+            ch.total_bytes()
+        };
+        meta.insert(stream.to_string(), json!(""));
+        meta.insert(format!("{stream}_offset"), json!(end));
+        let next_key = if stream == "stdout" {
+            "next_offset"
+        } else {
+            "next_stderr_offset"
+        };
+        meta.insert(next_key.to_string(), json!(end));
+    }
+    let metadata_bytes = serde_json::to_string(&Value::Object(meta)).map_or(0, |s| s.len());
+    screen_page_bytes_for_channels(&ch_refs, settled, metadata_bytes)
+}
+
+/// Normalize a working directory path for `job_list.cwd` matching.
+///
+/// - WSL preserves exact case and trailing spaces, trimming only trailing `/`.
+/// - Windows normalizes `/` and `\`, resolves `.` / `..`, lowercases, and trims a trailing `\`
+///   unless the path is a drive/UNC root.
+pub fn directory_key(path: &str, runtime: Runtime) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if runtime == Runtime::Wsl {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() && path.starts_with('/') {
+            return "/".to_string();
+        }
+        return trimmed.to_string();
+    }
+    let slashed = path.replace('/', "\\");
+    let (root, tail, rooted) = split_windows_root(&slashed);
+    let collapsed = collapse_windows_segments(tail, rooted);
+    let lower = format!("{root}{collapsed}").to_lowercase();
+    let root_len = root.to_lowercase().len();
+    if lower.len() > root_len && lower.ends_with('\\') {
+        lower[..lower.len() - 1].to_string()
+    } else {
+        lower
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::jobs::registry::{AuditTarget, JobRegistry, RegistryLimits};
+
+    #[cfg(windows)]
+    use std::path::PathBuf;
+
+    pub(crate) fn test_registry() -> JobRegistry {
+        JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn system_exe(name: &str) -> PathBuf {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join("System32").join(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_spec_accepts_null_for_optional_bools_and_rejects_unknown_fields() {
+        let spec: ReadySpec = serde_json::from_str(
+            r#"{"text":"ready","regex":null,"case_insensitive":null,"line_end":null,"port":null,"stream":null,"abort_on_text":null}"#,
+        )
+        .expect("null optional fields must deserialize to defaults");
+        assert_eq!(spec.text.as_deref(), Some("ready"));
+        assert!(!spec.regex);
+        assert!(!spec.case_insensitive);
+        assert_eq!(spec.line_end, None);
+        assert_eq!(spec.port, None);
+        assert_eq!(spec.stream, None);
+        assert_eq!(spec.abort_on_text, None);
+
+        let explicit: ReadySpec =
+            serde_json::from_str(r#"{"text":"ok","regex":true,"case_insensitive":true}"#)
+                .expect("explicit booleans must deserialize");
+        assert!(explicit.regex);
+        assert!(explicit.case_insensitive);
+
+        assert!(
+            serde_json::from_str::<ReadySpec>(r#"{"text":"ready","regex":"true"}"#).is_err(),
+            "non-boolean string must still fail"
+        );
+        assert!(
+            serde_json::from_str::<ReadySpec>(r#"{"text":"ready","unknown_field":true}"#).is_err(),
+            "deny_unknown_fields must still reject unknown fields"
+        );
+    }
+}

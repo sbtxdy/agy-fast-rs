@@ -1,0 +1,991 @@
+use super::*;
+use crate::env::detect_bash;
+use crate::exec::ExecOptions;
+use crate::jobs::{JobListRequest, ReadySpec, RegistryLimits, StopJobRequest, list_job_summaries, stop_job};
+use crate::session::batch::BatchCommandItem;
+use crate::shared::limits::COMPACT_SCREEN_BYTES;
+use uuid::Uuid;
+
+fn test_service(cwd: PathBuf) -> Arc<ExecutionService> {
+    let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    }));
+    ExecutionService::with_config(ExecutionServiceConfig {
+        jobs,
+        semaphore: Arc::new(FifoSemaphore::new(MAX_CONCURRENCY)),
+        workspace: Arc::new(StaticWorkspaceProvider::new(cwd)),
+        audit_target: AuditTarget::Disabled,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        one_shot: false,
+    })
+}
+
+// Bound cross-test MSYS2 bash.exe stampedes across this module on high-core hosts without
+// weakening any per-test timeout, handoff, or output assertion.
+static REAL_BASH_TEST_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn has_git_bash() -> bool {
+    detect_bash(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_ok()
+}
+
+async fn real_git_bash_guard() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    if !has_git_bash().await {
+        return None;
+    }
+    Some(
+        REAL_BASH_TEST_GATE
+            .acquire()
+            .await
+            .expect("real git bash test semaphore stays open"),
+    )
+}
+
+#[tokio::test]
+async fn real_git_bash_foreground_completion_and_timeout_handoff() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-fg-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // 1. Clean foreground completion
+    let res = svc
+        .execute(
+            ExecuteRequest {
+                command: "printf 'hello-%s\\n' world".to_string(),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["exit_code"], 0);
+    assert_eq!(res["stdout"], "hello-world\n");
+    assert_eq!(res["still_running"], false);
+
+    // 2. Short `foreground_wait_ms` triggers handoff to JobRegistry with same handle
+    let handoff = svc
+        .execute(
+            ExecuteRequest {
+                command: "echo started; sleep 10".to_string(),
+                foreground_wait_ms: Some(300),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff["still_running"], true);
+    assert_eq!(handoff["timed_out"], false);
+    assert!(handoff["exit_code"].is_null());
+    let compact_handoff = crate::shared::present::present_value(
+        handoff.clone(),
+        crate::shared::present::PresentOptions::new(true, false, None),
+    );
+    assert_eq!(compact_handoff["still_running"], true);
+    assert!(
+        compact_handoff.get("timed_out").is_none(),
+        "compact handoff must omit timed_out: {compact_handoff}"
+    );
+    // Default 60s timeout is cleared on handoff -> timeout_ms == 0
+    assert_eq!(handoff["timeout_ms"], 0);
+    let job_id = handoff["job_id"].as_str().unwrap().to_string();
+    assert!(handoff["hint"].as_str().unwrap().contains("job_wait"));
+    assert!(handoff["read_hint"].as_str().unwrap().contains(&job_id));
+
+    // Stop the handed-off job cleanly
+    let killed = stop_job(
+        &StopJobRequest {
+            job_id: job_id.clone(),
+            graceful_ms: 0,
+            discard: false,
+            include_command: Some(false),
+        },
+        svc.jobs(),
+    )
+    .await;
+    assert_eq!(killed["status"], "killed");
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_git_bash_exec_batch_concurrency_fail_fast_and_omit_passing() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-batch-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // 1. `omit_passing_output: true` + `fail_fast: true` with concurrency 1
+    let batch_ff = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        name: Some("pass-1".to_string()),
+                        command: "echo passed-body".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("fail-2".to_string()),
+                        command: "echo boom >&2; exit 7".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("skip-3".to_string()),
+                        command: "echo should-not-run".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                concurrency: Some(1),
+                fail_fast: Some(true),
+                omit_passing_output: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(batch_ff["ok"], false);
+    assert_eq!(batch_ff["total"], 3);
+    assert_eq!(batch_ff["succeeded"], 1);
+    assert_eq!(batch_ff["failed"], 1);
+    assert_eq!(batch_ff["handed_off"], 0);
+    assert_eq!(batch_ff["not_started"], 1);
+
+    // Passing item stripped stdout body but retained a readable log_id!
+    let r0 = &batch_ff["results"][0];
+    assert_eq!(r0["exit_code"], 0);
+    assert!(r0.get("stdout").is_none());
+    let log_id = r0["log_id"]
+        .as_str()
+        .expect("passing item with output should have log_id");
+    assert!(svc.jobs().get_log(log_id).is_some());
+
+    // Failure summary & not_started_summary present ahead of results
+    assert_eq!(batch_ff["failure_summary"][0]["index"], 1);
+    assert_eq!(batch_ff["failure_summary"][0]["exit_code"], 7);
+    assert_eq!(batch_ff["failure_summary"][0]["diagnostic"], "boom");
+    assert_eq!(batch_ff["not_started_summary"][0]["index"], 2);
+    assert_eq!(
+        batch_ff["not_started_summary"][0]["error_code"],
+        "BATCH_FAIL_FAST"
+    );
+
+    // 2. Batch with handoff hands off slow item while completing fast item
+    let batch_ho = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        name: Some("fast".to_string()),
+                        command: "echo quick".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("slow".to_string()),
+                        command: "sleep 0.9; echo done".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                concurrency: Some(2),
+                foreground_wait_ms: Some(350),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_ho["handed_off"], 1);
+    assert_eq!(batch_ho["succeeded"], 1);
+    assert_eq!(batch_ho["handoff_summary"][0]["index"], 1);
+
+    let ho_job_id = batch_ho["handoff_summary"][0]["job_id"].as_str().unwrap();
+    let ho_job = svc
+        .jobs()
+        .get_job(ho_job_id)
+        .expect("handed off job must be registered");
+    ho_job.wait_finished().await;
+    assert_eq!(ho_job.state_snapshot().exit_code, Some(0));
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn service_close_stops_in_flight_foreground_and_background_jobs() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-close-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // Start one explicit background job
+    let bg = svc
+        .execute(
+            ExecuteRequest {
+                command: "sleep 30".to_string(),
+                run_in_background: true,
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let bg_id = bg["job_id"].as_str().unwrap().to_string();
+    let bg_pid = bg["pid"].as_u64().unwrap() as u32;
+    assert!(bg_pid > 0);
+
+    // Start one long foreground command concurrently with delayed close
+    let fg_fut = svc.execute(
+        ExecuteRequest {
+            command: "sleep 30".to_string(),
+            ..ExecuteRequest::default()
+        },
+        CancellationToken::new(),
+        None,
+        None,
+    );
+    let close_fut = async {
+        for _ in 0..50 {
+            if svc.in_flight_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!svc.running_pids().is_empty());
+        svc.close().await;
+    };
+
+    let (fg_res, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(fg_fut, close_fut) })
+            .await
+            .expect("foreground task should finish promptly on close");
+    let fg_res = fg_res.unwrap();
+    assert_eq!(fg_res["still_running"], false);
+
+    let list = list_job_summaries(svc.jobs(), &JobListRequest::default(), None);
+    assert_eq!(list["running_total"], 0);
+    let bg_job = svc.jobs().get_job(&bg_id).unwrap();
+    assert!(!bg_job.is_running());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_git_bash_one_shot_kills_at_timeout_without_handoff() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-oneshot-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    let res = svc
+        .execute(
+            ExecuteRequest {
+                command: "echo before-sleep; sleep 10".to_string(),
+                timeout_ms: Some(1_000),
+                one_shot: true,
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["timed_out"], true);
+    assert_eq!(res["killed_by"], "timeout");
+    assert_eq!(res["exit_code"], -1);
+    assert_eq!(res["still_running"], false);
+    assert!(res.get("job_id").is_none());
+    assert!(res.get("log_id").is_none());
+    assert!(res["stdout"].as_str().unwrap().contains("before-sleep"));
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_git_bash_filter_truncation_log_id_and_keyed_ready_resume() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-filter-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // 1. Filtered foreground exec drops non-matching lines -> retains readable `log_id` & `read_hint`
+    let filtered = svc
+        .execute(
+            ExecuteRequest {
+                command: "printf 'alpha\\nMATCH-1\\nbeta\\nMATCH-2\\n'".to_string(),
+                options: ExecOptions {
+                    filter_regex: Some("MATCH".to_string()),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered["exit_code"], 0);
+    assert!(filtered["stdout"].as_str().unwrap().contains("MATCH-1"));
+    assert!(!filtered["stdout"].as_str().unwrap().contains("alpha"));
+    let log_id = filtered["log_id"]
+        .as_str()
+        .expect("filtered output should retain log_id");
+    assert!(filtered["read_hint"].as_str().unwrap().contains(log_id));
+    assert!(svc.jobs().get_log(log_id).is_some());
+
+    // 2. Windows `cmd //c` emits non-mutating pathconv switch advice in `warnings`
+    if cfg!(windows) {
+        let warned = svc
+            .execute(
+                ExecuteRequest {
+                    command: "cmd //c echo ok".to_string(),
+                    ..ExecuteRequest::default()
+                },
+                CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let warnings = warned["warnings"]
+            .as_array()
+            .expect("expected switch advice warning");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("Use cmd /c")))
+        );
+    }
+
+    // 3. `job_start` with `ready.text` matches marker cleanly
+    let req_ready = ExecuteRequest {
+        command: "sleep 0.25; echo READY_NOW; sleep 5".to_string(),
+        run_in_background: true,
+        ready: Some(JobStartReady {
+            spec: ReadySpec {
+                text: Some("READY_NOW".to_string()),
+                ..ReadySpec::default()
+            },
+            wait_ms: Some(5_000),
+        }),
+        ..ExecuteRequest::default()
+    };
+    let matched = svc
+        .execute(req_ready, CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert!(matched["job_id"].as_str().is_some());
+    assert_eq!(matched["wait_reason"], "matched");
+    assert_eq!(matched["match"]["text"], "READY_NOW");
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn exec_batch_omit_passing_omits_redundant_read_hint_for_short_passes() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-omit-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    let batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        name: Some("short-multiline-pass".to_string()),
+                        command: "printf 'line 1\\nline 2\\nline 3\\nline 4\\n'".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("over-budget-pass".to_string()),
+                        command: "printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n'".to_string(),
+                        options: Some(ExecOptions {
+                            max_output_bytes: Some(32),
+                            ..ExecOptions::default()
+                        }),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("fail-item".to_string()),
+                        command: "echo 'error[E0308]: mismatched types'; exit 1".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                concurrency: Some(1),
+                fail_fast: Some(true),
+                omit_passing_output: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(batch["ok"], false);
+    assert_eq!(batch["succeeded"], 2);
+    assert_eq!(batch["failed"], 1);
+
+    let short_pass = &batch["results"][0];
+    assert_eq!(short_pass["exit_code"], 0);
+    assert!(short_pass.get("stdout").is_none());
+    let short_log_id = short_pass["log_id"]
+        .as_str()
+        .expect("short passing item with output must retain log_id");
+    assert!(svc.jobs().get_log(short_log_id).is_some());
+    assert!(
+        short_pass.get("read_hint").is_none(),
+        "short passing item under omit_passing_output must not emit redundant read_hint: {short_pass}"
+    );
+
+    let trunc_pass = &batch["results"][1];
+    assert_eq!(trunc_pass["exit_code"], 0);
+    assert!(trunc_pass.get("stdout").is_none());
+    assert!(trunc_pass.get("log_id").and_then(Value::as_str).is_some());
+    assert!(
+        trunc_pass.get("read_hint").and_then(Value::as_str).is_some(),
+        "truly truncated passing item must still preserve read_hint: {trunc_pass}"
+    );
+
+    // Batch overflowing the 4 KiB compact screen budget still keeps omitted short pass compact
+    // (no redundant `read_hint`) while recording its `log_id` in `success_log_summary`.
+    let big_fail_cmd = "for i in $(seq 1 120); do echo \"error line $i: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"; done; exit 1";
+    let screen_batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        name: Some("short-pass-over-screen".to_string()),
+                        command: "printf 'alpha\\nbeta\\ngamma\\n'".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("large-fail".to_string()),
+                        command: big_fail_cmd.to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                concurrency: Some(1),
+                fail_fast: Some(true),
+                omit_passing_output: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let sp = &screen_batch["results"][0];
+    let sp_log_id = sp["log_id"]
+        .as_str()
+        .expect("short pass in >4 KiB batch must keep log_id");
+    assert!(
+        sp.get("read_hint").is_none(),
+        "short pass in >4 KiB batch must keep omitting read_hint: {sp}"
+    );
+    assert!(
+        screen_batch["success_log_summary"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["index"] == 0 && r["log_id"] == sp_log_id)),
+        "success_log_summary must record omitted pass log_id: {screen_batch}"
+    );
+
+    // Non-compact (`compact_screen_budget: None`) also omits redundant `read_hint` on short pass.
+    let raw_batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![BatchCommandItem {
+                    name: Some("short-pass-non-compact".to_string()),
+                    command: "printf 'one\\ntwo\\nthree\\n'".to_string(),
+                    ..BatchCommandItem::default()
+                }],
+                omit_passing_output: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(raw_batch["results"][0]["log_id"].as_str().is_some());
+    assert!(raw_batch["results"][0].get("read_hint").is_none());
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_git_bash_compact_screen_fit_advances_read_hint_without_replaying_head() {
+    use crate::jobs::{ReadJobRequest, ReadOptions, StreamSelection, read_job};
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-screenfit-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    let parse_read_hint = |res: &Value| -> Value {
+        let hint = res["read_hint"]
+            .as_str()
+            .expect("overflow response must attach read_hint");
+        let json_str = hint
+            .strip_prefix("log_read ")
+            .expect("read_hint must begin with `log_read `");
+        serde_json::from_str(json_str).expect("read_hint body must be valid JSON")
+    };
+
+    // 1. 5467 B output under 4 KiB compact screen fits <= 4096 B, sets offset_bytes to the exact
+    //    shown head end, and a single follow-up log_read bridges seamlessly to stdout_tail.
+    let mut expected_5467 = String::with_capacity(5467);
+    for i in 1..=100 {
+        expected_5467.push_str(&format!(
+            "L{i:03}:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL\n"
+        ));
+    }
+    expected_5467.push_str("END:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\n");
+    assert_eq!(expected_5467.len(), 5467);
+
+    let cmd_5467 = concat!(
+        "i=1; while [ $i -le 100 ]; do ",
+        "printf 'L%03d:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL\\n' $i; ",
+        "i=$((i+1)); done; ",
+        "printf 'END:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\\n'"
+    );
+    let res_5467 = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd_5467.to_string(),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let (compact_5467, wire_5467) =
+        present_to_json_string(res_5467.clone(), PresentOptions::new(true, false, None));
+    assert!(
+        wire_5467.len() <= COMPACT_SCREEN_BYTES,
+        "fitted compact JSON must stay <= 4096 B, got {}",
+        wire_5467.len()
+    );
+    let log_id_5467 = compact_5467["log_id"].as_str().expect("must retain log_id");
+    let rh_5467 = parse_read_hint(&compact_5467);
+    let head_5467 = compact_5467["stdout"].as_str().unwrap();
+    let tail_5467 = compact_5467["stdout_tail"].as_str().unwrap();
+    let offset_5467 = rh_5467["offset_bytes"].as_u64().unwrap();
+    let page_5467 = rh_5467["options"]["tail_bytes"].as_u64().unwrap() as usize;
+    assert_eq!(offset_5467, head_5467.len() as u64);
+    assert!(offset_5467 > 0 && offset_5467 < 5467);
+    assert!(page_5467 > 2000, "measured page_bytes={page_5467}");
+
+    let mid_page = read_job(
+        &ReadJobRequest {
+            log_id: Some(log_id_5467.to_string()),
+            stream: Some(StreamSelection::Stdout),
+            offset_bytes: Some(offset_5467),
+            options: ReadOptions {
+                tail_bytes: Some(page_5467),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        svc.jobs(),
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let mid_text = mid_page["stdout"].as_str().unwrap();
+    let tail_start = expected_5467.len() - tail_5467.len();
+    assert!(
+        (offset_5467 as usize) + mid_text.len() >= tail_start,
+        "one log_read from offset_bytes={offset_5467} with page={page_5467} must reach tail_start={tail_start}"
+    );
+    let missing_mid = &mid_text[..(tail_start - offset_5467 as usize)];
+    let reconstructed = format!("{head_5467}{missing_mid}{tail_5467}");
+    assert_eq!(reconstructed, expected_5467);
+
+    // 2. 3900 B raw output (< 4096 B raw, > 4096 B compact JSON) shrinks to <= 4096 B with
+    //    offset_bytes strictly < 3900 (never EOF).
+    let cmd_3900 = concat!(
+        "i=1; while [ $i -le 150 ]; do ",
+        "printf 'R%03d:0123456789abcdefghij\\n' $i; ",
+        "i=$((i+1)); done"
+    );
+    let res_3900 = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd_3900.to_string(),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let (compact_3900, wire_3900) =
+        present_to_json_string(res_3900.clone(), PresentOptions::new(true, false, None));
+    assert!(
+        wire_3900.len() <= COMPACT_SCREEN_BYTES,
+        "3900 B fitted compact JSON must stay <= 4096 B, got {}",
+        wire_3900.len()
+    );
+    assert_eq!(compact_3900["truncated"], true);
+    let rh_3900 = parse_read_hint(&compact_3900);
+    let offset_3900 = rh_3900["offset_bytes"].as_u64().unwrap();
+    assert!(
+        offset_3900 > 0 && offset_3900 < 3900,
+        "3900 B output offset_bytes must stay strictly before EOF, got {offset_3900}"
+    );
+    let log_id_3900 = compact_3900["log_id"].as_str().unwrap();
+    let mid_3900 = read_job(
+        &ReadJobRequest {
+            log_id: Some(log_id_3900.to_string()),
+            stream: Some(StreamSelection::Stdout),
+            offset_bytes: Some(offset_3900),
+            options: ReadOptions {
+                tail_bytes: Some(rh_3900["options"]["tail_bytes"].as_u64().unwrap() as usize),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        svc.jobs(),
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !mid_3900["stdout"].as_str().unwrap().is_empty(),
+        "follow-up read from fitted offset_bytes must return the omitted middle"
+    );
+
+    // 3. exec_batch DeferredScreenLog preserves fitted head offset for truncated item while
+    //    keeping offset_bytes: 0 for short untruncated items (never EOF).
+    let batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        name: Some("long-5467".to_string()),
+                        command: cmd_5467.to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("short-ok".to_string()),
+                        command: "printf 'short-batch-item-output\\n'".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                concurrency: Some(1),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let batch_long_rh = parse_read_hint(&batch["results"][0]);
+    let batch_long_off = batch_long_rh["offset_bytes"].as_u64().unwrap();
+    assert!(
+        batch_long_off > 0 && batch_long_off < 5467,
+        "batch deferred retention must preserve fitted offset, got {batch_long_off}"
+    );
+    let batch_short_rh = parse_read_hint(&batch["results"][1]);
+    assert_eq!(
+        batch_short_rh["offset_bytes"], 0,
+        "untruncated short batch item must keep offset_bytes: 0 instead of EOF"
+    );
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_git_bash_exec_batch_mixed_stream_overflow_preserves_precise_stdout_read_hint() {
+    use crate::jobs::{ReadJobRequest, ReadOptions, StreamSelection, read_job};
+    use crate::shared::present::{PresentOptions, present_value};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-batch-mixed-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    let mut expected_stdout = String::with_capacity(5467);
+    for i in 1..=100 {
+        expected_stdout.push_str(&format!(
+            "L{i:03}:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL\n"
+        ));
+    }
+    expected_stdout.push_str("END:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\n");
+    assert_eq!(expected_stdout.len(), 5467);
+
+    let mut expected_stderr = String::with_capacity(200);
+    for i in 1..=5 {
+        expected_stderr.push_str(&format!("ERR-LINE-{i}: short stderr diagnostic msg\n"));
+    }
+    assert_eq!(expected_stderr.len(), 200);
+
+    let stdout_file = dir.join("item0_stdout.txt");
+    let stderr_file = dir.join("item0_stderr.txt");
+    std::fs::write(&stdout_file, &expected_stdout).unwrap();
+    std::fs::write(&stderr_file, &expected_stderr).unwrap();
+    let stdout_posix = stdout_file.to_string_lossy().replace('\\', "/");
+    let stderr_posix = stderr_file.to_string_lossy().replace('\\', "/");
+
+    let item1_out = "ITEM1: short sibling batch output 0123456789abcde\n".repeat(4);
+    assert_eq!(item1_out.len(), 200);
+
+    let batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        name: Some("mixed-5k-out-200b-err".to_string()),
+                        command: format!("cat '{stdout_posix}'; cat '{stderr_posix}' >&2"),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        name: Some("short-sibling".to_string()),
+                        command: format!("printf '%s' '{item1_out}'"),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                concurrency: Some(1),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(batch["ok"], true);
+    assert_eq!(batch["succeeded"], 2);
+
+    let item0 = &batch["results"][0];
+    assert_eq!(item0["stderr"].as_str(), Some(expected_stderr.as_str()));
+    let hint_str = item0["read_hint"]
+        .as_str()
+        .expect("overflowed mixed item must keep read_hint");
+    let rh: Value = serde_json::from_str(
+        hint_str
+            .strip_prefix("log_read ")
+            .expect("read_hint must begin with `log_read `"),
+    )
+    .expect("read_hint body must be valid JSON");
+
+    assert_eq!(
+        rh["stream"], "stdout",
+        "DeferredScreenLog must preserve single-stream stdout read_hint instead of degrading to both: {rh}"
+    );
+    assert!(
+        rh.get("stderr_offset_bytes").is_none(),
+        "complete stderr must not be re-read via stderr_offset_bytes: {rh}"
+    );
+    let page_bytes = rh["options"]["tail_bytes"].as_u64().unwrap() as usize;
+    assert!(
+        page_bytes > 2000,
+        "single-stream stdout tail_bytes must not be halved by stderr, got {page_bytes}"
+    );
+
+    let compact_item0 = present_value(item0.clone(), PresentOptions::new(true, false, None));
+    let head = compact_item0["stdout"].as_str().unwrap();
+    let tail = compact_item0["stdout_tail"].as_str().unwrap();
+    let log_id = rh["log_id"].as_str().unwrap().to_string();
+    let mut cursor = rh["offset_bytes"].as_u64().unwrap();
+    assert_eq!(cursor, head.len() as u64);
+    assert!(cursor > 0 && (cursor as usize) < expected_stdout.len());
+
+    let tail_start = expected_stdout.len() - tail.len();
+    let mut middle = String::new();
+    while (cursor as usize) < tail_start {
+        let page = read_job(
+            &ReadJobRequest {
+                log_id: Some(log_id.clone()),
+                stream: Some(StreamSelection::Stdout),
+                offset_bytes: Some(cursor),
+                options: ReadOptions {
+                    tail_bytes: Some(page_bytes),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            svc.jobs(),
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+        let chunk = page["stdout"].as_str().unwrap();
+        let next = page["next_offset"].as_u64().unwrap();
+        assert!(next > cursor, "paging must make forward progress");
+        middle.push_str(chunk);
+        cursor = next;
+    }
+
+    let needed = tail_start - head.len();
+    let reconstructed = format!("{head}{}{tail}", &middle[..needed]);
+    assert_eq!(reconstructed, expected_stdout);
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reconstructs_exact_bytes() {
+    use crate::jobs::{ReadJobRequest, ReadOptions, StreamSelection, read_job};
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-cjk-escape-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    let mut expected = String::new();
+    for i in 1..=90 {
+        expected.push_str(&format!(
+            "行{i:03}\t\"路径\":\"C:\\\\项目\\\\文件_{i:03}.json\"\t状态=\"正常\"\n"
+        ));
+    }
+    assert!(expected.len() > COMPACT_SCREEN_BYTES);
+    let fixture = dir.join("cjk_escaped.txt");
+    std::fs::write(&fixture, &expected).unwrap();
+    let fixture_posix = fixture.to_string_lossy().replace('\\', "/");
+
+    let res = svc
+        .execute(
+            ExecuteRequest {
+                command: format!("cat '{fixture_posix}'"),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+    let (compact, wire) = present_to_json_string(res, PresentOptions::new(true, false, None));
+    assert!(
+        wire.len() <= COMPACT_SCREEN_BYTES,
+        "CJK + high-escape fitted compact response must stay <= 4096 B, got {}",
+        wire.len()
+    );
+    assert_eq!(compact["truncated"], true);
+
+    let head = compact["stdout"].as_str().unwrap();
+    let tail = compact["stdout_tail"].as_str().unwrap();
+    assert!(expected.starts_with(head));
+    assert!(expected.ends_with(tail));
+
+    let rh: Value = serde_json::from_str(
+        compact["read_hint"]
+            .as_str()
+            .expect("fitted response must emit read_hint")
+            .strip_prefix("log_read ")
+            .unwrap(),
+    )
+    .unwrap();
+    let log_id = rh["log_id"].as_str().unwrap().to_string();
+    let mut cursor = rh["offset_bytes"].as_u64().unwrap();
+    let page_bytes = rh["options"]["tail_bytes"].as_u64().unwrap() as usize;
+    assert_eq!(cursor, head.len() as u64);
+    assert!(cursor > 0 && (cursor as usize) < expected.len());
+
+    let tail_start = expected.len() - tail.len();
+    let mut middle = String::new();
+    while (cursor as usize) < tail_start {
+        let page = read_job(
+            &ReadJobRequest {
+                log_id: Some(log_id.clone()),
+                stream: Some(StreamSelection::Stdout),
+                offset_bytes: Some(cursor),
+                options: ReadOptions {
+                    tail_bytes: Some(page_bytes),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            svc.jobs(),
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+        let (_, page_wire) =
+            present_to_json_string(page.clone(), PresentOptions::new(true, true, Some("stdout")));
+        assert!(
+            page_wire.len() <= COMPACT_SCREEN_BYTES,
+            "follow-up CJK + escape page must stay <= 4096 B, got {}",
+            page_wire.len()
+        );
+        let chunk = page["stdout"].as_str().unwrap();
+        let next = page["next_offset"].as_u64().unwrap();
+        assert!(
+            next > cursor,
+            "paging must advance across multibyte UTF-8 characters"
+        );
+        middle.push_str(chunk);
+        cursor = next;
+    }
+
+    let needed = tail_start - head.len();
+    let reconstructed = format!("{head}{}{tail}", &middle[..needed]);
+    assert_eq!(reconstructed, expected);
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

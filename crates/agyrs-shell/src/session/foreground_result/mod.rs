@@ -1,0 +1,776 @@
+//! Foreground completion and handoff result assembly: preview rendering, line selection,
+//! failure diagnostics, 4 KiB compact-screen log retention, and silence/prompt reporting.
+
+mod screen_fit;
+
+pub use screen_fit::DeferredScreenLog;
+
+use crate::exec::{
+    ExecOptions, ExitSnapshot, KillReason, ProcessHandle, diagnose_handle_failure_hint,
+    is_long_standalone_sleep,
+};
+use crate::jobs::{JobRecord, JobRegistry, ReadTarget, StreamPair, suggested_log_page_bytes};
+use crate::output::{
+    LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint, decode_bytes,
+    describe_fatal_exit_code, probe_silence, read_retained_tail_text, read_window, select_log_lines,
+    strip_ansi,
+};
+use crate::session::admission::{AdmittedLaunch, elapsed_ms_since};
+use crate::session::foreground::ForegroundRunOpts;
+use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
+use crate::session::validate::ExecuteRequest;
+use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
+use crate::shared::settings::configured_preview_bytes;
+use screen_fit::{
+    DeferredScreenSpec, captured_streams, exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
+    render_head_tail_streams, retain_completed_log,
+};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+/// Canonical empty/failure base fields for foreground execution responses (`docs/CONTRACT.md` §4).
+pub fn base_result_map() -> Map<String, Value> {
+    ExecOutcome::base_failure().into_map()
+}
+
+/// Compact context passed to [`assemble_completed_result`].
+pub(crate) struct CompletedResultContext<'a> {
+    pub admitted: &'a AdmittedLaunch,
+    pub req: &'a ExecuteRequest,
+    pub fg_opts: &'a ForegroundRunOpts,
+    pub queued_ms: u64,
+    pub registry: &'a JobRegistry,
+    pub shutdown_cancelled: bool,
+    pub allow_screen_retention: bool,
+}
+
+impl<'a> CompletedResultContext<'a> {
+    pub(super) fn compact_screen_budget(&self) -> Option<usize> {
+        self.allow_screen_retention
+            .then_some(self.fg_opts.compact_screen_budget)
+            .flatten()
+    }
+
+    fn omit_passing_output(&self) -> bool {
+        self.allow_screen_retention && self.fg_opts.omit_passing_output
+    }
+
+    fn defer_screen_log(&self) -> bool {
+        self.allow_screen_retention && self.fg_opts.defer_screen_log
+    }
+}
+
+/// Return value of [`assemble_completed_result`].
+#[derive(Debug)]
+pub(crate) struct CompletedAssembly {
+    pub payload: Value,
+    pub clean_success: bool,
+    pub deferred_log: Option<DeferredScreenLog>,
+}
+
+pub(super) fn active_streams(merge_stderr: bool) -> &'static [&'static str] {
+    if merge_stderr {
+        &["stdout"]
+    } else {
+        &["stdout", "stderr"]
+    }
+}
+
+pub(super) fn stream_channel<'a>(handle: &'a ProcessHandle, stream: &str) -> &'a OutputChannel {
+    if stream == "stdout" {
+        handle.stdout()
+    } else {
+        handle.stderr()
+    }
+}
+
+pub(super) fn effective_preview_budget(options: &ExecOptions) -> usize {
+    options
+        .tail_bytes
+        .or(options.max_output_bytes)
+        .unwrap_or_else(configured_preview_bytes)
+}
+
+fn stream_filtered_out_any_bytes(ch: &OutputChannel, selected_text: &str, strip_ansi_out: bool) -> bool {
+    if ch.total_bytes() == 0 {
+        return false;
+    }
+    if ch.is_head_truncated() || ch.total_bytes() > OUTPUT_CAP_BYTES as u64 {
+        return true;
+    }
+    let decoded = decode_bytes(&ch.memory_head(), ch.encoding(), true);
+    let visible = if strip_ansi_out {
+        strip_ansi(&decoded)
+    } else {
+        decoded
+    };
+    let normalize = |s: &str| s.replace("\r\n", "\n").trim_end_matches('\n').to_string();
+    normalize(&visible) != normalize(selected_text)
+}
+
+pub(super) fn set_stream_text(outcome: &mut ExecOutcome, stream: &str, text: String) {
+    if stream == "stdout" {
+        outcome.stdout = text;
+    } else {
+        outcome.stderr = text;
+    }
+}
+
+pub(super) fn set_stream_tail(outcome: &mut ExecOutcome, stream: &str, tail: Option<String>) {
+    if stream == "stdout" {
+        outcome.stdout_tail = tail;
+    } else {
+        outcome.stderr_tail = tail;
+    }
+}
+
+fn completed_hint(
+    handle: &ProcessHandle,
+    snapshot: &ExitSnapshot,
+    ctx: &CompletedResultContext<'_>,
+) -> Option<String> {
+    let one_shot = ctx.fg_opts.one_shot;
+    let mut hint = if snapshot.killed_by == Some(KillReason::Timeout) {
+        let suffix = if one_shot {
+            ""
+        } else {
+            " For an unlimited background run, use job_start and omit timeout_ms."
+        };
+        Some(format!(
+            "killed after the {}ms timeout (whole process tree). Increase timeout_ms for a longer run.{suffix} Prior side effects may exist; inspect state before retrying.",
+            ctx.admitted.requested_timeout_ms
+        ))
+    } else if matches!(snapshot.killed_by, Some(KillReason::Kill | KillReason::Shutdown)) {
+        Some(
+            "Execution was cancelled and the process tree was stopped. Prior side effects may exist; inspect state before retrying."
+                .to_string(),
+        )
+    } else if snapshot.exit_code != 0 {
+        diagnose_handle_failure_hint(
+            handle,
+            snapshot.exit_code,
+            &ctx.req.command,
+            one_shot,
+            ctx.req
+                .options
+                .tail_bytes
+                .unwrap_or_else(configured_preview_bytes),
+            ctx.admitted.known_python_dir.as_deref(),
+        )
+    } else {
+        None
+    };
+
+    if hint.is_none()
+        && snapshot.exit_code != 0
+        && let Some(fatal) = describe_fatal_exit_code(Some(snapshot.exit_code))
+    {
+        hint = Some(format!(
+            "Process terminated abnormally ({fatal}). Prior side effects may exist; inspect state before retrying."
+        ));
+    }
+    if hint.is_none()
+        && !one_shot
+        && snapshot.exit_code == 0
+        && !snapshot.timed_out
+        && !snapshot.kill_failed
+        && snapshot.killed_by.is_none()
+        && ctx.registry.running_total() > 0
+        && is_long_standalone_sleep(&ctx.req.command, ctx.admitted.runtime)
+    {
+        hint = Some(
+            "A background job is currently running; use job_wait on its job_id instead of polling with standalone sleep."
+                .to_string(),
+        );
+    }
+    hint
+}
+
+/// Assemble the structured result for a foreground process that completed (naturally, via
+/// timeout kill, or via shutdown/cancel stop).
+pub(crate) fn assemble_completed_result(
+    handle: &Arc<ProcessHandle>,
+    snapshot: &ExitSnapshot,
+    ctx: &CompletedResultContext<'_>,
+) -> CompletedAssembly {
+    let options = &ctx.req.options;
+    let filter = ctx.fg_opts.filter.as_ref();
+    let one_shot = ctx.fg_opts.one_shot;
+    let strip_ansi_out = options.effective_strip_ansi();
+    let merge_stderr = handle.merge_stderr();
+    let streams = active_streams(merge_stderr);
+    let preview_budget = effective_preview_budget(options);
+    let line_selection = filter.is_some() || options.tail_lines.is_some();
+    let failed = snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out;
+
+    let mut outcome = ExecOutcome::base_failure()
+        .with_audit_id(&ctx.admitted.audit_id)
+        .with_timing(
+            snapshot.duration_ms,
+            ctx.queued_ms,
+            ctx.admitted.requested_timeout_ms,
+        );
+    outcome.exit_code = Some(snapshot.exit_code);
+    outcome.timed_out = snapshot.timed_out;
+    outcome.killed_by = snapshot.killed_by;
+    outcome.kill_failed = snapshot.kill_failed;
+    outcome.populate_spill_stats(handle);
+
+    let mut spill_errors = StreamPair::<String>::default();
+    let mut long_lines_skipped = StreamPair::<usize>::default();
+    let mut any_truncated = false;
+    let mut unread_streams: Vec<&'static str> = Vec::new();
+    let mut head_next_offsets: (Option<u64>, Option<u64>) = (None, None);
+    let mut clipped_starts: (Option<u64>, Option<u64>) = (None, None);
+    let mut overlap = PreviewOverlap::default();
+
+    if !one_shot && ctx.omit_passing_output() && !failed {
+        let head_budget = preview_budget.clamp(1, OUTPUT_CAP_BYTES) as u64;
+        for &stream in streams {
+            let ch = stream_channel(handle, stream);
+            let spill_err = ch.spill_error();
+            any_truncated |= ch.is_head_truncated()
+                || ch.total_bytes() > head_budget
+                || ch.log_truncated()
+                || spill_err.is_some();
+            if let Some(err) = spill_err {
+                spill_errors.set(stream, err);
+            }
+        }
+    } else if line_selection {
+        for &stream in streams {
+            let ch = stream_channel(handle, stream);
+            let sel = select_log_lines(
+                ch,
+                &LineSelectParams {
+                    filter_regex: filter.cloned(),
+                    tail_lines: options.tail_lines,
+                    tail_bytes: Some(preview_budget),
+                    context_lines: options.context_lines.unwrap_or(0),
+                    max_matches: 0,
+                    offset: None,
+                    strip_ansi: strip_ansi_out,
+                },
+            );
+            let stream_trunc = sel.selection_truncated
+                || sel.long_lines_skipped > 0
+                || sel.spill_error.is_some()
+                || ch.log_truncated();
+            any_truncated |= stream_trunc;
+
+            if failed && ch.readable_bytes() < ch.total_bytes() {
+                let tail_cap = preview_budget.min(FAILURE_TAIL_BYTES);
+                if let Some(tail) = read_retained_tail_text(ch, tail_cap, strip_ansi_out) {
+                    set_stream_tail(&mut outcome, stream, Some(tail));
+                }
+            }
+            if let Some(err) = sel.spill_error.or_else(|| ch.spill_error()) {
+                spill_errors.set(stream, err);
+            }
+            if sel.long_lines_skipped > 0 {
+                long_lines_skipped.set(stream, sel.long_lines_skipped);
+            }
+            if stream == "stdout" {
+                clipped_starts.0 = sel.clipped_line_start;
+            } else {
+                clipped_starts.1 = sel.clipped_line_start;
+            }
+            let incomplete = ch.total_bytes() > 0
+                && (stream_trunc
+                    || sel.offset > 0
+                    || sel.next_offset < ch.total_bytes()
+                    || (filter.is_some() && stream_filtered_out_any_bytes(ch, &sel.text, strip_ansi_out)));
+            if incomplete {
+                unread_streams.push(stream);
+            }
+            set_stream_text(&mut outcome, stream, sel.text);
+        }
+    } else if let Some(tb) = options.tail_bytes {
+        for &stream in streams {
+            let ch = stream_channel(handle, stream);
+            if ch.readable_bytes() < ch.total_bytes() {
+                let text = read_retained_tail_text(ch, tb, strip_ansi_out).unwrap_or_default();
+                set_stream_text(&mut outcome, stream, text);
+                any_truncated = true;
+                unread_streams.push(stream);
+                if let Some(err) = ch.spill_error() {
+                    spill_errors.set(stream, err);
+                }
+            } else {
+                let win = read_window(ch, None, tb, true, strip_ansi_out);
+                set_stream_text(&mut outcome, stream, win.text);
+                any_truncated |= win.truncated;
+                if let Some(err) = win.spill_error {
+                    spill_errors.set(stream, err);
+                }
+                if ch.total_bytes() > tb as u64 || win.offset > 0 || win.log_truncated {
+                    unread_streams.push(stream);
+                }
+            }
+        }
+    } else {
+        let rendered = render_head_tail_streams(
+            handle,
+            streams,
+            preview_budget,
+            failed,
+            strip_ansi_out,
+            &mut outcome,
+            Some(&mut spill_errors),
+        );
+        any_truncated |= rendered.truncated;
+        unread_streams.extend(rendered.exceeded_streams);
+        head_next_offsets = rendered.head_next_offsets;
+        overlap = rendered.overlap;
+    }
+
+    outcome.truncated = any_truncated;
+    outcome.spill_error = spill_errors.into_option();
+    outcome.long_lines_skipped = long_lines_skipped.into_option();
+    if !ctx.admitted.warnings.is_empty() {
+        outcome.warnings = ctx.admitted.warnings.clone();
+    }
+    outcome.hint = completed_hint(handle, snapshot, ctx);
+
+    let mut deferred_log = None;
+    if !one_shot && !ctx.shutdown_cancelled {
+        let omit_passing = ctx.omit_passing_output() && outcome.is_clean_success();
+        if omit_passing {
+            unread_streams = captured_streams(handle);
+            clipped_starts = (None, None);
+        }
+
+        let use_head_offsets = !line_selection && !omit_passing && options.tail_bytes.is_none();
+
+        if !unread_streams.is_empty() {
+            let offsets = if use_head_offsets {
+                head_next_offsets
+            } else {
+                (Some(0), Some(0))
+            };
+            retain_completed_log(
+                handle,
+                ctx,
+                snapshot,
+                &mut outcome,
+                &unread_streams,
+                offsets,
+                clipped_starts,
+            );
+        }
+
+        let captured = captured_streams(handle);
+        let mut fitted_within_screen = true;
+        let mut fit_unread_streams: Vec<&'static str> = Vec::new();
+        let allow_in_place_screen_fit = ctx.req.compact != Some(false);
+        if allow_in_place_screen_fit
+            && !captured.is_empty()
+            && let Some(budget) = ctx.compact_screen_budget()
+            && exceeds_compact_screen_outcome(&outcome, &overlap, ctx, budget)
+        {
+            // Non-head-offset modes have no continuous raw head prefix and fall straight through to offset 0.
+            if use_head_offsets
+                && let Some(gap_unread) = fit_outcome_to_compact_screen(
+                    handle,
+                    ctx,
+                    snapshot,
+                    &mut outcome,
+                    &mut overlap,
+                    &mut head_next_offsets,
+                )
+            {
+                fit_unread_streams = gap_unread;
+            } else {
+                fitted_within_screen = false;
+                retain_completed_log(
+                    handle,
+                    ctx,
+                    snapshot,
+                    &mut outcome,
+                    &captured,
+                    (Some(0), Some(0)),
+                    clipped_starts,
+                );
+            }
+        }
+
+        if ctx.defer_screen_log() && !captured.is_empty() {
+            let deferred_unread = if !fit_unread_streams.is_empty() {
+                fit_unread_streams
+            } else {
+                unread_streams
+            };
+            deferred_log = Some(DeferredScreenLog::from_completed(
+                handle,
+                ctx,
+                snapshot,
+                DeferredScreenSpec {
+                    use_head_offsets,
+                    fitted_within_screen,
+                    head_next_offsets,
+                    clipped_starts,
+                    unread_streams: deferred_unread,
+                },
+            ));
+        }
+    }
+
+    if ctx.req.compact != Some(false) || ctx.fg_opts.defer_screen_log {
+        outcome.preview_overlap = overlap.into_option();
+    }
+    let clean_success = outcome.is_clean_success();
+    CompletedAssembly {
+        payload: outcome.into_value(),
+        clean_success,
+        deferred_log,
+    }
+}
+
+/// Assemble the structured handoff response after a foreground command transfers its SAME
+/// [`ProcessHandle`] to [`JobRegistry`] (due to foreground budget expiry, cancellation, or
+/// failed timeout kill).
+pub(crate) fn assemble_handoff_result(
+    handle: &Arc<ProcessHandle>,
+    job: &Arc<JobRecord>,
+    admitted: &AdmittedLaunch,
+    req: &ExecuteRequest,
+    compact_screen_budget: Option<usize>,
+    cancelled: bool,
+    kill_failed: bool,
+) -> Value {
+    let options = &req.options;
+    let strip_ansi_out = options.effective_strip_ansi();
+    let merge_stderr = handle.merge_stderr();
+    let streams = active_streams(merge_stderr);
+    let preview_budget = effective_preview_budget(options);
+    let line_selection = options.filter_regex.is_some() || options.tail_lines.is_some();
+    let foreground_wait_ms = admitted
+        .foreground_budget_ms
+        .min(req.foreground_wait_ms.unwrap_or(FOREGROUND_MS));
+
+    let still_running = !handle.is_settled();
+    let timeout_ms = job.timeout_ms();
+    // Reaching `foreground_wait_ms` hands off a live command rather than killing it on timeout;
+    // reserve `timed_out: true` strictly for commands actually terminated on timeout.
+    let mut outcome = ExecOutcome {
+        exit_code: None,
+        timed_out: false,
+        kill_failed,
+        still_running,
+        job_id: Some(job.job_id.clone()),
+        pid: Some(job.pid()),
+        warnings: admitted.warnings.clone(),
+        ..ExecOutcome::base_failure()
+            .with_audit_id(&admitted.audit_id)
+            .with_timing(elapsed_ms_since(admitted.call_start), job.queued_ms, timeout_ms)
+    };
+    outcome.populate_spill_stats(handle);
+
+    let mut any_truncated = false;
+    let mut spill_errors = StreamPair::<String>::default();
+    if line_selection {
+        for &stream in streams {
+            let ch = stream_channel(handle, stream);
+            any_truncated |= ch.is_head_truncated() || ch.log_truncated();
+            if let Some(e) = ch.spill_error() {
+                spill_errors.set(stream, e);
+            }
+        }
+    } else {
+        for &stream in streams {
+            let ch = stream_channel(handle, stream);
+            let win = match options.tail_bytes {
+                Some(tb) => read_window(ch, None, tb, true, strip_ansi_out),
+                None => read_window(ch, Some(0), preview_budget, false, strip_ansi_out),
+            };
+            set_stream_text(&mut outcome, stream, win.text);
+            any_truncated |= win.truncated;
+            if let Some(e) = win.spill_error {
+                spill_errors.set(stream, e);
+            }
+        }
+    }
+    outcome.truncated = any_truncated;
+    outcome.spill_error = spill_errors.into_option();
+
+    let mut silence_diag = None;
+    if still_running {
+        let (age_ms, diag) = probe_silence(handle.stdout(), Some(handle.stderr()), merge_stderr);
+        outcome.last_output_age_ms = age_ms;
+        if let Some(diag) = diag {
+            outcome.interactive_prompt = Some(diag.kind.to_string());
+            silence_diag = Some(diag);
+        }
+        let page_bytes = compact_screen_budget
+            .map(|_| suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), streams));
+        outcome.read_hint = Some(build_read_hint(&ReadHintArgs {
+            handle: ReadHintHandle::JobId(job.job_id.clone()),
+            include_stdout: false,
+            include_stderr: false,
+            stdout_offset: None,
+            stderr_offset: None,
+            stdout_clipped_line_start: None,
+            stderr_clipped_line_start: None,
+            page_bytes,
+            strip_ansi: strip_ansi_out,
+            compact: req.compact,
+        }));
+    }
+
+    let wait_call = format!("job_wait {}", json!({ "job_id": job.job_id }));
+    let read_call = format!("log_read {}", json!({ "job_id": job.job_id }));
+    let hint = if kill_failed {
+        format!(
+            "the command outlived its {}ms timeout_ms, but the tree kill could not stop it (kill_failed: true), so it keeps running as {}. Its process may still be alive: read it with log_read and retry job_kill, or stop the process by its pid.",
+            admitted.requested_timeout_ms, job.job_id
+        )
+    } else if let Some(diag) = silence_diag {
+        format!("{} Use job_id {}.", diag.hint, job.job_id)
+    } else {
+        let trigger = if cancelled {
+            "The request was cancelled".to_string()
+        } else {
+            format!("Foreground wait reached {foreground_wait_ms}ms")
+        };
+        if still_running {
+            let lifetime = if timeout_ms > 0 {
+                format!(" Job lifetime is {timeout_ms}ms from launch.")
+            } else {
+                " Job has no time limit.".to_string()
+            };
+            format!(
+                "{trigger}; the command is still running in the background. Wait for completion with {wait_call} instead of rerunning.{lifetime} Inspect with log_read or stop with job_kill."
+            )
+        } else {
+            format!("{trigger}, and the command has since finished. Read the final result with {read_call}.")
+        }
+    };
+    outcome.hint = Some(hint);
+
+    outcome.into_value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::detect_bash;
+    use crate::exec::{LaunchRequest, Runtime, launch};
+    use crate::jobs::{AuditTarget, JobMode, JobRegistration, RegistryLimits};
+    use chrono::Utc;
+    use screen_fit::{deferred_head_offset, effective_head_end_offset};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    fn dummy_admitted(cwd: &Path) -> AdmittedLaunch {
+        AdmittedLaunch {
+            runtime: Runtime::Bash,
+            executable: PathBuf::from("bash.exe"),
+            cwd: cwd.to_path_buf(),
+            cwd_display: cwd.to_string_lossy().into_owned(),
+            cwd_verified: false,
+            wsl_context: None,
+            env: Vec::new(),
+            path_conversion: false,
+            known_python_dir: None,
+            warnings: Vec::new(),
+            audit_id: "aud-test".to_string(),
+            requested_timeout_ms: 5_000,
+            explicit_timeout: true,
+            foreground_budget_ms: 5_000,
+            call_start: Instant::now(),
+            batch_deadline: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_hints_cover_crash_side_effects_and_standalone_sleep_with_bg_job() {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await else {
+            return;
+        };
+        let cwd = std::env::temp_dir();
+        let make_handle = |cmd: &str| {
+            let exe = bash.path.clone();
+            let dir = cwd.clone();
+            let command = cmd.to_string();
+            async move {
+                launch(LaunchRequest {
+                    runtime: Runtime::Bash,
+                    executable: exe,
+                    command,
+                    cwd: dir,
+                    wsl_context: None,
+                    env: Vec::new(),
+                    stdin: None,
+                    login: false,
+                    options: ExecOptions::default(),
+                    spill_dir: None,
+                    stdout_tap: None,
+                    stderr_tap: None,
+                    one_shot: false,
+                    session_id: None,
+                    session_close: None,
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let quick = make_handle("exit 0").await;
+        let _ = quick.wait_settled().await;
+        let admitted = dummy_admitted(&cwd);
+        let fg_opts = ForegroundRunOpts {
+            filter: None,
+            batch_deadline: None,
+            omit_passing_output: false,
+            compact_screen_budget: None,
+            defer_screen_log: false,
+            one_shot: false,
+        };
+        let registry = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+
+        let sleep_req = ExecuteRequest {
+            command: "sleep 30".to_string(),
+            ..ExecuteRequest::default()
+        };
+        let clean_snap = ExitSnapshot {
+            exit_code: 0,
+            timed_out: false,
+            killed_by: None,
+            kill_failed: false,
+            duration_ms: 10,
+            ended_at: Utc::now(),
+        };
+
+        // 1. Without a running background job, standalone sleep emits no hint.
+        let no_bg = assemble_completed_result(
+            &quick,
+            &clean_snap,
+            &CompletedResultContext {
+                admitted: &admitted,
+                req: &sleep_req,
+                fg_opts: &fg_opts,
+                queued_ms: 0,
+                registry: &registry,
+                shutdown_cancelled: false,
+                allow_screen_retention: true,
+            },
+        );
+        assert!(no_bg.payload.get("hint").is_none_or(Value::is_null));
+
+        // 2. With a running background job, standalone sleep >= 20s emits a gentle job_wait hint.
+        let bg_handle = make_handle("sleep 30").await;
+        let _bg_job = registry
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: None,
+                runtime: Runtime::Bash,
+                distro: None,
+                command: "sleep 30".to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                handle: Arc::clone(&bg_handle),
+                requested_timeout_ms: 0,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+        let with_bg = assemble_completed_result(
+            &quick,
+            &clean_snap,
+            &CompletedResultContext {
+                admitted: &admitted,
+                req: &sleep_req,
+                fg_opts: &fg_opts,
+                queued_ms: 0,
+                registry: &registry,
+                shutdown_cancelled: false,
+                allow_screen_retention: true,
+            },
+        );
+        assert!(
+            with_bg.payload["hint"]
+                .as_str()
+                .unwrap()
+                .contains("use job_wait on its job_id instead of polling with standalone sleep")
+        );
+        registry.kill_all_jobs().await;
+
+        // 3. Negative Windows NTSTATUS crash code (0xC0000005) surfaces abnormal termination + side-effect warning even outside verify mode.
+        let crash_snap = ExitSnapshot {
+            exit_code: -1_073_741_819,
+            timed_out: false,
+            killed_by: None,
+            kill_failed: false,
+            duration_ms: 10,
+            ended_at: Utc::now(),
+        };
+        let crash_res = assemble_completed_result(
+            &quick,
+            &crash_snap,
+            &CompletedResultContext {
+                admitted: &admitted,
+                req: &ExecuteRequest {
+                    command: "bad.exe".to_string(),
+                    ..ExecuteRequest::default()
+                },
+                fg_opts: &fg_opts,
+                queued_ms: 0,
+                registry: &registry,
+                shutdown_cancelled: false,
+                allow_screen_retention: true,
+            },
+        );
+        let crash_hint = crash_res.payload["hint"].as_str().unwrap();
+        assert!(crash_hint.contains("0xC0000005"));
+        assert!(crash_hint.contains("Prior side effects may exist"));
+
+        // 4. Post-spawn timeout & cancellation include the side-effect warning.
+        let timeout_snap = ExitSnapshot {
+            exit_code: -1,
+            timed_out: true,
+            killed_by: Some(KillReason::Timeout),
+            kill_failed: false,
+            duration_ms: 5_000,
+            ended_at: Utc::now(),
+        };
+        let timeout_res = assemble_completed_result(
+            &quick,
+            &timeout_snap,
+            &CompletedResultContext {
+                admitted: &admitted,
+                req: &sleep_req,
+                fg_opts: &fg_opts,
+                queued_ms: 0,
+                registry: &registry,
+                shutdown_cancelled: false,
+                allow_screen_retention: true,
+            },
+        );
+        assert!(
+            timeout_res.payload["hint"]
+                .as_str()
+                .unwrap()
+                .contains("Prior side effects may exist")
+        );
+    }
+
+    #[test]
+    fn screen_fit_offset_helpers_guard_overlap_and_eof() {
+        assert_eq!(effective_head_end_offset(1800, Some(3600), false), 1800);
+        assert_eq!(effective_head_end_offset(4096, Some(2952), true), 2952);
+        assert_eq!(effective_head_end_offset(1000, None, true), 1000);
+
+        // Truncated fitted stream keeps its continuous head offset.
+        assert_eq!(deferred_head_offset(true, true, Some(1800), 5467), Some(1800));
+        // Untruncated stream (`offset == total_bytes`) must never emit EOF as offset.
+        assert_eq!(deferred_head_offset(true, true, Some(120), 120), Some(0));
+        // Unfitted single-screen overflow or non-head modes must fall back to offset 0.
+        assert_eq!(deferred_head_offset(true, false, Some(1800), 5467), Some(0));
+        assert_eq!(deferred_head_offset(false, true, Some(1800), 5467), Some(0));
+        assert_eq!(deferred_head_offset(true, true, Some(0), 5467), Some(0));
+    }
+}

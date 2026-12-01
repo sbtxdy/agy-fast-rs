@@ -1,0 +1,554 @@
+//! Strict inline MCP tool JSON schemas (zero `$ref`/`$defs`/`outputSchema`) and
+//! `#[serde(deny_unknown_fields)]` argument parsers + cross-field validators for all 11 tools.
+
+mod parse;
+
+pub use parse::{
+    ParsedJobKill, parse_doctor_args, parse_exec_args, parse_exec_batch_args, parse_file_locks_args,
+    parse_job_kill_args, parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_log_read_args,
+    parse_port_listeners_args, parse_wsl_doctor_args,
+};
+
+use crate::exec::{MAX_CONTEXT_LINES, MAX_TAIL_LINES};
+use crate::shared::limits::{
+    DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_ABORT_TEXT_ITEMS, MAX_BATCH_COMMANDS,
+    MAX_CONCURRENCY, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP, MAX_PATTERN_LENGTH, MAX_PORT,
+    MAX_RETAINED_JOBS, MAX_STDIN_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS,
+    RUNTIME_NAMES,
+};
+use crate::shared::tools::{
+    MUTATING_ANNOTATIONS, MUTATING_OPEN_WORLD_ANNOTATIONS, READ_ONLY_ANNOTATIONS, ToolAnnotations, ToolFilter,
+};
+use serde_json::{Map, Value, json};
+use std::sync::LazyLock;
+
+const DESC_MERGE_STDERR: &str = "Merge stderr.";
+const DESC_STRIP_ANSI: &str = "Strip ANSI (default true).";
+const DESC_OUTPUT_ENC: &str = "Decoder (auto|utf-16le|gb18030).";
+const DESC_STDOUT_ENC: &str = "Stdout decoder.";
+const DESC_STDERR_ENC: &str = "Stderr decoder.";
+const DESC_TAIL_LINES: &str = "Last N lines.";
+const DESC_FILTER_REGEX: &str = "RE2 filter.";
+const DESC_CONTEXT_LINES: &str = "Context lines.";
+const DESC_CASE_INSENSITIVE: &str = "Ignore case.";
+const DESC_INCLUDE_CMD: &str = "Include command.";
+const DESC_STDIN_FULL: &str = "UTF-8 stdin (<=1 MiB).";
+const DESC_SHELL_FULL: &str = "bash|pwsh|python (Windows) or wsl.";
+const DESC_CWD_FULL: &str = "Working dir (abs path).";
+
+struct Obj(Map<String, Value>);
+
+impl Obj {
+    fn new() -> Self {
+        Self(Map::new())
+    }
+
+    fn p(mut self, name: &str, val: Value) -> Self {
+        self.0.insert(name.to_string(), val);
+        self
+    }
+
+    fn bool(self, name: &str, desc: &str) -> Self {
+        let val = if desc.is_empty() {
+            json!({ "type": "boolean" })
+        } else {
+            json!({ "type": "boolean", "description": desc })
+        };
+        self.p(name, val)
+    }
+
+    fn str(self, name: &str, desc: &str) -> Self {
+        let val = if desc.is_empty() {
+            json!({ "type": "string" })
+        } else {
+            json!({ "type": "string", "description": desc })
+        };
+        self.p(name, val)
+    }
+
+    fn nonempty(self, name: &str, desc: &str) -> Self {
+        self.p(
+            name,
+            json!({ "type": "string", "minLength": 1, "description": desc }),
+        )
+    }
+
+    fn str_len(self, name: &str, min: usize, max: usize, desc: &str) -> Self {
+        let val = if desc.is_empty() {
+            json!({ "type": "string", "minLength": min, "maxLength": max })
+        } else {
+            json!({ "type": "string", "minLength": min, "maxLength": max, "description": desc })
+        };
+        self.p(name, val)
+    }
+
+    fn enm(self, name: &str, values: &[&str], desc: &str) -> Self {
+        let val = if desc.is_empty() {
+            json!({ "type": "string", "enum": values })
+        } else {
+            json!({ "type": "string", "enum": values, "description": desc })
+        };
+        self.p(name, val)
+    }
+
+    fn int(self, name: &str, min: u64, max: u64, desc: impl Into<String>) -> Self {
+        let d = desc.into();
+        let val = if d.is_empty() {
+            json!({ "type": "integer", "minimum": min, "maximum": max })
+        } else {
+            json!({ "type": "integer", "minimum": min, "maximum": max, "description": d })
+        };
+        self.p(name, val)
+    }
+
+    fn int_min(self, name: &str, min: u64, desc: &str) -> Self {
+        self.p(
+            name,
+            json!({ "type": "integer", "minimum": min, "description": desc }),
+        )
+    }
+
+    fn compact(self) -> Self {
+        self.bool("compact", "Compact reply.")
+    }
+
+    fn stream(self) -> Self {
+        self.enm("stream", &["stdout", "stderr", "both"], "Stream.")
+    }
+
+    fn offsets(self) -> Self {
+        self.int_min("offset_bytes", 0, "Stdout/merged offset.").int_min(
+            "stderr_offset_bytes",
+            0,
+            "Stderr offset.",
+        )
+    }
+
+    fn offsets_bare(self) -> Self {
+        self.p("offset_bytes", json!({ "type": "integer", "minimum": 0 }))
+            .p("stderr_offset_bytes", json!({ "type": "integer", "minimum": 0 }))
+    }
+
+    fn timeout(self, desc: &str) -> Self {
+        self.int("timeout_ms", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, desc)
+    }
+
+    fn encodings(self, omit_desc: bool) -> Self {
+        let pick = |l: &'static str| if omit_desc { "" } else { l };
+        let enc = &["auto", "utf-16le", "gb18030"];
+        self.enm("output_encoding", enc, pick(DESC_OUTPUT_ENC))
+            .enm("stdout_encoding", enc, pick(DESC_STDOUT_ENC))
+            .enm("stderr_encoding", enc, pick(DESC_STDERR_ENC))
+    }
+
+    fn exec_target(self, timeout_desc: &str) -> Self {
+        self.nonempty("command", "Source.")
+            .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
+            .p(
+                "stdin",
+                json!({ "type": "string", "maxLength": MAX_STDIN_BYTES, "description": DESC_STDIN_FULL }),
+            )
+            .str("cwd", DESC_CWD_FULL)
+            .timeout(timeout_desc)
+            .bool("login", "Bash login (bash/wsl).")
+    }
+
+    fn finish(self, desc: Option<&str>, required: &[&str]) -> Value {
+        let mut obj = Map::new();
+        obj.insert("type".to_string(), json!("object"));
+        if let Some(d) = desc {
+            obj.insert("description".to_string(), json!(d));
+        }
+        obj.insert("properties".to_string(), Value::Object(self.0));
+        if !required.is_empty() {
+            obj.insert("required".to_string(), json!(required));
+        }
+        obj.insert("additionalProperties".to_string(), Value::Bool(false));
+        Value::Object(obj)
+    }
+
+    fn build(self) -> Value {
+        self.finish(None, &[])
+    }
+
+    fn build_req(self, required: &[&str]) -> Value {
+        self.finish(None, required)
+    }
+
+    fn build_desc(self, desc: &str) -> Value {
+        self.finish(Some(desc), &[])
+    }
+}
+
+fn prop_arr(min: usize, max: usize, items: Value, desc: &str) -> Value {
+    json!({
+        "type": "array",
+        "minItems": min,
+        "maxItems": max,
+        "items": items,
+        "description": desc,
+    })
+}
+
+/// Inline JSON schema for `ExecOptions`.
+///
+/// When `compact_override` is `true` (used inside `exec_batch.commands[].options`), preserves exact
+/// types, enums, bounds, and `additionalProperties: false` while omitting per-property descriptions
+/// already documented on the top-level `options` object.
+fn exec_options_schema(compact_override: bool) -> Value {
+    let pick = |l: &'static str| if compact_override { "" } else { l };
+    let desc = if compact_override {
+        "Per-item options override.".to_string()
+    } else {
+        format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B).")
+    };
+    Obj::new()
+        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, pick("Tail bytes."))
+        .int("tail_lines", 1, MAX_TAIL_LINES as u64, pick(DESC_TAIL_LINES))
+        .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, pick(DESC_FILTER_REGEX))
+        .int(
+            "context_lines",
+            0,
+            MAX_CONTEXT_LINES as u64,
+            pick(DESC_CONTEXT_LINES),
+        )
+        .bool("case_insensitive", pick(DESC_CASE_INSENSITIVE))
+        .bool("strip_ansi", pick(DESC_STRIP_ANSI))
+        .int(
+            "max_output_bytes",
+            1,
+            OUTPUT_CAP_BYTES as u64,
+            pick("Head bytes."),
+        )
+        .bool("merge_stderr", pick(DESC_MERGE_STDERR))
+        .encodings(compact_override)
+        .build_desc(&desc)
+}
+
+fn job_start_options_schema() -> Value {
+    Obj::new()
+        .bool("merge_stderr", DESC_MERGE_STDERR)
+        .bool("strip_ansi", DESC_STRIP_ANSI)
+        .encodings(true)
+        .build_desc("Capture/decoding options.")
+}
+
+fn log_options_schema(compact: bool) -> Value {
+    let pick = |l: &'static str| if compact { "" } else { l };
+    Obj::new()
+        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, pick("Tail/page bytes."))
+        .int("tail_lines", 1, MAX_TAIL_LINES as u64, pick(DESC_TAIL_LINES))
+        .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, pick(DESC_FILTER_REGEX))
+        .int(
+            "context_lines",
+            0,
+            MAX_CONTEXT_LINES as u64,
+            pick(DESC_CONTEXT_LINES),
+        )
+        .bool("case_insensitive", pick(DESC_CASE_INSENSITIVE))
+        .bool("strip_ansi", pick(DESC_STRIP_ANSI))
+        .int(
+            "max_matches",
+            1,
+            MAX_MATCHES_CAP as u64,
+            pick("Max matches (default 100)."),
+        )
+        .build_desc("Byte page, tail, or RE2 filter.")
+}
+
+fn readiness_schema(include_wait_ms: bool, compact: bool, desc: &str) -> Value {
+    let pick = |l: &'static str| if compact { "" } else { l };
+    let abort_item = json!({ "type": "string", "minLength": 1, "maxLength": MAX_PATTERN_LENGTH });
+    let mut obj = Obj::new()
+        .str_len("text", 1, MAX_PATTERN_LENGTH, pick("Literal or RE2 marker."))
+        .int("port", 1, u64::from(MAX_PORT), pick("Owned TCP port."))
+        .p(
+            "abort_on_text",
+            if compact {
+                json!({ "type": "array", "minItems": 1, "maxItems": MAX_ABORT_TEXT_ITEMS, "items": abort_item })
+            } else {
+                prop_arr(1, MAX_ABORT_TEXT_ITEMS, abort_item, "Abort markers.")
+            },
+        )
+        .bool("line_end", pick("Match full line."))
+        .bool("regex", pick("RE2 mode."))
+        .enm("stream", &["stdout", "stderr", "both"], pick("Stream."))
+        .bool("case_insensitive", pick(DESC_CASE_INSENSITIVE));
+    if include_wait_ms {
+        obj = obj.int(
+            "wait_ms",
+            1,
+            MAX_JOB_WAIT_MS,
+            format!("Wait ms (default {DEFAULT_JOB_WAIT_MS})."),
+        );
+    }
+    obj.build_desc(desc)
+}
+
+fn tool_entry(
+    name: &str,
+    title: &str,
+    description: impl Into<String>,
+    annotations: ToolAnnotations,
+    input_schema: Value,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("name".to_string(), json!(name));
+    obj.insert("title".to_string(), json!(title));
+    obj.insert("description".to_string(), json!(description.into()));
+    obj.insert("inputSchema".to_string(), input_schema);
+    obj.insert(
+        "annotations".to_string(),
+        serde_json::to_value(annotations).expect("valid ToolAnnotations"),
+    );
+    Value::Object(obj)
+}
+
+/// Build base MCP `tools/list` definitions for all 11 tools (without `_meta`, applied per [`ToolFilter`]).
+fn build_base_tool_definitions() -> Vec<Value> {
+    let fg_timeout_desc = format!("Lifetime ms (default {DEFAULT_TIMEOUT_MS}, cleared on handoff).");
+    let wait_ms_desc = format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
+
+    let batch_item = Obj::new()
+        .str_len("name", 1, 64, "Label.")
+        .nonempty("command", "Source.")
+        .p("stdin", json!({ "type": "string", "maxLength": MAX_STDIN_BYTES }))
+        .str("cwd", "")
+        .enm("shell", &RUNTIME_NAMES, "")
+        .timeout("")
+        .bool("login", "")
+        .p("options", exec_options_schema(true))
+        .build_req(&["command"]);
+    let batch_commands = json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_BATCH_COMMANDS,
+        "description": "Independent commands; item fields override top-level defaults.",
+        "items": batch_item,
+    });
+
+    vec![
+        tool_entry(
+            "exec",
+            "Run foreground command",
+            "Run a foreground command (Git Bash, PowerShell 7, Python or WSL 2) in a fresh process. On handoff continue with job_wait/log_read.",
+            MUTATING_OPEN_WORLD_ANNOTATIONS,
+            Obj::new()
+                .exec_target(&fg_timeout_desc)
+                .p("options", exec_options_schema(false))
+                .compact()
+                .int(
+                    "foreground_wait_ms",
+                    0,
+                    FOREGROUND_MS,
+                    "Foreground wait ms before handoff as job_id.",
+                )
+                .build_req(&["command"]),
+        ),
+        tool_entry(
+            "exec_batch",
+            "Run batch commands",
+            "Run 1-8 independent commands (default concurrency 4) or sequential gates (concurrency: 1, fail_fast: true) in one budget.",
+            MUTATING_OPEN_WORLD_ANNOTATIONS,
+            Obj::new()
+                .p("commands", batch_commands)
+                .int(
+                    "concurrency",
+                    1,
+                    MAX_CONCURRENCY as u64,
+                    "Max concurrent commands.",
+                )
+                .compact()
+                .bool("omit_passing_output", "Omit passing output (keeps log_id).")
+                .bool("fail_fast", "Skip remaining items after a failure.")
+                .int(
+                    "foreground_wait_ms",
+                    QUEUE_FLOOR_MS + 1,
+                    FOREGROUND_MS,
+                    "Shared wait budget ms.",
+                )
+                .str("cwd", DESC_CWD_FULL)
+                .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
+                .timeout(&fg_timeout_desc)
+                .bool("login", "Bash login (bash/wsl).")
+                .p("options", exec_options_schema(false))
+                .build_req(&["commands"]),
+        ),
+        tool_entry(
+            "job_start",
+            "Start background job",
+            "Start a background command/service and return job_id. Optionally wait for text or Windows TCP port.",
+            MUTATING_OPEN_WORLD_ANNOTATIONS,
+            Obj::new()
+                .exec_target("Lifetime ms (omit for unlimited).")
+                .p("options", job_start_options_schema())
+                .p("ready", readiness_schema(true, false, "Startup text/port wait."))
+                .compact()
+                .build_req(&["command"]),
+        ),
+        tool_entry(
+            "log_read",
+            "Read log",
+            "Read snapshot, byte page, tail, or RE2-filtered lines by job_id or log_id.",
+            READ_ONLY_ANNOTATIONS,
+            Obj::new()
+                .nonempty("job_id", "Job ID.")
+                .nonempty("log_id", "Retained log ID.")
+                .stream()
+                .offsets()
+                .p("options", log_options_schema(false))
+                .bool("include_command", DESC_INCLUDE_CMD)
+                .bool("include_output", "Include output (default true).")
+                .compact()
+                .build(),
+        ),
+        tool_entry(
+            "job_wait",
+            "Wait for job",
+            "Wait for exit, new output, or text/port readiness.",
+            READ_ONLY_ANNOTATIONS,
+            Obj::new()
+                .nonempty("job_id", "Job ID.")
+                .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
+                .p("ready", readiness_schema(false, true, "Text/port readiness."))
+                .bool("wait_for_output", "Wait for new bytes past cursors.")
+                .p(
+                    "search_resume",
+                    Obj::new()
+                        .offsets_bare()
+                        .build_desc("Resume ready search cursors."),
+                )
+                .stream()
+                .offsets()
+                .p("options", log_options_schema(true))
+                .bool("include_command", DESC_INCLUDE_CMD)
+                .bool("include_output", "Include output.")
+                .compact()
+                .build_req(&["job_id"]),
+        ),
+        tool_entry(
+            "job_list",
+            "List jobs",
+            "List session jobs and totals.",
+            READ_ONLY_ANNOTATIONS,
+            Obj::new()
+                .enm(
+                    "status",
+                    &["running", "completed", "failed", "all"],
+                    "Status filter.",
+                )
+                .nonempty("audit_id", "Audit ID filter.")
+                .str("cwd", "Cwd filter.")
+                .bool("include_logs", "Include retained logs.")
+                .int_min("cursor", 0, "List cursor.")
+                .int("page_size", 1, MAX_RETAINED_JOBS as u64, "Page size.")
+                .compact()
+                .build(),
+        ),
+        tool_entry(
+            "job_kill",
+            "Stop job tree",
+            "Stop an owned job tree; graceful_ms tries graceful stop first; discard frees metadata/spills.",
+            MUTATING_ANNOTATIONS,
+            Obj::new()
+                .nonempty("job_id", "Job ID.")
+                .p(
+                    "job_ids",
+                    prop_arr(
+                        1,
+                        MAX_BATCH_COMMANDS,
+                        json!({ "type": "string", "minLength": 1 }),
+                        "Distinct job IDs.",
+                    ),
+                )
+                .int("graceful_ms", 0, MAX_GRACEFUL_MS, "Graceful wait ms.")
+                .bool("discard", "Free metadata/spills.")
+                .compact()
+                .build(),
+        ),
+        tool_entry(
+            "doctor",
+            "Diagnose Windows shell",
+            "Inspect Bash, PATH tools, workspace, encoding, Git, and server build; resolve a binary with which.",
+            READ_ONLY_ANNOTATIONS,
+            Obj::new()
+                .str("cwd", "Project path.")
+                .compact()
+                .str_len("which", 1, 255, "Program to resolve.")
+                .enm(
+                    "which_shell",
+                    &["bash", "pwsh"],
+                    "Shell for which (default bash).",
+                )
+                .build(),
+        ),
+        tool_entry(
+            "wsl_doctor",
+            "Diagnose WSL 2",
+            "Inspect WSL distro, Linux cwd, mount, systemd job control, and Linux tools.",
+            READ_ONLY_ANNOTATIONS,
+            Obj::new().str("cwd", "Linux or Windows path.").compact().build(),
+        ),
+        tool_entry(
+            "port_listeners",
+            "Find TCP listeners",
+            "List Windows processes listening on a local TCP port (and optional excluded ranges).",
+            READ_ONLY_ANNOTATIONS,
+            Obj::new()
+                .int("port", 1, u64::from(MAX_PORT), "TCP port.")
+                .bool("check_excluded", "Check excluded ranges.")
+                .compact()
+                .build_req(&["port"]),
+        ),
+        tool_entry(
+            "file_locks",
+            "Find file owners",
+            "List up to 16 Windows processes holding handles to a file via Restart Manager.",
+            READ_ONLY_ANNOTATIONS,
+            Obj::new()
+                .nonempty("path", "Absolute Windows file path.")
+                .compact()
+                .build_req(&["path"]),
+        ),
+    ]
+}
+
+static BASE_TOOL_DEFINITIONS: LazyLock<Vec<Value>> = LazyLock::new(build_base_tool_definitions);
+static DEFAULT_TOOL_DEFINITIONS: LazyLock<Vec<Value>> =
+    LazyLock::new(|| tool_definitions_for(&ToolFilter::default()));
+
+/// Return JSON definitions for the tools enabled by `filter`, annotating `_meta.anthropic/alwaysLoad`
+/// according to `filter.is_eager`.
+pub fn tool_definitions_for(filter: &ToolFilter) -> Vec<Value> {
+    BASE_TOOL_DEFINITIONS
+        .iter()
+        .filter_map(|tool| {
+            let name = tool.get("name").and_then(Value::as_str)?;
+            if !filter.is_enabled(name) {
+                return None;
+            }
+            let mut copy = tool.clone();
+            if filter.is_eager(name)
+                && let Some(obj) = copy.as_object_mut()
+            {
+                obj.insert("_meta".to_string(), json!({ "anthropic/alwaysLoad": true }));
+            }
+            Some(copy)
+        })
+        .collect()
+}
+
+/// Return the cached JSON definitions for all 11 MCP tools using the default eager set.
+pub fn tool_definitions() -> Vec<Value> {
+    DEFAULT_TOOL_DEFINITIONS.clone()
+}
+
+/// Pre-serialize the `{"tools":[...]}` JSON object string for a session's [`ToolFilter`].
+pub fn tool_definitions_result_json_for(filter: &ToolFilter) -> String {
+    serde_json::to_string(&json!({ "tools": tool_definitions_for(filter) }))
+        .expect("MCP tool definitions serialize to JSON")
+}
+
+#[cfg(test)]
+#[path = "schemas_tests.rs"]
+mod tests;

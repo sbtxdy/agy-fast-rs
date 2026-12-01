@@ -1,0 +1,555 @@
+//! Parallel `exec_batch` orchestration engine: upfront multi-item validation, shared
+//! foreground budget, bounded worker pool, `fail_fast`, bounded 4 KiB summaries, and
+//! screen-fit log retention.
+
+use crate::exec::{ExecOptions, Heartbeat, Runtime};
+use crate::output::strip_ansi;
+use crate::session::admission::elapsed_ms_since;
+use crate::session::foreground_result::DeferredScreenLog;
+use crate::session::outcomes::{
+    BatchFailureRow, BatchHandoffRow, BatchNotStartedItem, BatchNotStartedRow, BatchOutcome,
+    BatchSuccessLogRow,
+};
+use crate::session::service::{ExecuteRequest, ExecutionService, validate_execute_request_with_cache};
+use crate::shared::error_code::ErrorCode;
+use crate::shared::limits::{
+    FOREGROUND_MS, HEARTBEAT_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    QUEUE_FLOOR_MS,
+};
+use crate::shared::present::exceeds_screen_budget;
+use crate::shared::preview::{clip_json_utf8_bytes, clip_utf16};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+const MAX_ITEM_NAME_UTF16: usize = 64;
+const FAILURE_NAME_JSON_BYTES: usize = 192;
+const FAILURE_DIAG_UTF16: usize = 120;
+const FAILURE_DIAG_JSON_BYTES: usize = 128;
+
+/// Single command entry inside [`BatchRequest::commands`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchCommandItem {
+    pub name: Option<String>,
+    pub command: String,
+    pub stdin: Option<String>,
+    pub cwd: Option<String>,
+    pub shell: Option<Runtime>,
+    pub timeout_ms: Option<u64>,
+    pub login: Option<bool>,
+    pub options: Option<ExecOptions>,
+}
+
+/// Request payload for `exec_batch`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRequest {
+    pub commands: Vec<BatchCommandItem>,
+    pub concurrency: Option<usize>,
+    pub foreground_wait_ms: Option<u64>,
+    pub fail_fast: Option<bool>,
+    pub omit_passing_output: Option<bool>,
+    pub compact: Option<bool>,
+    pub cwd: Option<String>,
+    pub shell: Option<Runtime>,
+    pub timeout_ms: Option<u64>,
+    pub login: Option<bool>,
+    pub options: Option<ExecOptions>,
+}
+
+/// Pre-validated, field-merged batch command ready for parallel dispatch.
+#[derive(Debug, Clone)]
+pub struct PreparedBatchItem {
+    pub index: usize,
+    pub name: Option<String>,
+    pub request: ExecuteRequest,
+    pub filter: Option<Regex>,
+}
+
+fn merge_exec_options(base: Option<&ExecOptions>, override_opts: Option<&ExecOptions>) -> ExecOptions {
+    let b = base.cloned().unwrap_or_default();
+    let Some(o) = override_opts else {
+        return b;
+    };
+    ExecOptions {
+        output_encoding: o.output_encoding.or(b.output_encoding),
+        stdout_encoding: o.stdout_encoding.or(b.stdout_encoding),
+        stderr_encoding: o.stderr_encoding.or(b.stderr_encoding),
+        max_output_bytes: o.max_output_bytes.or(b.max_output_bytes),
+        tail_bytes: o.tail_bytes.or(b.tail_bytes),
+        tail_lines: o.tail_lines.or(b.tail_lines),
+        filter_regex: o.filter_regex.clone().or(b.filter_regex),
+        context_lines: o.context_lines.or(b.context_lines),
+        case_insensitive: o.case_insensitive.or(b.case_insensitive),
+        strip_ansi: o.strip_ansi.or(b.strip_ansi),
+        merge_stderr: o.merge_stderr.or(b.merge_stderr),
+    }
+}
+
+/// Validate batch-level settings and every command item BEFORE dispatching the first item.
+///
+/// Batch-level errors report the top-level field name; per-item validation errors are
+/// prefixed with `commands[<0-based index>]: `.
+pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>, String> {
+    if req.commands.is_empty() || req.commands.len() > MAX_BATCH_COMMANDS {
+        return Err(format!(
+            "commands must contain between 1 and {MAX_BATCH_COMMANDS} items."
+        ));
+    }
+    if let Some(c) = req.concurrency
+        && (c == 0 || c > MAX_CONCURRENCY)
+    {
+        return Err(format!("concurrency must be between 1 and {MAX_CONCURRENCY}."));
+    }
+    if let Some(fms) = req.foreground_wait_ms
+        && (fms <= QUEUE_FLOOR_MS || fms > FOREGROUND_MS)
+    {
+        return Err(format!(
+            "foreground_wait_ms must be between {} and {FOREGROUND_MS}.",
+            QUEUE_FLOOR_MS + 1
+        ));
+    }
+    if let Some(tms) = req.timeout_ms
+        && !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&tms)
+    {
+        return Err(format!(
+            "timeout_ms must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS}."
+        ));
+    }
+    if let Some(ref shared_opts) = req.options {
+        shared_opts.validate_bounds_only()?;
+    }
+
+    let mut filter_cache: HashMap<(String, bool), Regex> = HashMap::new();
+    let mut prepared = Vec::with_capacity(req.commands.len());
+
+    for (index, item) in req.commands.iter().enumerate() {
+        if let Some(ref name) = item.name {
+            let len = name.encode_utf16().count();
+            if name.is_empty() || len > MAX_ITEM_NAME_UTF16 {
+                return Err(format!(
+                    "commands[{index}]: name must be 1 to {MAX_ITEM_NAME_UTF16} characters."
+                ));
+            }
+        }
+        let merged_options = merge_exec_options(req.options.as_ref(), item.options.as_ref());
+        let effective = ExecuteRequest {
+            command: item.command.clone(),
+            shell: item.shell.or(req.shell).unwrap_or(Runtime::Bash),
+            cwd: item.cwd.clone().or_else(|| req.cwd.clone()),
+            stdin: item.stdin.clone(),
+            login: item.login.or(req.login).unwrap_or(false),
+            timeout_ms: item.timeout_ms.or(req.timeout_ms),
+            foreground_wait_ms: None,
+            options: merged_options,
+            run_in_background: false,
+            ready: None,
+            compact: req.compact,
+            one_shot: false,
+        };
+        let validated = validate_execute_request_with_cache(&effective, &mut filter_cache)
+            .map_err(|msg| format!("commands[{index}]: {msg}"))?;
+        prepared.push(PreparedBatchItem {
+            index,
+            name: item.name.clone(),
+            request: effective,
+            filter: validated.filter,
+        });
+    }
+
+    Ok(prepared)
+}
+
+fn is_batch_failure(result: &Value, clean_success: bool) -> bool {
+    !clean_success
+        && result.get("job_id").is_none_or(Value::is_null)
+        && result.get("status").and_then(Value::as_str) != Some("not_started")
+}
+
+fn sanitize_diagnostic_text(raw: &str) -> String {
+    let stripped = strip_ansi(raw);
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        let code = ch as u32;
+        let is_ctrl = matches!(code, 0x00..=0x09 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F..=0x9F)
+            || ch == '\u{2028}'
+            || ch == '\u{2029}';
+        cleaned.push(if is_ctrl { ' ' } else { ch });
+    }
+    cleaned.trim_end().to_string()
+}
+
+/// Build a bounded `failure_summary` row ensuring 8 rows fit comfortably inside a 4 KiB screen.
+pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
+    let index = result.get("index").and_then(Value::as_u64);
+    let name = result
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|raw| clip_json_utf8_bytes(raw, FAILURE_NAME_JSON_BYTES).0);
+    let (error_code, exit_code) = match result.get("error_code").and_then(Value::as_str) {
+        Some(code) => (Some(code.to_string()), None),
+        None => (None, result.get("exit_code").cloned()),
+    };
+    let log_id = result.get("log_id").and_then(Value::as_str).map(str::to_string);
+    let mut diagnostic = None;
+    for field in ["hint", "stderr_tail", "stderr", "stdout_tail", "stdout"] {
+        let Some(raw) = result.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        let cleaned = sanitize_diagnostic_text(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let line = match cleaned.rfind(['\n', '\r']) {
+            Some(pos) => cleaned[pos + 1..].trim_start(),
+            None => cleaned.trim_start(),
+        };
+        let (u16_clipped, _) = clip_utf16(line, FAILURE_DIAG_UTF16);
+        let (u8_clipped, _) = clip_json_utf8_bytes(&u16_clipped, FAILURE_DIAG_JSON_BYTES);
+        diagnostic = Some(u8_clipped);
+        break;
+    }
+    BatchFailureRow {
+        index,
+        name,
+        error_code,
+        exit_code,
+        log_id,
+        diagnostic,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn summarize_failure(result: &Value) -> Value {
+    serde_json::to_value(summarize_failure_row(result)).expect("BatchFailureRow serialization")
+}
+
+fn tag_result(index: usize, name: Option<&str>, result: Value) -> Value {
+    let mut out = Map::new();
+    out.insert("index".to_string(), json!(index));
+    if let Some(n) = name {
+        out.insert("name".to_string(), json!(n));
+    }
+    if let Value::Object(map) = result {
+        for (k, v) in map {
+            if k != "index" && k != "name" {
+                out.insert(k, v);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn strip_passing_body(index: usize, name: Option<&str>, result: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("index".to_string(), json!(index));
+    if let Some(n) = name {
+        out.insert("name".to_string(), json!(n));
+    }
+    out.insert("exit_code".to_string(), json!(0));
+    for key in ["audit_id", "log_id"] {
+        if let Some(val) = result.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    let was_truncated = result.get("truncated").and_then(Value::as_bool) == Some(true)
+        || result.get("spill_truncated").and_then(Value::as_bool) == Some(true);
+    if was_truncated && let Some(rh) = result.get("read_hint").filter(|v| !v.is_null()) {
+        out.insert("read_hint".to_string(), rh.clone());
+    }
+    for key in ["warnings", "spill_error"] {
+        if let Some(val) = result.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    if result.get("spill_truncated").and_then(Value::as_bool) == Some(true) {
+        out.insert("spill_truncated".to_string(), json!(true));
+    }
+    Value::Object(out)
+}
+
+struct BatchSlot {
+    value: Value,
+    clean_success: bool,
+}
+
+struct BatchWorkerShared {
+    svc: Arc<ExecutionService>,
+    items: Arc<Vec<PreparedBatchItem>>,
+    results: Arc<Mutex<Vec<Option<BatchSlot>>>>,
+    deferred: Arc<Mutex<HashMap<usize, DeferredScreenLog>>>,
+    cursor: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+    batch_deadline: Instant,
+    fail_fast: bool,
+    omit_passing_output: bool,
+    compact_screen_budget: Option<usize>,
+}
+
+async fn run_batch_worker(shared: Arc<BatchWorkerShared>) {
+    loop {
+        let idx = shared.cursor.fetch_add(1, Ordering::AcqRel);
+        if idx >= shared.items.len() {
+            break;
+        }
+        let item = &shared.items[idx];
+        let name = item.name.as_deref();
+
+        let skip = if shared.fail_fast && shared.failed.load(Ordering::Acquire) {
+            Some((
+                ErrorCode::BatchFailFast,
+                "An earlier item failed before this item was dispatched.",
+            ))
+        } else if shared.shutdown.is_cancelled() {
+            Some((
+                ErrorCode::ServerClosed,
+                "The server session ended before this item was dispatched.",
+            ))
+        } else if shared.cancel.is_cancelled() {
+            Some((
+                ErrorCode::ExecCancelled,
+                "This item was not dispatched. It can be retried individually.",
+            ))
+        } else if shared.batch_deadline.saturating_duration_since(Instant::now())
+            <= Duration::from_millis(QUEUE_FLOOR_MS)
+        {
+            Some((
+                ErrorCode::BatchDeadline,
+                "This item was not dispatched. It can be retried individually.",
+            ))
+        } else {
+            None
+        };
+        if let Some((error_code, hint)) = skip {
+            let v = BatchNotStartedItem {
+                index: idx,
+                name: name.map(str::to_string),
+                status: "not_started",
+                error_code,
+                hint,
+            }
+            .into_value();
+            shared.results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(BatchSlot {
+                value: v,
+                clean_success: false,
+            });
+            continue;
+        }
+
+        let (raw_res, clean_success, maybe_deferred) = shared
+            .svc
+            .execute_batch_item(
+                &item.request,
+                item.filter.clone(),
+                shared.batch_deadline,
+                shared.omit_passing_output,
+                shared.compact_screen_budget,
+                shared.cancel.clone(),
+            )
+            .await;
+
+        let tagged = if shared.omit_passing_output && clean_success {
+            strip_passing_body(idx, name, &raw_res)
+        } else {
+            tag_result(idx, name, raw_res)
+        };
+
+        if is_batch_failure(&tagged, clean_success) {
+            shared.failed.store(true, Ordering::Release);
+        }
+        if let Some(retainer) = maybe_deferred {
+            shared
+                .deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(idx, retainer);
+        }
+        shared.results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(BatchSlot {
+            value: tagged,
+            clean_success,
+        });
+    }
+}
+
+/// Spawn `worker_count` independent Tokio worker tasks so batch items run across cores in parallel.
+async fn run_workers_parallel(worker_count: usize, shared: Arc<BatchWorkerShared>) {
+    let mut join_set = JoinSet::new();
+    for _ in 0..worker_count {
+        join_set.spawn(run_batch_worker(Arc::clone(&shared)));
+    }
+    while join_set.join_next().await.is_some() {}
+}
+
+/// Dispatch pre-validated batch items in parallel within a single shared foreground budget.
+pub async fn run_batch(
+    service: &Arc<ExecutionService>,
+    req: &BatchRequest,
+    items: &[PreparedBatchItem],
+    cancel: CancellationToken,
+    heartbeat: Option<&dyn Heartbeat>,
+    compact_screen_budget: Option<usize>,
+) -> Value {
+    let started = Instant::now();
+    let effective_budget_ms = req.foreground_wait_ms.unwrap_or(FOREGROUND_MS).min(FOREGROUND_MS);
+    let batch_deadline = started + Duration::from_millis(effective_budget_ms);
+    let worker_count = req.concurrency.unwrap_or(MAX_CONCURRENCY).min(items.len()).max(1);
+    let fail_fast = req.fail_fast.unwrap_or(false);
+    let omit_passing_output = req.omit_passing_output.unwrap_or(false);
+
+    let results_slot: Arc<Mutex<Vec<Option<BatchSlot>>>> =
+        Arc::new(Mutex::new((0..items.len()).map(|_| None).collect()));
+    let deferred_logs: Arc<Mutex<HashMap<usize, DeferredScreenLog>>> = Arc::new(Mutex::new(HashMap::new()));
+    let shared = Arc::new(BatchWorkerShared {
+        svc: Arc::clone(service),
+        items: Arc::new(items.to_vec()),
+        results: Arc::clone(&results_slot),
+        deferred: Arc::clone(&deferred_logs),
+        cursor: Arc::new(AtomicUsize::new(0)),
+        failed: Arc::new(AtomicBool::new(false)),
+        cancel,
+        shutdown: service.shutdown_token(),
+        batch_deadline,
+        fail_fast,
+        omit_passing_output,
+        compact_screen_budget,
+    });
+
+    let workers_fut = run_workers_parallel(worker_count, shared);
+
+    if let Some(hb) = heartbeat {
+        tokio::pin!(workers_fut);
+        let mut interval = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut workers_fut => break,
+                _ = interval.tick() => {
+                    hb.beat("running", Some("waiting for batch results"));
+                }
+            }
+        }
+    } else {
+        workers_fut.await;
+    }
+
+    let slots: Vec<BatchSlot> = {
+        let mut guard = results_slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .drain(..)
+            .map(|slot| slot.expect("every batch item slot must be populated"))
+            .collect()
+    };
+
+    let mut handoffs: Vec<BatchHandoffRow> = Vec::new();
+    let mut not_started: Vec<BatchNotStartedRow> = Vec::new();
+    let mut failure_summary: Vec<BatchFailureRow> = Vec::new();
+    let mut results = Vec::with_capacity(slots.len());
+
+    for (
+        idx,
+        BatchSlot {
+            value: res,
+            clean_success,
+        },
+    ) in slots.into_iter().enumerate()
+    {
+        let row_idx = res
+            .get("index")
+            .and_then(Value::as_u64)
+            .map_or(idx, |v| v as usize);
+        if let Some(job_id) = res.get("job_id").and_then(Value::as_str) {
+            handoffs.push(BatchHandoffRow {
+                index: row_idx,
+                job_id: job_id.to_string(),
+            });
+        } else if res.get("status").and_then(Value::as_str) == Some("not_started") {
+            not_started.push(BatchNotStartedRow {
+                index: row_idx,
+                error_code: res.get("error_code").and_then(Value::as_str).map(str::to_string),
+            });
+        } else if is_batch_failure(&res, clean_success) {
+            failure_summary.push(summarize_failure_row(&res));
+        }
+        results.push(res);
+    }
+
+    let total = results.len();
+    let failed_count = failure_summary.len();
+    let handed_off_count = handoffs.len();
+    let not_started_count = not_started.len();
+    let succeeded = total.saturating_sub(failed_count + handed_off_count + not_started_count);
+    let ok = succeeded == total;
+
+    let mut outcome = BatchOutcome {
+        ok,
+        total,
+        succeeded,
+        failed: failed_count,
+        handed_off: handed_off_count,
+        not_started: not_started_count,
+        duration_ms: elapsed_ms_since(started),
+        handoff_summary: handoffs,
+        not_started_summary: not_started,
+        failure_summary,
+        success_log_summary: Vec::new(),
+        results,
+    };
+
+    let mut deferred_entries: Vec<(usize, DeferredScreenLog)> = {
+        let mut guard = deferred_logs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().collect()
+    };
+    deferred_entries.sort_by_key(|(idx, _)| *idx);
+
+    if !deferred_entries.is_empty() {
+        let Some(budget) = compact_screen_budget else {
+            return outcome.into_value();
+        };
+        let initial = serde_json::to_value(&outcome).expect("BatchOutcome serialization is infallible");
+        if !exceeds_screen_budget(&initial, budget, false) {
+            return initial;
+        }
+
+        for (idx, retainer) in &deferred_entries {
+            let item = &mut outcome.results[*idx];
+            let keep_omitted_passing_compact = omit_passing_output
+                && item.get("log_id").and_then(Value::as_str).is_some()
+                && item.get("read_hint").is_none()
+                && item.get("stdout").is_none()
+                && item.get("stderr").is_none();
+            if !keep_omitted_passing_compact {
+                retainer.retain_into(service.jobs(), item);
+            }
+            if let Some(log_id) = item.get("log_id").and_then(Value::as_str).map(str::to_string) {
+                if let Some(fail_row) = outcome
+                    .failure_summary
+                    .iter_mut()
+                    .find(|row| row.index == Some(*idx as u64))
+                {
+                    fail_row.log_id = Some(log_id);
+                } else {
+                    outcome
+                        .success_log_summary
+                        .push(BatchSuccessLogRow { index: *idx, log_id });
+                }
+            }
+        }
+    }
+
+    outcome.into_value()
+}
+
+#[cfg(test)]
+#[path = "batch_tests.rs"]
+mod tests;

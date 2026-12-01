@@ -1,0 +1,48 @@
+#![deny(unsafe_code)]
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("agyrs-shell only supports Windows.");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
+fn main() {
+    use agyrs_shell::cli::{self, CliAction};
+    use agyrs_shell::mcp;
+    use agyrs_shell::shared::PACKAGE_NAME;
+    use agyrs_shell::win32;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(win32::CONSOLE_BREAK_HELPER_ARG) {
+        std::process::exit(win32::run_console_break_helper(&args));
+    }
+
+    win32::suppress_wer_dialogs();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start tokio runtime");
+
+    if args.is_empty() {
+        if let Err(err) = rt.block_on(mcp::run_stdio_server()) {
+            eprintln!("[{PACKAGE_NAME}] stdio server error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    match rt.block_on(cli::run_cli(args)) {
+        CliAction::ServeMcp(filter) => {
+            if let Err(err) = rt.block_on(mcp::run_stdio_server_with_filter(filter)) {
+                eprintln!("[{PACKAGE_NAME}] stdio server error: {err}");
+                std::process::exit(1);
+            }
+        }
+        CliAction::Exit(code) if code != 0 => {
+            std::process::exit(code);
+        }
+        CliAction::Exit(_) => {}
+    }
+}

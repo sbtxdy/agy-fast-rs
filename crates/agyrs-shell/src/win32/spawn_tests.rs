@@ -1,0 +1,351 @@
+use super::*;
+
+#[test]
+fn quote_win32_arg_preserves_msys2_triggers_and_backslash_rules() {
+    assert_eq!(quote_win32_arg(""), r#""""#);
+    assert_eq!(quote_win32_arg("plain"), "plain");
+    assert_eq!(quote_win32_arg(r"C:\Program\bin"), r"C:\Program\bin");
+    assert_eq!(quote_win32_arg("hello world"), r#""hello world""#);
+    assert_eq!(quote_win32_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+    assert_eq!(quote_win32_arg(r#"a\"b"#), r#""a\\\"b""#);
+    assert_eq!(quote_win32_arg(r#"""#), r#""\"""#);
+
+    // Every MSYS2 build_argv metacharacter triggers quoting.
+    for trigger in [
+        " ", "\t", "\"", "\r", "\n", "\x0B", "\x0C", "'", "@", "*", "?", "[", "{",
+    ] {
+        let input = format!("a{trigger}b");
+        let quoted = quote_win32_arg(&input);
+        assert!(
+            quoted.starts_with('"') && quoted.ends_with('"'),
+            "trigger {trigger:?} should quote {input:?}, got {quoted:?}"
+        );
+    }
+}
+
+#[test]
+fn resolve_working_directory_handles_short_extended_and_long_paths() {
+    assert_eq!(resolve_working_directory(Path::new("")), "");
+    assert_eq!(
+        resolve_working_directory(Path::new(r"C:\short\dir")),
+        r"C:\short\dir"
+    );
+
+    let already_extended = format!(r"\\?\C:\{}", "a".repeat(260));
+    assert_eq!(
+        resolve_working_directory(Path::new(&already_extended)),
+        already_extended
+    );
+
+    let long_nonexistent = format!(r"C:\nonexistent_dir_{}\sub", "x".repeat(250));
+    assert_eq!(
+        resolve_working_directory(Path::new(&long_nonexistent)),
+        format!(r"\\?\{long_nonexistent}")
+    );
+
+    let long_unc = format!(r"\\server\share\{}\sub", "y".repeat(250));
+    assert_eq!(
+        resolve_working_directory(Path::new(&long_unc)),
+        format!(r"\\?\UNC\server\share\{}\sub", "y".repeat(250))
+    );
+}
+
+#[test]
+fn build_environment_block_sorts_case_insensitively_and_deduplicates() {
+    let env = vec![
+        ("zeta".to_string(), "1".to_string()),
+        ("Path".to_string(), "old".to_string()),
+        ("ALPHA".to_string(), "2".to_string()),
+        ("PATH".to_string(), "new".to_string()),
+        ("=C:".to_string(), r"C:\work".to_string()),
+    ];
+    let block = build_environment_block(&env).expect("valid env should encode");
+    assert!(block.ends_with(&[0, 0]));
+    let decoded = String::from_utf16(&block[..block.len() - 2]).unwrap();
+    let items: Vec<&str> = decoded.split('\0').collect();
+    assert_eq!(items, vec![r"=C:=C:\work", "ALPHA=2", "PATH=new", "zeta=1"]);
+
+    assert!(build_environment_block(&[("".to_string(), "x".to_string())]).is_err());
+    assert!(build_environment_block(&[("=".to_string(), "x".to_string())]).is_err());
+    assert!(build_environment_block(&[("A=B".to_string(), "x".to_string())]).is_err());
+    assert!(build_environment_block(&[("A\0B".to_string(), "x".to_string())]).is_err());
+    assert!(build_environment_block(&[("中文".to_string(), "ok".to_string())]).is_ok());
+}
+
+#[test]
+fn spawn_process_captures_stdout_stderr_and_stdin() {
+    use std::io::{Read, Write};
+
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let cmd_exe = PathBuf::from(&root).join("System32").join("cmd.exe");
+
+    // 1. Separate stdout + stderr, no stdin.
+    let spec = SpawnSpec {
+        executable: cmd_exe.clone(),
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "echo hello-out& echo hello-err 1>&2".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    };
+    let mut spawned = spawn_process(&spec).expect("spawn cmd should succeed");
+    assert!(spawned.stdin.is_none());
+    let mut out = String::new();
+    let mut err = String::new();
+    spawned.stdout.read_to_string(&mut out).unwrap();
+    spawned.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let code = wait_process_handle(&spawned.process_handle).unwrap();
+    assert_eq!(code, 0);
+    assert!(out.contains("hello-out"), "stdout was: {out:?}");
+    assert!(err.contains("hello-err"), "stderr was: {err:?}");
+
+    // 2. Merged stderr + explicit stdin via findstr.
+    let findstr = PathBuf::from(&root).join("System32").join("findstr.exe");
+    let stdin_spec = SpawnSpec {
+        executable: findstr,
+        args: vec![".*".to_string()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: true,
+        merge_stderr: true,
+        use_job: true,
+    };
+    let mut child = spawn_process(&stdin_spec).expect("spawn findstr should succeed");
+    assert!(child.stderr.is_none());
+    {
+        let mut stdin = child.stdin.take().expect("stdin pipe should be present");
+        stdin.write_all(b"piped-line\r\n").unwrap();
+    }
+    let mut echoed = String::new();
+    child.stdout.read_to_string(&mut echoed).unwrap();
+    assert_eq!(wait_process_handle(&child.process_handle).unwrap(), 0);
+    assert!(echoed.contains("piped-line"), "echoed was: {echoed:?}");
+}
+
+#[test]
+fn spawn_process_does_not_inherit_unrelated_inheritable_handles() {
+    use std::io::Read;
+
+    let (unrelated_read, unrelated_write) = create_pipe_pair().unwrap();
+    set_inheritable(&unrelated_write, true).unwrap();
+
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let findstr = PathBuf::from(&root).join("System32").join("findstr.exe");
+    let spec = SpawnSpec {
+        executable: findstr,
+        args: vec![".*".to_string()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: true,
+        merge_stderr: true,
+        use_job: true,
+    };
+    let mut child = spawn_process(&spec).expect("spawn findstr should succeed");
+
+    // Close parent's copy of the unrelated inheritable write end while child is still alive.
+    // If `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` worked, the reader gets immediate EOF instead of hanging.
+    drop(unrelated_write);
+    let mut reader = unrelated_read.into_file();
+    let mut buf = Vec::new();
+    let n = reader
+        .read_to_end(&mut buf)
+        .expect("unrelated pipe should hit EOF");
+    assert_eq!(n, 0);
+
+    // Now close child's stdin so findstr exits cleanly.
+    drop(child.stdin.take());
+    let mut out = Vec::new();
+    let _ = child.stdout.read_to_end(&mut out);
+    let _ = wait_process_handle(&child.process_handle);
+}
+
+#[test]
+fn spawn_process_preserves_os_error_code_for_missing_exe_and_cwd() {
+    let temp = std::env::temp_dir();
+    let missing_exe = temp.join(format!("gitbash-missing-exe-{}.exe", uuid::Uuid::new_v4()));
+    let missing_exe_spec = SpawnSpec {
+        executable: missing_exe,
+        args: Vec::new(),
+        cwd: temp.clone(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    };
+    let exe_err = spawn_process(&missing_exe_spec).expect_err("missing executable must fail");
+    assert_eq!(
+        exe_err.raw_os_error(),
+        Some(2), // ERROR_FILE_NOT_FOUND
+        "expected ERROR_FILE_NOT_FOUND (2), got: {exe_err:?}"
+    );
+
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let cmd_exe = PathBuf::from(&root).join("System32").join("cmd.exe");
+    let missing_cwd = temp.join(format!("gitbash-missing-cwd-{}", uuid::Uuid::new_v4()));
+    let missing_cwd_spec = SpawnSpec {
+        executable: cmd_exe,
+        args: vec!["/d".to_string(), "/c".to_string(), "echo ok".to_string()],
+        cwd: missing_cwd,
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    };
+    let cwd_err = spawn_process(&missing_cwd_spec).expect_err("missing cwd must fail");
+    assert_eq!(
+        cwd_err.raw_os_error(),
+        Some(267), // ERROR_DIRECTORY
+        "expected ERROR_DIRECTORY (267), got: {cwd_err:?}"
+    );
+}
+
+#[test]
+fn spawn_process_concurrent_mixed_outcomes_do_not_leak_pipe_handles() {
+    use std::io::Read;
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let findstr = PathBuf::from(&root).join("System32").join("findstr.exe");
+    let temp = std::env::temp_dir();
+    let missing_exe = temp.join(format!("gitbash-concurrent-missing-{}.exe", uuid::Uuid::new_v4()));
+
+    const WORKERS: usize = 4;
+    const ROUNDS: usize = 2;
+    let start_barrier = Barrier::new(WORKERS);
+
+    type PipePair = (OwnedHandle, OwnedHandle);
+    type WorkerOutcome = (Vec<SpawnedProcess>, Vec<PipePair>);
+    let worker_results: Vec<WorkerOutcome> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(WORKERS);
+        for worker_idx in 0..WORKERS {
+            let findstr_ref = &findstr;
+            let missing_ref = &missing_exe;
+            let temp_ref = &temp;
+            let barrier_ref = &start_barrier;
+            handles.push(scope.spawn(move || {
+                let mut children = Vec::with_capacity(ROUNDS);
+                let mut pipes = Vec::with_capacity(ROUNDS);
+                barrier_ref.wait();
+                for round in 0..ROUNDS {
+                    let (pipe_read, pipe_write) = create_pipe_pair().unwrap();
+                    set_inheritable(&pipe_write, true).unwrap();
+                    pipes.push((pipe_read, pipe_write));
+
+                    let fail_first = (worker_idx + round) % 2 == 0;
+                    let run_fail = || {
+                        let fail_spec = SpawnSpec {
+                            executable: missing_ref.clone(),
+                            args: Vec::new(),
+                            cwd: temp_ref.clone(),
+                            env: Vec::new(),
+                            has_stdin: true,
+                            merge_stderr: false,
+                            use_job: true,
+                        };
+                        let err = spawn_process(&fail_spec).expect_err("missing exe must fail");
+                        assert_eq!(err.raw_os_error(), Some(2));
+                    };
+                    let run_ok = || {
+                        let ok_spec = SpawnSpec {
+                            executable: findstr_ref.clone(),
+                            args: vec![".*".to_string()],
+                            cwd: temp_ref.clone(),
+                            env: Vec::new(),
+                            has_stdin: true,
+                            merge_stderr: false,
+                            use_job: true,
+                        };
+                        spawn_process(&ok_spec).expect("concurrent findstr spawn should succeed")
+                    };
+
+                    if fail_first {
+                        run_fail();
+                        children.push(run_ok());
+                    } else {
+                        children.push(run_ok());
+                        run_fail();
+                    }
+                }
+                (children, pipes)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("spawn worker thread panicked"))
+            .collect()
+    });
+
+    let mut live_children = Vec::with_capacity(WORKERS * ROUNDS);
+    let mut temp_readers = Vec::with_capacity(WORKERS * ROUNDS);
+    for (children, pipes) in worker_results {
+        live_children.extend(children);
+        for (pipe_read, pipe_write) in pipes {
+            // Close every parent write end while all spawned `findstr` children are still alive.
+            drop(pipe_write);
+            temp_readers.push(pipe_read.into_file());
+        }
+    }
+
+    // 1. All temporary inheritable pipe readers must observe immediate EOF within a bounded window.
+    let (temp_tx, temp_rx) = mpsc::channel();
+    let temp_reader_thread = std::thread::spawn(move || {
+        let res = (|| -> io::Result<usize> {
+            let mut total = 0usize;
+            for mut reader in temp_readers {
+                let mut buf = Vec::new();
+                total += reader.read_to_end(&mut buf)?;
+            }
+            Ok(total)
+        })();
+        let _ = temp_tx.send(res);
+    });
+    let temp_eof = temp_rx.recv_timeout(Duration::from_secs(5));
+
+    // 2. Closing child[0]'s stdin must let its stdout & stderr reach EOF while sibling children stay alive.
+    let mut first_child = live_children.remove(0);
+    drop(first_child.stdin.take());
+    let mut first_stdout = first_child.stdout;
+    let mut first_stderr = first_child
+        .stderr
+        .take()
+        .expect("merge_stderr=false creates stderr");
+    let (child0_tx, child0_rx) = mpsc::channel();
+    let child0_reader_thread = std::thread::spawn(move || {
+        let res = (|| -> io::Result<usize> {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let n_out = first_stdout.read_to_end(&mut out)?;
+            let n_err = first_stderr.read_to_end(&mut err)?;
+            Ok(n_out + n_err)
+        })();
+        let _ = child0_tx.send(res);
+    });
+    let child0_eof = child0_rx.recv_timeout(Duration::from_secs(5));
+
+    // Clean up and reap all child processes before asserting so a failure never leaves orphan handles.
+    let _ = terminate_process_handle(&first_child.process_handle, 0);
+    let _ = wait_process_handle(&first_child.process_handle);
+    for mut child in live_children {
+        drop(child.stdin.take());
+        let _ = terminate_process_handle(&child.process_handle, 0);
+        let _ = wait_process_handle(&child.process_handle);
+    }
+
+    let temp_bytes = temp_eof
+        .expect("timed out waiting for EOF on temporary inheritable pipes (handle leak)")
+        .expect("reading temporary pipes failed");
+    assert_eq!(temp_bytes, 0);
+    let _ = temp_reader_thread.join();
+
+    let child0_bytes = child0_eof
+        .expect("timed out waiting for EOF on child[0] stdio pipes (cross-child handle leak)")
+        .expect("reading child[0] stdio failed");
+    assert_eq!(child0_bytes, 0);
+    let _ = child0_reader_thread.join();
+}

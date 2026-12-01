@@ -1,0 +1,540 @@
+//! Protocol-independent `log_read` and `job_wait` request validation, paged/filtered
+//! reading, missing-handle wrong-kind hints, and 4 KiB screen-budget `read_hint` guidance.
+
+use crate::exec::{Heartbeat, Runtime, validate_common_option_bounds};
+use crate::jobs::outcomes::MissingHandleOutcome;
+use crate::jobs::read_pages::select_pages;
+use crate::jobs::registry::{JobRegistry, wait_for_job_event};
+use crate::jobs::service::{
+    PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, StreamSelection, UNKNOWN_JOB_HINT,
+    build_target_payload, suggested_log_page_bytes,
+};
+use crate::jobs::text_wait::WaitOptions;
+use crate::jobs::wait::{
+    observe_readiness, validate_merged_readiness, validate_readiness, wait_for_new_output, with_heartbeat,
+};
+use crate::output::{ReadHintArgs, ReadHintHandle, build_read_hint, compile_log_pattern};
+use crate::shared::limits::{COMPACT_SCREEN_BYTES, DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP};
+use crate::shared::present::compact_wire_len;
+use crate::shared::settings::configured_preview_bytes;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+/// Unified request parameters for `log_read` and `job_wait`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadJobRequest {
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub log_id: Option<String>,
+    #[serde(default)]
+    pub stream: Option<StreamSelection>,
+    #[serde(default)]
+    pub offset_bytes: Option<u64>,
+    #[serde(default)]
+    pub stderr_offset_bytes: Option<u64>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
+    pub wait_for_output: bool,
+    #[serde(default)]
+    pub ready: Option<ReadySpec>,
+    #[serde(default)]
+    pub include_output: Option<bool>,
+    #[serde(default)]
+    pub include_command: Option<bool>,
+    #[serde(default)]
+    pub compact: Option<bool>,
+    #[serde(default)]
+    pub options: ReadOptions,
+}
+
+/// Validated request bundle with precompiled regexes ready for execution by [`read_prepared_job`].
+#[derive(Debug, Clone)]
+pub struct PreparedRead {
+    pub target: ReadTarget,
+    pub ready_pattern: Option<Regex>,
+    pub filter_pattern: Option<Regex>,
+}
+
+#[derive(Debug, Default)]
+struct ClippedLineStarts {
+    stdout: Option<u64>,
+    stderr: Option<u64>,
+}
+
+impl ClippedLineStarts {
+    fn is_empty(&self) -> bool {
+        self.stdout.is_none() && self.stderr.is_none()
+    }
+}
+
+fn validate_read_options(opts: &ReadOptions) -> Result<(), String> {
+    validate_common_option_bounds(None, opts.tail_bytes, opts.tail_lines, opts.context_lines)?;
+    if let Some(n) = opts.max_matches
+        && (n == 0 || n > MAX_MATCHES_CAP)
+    {
+        return Err(format!(
+            "options.max_matches must be between 1 and {MAX_MATCHES_CAP}."
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly validate `req` against stream selection, merged-stderr rules, wait-option mutual
+/// exclusion, WSL port-ownership constraints, and precompile `filter_regex` / `ready.text` regexes.
+pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<PreparedRead, String> {
+    let readiness = req.ready.is_some();
+    let text_wait = req.ready.as_ref().is_some_and(|r| r.text.is_some());
+    let search = text_wait
+        || req
+            .ready
+            .as_ref()
+            .and_then(|r| r.abort_on_text.as_ref())
+            .is_some();
+
+    let ready_pattern = match req.ready.as_ref() {
+        Some(ready) => validate_readiness(ready, false)?,
+        None => None,
+    };
+    validate_read_options(&req.options)?;
+
+    if req.wait_for_output && (readiness || req.options.tail_lines.is_some()) {
+        return Err("wait_for_output needs forward byte cursors. Omit ready and tail_lines.".to_string());
+    }
+    if req.log_id.is_some()
+        && (req.job_id.is_some() || readiness || req.wait_ms.is_some() || req.wait_for_output)
+    {
+        return Err("A foreground log supports immediate reads only. Use log_read with log_id.".to_string());
+    }
+
+    let include_output = req.include_output.unwrap_or(!readiness);
+    let searched = if text_wait
+        && req
+            .ready
+            .as_ref()
+            .and_then(|r| r.abort_on_text.as_ref())
+            .is_some()
+    {
+        StreamSelection::Both
+    } else {
+        req.ready
+            .as_ref()
+            .and_then(|r| r.stream)
+            .unwrap_or(StreamSelection::Both)
+    };
+    let output_stream = req.stream.unwrap_or(StreamSelection::Both);
+
+    for (stream_name, offset) in [("stdout", req.offset_bytes), ("stderr", req.stderr_offset_bytes)] {
+        if offset.is_none() || (!search && !include_output && !req.wait_for_output) {
+            continue;
+        }
+        if search && searched.includes_name(stream_name) {
+            continue;
+        }
+        if (include_output || req.wait_for_output) && output_stream.includes_name(stream_name) {
+            continue;
+        }
+        let key = if stream_name == "stdout" {
+            "offset_bytes"
+        } else {
+            "stderr_offset_bytes"
+        };
+        return Err(format!("{key} must refer to a selected stream ({stream_name})."));
+    }
+
+    let filter_pattern = if req.include_output == Some(false) {
+        None
+    } else {
+        if include_output
+            && req.options.tail_lines.is_some()
+            && (req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some())
+        {
+            return Err("tail_lines cannot be combined with byte offsets.".to_string());
+        }
+        match req.options.filter_regex.as_ref() {
+            Some(pat) => Some(compile_log_pattern(
+                pat,
+                req.options.case_insensitive.unwrap_or(false),
+            )?),
+            None => None,
+        }
+    };
+
+    let target = if let Some(ref log_id) = req.log_id {
+        match registry.get_log(log_id) {
+            Some(log) => ReadTarget::Log(log),
+            None => ReadTarget::Missing,
+        }
+    } else if let Some(ref job_id) = req.job_id {
+        match registry.get_job(job_id) {
+            Some(job) => ReadTarget::Job(job),
+            None => ReadTarget::Missing,
+        }
+    } else {
+        ReadTarget::Missing
+    };
+
+    if let ReadTarget::Job(ref job) = target
+        && job.runtime == Runtime::Wsl
+        && req.ready.as_ref().and_then(|r| r.port).is_some()
+    {
+        return Err("WSL cannot verify port ownership. Use ready.text.".to_string());
+    }
+
+    if target.merge_stderr() {
+        if req.stream == Some(StreamSelection::Stderr) {
+            return Err("stderr is merged into stdout. Use stream \"stdout\" or \"both\".".to_string());
+        }
+        if req.stderr_offset_bytes.is_some() {
+            return Err(
+                "stderr is merged into stdout. Use offset_bytes instead of stderr_offset_bytes.".to_string(),
+            );
+        }
+        if let Some(ref ready) = req.ready {
+            validate_merged_readiness(ready)?;
+        }
+    }
+
+    Ok(PreparedRead {
+        target,
+        ready_pattern,
+        filter_pattern,
+    })
+}
+
+/// Validate and execute a `log_read` or `job_wait` request.
+pub async fn read_job(
+    req: &ReadJobRequest,
+    registry: &JobRegistry,
+    cancel: CancellationToken,
+    heartbeat: Option<&dyn Heartbeat>,
+    compact_screen_budget: Option<usize>,
+) -> Result<Value, String> {
+    let prepared = prepare_read(req, registry)?;
+    Ok(read_prepared_job(req, registry, prepared, cancel, heartbeat, compact_screen_budget).await)
+}
+
+/// Execute an already-validated [`PreparedRead`] request.
+pub async fn read_prepared_job(
+    req: &ReadJobRequest,
+    registry: &JobRegistry,
+    prepared: PreparedRead,
+    cancel: CancellationToken,
+    heartbeat: Option<&dyn Heartbeat>,
+    compact_screen_budget: Option<usize>,
+) -> Value {
+    let phase = if req.ready.is_some() {
+        "waiting_ready"
+    } else {
+        "running"
+    };
+
+    let (mut result, clipped_starts) = match &prepared.target {
+        ReadTarget::Missing => (
+            missing_handle_payload(req, registry),
+            ClippedLineStarts::default(),
+        ),
+        ReadTarget::Log(_) => read_target_body(req, &prepared.target, &prepared, cancel).await,
+        ReadTarget::Job(job) => {
+            let fut = read_target_body(req, &prepared.target, &prepared, cancel);
+            with_heartbeat(fut, &job.handle, phase, heartbeat).await
+        }
+    };
+
+    if !matches!(prepared.target, ReadTarget::Missing) {
+        attach_job_read_hint(
+            &prepared.target,
+            req,
+            &mut result,
+            &clipped_starts,
+            compact_screen_budget,
+        );
+    }
+
+    result
+}
+
+fn missing_handle_payload(req: &ReadJobRequest, registry: &JobRegistry) -> Value {
+    if let Some(ref log_id) = req.log_id {
+        let wrong_kind = registry.get_job(log_id).is_some() || log_id.starts_with("job-");
+        let hint = if wrong_kind {
+            format!(
+                "This ID is a job_id, not a log_id. Use log_read {{\"job_id\":{}}} instead.",
+                serde_json::to_string(log_id).unwrap_or_else(|_| "\"\"".to_string())
+            )
+        } else {
+            "The log handle is unknown or expired in this session.".to_string()
+        };
+        return MissingHandleOutcome::log_not_found(log_id, hint).into_value();
+    }
+    let job_id = req.job_id.as_deref().unwrap_or("");
+    let wrong_kind = registry.get_log(job_id).is_some() || job_id.starts_with("log-");
+    let hint = if wrong_kind {
+        format!(
+            "This ID is a foreground log_id, not a job_id. Use log_read {{\"log_id\":{}}} instead.",
+            serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string())
+        )
+    } else {
+        UNKNOWN_JOB_HINT.to_string()
+    };
+    MissingHandleOutcome::job_not_found(job_id, hint).into_value()
+}
+
+async fn read_target_body(
+    req: &ReadJobRequest,
+    target: &ReadTarget,
+    prepared: &PreparedRead,
+    cancel: CancellationToken,
+) -> (Value, ClippedLineStarts) {
+    let readiness = req.ready.is_some();
+    let include_output = req.include_output.unwrap_or(!readiness);
+    let wait_ms = req.wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS).min(MAX_JOB_WAIT_MS);
+    let strip_ansi = req.options.effective_strip_ansi();
+
+    let mut eff_offset = req.offset_bytes;
+    let mut eff_stderr_offset = req.stderr_offset_bytes;
+    if req.wait_for_output {
+        if req.stream != Some(StreamSelection::Stderr) {
+            eff_offset.get_or_insert(0);
+        }
+        if req.stream != Some(StreamSelection::Stdout) && !target.merge_stderr() {
+            eff_stderr_offset.get_or_insert(0);
+        }
+    }
+
+    let paging = req.wait_for_output
+        || (!readiness && (req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some()));
+    let omit_command = req
+        .compact
+        .unwrap_or_else(|| crate::shared::settings::is_compact_default_enabled() || paging);
+    let mut render_opts = PayloadRenderOptions {
+        offset_bytes: eff_offset,
+        stderr_offset_bytes: eff_stderr_offset,
+        tail_bytes: Some(req.options.tail_bytes.unwrap_or_else(configured_preview_bytes)),
+        stream: req.stream,
+        include_command: req.include_command.unwrap_or(!readiness && !omit_command),
+        summary: !include_output,
+        strip_ansi,
+        skip_spill_stat: false,
+    };
+
+    let mut observation = Map::new();
+    let mut page_tail_bytes = req.options.tail_bytes;
+
+    if let ReadTarget::Job(job) = target {
+        if let Some(ref ready) = req.ready {
+            let obs = observe_readiness(
+                job,
+                ready,
+                prepared.ready_pattern.as_ref(),
+                &WaitOptions {
+                    offset_bytes: eff_offset,
+                    stderr_offset_bytes: eff_stderr_offset,
+                    strip_ansi,
+                    wait_ms,
+                },
+                cancel.clone(),
+            )
+            .await;
+            let is_early_failure = obs
+                .get("wait_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|r| matches!(r, "exited" | "aborted_on_text"));
+            observation = obs;
+            if is_early_failure && req.include_output.is_none() {
+                let diag_tail = req
+                    .options
+                    .tail_bytes
+                    .unwrap_or(COMPACT_SCREEN_BYTES)
+                    .min(COMPACT_SCREEN_BYTES);
+                render_opts.summary = false;
+                render_opts.tail_bytes = Some(diag_tail);
+                render_opts.offset_bytes = None;
+                render_opts.stderr_offset_bytes = None;
+                eff_offset = None;
+                eff_stderr_offset = None;
+                page_tail_bytes = Some(diag_tail);
+            }
+        } else if req.wait_for_output {
+            let reason = wait_for_new_output(job, eff_offset, eff_stderr_offset, wait_ms, &cancel).await;
+            observation.insert("wait_reason".to_string(), json!(reason));
+        } else if req.wait_ms.is_some() && job.is_running() {
+            wait_for_job_event(job, wait_ms, &cancel, false).await;
+        }
+    }
+
+    let pages = if render_opts.summary {
+        None
+    } else {
+        select_pages(
+            target,
+            req,
+            prepared.filter_pattern.as_ref(),
+            eff_offset,
+            eff_stderr_offset,
+            page_tail_bytes,
+            strip_ansi,
+        )
+    };
+
+    let mut clipped_starts = ClippedLineStarts::default();
+    if let Some(ref selected) = pages {
+        if let Some(ref out) = selected.stdout {
+            clipped_starts.stdout = out.clipped_line_start;
+        }
+        if let Some(ref err) = selected.stderr {
+            clipped_starts.stderr = err.clipped_line_start;
+        }
+    }
+
+    let mut map = build_target_payload(target, &render_opts, pages.as_ref());
+    for (k, v) in observation {
+        map.insert(k, v);
+    }
+
+    (Value::Object(map), clipped_starts)
+}
+
+fn attach_job_read_hint(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    result: &mut Value,
+    clipped: &ClippedLineStarts,
+    compact_screen_budget: Option<usize>,
+) {
+    let handle = match target {
+        ReadTarget::Job(job) => ReadHintHandle::JobId(job.job_id.clone()),
+        ReadTarget::Log(log) => ReadHintHandle::LogId(log.log_id.clone()),
+        ReadTarget::Missing => return,
+    };
+    let strip_ansi = req.options.effective_strip_ansi();
+    let emit_hint = |result: &mut Value,
+                     include_stdout: bool,
+                     include_stderr: bool,
+                     stdout_offset: Option<u64>,
+                     stderr_offset: Option<u64>,
+                     page_bytes: Option<usize>| {
+        let hint = build_read_hint(&ReadHintArgs {
+            handle: handle.clone(),
+            include_stdout,
+            include_stderr,
+            stdout_offset,
+            stderr_offset,
+            stdout_clipped_line_start: include_stdout.then_some(clipped.stdout).flatten(),
+            stderr_clipped_line_start: include_stderr.then_some(clipped.stderr).flatten(),
+            page_bytes,
+            strip_ansi,
+            compact: req.compact,
+        });
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("read_hint".to_string(), json!(hint));
+        }
+    };
+
+    let mut cached_page_bytes: Option<(Vec<&'static str>, usize)> = None;
+    if !clipped.is_empty() {
+        let mut clipped_streams = Vec::new();
+        if clipped.stdout.is_some() {
+            clipped_streams.push("stdout");
+        }
+        if clipped.stderr.is_some() {
+            clipped_streams.push("stderr");
+        }
+        let page_bytes = compact_screen_budget.map(|_| {
+            let suggested = suggested_log_page_bytes(target, &clipped_streams);
+            cached_page_bytes = Some((clipped_streams.clone(), suggested));
+            suggested
+        });
+        emit_hint(
+            result,
+            clipped.stdout.is_some(),
+            clipped.stderr.is_some(),
+            None,
+            None,
+            page_bytes,
+        );
+    }
+
+    let Some(screen_budget) = compact_screen_budget else {
+        return;
+    };
+
+    let diagnostic_tail = req.ready.is_some()
+        && req.include_output.is_none()
+        && result
+            .get("wait_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| matches!(r, "exited" | "aborted_on_text"));
+    let paging = !diagnostic_tail
+        && (req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some());
+
+    let actual_len = compact_wire_len(result, !paging);
+    if actual_len <= screen_budget {
+        return;
+    }
+
+    let mut streams = Vec::new();
+    for stream in ["stdout", "stderr"] {
+        let readable = result
+            .get(format!("{stream}_readable_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if readable > 0 && result.get(format!("{stream}_offset")).is_some() {
+            streams.push(stream);
+        }
+    }
+    if streams.is_empty() {
+        return;
+    }
+
+    let page_bytes = match cached_page_bytes {
+        Some((ref cached_streams, cached)) if *cached_streams == streams => cached,
+        _ => suggested_log_page_bytes(target, &streams),
+    };
+    let raw_page = req.ready.is_none()
+        && !req.wait_for_output
+        && req.options.filter_regex.is_none()
+        && result.get("command").is_none();
+    let caller_budget = req.options.tail_bytes.unwrap_or_else(configured_preview_bytes);
+    let effective_page = if paging && raw_page && page_bytes >= caller_budget {
+        if caller_budget <= 64 {
+            return;
+        }
+        let scaled = ((caller_budget as u128 * screen_budget as u128)
+            / (actual_len.max(screen_budget + 1) as u128)) as usize;
+        (scaled * 9 / 10).clamp(64, caller_budget - 1)
+    } else if paging {
+        page_bytes.min(caller_budget)
+    } else {
+        page_bytes
+    };
+
+    let include_stdout = streams.contains(&"stdout");
+    let include_stderr = streams.contains(&"stderr");
+    let stream_offset = |included: bool, key: &str| -> Option<u64> {
+        if !included {
+            None
+        } else if paging {
+            result.get(key).and_then(Value::as_u64)
+        } else {
+            Some(0)
+        }
+    };
+    let stdout_offset = stream_offset(include_stdout, "stdout_offset");
+    let stderr_offset = stream_offset(include_stderr, "stderr_offset");
+    emit_hint(
+        result,
+        include_stdout,
+        include_stderr,
+        stdout_offset,
+        stderr_offset,
+        Some(effective_page),
+    );
+}
+
+#[cfg(test)]
+#[path = "read_tests.rs"]
+mod tests;

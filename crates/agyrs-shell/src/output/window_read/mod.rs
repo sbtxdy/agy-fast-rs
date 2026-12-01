@@ -1,0 +1,343 @@
+//! Character-boundary window paging, cross-page ANSI state recovery, and
+//! foreground head+tail previews with overlap tracking for compact formatting.
+
+mod decoders;
+mod preview;
+
+pub use preview::preview_head_and_tail;
+
+use crate::output::ansi::{AnsiMode, AnsiState, scan_ansi, strip_ansi_streaming};
+use crate::output::channel::OutputChannel;
+use crate::output::encoding::legacy_fallback_encoding;
+use crate::output::line_scan::RawReader;
+use crate::shared::limits::OUTPUT_CAP_BYTES;
+use decoders::{WindowSliceOpts, dispatch_window_read};
+use encoding_rs::Encoding;
+use serde::{Deserialize, Serialize};
+
+/// Bounded look-back window used when recovering cross-page ANSI/OSC state before a random seek.
+const ANSI_RECOVERY_LOOKBACK_BYTES: u64 = 2048;
+
+/// Decoded byte-aligned page returned by `read_window`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPage {
+    pub text: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub total_bytes: u64,
+    pub readable_bytes: u64,
+    pub truncated: bool,
+    pub log_truncated: bool,
+    pub spill_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawWindowPage {
+    pub text: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub tail_ansi_mode: Option<AnsiMode>,
+}
+
+impl RawWindowPage {
+    pub(crate) const fn empty(offset: u64) -> Self {
+        Self {
+            text: String::new(),
+            offset,
+            next_offset: offset,
+            tail_ansi_mode: None,
+        }
+    }
+}
+
+fn read_channel_raw_page_with_fallback(
+    channel: &OutputChannel,
+    offset: Option<u64>,
+    max_bytes: usize,
+    from_tail: bool,
+    fallback: &'static Encoding,
+) -> (RawWindowPage, u64, bool, Option<String>) {
+    let cap = max_bytes.clamp(1, OUTPUT_CAP_BYTES);
+    let total_bytes = channel.total_bytes();
+    let tail = from_tail || offset.is_none();
+
+    let mut reader = RawReader::new(channel);
+    let had_spill = reader.has_spill();
+    let readable = reader.readable();
+    let requested = if tail {
+        offset.unwrap_or_else(|| readable.saturating_sub(cap as u64))
+    } else {
+        offset.unwrap_or(0)
+    };
+    let opts = WindowSliceOpts {
+        tail,
+        is_final: channel.is_finished() && readable == total_bytes && reader.error().is_none(),
+        min_offset: 0,
+        fallback,
+    };
+
+    let page = {
+        let mut read_fn = |pos: u64, len: usize| -> Vec<u8> {
+            let mut buf = Vec::new();
+            reader.read_into(pos, len, &mut buf);
+            buf
+        };
+        dispatch_window_read(channel.encoding(), &mut read_fn, requested, readable, cap, &opts)
+    };
+
+    if had_spill && !reader.has_spill() {
+        let mem_len = reader.readable();
+        let fallback_req = if tail {
+            offset.unwrap_or_else(|| mem_len.saturating_sub(cap as u64))
+        } else {
+            offset.unwrap_or(0)
+        };
+        let fb_opts = WindowSliceOpts {
+            is_final: channel.is_finished() && !channel.is_head_truncated(),
+            ..opts
+        };
+        let mut mem_read = |pos: u64, len: usize| channel.memory_head_range(pos as usize, len);
+        let fb_page = dispatch_window_read(
+            channel.encoding(),
+            &mut mem_read,
+            fallback_req,
+            mem_len,
+            cap,
+            &fb_opts,
+        );
+        return (
+            fb_page,
+            mem_len,
+            true,
+            channel.spill_error().or_else(|| reader.into_error()),
+        );
+    }
+
+    let mut lost_spill = reader.into_error();
+    let past_head = !had_spill && offset.is_some_and(|o| o > readable) && channel.is_head_truncated();
+    let log_truncated = channel.log_truncated() || lost_spill.is_some() || past_head;
+    if past_head && lost_spill.is_none() {
+        lost_spill = Some("requested offset is past the retained in-memory head".to_string());
+    }
+    (
+        page,
+        readable,
+        log_truncated,
+        channel.spill_error().or(lost_spill),
+    )
+}
+
+fn scan_ansi_range<F>(start: u64, target: u64, mut read_page: F) -> AnsiState
+where
+    F: FnMut(u64, usize) -> RawWindowPage,
+{
+    let mut state = AnsiState::default();
+    let mut pos = start;
+    while pos < target {
+        let chunk = (target - pos).min(OUTPUT_CAP_BYTES as u64) as usize;
+        let page = read_page(pos, chunk);
+        if page.next_offset <= pos || page.next_offset > target {
+            break;
+        }
+        scan_ansi(&page.text, &mut state, |_, _| {});
+        pos = page.next_offset;
+    }
+    state
+}
+
+/// Recover the ANSI parser state entering `target_offset` from a bounded 2 KiB look-back window.
+pub fn ansi_state_at(channel: &OutputChannel, target_offset: u64) -> AnsiState {
+    ansi_state_at_with_fallback(channel, target_offset, legacy_fallback_encoding())
+}
+
+pub(crate) fn ansi_state_at_with_fallback(
+    channel: &OutputChannel,
+    target_offset: u64,
+    fallback: &'static Encoding,
+) -> AnsiState {
+    let Some(first_ansi) = channel.first_ansi_offset().filter(|&first| target_offset > first) else {
+        return AnsiState::default();
+    };
+    let start = target_offset
+        .saturating_sub(ANSI_RECOVERY_LOOKBACK_BYTES)
+        .max(first_ansi);
+    scan_ansi_range(start, target_offset, |pos, chunk| {
+        read_channel_raw_page_with_fallback(channel, Some(pos), chunk, false, fallback).0
+    })
+}
+
+/// Read a character-aligned window of output from `channel`.
+///
+/// - Explicit `offset`: aligns to a complete character start and pages forward.
+/// - `from_tail == true` (or `offset == None`): reads up to `max_bytes` from the end,
+///   skipping an incomplete opening character unless the window holds only one character.
+/// - While running (`!channel.is_finished()`), incomplete trailing multi-byte sequences
+///   are held back without advancing `next_offset`.
+/// - Always returns at least one complete character when any complete character is available.
+/// - Recovers unclosed ANSI state across page boundaries when `strip_ansi` is true.
+pub fn read_window(
+    channel: &OutputChannel,
+    offset: Option<u64>,
+    max_bytes: usize,
+    from_tail: bool,
+    strip_ansi: bool,
+) -> WindowPage {
+    read_window_with_fallback(
+        channel,
+        offset,
+        max_bytes,
+        from_tail,
+        strip_ansi,
+        legacy_fallback_encoding(),
+    )
+}
+
+pub fn read_window_with_fallback(
+    channel: &OutputChannel,
+    offset: Option<u64>,
+    max_bytes: usize,
+    from_tail: bool,
+    strip_ansi: bool,
+    fallback: &'static Encoding,
+) -> WindowPage {
+    let (raw_page, readable_bytes, log_truncated, spill_error) =
+        read_channel_raw_page_with_fallback(channel, offset, max_bytes, from_tail, fallback);
+    let total_bytes = channel.total_bytes();
+    let text = if strip_ansi && !raw_page.text.is_empty() {
+        if channel
+            .first_ansi_offset()
+            .is_none_or(|first| raw_page.next_offset <= first)
+        {
+            raw_page.text
+        } else {
+            let mut state = ansi_state_at_with_fallback(channel, raw_page.offset, fallback);
+            strip_ansi_streaming(&raw_page.text, &mut state)
+        }
+    } else {
+        raw_page.text
+    };
+    let truncated = raw_page.offset > 0 || raw_page.next_offset < total_bytes || log_truncated;
+    WindowPage {
+        text,
+        offset: raw_page.offset,
+        next_offset: raw_page.next_offset,
+        total_bytes,
+        readable_bytes,
+        truncated,
+        log_truncated,
+        spill_error,
+    }
+}
+
+/// Read an aligned head preview directly from the channel's in-memory head without touching disk.
+pub(crate) fn read_head_preview_raw(
+    channel: &OutputChannel,
+    cap: usize,
+    fallback: &'static Encoding,
+) -> RawWindowPage {
+    let mem = channel.memory_head();
+    let total = mem.len() as u64;
+    let is_final = channel.is_finished() && total == channel.total_bytes();
+    let opts = WindowSliceOpts {
+        tail: false,
+        is_final,
+        min_offset: 0,
+        fallback,
+    };
+    let mut read_fn = |pos: u64, len: usize| -> Vec<u8> {
+        let s = (pos as usize).min(mem.len());
+        let e = s.saturating_add(len).min(mem.len());
+        mem[s..e].to_vec()
+    };
+    dispatch_window_read(
+        channel.encoding(),
+        &mut read_fn,
+        0,
+        total,
+        cap.clamp(1, OUTPUT_CAP_BYTES),
+        &opts,
+    )
+}
+
+/// Read the true stream tail from `TailRing` (or memory head if unspilled), recovering ANSI state.
+pub(crate) fn read_retained_tail_raw(
+    channel: &OutputChannel,
+    cap: usize,
+    fallback: &'static Encoding,
+) -> RawWindowPage {
+    let total = channel.total_bytes();
+    if total == 0 {
+        let mut page = RawWindowPage::empty(0);
+        page.tail_ansi_mode = Some(AnsiMode::Normal);
+        return page;
+    }
+    let effective_cap = cap.clamp(1, OUTPUT_CAP_BYTES);
+    // Request the whole retained ring/head so we have look-behind bytes for encoding and ANSI recovery.
+    let (base, raw_bytes) = channel.tail_raw_with_offset(usize::MAX);
+    let requested = total.saturating_sub(effective_cap as u64).max(base);
+    let opts = WindowSliceOpts {
+        tail: true,
+        is_final: channel.is_finished(),
+        min_offset: base,
+        fallback,
+    };
+    let mut read_fn = |pos: u64, len: usize| -> Vec<u8> {
+        let s = pos.saturating_sub(base) as usize;
+        let s = s.min(raw_bytes.len());
+        let e = s.saturating_add(len).min(raw_bytes.len());
+        raw_bytes[s..e].to_vec()
+    };
+    let mut page = dispatch_window_read(
+        channel.encoding(),
+        &mut read_fn,
+        requested,
+        total,
+        effective_cap,
+        &opts,
+    );
+
+    let mode = match channel.first_ansi_offset() {
+        Some(first) if page.offset > first && page.offset <= channel.readable_bytes() => {
+            ansi_state_at_with_fallback(channel, page.offset, fallback).mode
+        }
+        Some(first) if page.offset > first => {
+            // Spill is capped or lost behind the live tail: scan available ring prefix before `page.offset`.
+            let prefix_opts = WindowSliceOpts { tail: false, ..opts };
+            scan_ansi_range(base.max(first), page.offset, |pos, chunk| {
+                dispatch_window_read(channel.encoding(), &mut read_fn, pos, total, chunk, &prefix_opts)
+            })
+            .mode
+        }
+        _ => AnsiMode::Normal,
+    };
+    page.tail_ansi_mode = Some(mode);
+    page
+}
+
+/// Read the real retained tail as visible text (for silence detection and failure diagnostics).
+pub fn read_retained_tail_text(
+    channel: &OutputChannel,
+    max_bytes: usize,
+    strip_ansi: bool,
+) -> Option<String> {
+    if channel.total_bytes() == 0 {
+        return None;
+    }
+    let page = read_retained_tail_raw(channel, max_bytes, legacy_fallback_encoding());
+    if !strip_ansi {
+        return Some(page.text);
+    }
+    let mut state = AnsiState {
+        mode: page.tail_ansi_mode.unwrap_or(AnsiMode::Normal),
+    };
+    Some(strip_ansi_streaming(&page.text, &mut state))
+}
+
+#[cfg(test)]
+use crate::output::encoding::StreamEncoding;
+#[cfg(test)]
+use preview::SUCCESS_TAIL_BYTES;
+
+#[cfg(test)]
+#[path = "window_read_tests.rs"]
+mod tests;

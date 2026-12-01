@@ -1,0 +1,286 @@
+//! Native Windows runtime preparation for PowerShell 7 (`pwsh.exe`) and Python (`python.exe`).
+
+use crate::env::COMMAND_SCRIPT_ENV;
+use crate::exec::bash_process::{PreparedCommand, reject_nul_byte, with_env_var, write_temp_command_script};
+use crate::win32::SpawnSpec;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use std::io;
+use std::path::Path;
+
+/// Leave generous headroom inside Win32's 32767-char command line for executable, flags and quoting.
+pub const PWSH_INLINE_LIMIT: usize = 24_000;
+
+/// Direct inline `-c` threshold for Python source before switching to a temporary `.py` file.
+pub const PYTHON_DIRECT_LIMIT: usize = 7_000;
+
+const PYTHON_FILE_LOADER: &str = concat!(
+    "with open(__import__('os').environ.pop('AGYRS_SHELL_COMMAND_SCRIPT'), encoding='utf-8', newline='') as _gitbash_file:\n",
+    "    _gitbash_code = compile(_gitbash_file.read(), '<string>', 'exec')\n",
+    "del _gitbash_file\n",
+    "exec(globals().pop('_gitbash_code'))",
+);
+
+/// Build the lightweight PowerShell 7 host wrapper preserving `docs/CONTRACT.md` §3 block exit-code
+/// settlement (`begin`/`process`/`end`/`clean`), UTF-8 console encoding, and conditional
+/// line-by-line pipeline stdin binding (`$input`, `ValueFromPipeline`, outer `$_`/`$PSItem`).
+pub fn build_pwsh_source(command: &str, has_stdin: bool) -> String {
+    let status = concat!(
+        r#"$gitbashExitCode = if ($?) { 0 } else { "#,
+        r#"$gitbashFinalExit = $ExecutionContext.SessionState.PSVariable.GetValue("LASTEXITCODE"); "#,
+        r#"if ($gitbashFinalExit -and ![object]::ReferenceEquals($gitbashPreviousExit, $gitbashFinalExit)) { $gitbashFinalExit } else { 1 } }"#,
+    );
+    let encoded_body = BASE64_STANDARD.encode(command.as_bytes());
+    let decode_line =
+        format!("  $body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_body}'))");
+    let finally_line = format!("    }} else {{ ' }} finally {{ {status} }}' }}");
+
+    let mut lines: Vec<&str> = vec![
+        "$ErrorActionPreference = 'Stop'",
+        "$ProgressPreference = 'SilentlyContinue'",
+        "[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+        "$gitbashScript = & {",
+        &decode_line,
+        "  $script = [ScriptBlock]::Create($body)",
+        "  $blocks = [Collections.Generic.List[object]]::new(4)",
+        "  foreach ($b in $script.Ast.BeginBlock, $script.Ast.ProcessBlock, $script.Ast.EndBlock, $script.Ast.CleanBlock) {",
+        "    if ($null -ne $b -and $b.Statements.Count) { [void]$blocks.Add($b) }",
+        "  }",
+        "  if ($blocks.Count -gt 1) {",
+        "    $blocks.Sort([Comparison[object]]{ param($a, $b) $b.Extent.StartOffset.CompareTo($a.Extent.StartOffset) })",
+        "  }",
+        "  foreach ($block in $blocks) {",
+        "    $at = $block.Extent.EndOffset",
+        "    $suffix = if ($block.BlockKind -eq 'Clean') {",
+        "      ' } catch { if (!$gitbashExitCode) { $gitbashExitCode = 1 }; throw }'",
+        &finally_line,
+        "    if ($block.Unnamed) { $suffix = [Environment]::NewLine + $suffix } else { $at-- }",
+        "    $first = $block.Statements[0].Extent.StartOffset",
+        "    foreach ($trap in $block.Traps) { $first = [Math]::Min($first, $trap.Extent.StartOffset) }",
+        "    $body = $body.Insert($at, $suffix)",
+        "    $body = $body.Insert($first, 'try { ')",
+        "  }",
+        "  [ScriptBlock]::Create($body)",
+        "}",
+        "$gitbashExitCode = 0",
+        "$gitbashPreviousExit = $null",
+        "$ExecutionContext.InvokeCommand.PostCommandLookupAction = {",
+        "  $script:gitbashPreviousExit = $ExecutionContext.SessionState.PSVariable.GetValue(\"LASTEXITCODE\")",
+        "}",
+    ];
+
+    if has_stdin {
+        lines.extend([
+            "$gitbashUsesInput = $gitbashScript.Ast.Find({ param($node) $node -is [Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.UserPath -match '^(?:(?:local|script|global|private|variable):)?input$' }, $false)",
+            "if (!$gitbashUsesInput -and $gitbashScript.Ast.ParamBlock.Parameters.Count) {",
+            "  $gitbashUsesInput = & {",
+            "    ${function:gitbashPipelineProbe} = $gitbashScript",
+            "    $metadata = [Management.Automation.CommandMetadata]::new((Get-Item Function:gitbashPipelineProbe))",
+            "    foreach ($parameter in $metadata.Parameters.get_Values()) {",
+            "      if ($parameter.ParameterSets.get_Values().ValueFromPipeline -contains $true) { return $true }",
+            "    }",
+            "  }",
+            "}",
+            "if (!$gitbashUsesInput -and $gitbashScript.Ast.ProcessBlock) {",
+            "  $gitbashItemName = '^(?:(?:local|script|global|private|variable):)?(?:_|PSItem)$'",
+            "  $gitbashUsesInput = $gitbashScript.Ast.ProcessBlock.Find({",
+            "    param($node)",
+            "    if ($node -isnot [Management.Automation.Language.VariableExpressionAst] -or $node.VariablePath.UserPath -notmatch $gitbashItemName) { return $false }",
+            "    for ($cur = $node; $null -ne $cur.Parent -and ![object]::ReferenceEquals($cur.Parent, $gitbashScript.Ast.ProcessBlock); $cur = $cur.Parent) {",
+            "      $p = $cur.Parent",
+            "      if ($p -is [Management.Automation.Language.CatchClauseAst] -or $p -is [Management.Automation.Language.TrapStatementAst]) { return $false }",
+            "      if ($p -is [Management.Automation.Language.SwitchStatementAst] -and $cur -ne $p.Condition) { return $false }",
+            "      if ($p -is [Management.Automation.Language.ForEachStatementAst] -and $p.Variable.VariablePath.UserPath -match $gitbashItemName -and $cur -ne $p.Condition) { return $false }",
+            "    }",
+            "    $true",
+            "  }, $false)",
+            "}",
+            "if ($gitbashUsesInput) {",
+            "  & { while ($null -ne ($line = [Console]::ReadLine())) { $line } } | . $gitbashScript",
+            "} else { . $gitbashScript }",
+        ]);
+    } else {
+        lines.push(". $gitbashScript");
+    }
+
+    lines.push("exit $gitbashExitCode");
+    lines.join("\n")
+}
+
+/// Encode a PowerShell source string as UTF-16LE Base64 for `-EncodedCommand`.
+pub fn encode_pwsh_utf16le_base64(source: &str) -> String {
+    let mut utf16le = Vec::with_capacity(source.len().saturating_mul(2));
+    for unit in source.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    BASE64_STANDARD.encode(&utf16le)
+}
+
+/// Prepare a `SpawnSpec` for PowerShell 7 (`pwsh.exe`), using UTF-16LE `-EncodedCommand` for short
+/// scripts and a tracked temporary `.ps1` file for long scripts.
+pub fn prepare_pwsh_spawn(
+    pwsh_path: &Path,
+    command: &str,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+    has_stdin: bool,
+    merge_stderr: bool,
+) -> io::Result<PreparedCommand> {
+    reject_nul_byte(command)?;
+
+    let source = build_pwsh_source(command, has_stdin);
+    let mut args = vec![
+        "-NoLogo".to_string(),
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-OutputFormat".to_string(),
+        "Text".to_string(),
+    ];
+
+    let utf16_bytes = source.encode_utf16().count().saturating_mul(2);
+    let encoded_len = utf16_bytes.div_ceil(3).saturating_mul(4);
+    let temp_script = if encoded_len <= PWSH_INLINE_LIMIT {
+        args.push("-EncodedCommand".to_string());
+        args.push(encode_pwsh_utf16le_base64(&source));
+        None
+    } else {
+        let script_path = write_temp_command_script("ps1", &source)?;
+        args.push("-File".to_string());
+        args.push(script_path.to_string_lossy().into_owned());
+        Some(script_path)
+    };
+
+    Ok(PreparedCommand {
+        spec: SpawnSpec {
+            executable: pwsh_path.to_path_buf(),
+            args,
+            cwd: cwd.to_path_buf(),
+            env,
+            has_stdin,
+            merge_stderr,
+            use_job: true,
+        },
+        temp_script,
+    })
+}
+
+/// Prepare a `SpawnSpec` for native Python (`python.exe`), using `-X utf8 -u -c` directly up to
+/// `PYTHON_DIRECT_LIMIT` (7000 bytes) and a tracked temporary `.py` file loaded via `compile(..., '<string>', 'exec')`
+/// beyond that threshold.
+pub fn prepare_python_spawn(
+    python_path: &Path,
+    command: &str,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+    has_stdin: bool,
+    merge_stderr: bool,
+) -> io::Result<PreparedCommand> {
+    reject_nul_byte(command)?;
+
+    let mut args = vec![
+        "-X".to_string(),
+        "utf8".to_string(),
+        "-u".to_string(),
+        "-c".to_string(),
+    ];
+
+    let (final_env, temp_script) = if command.len() <= PYTHON_DIRECT_LIMIT {
+        args.push(command.to_string());
+        (env, None)
+    } else {
+        let script_path = write_temp_command_script("py", command)?;
+        let env_with_script = with_env_var(
+            env,
+            COMMAND_SCRIPT_ENV,
+            script_path.to_string_lossy().into_owned(),
+        );
+        args.push(PYTHON_FILE_LOADER.to_string());
+        (env_with_script, Some(script_path))
+    };
+
+    Ok(PreparedCommand {
+        spec: SpawnSpec {
+            executable: python_path.to_path_buf(),
+            args,
+            cwd: cwd.to_path_buf(),
+            env: final_env,
+            has_stdin,
+            merge_stderr,
+            use_job: true,
+        },
+        temp_script,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepares_inline_and_file_pwsh_commands() {
+        let pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let cwd = std::env::temp_dir();
+
+        let short = prepare_pwsh_spawn(pwsh, "Write-Output 'hello'", &cwd, Vec::new(), false, false).unwrap();
+        assert!(short.temp_script.is_none());
+        assert_eq!(
+            &short.spec.args[..5],
+            &[
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-OutputFormat",
+                "Text"
+            ]
+        );
+        assert_eq!(short.spec.args[5], "-EncodedCommand");
+        let decoded_bytes = BASE64_STANDARD.decode(&short.spec.args[6]).unwrap();
+        let units: Vec<u16> = decoded_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| u16::from_le_bytes(p))
+            .collect();
+        let decoded_src = String::from_utf16(&units).unwrap();
+        assert!(decoded_src.contains("$ProgressPreference = 'SilentlyContinue'"));
+        assert!(decoded_src.contains("CleanBlock"));
+        assert!(!decoded_src.contains("ValueFromPipeline"));
+
+        // With stdin enabled, pipeline probe code is included.
+        let with_stdin = build_pwsh_source("process { $_ }", true);
+        assert!(with_stdin.contains("ValueFromPipeline"));
+        assert!(with_stdin.contains("[Console]::ReadLine()"));
+
+        // Long command spills to .ps1
+        let long_cmd = format!("Write-Output '{}'", "x".repeat(9_000));
+        let long = prepare_pwsh_spawn(pwsh, &long_cmd, &cwd, Vec::new(), false, false).unwrap();
+        let script = long.temp_script.expect("long pwsh command must spill to .ps1");
+        assert!(script.exists());
+        assert_eq!(long.spec.args[5], "-File");
+        assert_eq!(long.spec.args[6], script.to_string_lossy());
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn prepares_inline_and_file_python_commands() {
+        let py = Path::new(r"C:\Python312\python.exe");
+        let cwd = std::env::temp_dir();
+
+        let short = prepare_python_spawn(py, "print(1 + 1)", &cwd, Vec::new(), false, false).unwrap();
+        assert!(short.temp_script.is_none());
+        assert_eq!(short.spec.args, vec!["-X", "utf8", "-u", "-c", "print(1 + 1)"]);
+
+        let long_src = format!("s = '{}'\nprint(len(s))", "y".repeat(PYTHON_DIRECT_LIMIT + 100));
+        let long = prepare_python_spawn(py, &long_src, &cwd, Vec::new(), false, false).unwrap();
+        let script = long.temp_script.expect("long python source must spill to .py");
+        assert!(script.exists());
+        assert!(long.spec.args[4].contains("compile(_gitbash_file.read(), '<string>', 'exec')"));
+        assert!(
+            long.spec
+                .env
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(COMMAND_SCRIPT_ENV) && v == &script.to_string_lossy())
+        );
+        let _ = std::fs::remove_file(&script);
+    }
+}

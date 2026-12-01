@@ -1,0 +1,394 @@
+//! Single and batch process-tree termination (`job_kill`) with graceful settle waiting,
+//! survivor descendant cleanup, optional handle discard, and ordered failure summaries.
+
+use crate::exec::KillReason;
+use crate::jobs::outcomes::{MissingHandleOutcome, to_json_map};
+use crate::jobs::registry::{EXITED_KILL_FAILED_HINT, JobRegistry, JobStatus};
+use crate::jobs::service::{PayloadRenderOptions, UNKNOWN_JOB_HINT, job_payload_with_snapshot};
+use crate::shared::error_code::ErrorCode;
+use crate::shared::limits::{KILL_SETTLE_WAIT_MS, MAX_GRACEFUL_MS};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinSet;
+
+/// Single-job stop request for `job_kill`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopJobRequest {
+    pub job_id: String,
+    #[serde(default)]
+    pub graceful_ms: u64,
+    #[serde(default)]
+    pub discard: bool,
+    #[serde(default)]
+    pub include_command: Option<bool>,
+}
+
+/// Batch stop request for `job_kill { job_ids }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopJobsRequest {
+    pub job_ids: Vec<String>,
+    #[serde(default)]
+    pub graceful_ms: u64,
+    #[serde(default)]
+    pub discard: bool,
+    #[serde(default)]
+    pub include_command: Option<bool>,
+}
+
+struct StopSummary {
+    payload: Map<String, Value>,
+    error_code: Option<String>,
+    still_running: bool,
+    kill_failed: bool,
+}
+
+async fn stop_and_summarize(
+    registry: &JobRegistry,
+    job_id: &str,
+    graceful_ms: u64,
+    include_command: Option<bool>,
+) -> Option<StopSummary> {
+    let job = registry.get_job(job_id)?;
+    let render_opts = PayloadRenderOptions {
+        summary: true,
+        include_command: include_command.unwrap_or(true),
+        ..PayloadRenderOptions::default()
+    };
+
+    let draining = job.handle.is_exited() && !job.handle.is_kill_pending();
+    let already_finished = !job.is_running() || draining;
+    let settle_wait_ms = KILL_SETTLE_WAIT_MS + graceful_ms;
+
+    if !already_finished {
+        // Spawn stop task so an in-flight kill continues to completion even if `settle_wait_ms` elapses.
+        let stop_handle = Arc::clone(&job.handle);
+        let mut stop_task =
+            tokio::spawn(async move { stop_handle.stop(KillReason::Kill, graceful_ms).await });
+
+        let mut finished_rx = job.subscribe_finished();
+        let mut kill_fail_rx = job.handle.subscribe_kill_failure();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(settle_wait_ms);
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+
+        let mut stop_completed = false;
+        let mut wait_record_sync = false;
+        loop {
+            if !job.is_running() || job.kill_failed() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = finished_rx.changed() => {
+                    if *finished_rx.borrow() || changed.is_err() {
+                        break;
+                    }
+                }
+                changed = kill_fail_rx.changed() => {
+                    if changed.is_ok() && job.kill_failed() {
+                        break;
+                    }
+                }
+                res = &mut stop_task, if !stop_completed => {
+                    stop_completed = true;
+                    if let Ok(stop_res) = res
+                        && stop_res.kill_failed
+                    {
+                        break;
+                    }
+                    if job.handle.is_settled() && job.is_running() {
+                        wait_record_sync = true;
+                        break;
+                    }
+                }
+                () = &mut sleep => break,
+            }
+        }
+        if wait_record_sync {
+            let _ = tokio::time::timeout(Duration::from_millis(200), job.wait_finished()).await;
+        }
+
+        let (mut result, snap) = job_payload_with_snapshot(&job, &render_opts, None);
+        let kill_failed = snap.kill_failed;
+        let still_running = snap.status == JobStatus::Running;
+        let error_code = snap.error_code.map(|c| c.as_str().to_string());
+
+        if kill_failed {
+            let hint = if still_running && !job.handle.is_exited() {
+                "the kill could not stop the whole process tree (kill_failed: true): a process may still be alive. Check job_list and retry job_kill, or stop the process by its pid."
+            } else {
+                EXITED_KILL_FAILED_HINT
+            };
+            result.insert("hint".to_string(), json!(hint));
+            return Some(StopSummary {
+                payload: result,
+                error_code,
+                still_running,
+                kill_failed,
+            });
+        }
+        if still_running {
+            result.insert(
+                "hint".to_string(),
+                json!(format!(
+                    "the kill was requested but the job is still winding down after {settle_wait_ms}ms; the process tree may not have exited yet. Poll log_read to check, or call job_kill again to retry."
+                )),
+            );
+            return Some(StopSummary {
+                payload: result,
+                error_code,
+                still_running,
+                kill_failed,
+            });
+        }
+        if snap.killed_by.is_some() {
+            if let Some(method) = job.handle.stop_method() {
+                result.insert("stop_method".to_string(), json!(method));
+            }
+            result.insert(
+                "hint".to_string(),
+                json!("the whole process tree was killed; killed_by reports which signal stopped it."),
+            );
+            job.clear_retained_descendants();
+            return Some(StopSummary {
+                payload: result,
+                error_code,
+                still_running,
+                kill_failed,
+            });
+        }
+    }
+
+    // Shell already exited (or finished naturally during stop): verify / terminate any surviving descendants.
+    let stop_res = job.handle.stop(KillReason::Kill, graceful_ms).await;
+    if draining && job.is_running() {
+        let _ = tokio::time::timeout(Duration::from_millis(KILL_SETTLE_WAIT_MS), job.wait_finished()).await;
+    }
+
+    let (mut result, snap) = job_payload_with_snapshot(&job, &render_opts, None);
+    let still_running = snap.status == JobStatus::Running;
+    let kill_failed = stop_res.kill_failed;
+    let error_code = snap.error_code.map(|c| c.as_str().to_string());
+
+    if !kill_failed {
+        result.insert("kill_failed".to_string(), json!(false));
+        job.clear_retained_descendants();
+        registry.discard_evicted_job(&job.job_id);
+        if stop_res.stopped {
+            if let Some(method) = stop_res.method.or_else(|| job.handle.stop_method()) {
+                result.insert("stop_method".to_string(), json!(method));
+            }
+            result.insert(
+                "hint".to_string(),
+                json!("Stopped remaining descendants of the finished shell."),
+            );
+        } else {
+            let hint = if already_finished {
+                "the job had already finished; no process was killed."
+            } else {
+                "the job had already finished when the kill was requested; its exit code is its own."
+            };
+            result.insert("hint".to_string(), json!(hint));
+        }
+    } else {
+        result.insert("kill_failed".to_string(), json!(true));
+        let hint = stop_res
+            .hint
+            .unwrap_or_else(|| "Could not confirm that the remaining descendants stopped.".to_string());
+        result.insert("hint".to_string(), json!(hint));
+    }
+
+    if still_running && !kill_failed {
+        let prefix = if stop_res.stopped {
+            "Stopped remaining descendants of the finished shell. "
+        } else {
+            ""
+        };
+        result.insert(
+            "hint".to_string(),
+            json!(format!(
+                "{prefix}The shell has exited and output is still draining. Poll log_read for completion before retrying job_kill."
+            )),
+        );
+    }
+
+    Some(StopSummary {
+        payload: result,
+        error_code,
+        still_running,
+        kill_failed,
+    })
+}
+
+async fn stop_job_summary(req: &StopJobRequest, registry: &JobRegistry) -> StopSummary {
+    let graceful_ms = req.graceful_ms.min(MAX_GRACEFUL_MS);
+    let Some(mut summary) = stop_and_summarize(registry, &req.job_id, graceful_ms, req.include_command).await
+    else {
+        return StopSummary {
+            payload: to_json_map(&MissingHandleOutcome::job_not_found(
+                &req.job_id,
+                UNKNOWN_JOB_HINT,
+            )),
+            error_code: Some(ErrorCode::JobNotFound.as_str().to_string()),
+            still_running: false,
+            kill_failed: false,
+        };
+    };
+
+    if req.discard {
+        let discarded = !summary.kill_failed
+            && !summary.still_running
+            && (registry.get_job(&req.job_id).is_none() || registry.discard_job(&req.job_id));
+        summary.payload.insert("discarded".to_string(), json!(discarded));
+    }
+
+    summary
+}
+
+/// Stop one job's entire process tree, optionally discarding its handle and spill files once confirmed stopped.
+pub async fn stop_job(req: &StopJobRequest, registry: &JobRegistry) -> Value {
+    Value::Object(stop_job_summary(req, registry).await.payload)
+}
+
+/// Stop 1–8 jobs concurrently, preserving input order in `results` and prepending
+/// `failure_summary` whenever any item fails or remains running.
+pub async fn stop_jobs(req: &StopJobsRequest, registry: &JobRegistry) -> Value {
+    let mut join_set = JoinSet::new();
+    for (index, id) in req.job_ids.iter().enumerate() {
+        let sub = StopJobRequest {
+            job_id: id.clone(),
+            graceful_ms: req.graceful_ms,
+            discard: req.discard,
+            include_command: req.include_command,
+        };
+        let reg = registry.clone();
+        join_set.spawn(async move { (index, stop_job_summary(&sub, &reg).await) });
+    }
+
+    let mut slots: Vec<Option<StopSummary>> = (0..req.job_ids.len()).map(|_| None).collect();
+    while let Some(joined) = join_set.join_next().await {
+        let (index, summary) = joined.expect("stop_job task must not panic");
+        slots[index] = Some(summary);
+    }
+
+    let mut failure_summary = Vec::new();
+    let mut results = Vec::with_capacity(slots.len());
+    for (index, slot) in slots.into_iter().enumerate() {
+        let summary = slot.expect("every stop task completed");
+        if summary.error_code.is_some() || summary.still_running || summary.kill_failed {
+            let mut row = Map::new();
+            row.insert("index".to_string(), json!(index));
+            if let Some(code) = summary.error_code {
+                row.insert("error_code".to_string(), json!(code));
+            }
+            if summary.still_running {
+                row.insert("still_running".to_string(), json!(true));
+            }
+            if summary.kill_failed {
+                row.insert("kill_failed".to_string(), json!(true));
+            }
+            failure_summary.push(Value::Object(row));
+        }
+        results.push(Value::Object(summary.payload));
+    }
+
+    let mut out = Map::new();
+    out.insert("ok".to_string(), json!(failure_summary.is_empty()));
+    if !failure_summary.is_empty() {
+        out.insert("failure_summary".to_string(), Value::Array(failure_summary));
+    }
+    out.insert("results".to_string(), Value::Array(results));
+    Value::Object(out)
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod tests {
+    use super::*;
+    use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
+    use crate::jobs::registry::{JobMode, JobRegistration};
+    use crate::jobs::service::test_support::{system_exe, test_registry};
+    use crate::output::StreamEncoding;
+    use crate::win32::{SpawnSpec, spawn_process};
+
+    #[tokio::test]
+    async fn stop_job_and_batch_stop_jobs_handle_kill_discard_and_failure_summary() {
+        let reg = test_registry();
+        let spec = SpawnSpec {
+            executable: system_exe("ping.exe"),
+            args: vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: true,
+            use_job: true,
+        };
+        let spawned = spawn_process(&spec).unwrap();
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Bash,
+            cwd: std::env::temp_dir(),
+            merge_stderr: true,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .unwrap();
+        let running_job = reg
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: Some("k1".to_string()),
+                runtime: Runtime::Bash,
+                distro: None,
+                command: "ping 30".to_string(),
+                cwd: r"C:\Temp".to_string(),
+                handle,
+                requested_timeout_ms: 0,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+
+        let batch = stop_jobs(
+            &StopJobsRequest {
+                job_ids: vec![running_job.job_id.clone(), "job-missing".to_string()],
+                graceful_ms: 0,
+                discard: true,
+                include_command: Some(false),
+            },
+            &reg,
+        )
+        .await;
+
+        assert_eq!(batch["ok"], false);
+        let keys: Vec<&str> = batch.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["ok", "failure_summary", "results"]);
+
+        let summary = batch["failure_summary"].as_array().unwrap();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0]["index"], 1);
+        assert_eq!(summary[0]["error_code"], "JOB_NOT_FOUND");
+
+        let results = batch["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["job_id"], running_job.job_id);
+        assert_eq!(results[0]["still_running"], false);
+        assert_eq!(results[0]["killed_by"], "kill");
+        assert_eq!(results[0]["discarded"], true);
+        assert!(results[0].get("command").is_none());
+        assert!(
+            reg.get_job(&running_job.job_id).is_none(),
+            "discard: true must remove stopped job from registry"
+        );
+        assert_eq!(results[1]["error_code"], "JOB_NOT_FOUND");
+    }
+}

@@ -1,0 +1,236 @@
+//! Upfront execution request types and parameter validation shared by `exec`,
+//! `job_start`, `exec_batch`, and one-shot CLI execution.
+
+use crate::exec::{ExecOptions, Runtime, validate_command_and_stdin};
+use crate::jobs::{ReadySpec, validate_readiness};
+use crate::output::compile_log_pattern;
+use crate::shared::limits::{FOREGROUND_MS, MAX_JOB_WAIT_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Startup readiness configuration accepted by `job_start`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStartReady {
+    #[serde(flatten)]
+    pub spec: ReadySpec,
+    pub wait_ms: Option<u64>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Strict one-shot CLI stdin JSON input (`agyrs-shell exec --stdin-json`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OneShotExecInput {
+    pub command: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub shell: Runtime,
+    pub cwd: Option<String>,
+    pub stdin: Option<String>,
+    pub timeout_ms: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub login: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub options: ExecOptions,
+}
+
+impl OneShotExecInput {
+    /// Convert validated CLI stdin input into a unified [`ExecuteRequest`] with `one_shot: true`.
+    pub fn into_execute_request(self) -> ExecuteRequest {
+        ExecuteRequest {
+            command: self.command,
+            shell: self.shell,
+            cwd: self.cwd,
+            stdin: self.stdin,
+            login: self.login,
+            timeout_ms: self.timeout_ms,
+            foreground_wait_ms: None,
+            options: self.options,
+            run_in_background: false,
+            ready: None,
+            compact: None,
+            one_shot: true,
+        }
+    }
+}
+
+/// Unified single-command execution request supporting `exec`, `job_start` (with optional
+/// `ready`), and one-shot CLI foreground execution (`one_shot: true`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecuteRequest {
+    pub command: String,
+    #[serde(default)]
+    pub shell: Runtime,
+    pub cwd: Option<String>,
+    pub stdin: Option<String>,
+    #[serde(default)]
+    pub login: bool,
+    pub timeout_ms: Option<u64>,
+    pub foreground_wait_ms: Option<u64>,
+    #[serde(default)]
+    pub options: ExecOptions,
+    #[serde(default)]
+    pub run_in_background: bool,
+    pub ready: Option<JobStartReady>,
+    pub compact: Option<bool>,
+    #[serde(default)]
+    pub one_shot: bool,
+}
+
+impl ExecuteRequest {
+    pub(super) fn effective_background(&self) -> bool {
+        self.run_in_background || self.ready.is_some()
+    }
+}
+
+/// Validated pre-compiled filters produced by [`validate_execute_request`].
+#[derive(Debug, Clone)]
+pub struct ValidatedExec {
+    pub filter: Option<Regex>,
+    pub ready_pattern: Option<Regex>,
+}
+
+/// Validate execution request arguments before allocating concurrency slots.
+///
+/// Errors returned here map to MCP `-32602` invalid-parameter responses.
+pub fn validate_execute_request(req: &ExecuteRequest) -> Result<ValidatedExec, String> {
+    let mut cache = HashMap::new();
+    validate_execute_request_with_cache(req, &mut cache)
+}
+
+pub(crate) fn validate_execute_request_with_cache(
+    req: &ExecuteRequest,
+    filter_cache: &mut HashMap<(String, bool), Regex>,
+) -> Result<ValidatedExec, String> {
+    validate_command_and_stdin(&req.command, req.stdin.as_deref())?;
+    if req.login && !req.shell.supports_login() {
+        return Err("login requires Bash.".to_string());
+    }
+    if let Some(tms) = req.timeout_ms
+        && !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&tms)
+    {
+        return Err(format!(
+            "timeout_ms must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS}."
+        ));
+    }
+    if let Some(fms) = req.foreground_wait_ms
+        && fms > FOREGROUND_MS
+    {
+        return Err(format!(
+            "foreground_wait_ms must be between 0 and {FOREGROUND_MS}."
+        ));
+    }
+
+    if req.one_shot && req.ready.is_some() {
+        return Err("ready is not supported in one-shot execution.".to_string());
+    }
+    if req.one_shot && req.run_in_background {
+        return Err("run_in_background is not supported in one-shot execution.".to_string());
+    }
+
+    // Validate option bounds and encoding compatibility; cache regex compilation across batch items.
+    let _ = req.options.validate_without_filter()?;
+
+    let filter = match req.options.filter_regex.as_ref() {
+        Some(pat) => {
+            let ci = req.options.case_insensitive.unwrap_or(false);
+            let key = (pat.clone(), ci);
+            if let Some(re) = filter_cache.get(&key) {
+                Some(re.clone())
+            } else {
+                let re = compile_log_pattern(pat, ci)?;
+                filter_cache.insert(key, re.clone());
+                Some(re)
+            }
+        }
+        None => None,
+    };
+
+    let ready_pattern = match req.ready.as_ref() {
+        Some(ready) => {
+            if ready.spec.port.is_some() && req.shell == Runtime::Wsl {
+                return Err("WSL cannot verify port ownership. Use ready.text.".to_string());
+            }
+            if let Some(wms) = ready.wait_ms
+                && (wms == 0 || wms > MAX_JOB_WAIT_MS)
+            {
+                return Err(format!("ready.wait_ms must be between 1 and {MAX_JOB_WAIT_MS}."));
+            }
+            validate_readiness(&ready.spec, req.options.effective_merge_stderr())?
+        }
+        None => None,
+    };
+
+    Ok(ValidatedExec {
+        filter,
+        ready_pattern,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_execute_request_rejects_invalid_inputs_before_launch() {
+        let bad_cmd = ExecuteRequest {
+            command: "   ".to_string(),
+            ..ExecuteRequest::default()
+        };
+        assert!(validate_execute_request(&bad_cmd).is_err());
+
+        let bad_login = ExecuteRequest {
+            command: "Write-Output 1".to_string(),
+            shell: Runtime::Pwsh,
+            login: true,
+            ..ExecuteRequest::default()
+        };
+        assert!(validate_execute_request(&bad_login).is_err());
+
+        let bad_wsl_port = ExecuteRequest {
+            command: "echo hi".to_string(),
+            shell: Runtime::Wsl,
+            ready: Some(JobStartReady {
+                spec: ReadySpec {
+                    port: Some(8080),
+                    ..ReadySpec::default()
+                },
+                wait_ms: Some(1000),
+            }),
+            ..ExecuteRequest::default()
+        };
+        assert!(validate_execute_request(&bad_wsl_port).is_err());
+
+        let bad_timeout = ExecuteRequest {
+            command: "echo hi".to_string(),
+            timeout_ms: Some(500),
+            ..ExecuteRequest::default()
+        };
+        assert!(validate_execute_request(&bad_timeout).is_err());
+    }
+
+    #[test]
+    fn one_shot_exec_input_treats_optional_nulls_as_defaults_and_rejects_unknown_fields() {
+        let with_nulls: OneShotExecInput = serde_json::from_str(
+            r#"{"command":"echo ok","shell":null,"cwd":null,"stdin":null,"timeout_ms":null,"login":null,"options":null}"#,
+        )
+        .expect("optional null fields must deserialize to defaults");
+        assert_eq!(with_nulls.command, "echo ok");
+        assert_eq!(with_nulls.shell, Runtime::Bash);
+        assert_eq!(with_nulls.cwd, None);
+        assert_eq!(with_nulls.stdin, None);
+        assert_eq!(with_nulls.timeout_ms, None);
+        assert!(!with_nulls.login);
+        assert_eq!(with_nulls.options, ExecOptions::default());
+
+        let unknown = serde_json::from_str::<OneShotExecInput>(r#"{"command":"echo ok","extra":true}"#);
+        assert!(unknown.is_err(), "unknown fields must still be rejected");
+    }
+}

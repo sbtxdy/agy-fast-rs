@@ -1,0 +1,195 @@
+//! MCP JSON-RPC 2.0 request/notification dispatch, protocol negotiation, and response emission.
+
+use super::{
+    DEFAULT_PROTOCOL_VERSION, InFlightEntry, McpHandler, PeerHandle, RequestContext, RequestIdKey, RpcError,
+    SUPPORTED_PROTOCOL_VERSIONS,
+};
+use crate::shared::tools::INSTRUCTIONS;
+use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+pub(super) fn send_response(peer: &PeerHandle, id: Value, outcome: Result<Value, RpcError>) {
+    let msg = match outcome {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err.to_json_error() }),
+    };
+    let _ = peer.enqueue_value(&msg);
+}
+
+pub(super) fn handle_client_notification<H: McpHandler>(
+    handler: &H,
+    in_flight: &Mutex<HashMap<RequestIdKey, InFlightEntry>>,
+    method: &str,
+    params: Option<&Value>,
+) {
+    match method {
+        "notifications/initialized" => {}
+        "notifications/roots/list_changed" => {
+            handler.on_roots_list_changed();
+        }
+        "notifications/cancelled" => {
+            if let Some(req_id) = params.and_then(|p| p.get("requestId"))
+                && let Some(key) = RequestIdKey::from_value(req_id)
+            {
+                let token = {
+                    let map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(&key).map(|e| e.token.clone())
+                };
+                if let Some(tok) = token {
+                    tok.cancel();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|v| SUPPORTED_PROTOCOL_VERSIONS.into_iter().find(|&s| s == v))
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION)
+}
+
+fn check_optional_object_params(params: Option<&Value>, method: &str) -> Result<(), RpcError> {
+    match params {
+        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "{method} params must be a JSON object."
+        ))),
+    }
+}
+
+pub(super) async fn handle_client_request<H: McpHandler>(
+    peer: &PeerHandle,
+    handler: &H,
+    id: Value,
+    method: &str,
+    params: Option<Value>,
+    cancel: CancellationToken,
+) {
+    let outcome: Result<Value, RpcError> = match method {
+        "initialize" => handle_initialize(handler, params),
+        "ping" => check_optional_object_params(params.as_ref(), "ping").map(|()| json!({})),
+        "tools/list" => {
+            if let Err(err) = check_optional_object_params(params.as_ref(), "tools/list") {
+                Err(err)
+            } else if let Some(raw_result) = handler.list_tools_raw_json() {
+                if !cancel.is_cancelled()
+                    && let Ok(id_json) = serde_json::to_string(&id)
+                {
+                    let mut frame = String::with_capacity(32 + id_json.len() + raw_result.len());
+                    frame.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+                    frame.push_str(&id_json);
+                    frame.push_str(",\"result\":");
+                    frame.push_str(raw_result);
+                    frame.push_str("}\n");
+                    let _ = peer.enqueue_raw_frame(frame);
+                }
+                return;
+            } else {
+                Ok(json!({ "tools": handler.list_tools() }))
+            }
+        }
+        "prompts/list" => {
+            check_optional_object_params(params.as_ref(), "prompts/list").map(|()| handler.list_prompts())
+        }
+        "prompts/get" => match params.as_ref().and_then(Value::as_object) {
+            Some(obj) => match obj.get("name").and_then(Value::as_str) {
+                Some(name) if !name.is_empty() => handler.get_prompt(name),
+                _ => Err(RpcError::invalid_params(
+                    "prompts/get requires a non-empty string params.name.",
+                )),
+            },
+            None => Err(RpcError::invalid_params("prompts/get requires an object params.")),
+        },
+        "tools/call" => match parse_tool_call_params(params) {
+            Ok((name, arguments, progress_token)) => {
+                let ctx = RequestContext {
+                    cancel: cancel.clone(),
+                    progress_token,
+                    peer: peer.clone(),
+                };
+                Ok(handler.call_tool(name, arguments, ctx).await)
+            }
+            Err(err) => Err(err),
+        },
+        other => Err(RpcError::method_not_found(other)),
+    };
+
+    if !cancel.is_cancelled() {
+        send_response(peer, id, outcome);
+    }
+}
+
+fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Result<Value, RpcError> {
+    let Some(obj) = params.as_ref().and_then(Value::as_object) else {
+        return Err(RpcError::invalid_params("initialize requires an object params."));
+    };
+    let requested_version = match obj.get("protocolVersion") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "initialize params.protocolVersion must be a string.",
+            ));
+        }
+        None => None,
+    };
+    let roots_cap = obj.get("capabilities").and_then(|c| c.get("roots"));
+    let supports_roots = roots_cap.is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let roots_list_changed = supports_roots
+        && roots_cap
+            .and_then(|v| v.get("listChanged"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    handler.on_initialize(supports_roots, roots_list_changed);
+
+    let negotiated = negotiate_protocol_version(requested_version);
+    Ok(json!({
+        "protocolVersion": negotiated,
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "prompts": { "listChanged": false },
+        },
+        "serverInfo": {
+            "name": PACKAGE_NAME,
+            "version": PACKAGE_VERSION,
+        },
+        "instructions": INSTRUCTIONS,
+    }))
+}
+
+fn parse_tool_call_params(params: Option<Value>) -> Result<(String, Value, Option<Value>), RpcError> {
+    let Some(mut obj) = params.and_then(|v| match v {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }) else {
+        return Err(RpcError::invalid_params("tools/call requires an object params."));
+    };
+
+    let Some(name) = obj.remove("name").and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }) else {
+        return Err(RpcError::invalid_params(
+            "tools/call requires a non-empty string params.name.",
+        ));
+    };
+
+    let arguments = match obj.remove("arguments") {
+        None | Some(Value::Null) => Value::Object(Map::new()),
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "tools/call params.arguments must be an object.",
+            ));
+        }
+    };
+
+    let progress_token = obj.get("_meta").and_then(|m| m.get("progressToken")).cloned();
+
+    Ok((name, arguments, progress_token))
+}

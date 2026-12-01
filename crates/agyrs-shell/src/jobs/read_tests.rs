@@ -1,0 +1,732 @@
+use super::*;
+use crate::jobs::registry::RetainedLogRegistration;
+use crate::jobs::service::test_support::test_registry;
+use crate::output::{ChannelConfig, OutputChannel, StreamEncoding};
+
+#[test]
+fn prepare_read_enforces_merged_stream_cursor_and_mutex_validation() {
+    let reg = test_registry();
+    let merged_log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-merged".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: true,
+        stdout: OutputChannel::new(StreamEncoding::Auto, true),
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    // Merged handle rejects stream: stderr and stderr_offset_bytes.
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(merged_log.log_id.clone()),
+                stream: Some(StreamSelection::Stderr),
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(merged_log.log_id.clone()),
+                stderr_offset_bytes: Some(0),
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+
+    // Cursor pointing at unselected stream is rejected.
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                job_id: Some("job-any".to_string()),
+                stream: Some(StreamSelection::Stdout),
+                stderr_offset_bytes: Some(0),
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+
+    // wait_for_output cannot be combined with ready or tail_lines.
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                job_id: Some("job-any".to_string()),
+                wait_for_output: true,
+                options: ReadOptions {
+                    tail_lines: Some(10),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+
+    // log_id rejects wait_ms / ready / wait_for_output.
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(merged_log.log_id.clone()),
+                wait_ms: Some(100),
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+
+    // tail_lines cannot combine with byte offsets.
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(merged_log.log_id.clone()),
+                offset_bytes: Some(0),
+                options: ReadOptions {
+                    tail_lines: Some(5),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+
+    // Invalid filter_regex fails upfront.
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(merged_log.log_id.clone()),
+                options: ReadOptions {
+                    filter_regex: Some("[unclosed".to_string()),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn log_read_supports_filtering_clipped_line_hint_screen_budget_and_wrong_kind_hints() {
+    let reg = test_registry();
+    let ch = OutputChannel::with_config(ChannelConfig {
+        encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        memory_cap: 16 * 1024,
+        tail_capacity: 8 * 1024,
+        spill_cap: 0,
+        spill_dir: None,
+        raw_tap: None,
+    });
+    let prefix = "ok header\n";
+    let long_line = format!("ERR_HEAD_{}_ERR_TAIL\n", "x".repeat(500));
+    ch.push(prefix.as_bytes());
+    ch.push(long_line.as_bytes());
+    ch.finish();
+
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("aud-log".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    // Tail regex filter clips head of long matching line -> emits read_hint jumping to `prefix.len()`.
+    let res = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                filter_regex: Some("ERR_HEAD".to_string()),
+                tail_bytes: Some(80),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["log_id"], log.log_id);
+    assert_eq!(res["match_count"]["stdout"], 1);
+    let hint = res["read_hint"]
+        .as_str()
+        .expect("clipped line must attach read_hint");
+    assert!(
+        hint.contains(&format!("\"offset_bytes\":{}", prefix.len())),
+        "unexpected hint: {hint}"
+    );
+
+    // Passing a log_id as job_id returns JOB_NOT_FOUND with wrong-kind guidance.
+    let wrong = read_job(
+        &ReadJobRequest {
+            job_id: Some(log.log_id.clone()),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong["error_code"], "JOB_NOT_FOUND");
+    assert!(wrong["hint"].as_str().unwrap().contains("log_id"));
+
+    // Screen budget overflow on raw read attaches shrunk `read_hint` starting at offset 0.
+    let big_ch = OutputChannel::new(StreamEncoding::Auto, true);
+    big_ch.push(&vec![b'Z'; 6_000]);
+    big_ch.finish();
+    let big_log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("aud-big".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: big_ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+    let over = read_job(
+        &ReadJobRequest {
+            log_id: Some(big_log.log_id.clone()),
+            compact: Some(true),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let rh = over["read_hint"]
+        .as_str()
+        .expect("oversized 4KiB read must attach read_hint");
+    assert!(rh.contains("\"offset_bytes\":0"));
+    assert!(rh.contains("\"compact\":true"));
+}
+
+fn parse_read_hint_json(hint: &str) -> Value {
+    let raw = hint
+        .strip_prefix("log_read ")
+        .unwrap_or_else(|| panic!("read_hint must start with `log_read `, got: {hint}"));
+    serde_json::from_str(raw).unwrap_or_else(|err| panic!("invalid read_hint JSON ({err}): {hint}"))
+}
+
+#[tokio::test]
+async fn heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly() {
+    let reg = test_registry();
+    let mut expected = String::new();
+    // >4 KiB plain ASCII prefix so head-4KiB sampling estimates a generous page size.
+    for i in 0..105 {
+        expected.push_str(&format!("plain-ascii-prefix-line-{i:04}-0123456789abcd\n"));
+    }
+    // Dense quotes/backslashes JSON tail (~2x JSON wire expansion) overflows the initial page size.
+    for i in 0..90 {
+        expected.push_str(&format!(
+            "{{\"i\":{i:03},\"p\":\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\\\\\\\"\"}}\n"
+        ));
+    }
+
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(expected.as_bytes());
+    ch.finish();
+    let total_bytes = ch.total_bytes();
+
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("aud-hetero".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    // Initial full read overflows 4 KiB and provides starting page size from head sampling.
+    let initial = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            compact: Some(true),
+            options: ReadOptions {
+                tail_bytes: Some(16_384),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let init_hint = parse_read_hint_json(
+        initial["read_hint"]
+            .as_str()
+            .expect("initial oversized read must attach read_hint"),
+    );
+    assert_eq!(init_hint["offset_bytes"].as_u64(), Some(0));
+    let mut page_size = init_hint["options"]["tail_bytes"]
+        .as_u64()
+        .expect("initial read_hint must include tail_bytes") as usize;
+    assert!(
+        page_size >= 2_400,
+        "head ASCII sampling should allow large initial page, got {page_size}"
+    );
+
+    let mut offset = 0u64;
+    let mut reconstructed = String::new();
+    let mut saw_shrunk_hint = false;
+    let mut steps = 0usize;
+
+    while offset < total_bytes {
+        steps += 1;
+        assert!(steps <= 64, "paging loop did not converge within 64 steps");
+
+        let page = read_job(
+            &ReadJobRequest {
+                log_id: Some(log.log_id.clone()),
+                stream: Some(StreamSelection::Stdout),
+                offset_bytes: Some(offset),
+                compact: Some(true),
+                options: ReadOptions {
+                    tail_bytes: Some(page_size),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+        let wire_len = compact_wire_len(&page, false);
+        if wire_len > COMPACT_SCREEN_BYTES {
+            let hint_str = page["read_hint"]
+                .as_str()
+                .expect("oversized heterogeneous page MUST still emit a shrunk read_hint");
+            let hint = parse_read_hint_json(hint_str);
+            assert_eq!(hint["offset_bytes"].as_u64(), Some(offset));
+            let shrunk = hint["options"]["tail_bytes"].as_u64().unwrap() as usize;
+            assert!(
+                shrunk < page_size && shrunk >= 64,
+                "shrunk tail_bytes must strictly decrease: {shrunk} vs {page_size}"
+            );
+            saw_shrunk_hint = true;
+            page_size = shrunk;
+
+            // Re-reading at the exact same offset with the shrunk hint must fit within 4 KiB.
+            let retry = read_job(
+                &ReadJobRequest {
+                    log_id: Some(log.log_id.clone()),
+                    stream: Some(StreamSelection::Stdout),
+                    offset_bytes: Some(offset),
+                    compact: Some(true),
+                    options: ReadOptions {
+                        tail_bytes: Some(page_size),
+                        ..ReadOptions::default()
+                    },
+                    ..ReadJobRequest::default()
+                },
+                &reg,
+                CancellationToken::new(),
+                None,
+                Some(COMPACT_SCREEN_BYTES),
+            )
+            .await
+            .unwrap();
+            let retry_len = compact_wire_len(&retry, false);
+            assert!(
+                retry_len <= COMPACT_SCREEN_BYTES,
+                "re-reading with shrunk page_size={page_size} must fit 4 KiB, got {retry_len}"
+            );
+            assert!(retry.get("read_hint").is_none());
+            reconstructed.push_str(retry["stdout"].as_str().unwrap());
+            let next = retry["next_offset"].as_u64().unwrap();
+            assert!(next > offset, "next_offset must advance");
+            offset = next;
+        } else {
+            assert!(page.get("read_hint").is_none());
+            reconstructed.push_str(page["stdout"].as_str().unwrap());
+            let next = page["next_offset"].as_u64().unwrap();
+            assert!(next > offset, "next_offset must advance");
+            offset = next;
+        }
+    }
+
+    assert!(
+        saw_shrunk_hint,
+        "dense JSON tail must trigger at least one shrunk read_hint"
+    );
+    assert_eq!(reconstructed, expected);
+}
+
+#[tokio::test]
+async fn utf16le_stream_read_hint_uses_reasonable_page_size_and_reconstructs_losslessly() {
+    let reg = test_registry();
+    let mut expected = String::new();
+    // >4 KiB raw UTF-16LE ASCII head (guards against miscounting NUL bytes as 6x control escapes -> 812 B)
+    for i in 0..100 {
+        expected.push_str(&format!("utf16-ascii-entry-{i:04} status=ok\n"));
+    }
+    // Followed by mixed CJK + ASCII lines in UTF-16LE.
+    for i in 0..80 {
+        expected.push_str(&format!("中文日志条目-{i:03}：处理完成 status=ok\n"));
+    }
+    let raw_utf16: Vec<u8> = expected.encode_utf16().flat_map(u16::to_le_bytes).collect();
+
+    let ch = OutputChannel::new(StreamEncoding::Utf16Le, true);
+    ch.push(&raw_utf16);
+    ch.finish();
+    let total_bytes = ch.total_bytes();
+
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("aud-utf16".to_string()),
+        runtime: Runtime::Pwsh,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let initial = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            compact: Some(true),
+            options: ReadOptions {
+                tail_bytes: Some(16_384),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let init_hint = parse_read_hint_json(
+        initial["read_hint"]
+            .as_str()
+            .expect("oversized UTF-16LE read must emit read_hint"),
+    );
+    let mut page_size = init_hint["options"]["tail_bytes"].as_u64().unwrap() as usize;
+    assert!(
+        page_size >= 1_500,
+        "UTF-16LE read_hint tail_bytes should be >= 1500 (not degraded to ~812), got {page_size}"
+    );
+
+    let mut offset = 0u64;
+    let mut reconstructed = String::new();
+    let mut steps = 0usize;
+    while offset < total_bytes {
+        steps += 1;
+        assert!(steps <= 64, "UTF-16LE paging did not converge");
+
+        let page = read_job(
+            &ReadJobRequest {
+                log_id: Some(log.log_id.clone()),
+                stream: Some(StreamSelection::Stdout),
+                offset_bytes: Some(offset),
+                compact: Some(true),
+                options: ReadOptions {
+                    tail_bytes: Some(page_size),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+        if let Some(hint_str) = page["read_hint"].as_str() {
+            let hint = parse_read_hint_json(hint_str);
+            let shrunk = hint["options"]["tail_bytes"].as_u64().unwrap() as usize;
+            assert!(shrunk < page_size && shrunk >= 64);
+            page_size = shrunk;
+            continue;
+        }
+        assert!(
+            compact_wire_len(&page, false) <= COMPACT_SCREEN_BYTES,
+            "returned UTF-16LE page without read_hint must fit 4 KiB"
+        );
+        reconstructed.push_str(page["stdout"].as_str().unwrap());
+        let next = page["next_offset"].as_u64().unwrap();
+        assert!(next > offset, "next_offset must advance");
+        offset = next;
+    }
+
+    assert_eq!(reconstructed, expected);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn job_wait_for_output_wakes_incrementally_across_stdout_stderr_timeout_cancel_and_exit() {
+    use crate::exec::{KillReason, ProcessHandle, ProcessHandleArgs};
+    use crate::jobs::registry::{JobMode, JobRegistration};
+    use crate::jobs::service::test_support::system_exe;
+    use crate::win32::{SpawnSpec, spawn_process};
+    use std::time::{Duration, Instant};
+
+    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    if !ps_exe.is_file() {
+        return;
+    }
+
+    let reg = test_registry();
+    let script = r#"
+[Console]::Out.Write("chunk-one`n"); [Console]::Out.Flush()
+Start-Sleep -Milliseconds 150
+[Console]::Error.Write("err-two`n"); [Console]::Error.Flush()
+Start-Sleep -Milliseconds 150
+[Console]::Out.Write("chunk-three`n"); [Console]::Out.Flush()
+"#;
+    let spawned = spawn_process(&SpawnSpec {
+        executable: ps_exe.clone(),
+        args: vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            script.to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .expect("spawn streaming test job");
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Pwsh,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+        wsl: None,
+    })
+    .unwrap();
+    let job = reg
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: Some("aud-wait-out".to_string()),
+            runtime: Runtime::Pwsh,
+            distro: None,
+            command: "incremental output test".to_string(),
+            cwd: r"C:\Temp".to_string(),
+            handle,
+            requested_timeout_ms: 0,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .unwrap();
+
+    let mut out_cursor = 0u64;
+    let mut err_cursor = 0u64;
+    let mut out_all = String::new();
+    let mut err_all = String::new();
+    let mut output_wakeups = 0usize;
+    let mut saw_exited = false;
+
+    for _ in 0..16 {
+        let res = read_job(
+            &ReadJobRequest {
+                job_id: Some(job.job_id.clone()),
+                offset_bytes: Some(out_cursor),
+                stderr_offset_bytes: Some(err_cursor),
+                wait_for_output: true,
+                wait_ms: Some(8_000),
+                ..ReadJobRequest::default()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let reason = res["wait_reason"]
+            .as_str()
+            .expect("wait_for_output must populate wait_reason");
+        if let Some(s) = res["stdout"].as_str() {
+            out_all.push_str(s);
+        }
+        if let Some(s) = res["stderr"].as_str() {
+            err_all.push_str(s);
+        }
+        let next_out = res["next_offset"].as_u64().unwrap_or(out_cursor);
+        let next_err = res["next_stderr_offset"].as_u64().unwrap_or(err_cursor);
+        assert!(next_out >= out_cursor && next_err >= err_cursor);
+        out_cursor = next_out;
+        err_cursor = next_err;
+
+        match reason {
+            "output" => output_wakeups += 1,
+            "exited" => {
+                saw_exited = true;
+                break;
+            }
+            other => panic!("unexpected wait_reason during streaming job: {other}, payload={res}"),
+        }
+    }
+
+    assert!(
+        output_wakeups >= 2,
+        "expected multiple incremental output wakeups, got {output_wakeups}"
+    );
+    assert!(
+        saw_exited,
+        "expected final exited wait_reason after stream closed"
+    );
+    assert!(
+        out_all.contains("chunk-one\n") && out_all.contains("chunk-three\n"),
+        "stdout={out_all:?}"
+    );
+    assert!(err_all.contains("err-two\n"), "stderr={err_all:?}");
+
+    // Verify `timeout` and `cancelled` branches on a quiet running job.
+    let quiet_spawned = spawn_process(&SpawnSpec {
+        executable: system_exe("ping.exe"),
+        args: vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: true,
+    })
+    .unwrap();
+    let quiet_handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned: quiet_spawned,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: true,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+        wsl: None,
+    })
+    .unwrap();
+    let quiet_job = reg
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: Some("aud-wait-quiet".to_string()),
+            runtime: Runtime::Bash,
+            distro: None,
+            command: "ping 30".to_string(),
+            cwd: r"C:\Temp".to_string(),
+            handle: quiet_handle,
+            requested_timeout_ms: 0,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .unwrap();
+
+    // Deterministically wait for the initial ping banner + first reply (after which ping is
+    // silent for ~1s), then verify a short wait_for_output times out cleanly.
+    let wait_initial = tokio::time::Instant::now() + Duration::from_secs(3);
+    while quiet_job.handle.stdout().readable_bytes() < 60 && tokio::time::Instant::now() < wait_initial {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cur = quiet_job.handle.stdout().readable_bytes();
+    let t0 = Instant::now();
+    let timed = read_job(
+        &ReadJobRequest {
+            job_id: Some(quiet_job.job_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            offset_bytes: Some(cur),
+            wait_for_output: true,
+            wait_ms: Some(120),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(timed["wait_reason"], "timeout", "payload={timed}");
+    assert!(t0.elapsed() >= Duration::from_millis(80));
+
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    let cancelled = read_job(
+        &ReadJobRequest {
+            job_id: Some(quiet_job.job_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            offset_bytes: Some(cur),
+            wait_for_output: true,
+            wait_ms: Some(5_000),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        pre_cancel,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancelled["wait_reason"], "cancelled", "payload={cancelled}");
+
+    let _ = quiet_job.handle.stop(KillReason::Kill, 0).await;
+    reg.discard_job(&quiet_job.job_id);
+}

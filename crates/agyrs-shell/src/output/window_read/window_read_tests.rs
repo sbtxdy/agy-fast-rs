@@ -1,0 +1,281 @@
+use super::*;
+use crate::output::channel::ChannelConfig;
+use encoding_rs::GB18030;
+
+#[test]
+fn aligns_utf8_explicit_offset_tail_skip_and_live_trailing_char() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    // 'a' (0..1) + '中' (1..4) + partial '文' (4..6)
+    ch.push(&[b'a', 0xE4, 0xB8, 0xAD, 0xE6, 0x96]);
+
+    // Live read holds back the incomplete trailing '文'
+    let live = read_window(&ch, Some(0), 64, false, false);
+    assert_eq!(live.text, "a中");
+    assert_eq!(live.offset, 0);
+    assert_eq!(live.next_offset, 4);
+
+    // Explicit offset inside '中' backs up to byte 1
+    let mid = read_window(&ch, Some(2), 1, false, false);
+    assert_eq!(mid.text, "中");
+    assert_eq!(mid.offset, 1);
+    assert_eq!(mid.next_offset, 4);
+
+    // Complete '文' and finish
+    ch.push(&[0x87]);
+    ch.finish();
+
+    // Tail of 2 bytes opens inside '文' (3 bytes); window holds only that char so returns '文' whole
+    let tail_one = read_window(&ch, None, 2, true, false);
+    assert_eq!(tail_one.text, "文");
+    assert_eq!(tail_one.offset, 4);
+    assert_eq!(tail_one.next_offset, 7);
+
+    // Tail of 5 bytes opens inside '中' (offset 2); skips partial '中' and returns '文'
+    let tail_skip = read_window(&ch, None, 5, true, false);
+    assert_eq!(tail_skip.text, "文");
+    assert_eq!(tail_skip.offset, 4);
+    assert_eq!(tail_skip.next_offset, 7);
+}
+
+#[test]
+fn restores_cross_page_csi_and_long_osc_ansi_states() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(b"\x1b[31mhello\x1b[0m ");
+    let long_url = "https://example.com/".to_string() + &"a".repeat(320);
+    let osc = format!("\x1b]8;;{long_url}\x07CLICK\x1b]8;;\x07");
+    let osc_start = ch.total_bytes();
+    ch.push(osc.as_bytes());
+    ch.finish();
+
+    // Start mid-CSI (offset 2 is '3' inside "\x1b[31m")
+    let p1 = read_window(&ch, Some(2), 16, false, true);
+    assert_eq!(p1.text, "hello ");
+
+    // Start 300 bytes into the OSC sequence (beyond 256-byte CSI lookback)
+    let p2 = read_window(&ch, Some(osc_start + 300), 128, false, true);
+    assert_eq!(p2.text, "CLICK");
+}
+
+#[test]
+fn pages_utf16le_and_gb18030_on_character_boundaries() {
+    let ch_u16 = OutputChannel::new(StreamEncoding::Utf16Le, false);
+    // BOM + "A" + U+1F600 (D83D DE00)
+    ch_u16.push(&[0xFF, 0xFE, 0x41, 0x00, 0x3D, 0xD8]);
+    let live = read_window(&ch_u16, Some(0), 64, false, false);
+    assert_eq!(live.text, "A");
+    assert_eq!(live.next_offset, 4);
+    ch_u16.push(&[0x00, 0xDE]);
+    ch_u16.finish();
+    // Offset 6 lands on low surrogate -> backs up to byte 4
+    let surr = read_window(&ch_u16, Some(6), 2, false, false);
+    assert_eq!(surr.text, "😀");
+    assert_eq!(surr.offset, 4);
+    assert_eq!(surr.next_offset, 8);
+
+    let (gb, _, _) = GB18030.encode("中文😀结束");
+    let ch_gb = OutputChannel::new(StreamEncoding::Gb18030, false);
+    ch_gb.push(&gb[..6]); // "中文" + first 2 bytes of 4-byte emoji
+    let live_gb = read_window(&ch_gb, Some(0), 64, false, false);
+    assert_eq!(live_gb.text, "中文");
+    assert_eq!(live_gb.next_offset, 4);
+    ch_gb.push(&gb[6..]);
+    ch_gb.finish();
+    // Explicit offset 5 inside 4-byte emoji backs up to 4 and returns at least 1 whole char
+    let mid_gb = read_window(&ch_gb, Some(5), 2, false, false);
+    assert_eq!(mid_gb.text, "😀");
+    assert_eq!(mid_gb.offset, 4);
+    assert_eq!(mid_gb.next_offset, 8);
+}
+
+#[test]
+fn preview_head_and_tail_computes_overlap_and_failure_tail() {
+    // Success truncated with overlap (5000 bytes, preview 4096 -> tail 2048 overlaps 2952..4096)
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let body: String = (0..5000).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    ch.push(body.as_bytes());
+    ch.finish();
+
+    let ok_prev = preview_head_and_tail(&ch, 4096, false, true);
+    assert!(ok_prev.truncated);
+    assert_eq!(ok_prev.head.len(), 4096);
+    let tail = ok_prev.tail.as_deref().unwrap();
+    assert_eq!(tail.len(), SUCCESS_TAIL_BYTES);
+    let (from, to) = ok_prev.preview_overlap.expect("expected overlap");
+    assert_eq!(from, 5000 - SUCCESS_TAIL_BYTES);
+    assert_eq!(to, 4096);
+    // Removing overlap in compact mode concatenates head[..from] + tail seamlessly.
+    assert_eq!(format!("{}{tail}", &ok_prev.head[..from]), body);
+
+    // Failure truncated with spilled channel (memory_cap 1024, spill disabled -> TailRing holds real tail!)
+    let ch_fail = OutputChannel::with_config(ChannelConfig {
+        encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        memory_cap: 1024,
+        tail_capacity: 10 * 1024,
+        spill_cap: 0,
+        spill_dir: None,
+        raw_tap: None,
+    });
+    ch_fail.push(&vec![b'x'; 20_000]);
+    ch_fail.push(b"FINAL_FATAL_ERROR\n");
+    ch_fail.finish();
+
+    let fail_prev = preview_head_and_tail(&ch_fail, 1024, true, true);
+    assert!(fail_prev.truncated);
+    assert!(fail_prev.preview_overlap.is_none());
+    let fail_tail = fail_prev.tail.as_deref().unwrap();
+    assert_eq!(fail_tail.len(), 1024);
+    assert!(fail_tail.ends_with("FINAL_FATAL_ERROR\n"));
+}
+
+#[test]
+fn read_auto_window_aligns_gb18030_without_newlines_under_64kib() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let original = format!("a{}", "你好".repeat(15));
+    let (encoded, _, _) = encoding_rs::GB18030.encode(&original);
+    ch.push(&encoded);
+    ch.finish();
+
+    // Offset 20 lands on the second byte of a 2-byte GB18030 character starting at byte 19.
+    let page = read_window_with_fallback(&ch, Some(20), 10, false, true, encoding_rs::GB18030);
+    assert_eq!(page.offset, 19);
+    assert!(
+        !page.text.contains('\u{FFFD}'),
+        "corrupted GB18030 page: {:?}",
+        page.text
+    );
+    assert!(page.text.starts_with('好') || page.text.starts_with('你'));
+
+    // Sequential paging from 0 reconstructs the exact original string with zero replacement chars.
+    let mut cursor = 0u64;
+    let mut rebuilt = String::new();
+    while cursor < encoded.len() as u64 {
+        let p = read_window_with_fallback(&ch, Some(cursor), 7, false, true, encoding_rs::GB18030);
+        assert!(p.next_offset > cursor, "cursor must advance");
+        assert!(
+            !p.text.contains('\u{FFFD}'),
+            "unexpected replacement char in {:?}",
+            p.text
+        );
+        rebuilt.push_str(&p.text);
+        cursor = p.next_offset;
+    }
+    assert_eq!(rebuilt, original);
+}
+
+#[test]
+fn closed_osc_title_at_start_recovers_later_ansi_state_within_lookback() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(b"head\x1b");
+    ch.push(b"]0;cargo build\x07");
+    let body = "plain output line\n".repeat(400);
+    ch.push(body.as_bytes());
+    let csi_start = ch.total_bytes();
+    ch.push(b"\x1b[31mred\x1b[0m\n");
+    ch.finish();
+
+    // Seeking right inside `\x1b[31m` after `"head\x1b]0;...\x07" + 7200 bytes` recovers Csi accurately.
+    let mid_csi = csi_start + 3; // after `\x1b[3`
+    assert_eq!(ansi_state_at(&ch, mid_csi).mode, AnsiMode::Csi);
+    assert_eq!(ansi_state_at(&ch, csi_start).mode, AnsiMode::Normal);
+}
+
+fn page_all_with_fallback(
+    ch: &OutputChannel,
+    page_size: usize,
+    fallback: &'static encoding_rs::Encoding,
+) -> String {
+    let mut cursor = 0u64;
+    let mut rebuilt = String::new();
+    while cursor < ch.total_bytes() {
+        let p = read_window_with_fallback(ch, Some(cursor), page_size, false, true, fallback);
+        assert!(
+            p.next_offset > cursor,
+            "cursor must advance (page_size={page_size}, cursor={cursor})"
+        );
+        assert!(
+            !p.text.contains('\u{FFFD}'),
+            "unexpected replacement char (page_size={page_size}, cursor={cursor}): {:?}",
+            p.text
+        );
+        rebuilt.push_str(&p.text);
+        cursor = p.next_offset;
+    }
+    rebuilt
+}
+
+#[test]
+fn read_auto_window_pages_mixed_utf8_and_gb18030_lines_without_mojibake() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let (gb_mid, _, _) = GB18030.encode("国标日志第二行内容");
+    let (gb_end, _, _) = GB18030.encode("国标末尾中文结束");
+    ch.push("UTF8首行: 你好世界\n".as_bytes());
+    ch.push(&gb_mid);
+    ch.push("\nUTF8第三行: 混合编码测试\n".as_bytes());
+    ch.push(&gb_end);
+    ch.finish();
+
+    let expected = "UTF8首行: 你好世界\n国标日志第二行内容\nUTF8第三行: 混合编码测试\n国标末尾中文结束";
+    for page_size in [1, 2, 3, 5, 7, 13, 64] {
+        assert_eq!(
+            page_all_with_fallback(&ch, page_size, GB18030),
+            expected,
+            "mixed UTF-8 + GB18030 mismatch at page_size={page_size}"
+        );
+    }
+}
+
+#[test]
+fn read_auto_window_pages_utf8_bom_followed_by_gb18030_lines() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let (gb_body, _, _) = GB18030.encode("你好世界\n第二行国标中文");
+    ch.push(b"\xEF\xBB\xBF");
+    ch.push(&gb_body);
+    ch.finish();
+
+    let expected = "你好世界\n第二行国标中文";
+    for page_size in [1, 2, 3, 5, 8, 64] {
+        assert_eq!(
+            page_all_with_fallback(&ch, page_size, GB18030),
+            expected,
+            "UTF-8 BOM + GB18030 mismatch at page_size={page_size}"
+        );
+    }
+}
+
+#[test]
+fn read_auto_window_pages_windows1252_and_shift_jis_mixed_with_multibyte_utf8() {
+    // 1. Windows-1252 (single-byte fallback) mixed with multi-byte UTF-8 lines.
+    let ch_win = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_win.push(b"caf\xE9\n");
+    ch_win.push("UTF8中文😀行\n".as_bytes());
+    ch_win.push(b"r\xE9sum\xE9");
+    ch_win.finish();
+
+    let expected_win = "café\nUTF8中文😀行\nrésumé";
+    for page_size in [1, 2, 3, 4, 5, 9] {
+        assert_eq!(
+            page_all_with_fallback(&ch_win, page_size, encoding_rs::WINDOWS_1252),
+            expected_win,
+            "windows-1252 + UTF-8 mismatch at page_size={page_size}"
+        );
+    }
+
+    // 2. Shift_JIS (non-GB multi-byte fallback) mixed with multi-byte UTF-8 lines.
+    let ch_sjis = OutputChannel::new(StreamEncoding::Auto, true);
+    let (sjis1, _, _) = encoding_rs::SHIFT_JIS.encode("日本語ログ一行目");
+    let (sjis2, _, _) = encoding_rs::SHIFT_JIS.encode("テスト完了");
+    ch_sjis.push(&sjis1);
+    ch_sjis.push("\nUTF8混合行: 你好😀\n".as_bytes());
+    ch_sjis.push(&sjis2);
+    ch_sjis.finish();
+
+    let expected_sjis = "日本語ログ一行目\nUTF8混合行: 你好😀\nテスト完了";
+    for page_size in [1, 2, 3, 5, 7, 11] {
+        assert_eq!(
+            page_all_with_fallback(&ch_sjis, page_size, encoding_rs::SHIFT_JIS),
+            expected_sjis,
+            "shift_jis + UTF-8 mismatch at page_size={page_size}"
+        );
+    }
+}

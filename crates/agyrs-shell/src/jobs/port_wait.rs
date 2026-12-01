@@ -1,0 +1,545 @@
+//! Dual-stack (`127.0.0.1` + `::1`) loopback TCP port readiness waiter with
+//! Windows Job Object / process-tree ownership verification, foreign-listener backoff,
+//! and concurrent `abort_on_text` monitoring.
+
+use crate::jobs::registry::JobRecord;
+use crate::jobs::service::StreamSelection;
+use crate::jobs::text_wait::{
+    SearchResume, TextMatch, WaitOptions, drain_buffered_abort_literals, wait_for_abort_literals,
+};
+use crate::win32::{PortOwnerInfo, lookup_port_owner, probe_loopback_port_owners};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+const CONNECT_TIMEOUT_MS: u64 = 350;
+const RETRY_DISCONNECTED_MS: u64 = 50;
+const TABLE_POLL_SCHEDULE_MS: [u64; 6] = [2, 4, 8, 12, 16, 25];
+const FOREIGN_BACKOFF_MIN_MS: u64 = 50;
+const FOREIGN_BACKOFF_MAX_MS: u64 = 200;
+
+/// Specification for waiting on a job-owned loopback TCP listener port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyPortSpec {
+    pub port: u16,
+    #[serde(default)]
+    pub abort_on_text: Vec<String>,
+    #[serde(default)]
+    pub abort_stream: StreamSelection,
+    #[serde(default)]
+    pub case_insensitive: bool,
+}
+
+/// Outcome of waiting for a job-owned loopback TCP listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PortWaitOutcome {
+    pub wait_reason: &'static str,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_by_job: Option<bool>,
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    pub matched: Option<TextMatch>,
+    #[serde(skip_serializing_if = "SearchResume::is_absent")]
+    pub search_resume: Option<SearchResume>,
+}
+
+impl PortWaitOutcome {
+    fn status(wait_reason: &'static str, port: u16) -> Self {
+        Self {
+            wait_reason,
+            port,
+            host: None,
+            owner_pid: None,
+            owned_by_job: None,
+            matched: None,
+            search_resume: None,
+        }
+    }
+
+    fn aborted(port: u16, matched: TextMatch) -> Self {
+        Self {
+            matched: Some(matched),
+            ..Self::status("aborted_on_text", port)
+        }
+    }
+}
+
+/// Wait until `job` owns a loopback TCP listener on `spec.port` (checking both `127.0.0.1` and `::1`),
+/// while concurrently monitoring `spec.abort_on_text` (when non-empty), process exit, timeout, and cancellation.
+pub async fn wait_for_port(
+    job: &JobRecord,
+    spec: &ReadyPortSpec,
+    opts: &WaitOptions,
+    cancel: CancellationToken,
+) -> PortWaitOutcome {
+    if spec.abort_on_text.is_empty() {
+        return wait_for_port_only(job, spec.port, opts.wait_ms, cancel).await;
+    }
+
+    let child_cancel = cancel.child_token();
+    let port_fut = wait_for_port_only(job, spec.port, opts.wait_ms, child_cancel.clone());
+    let abort_fut = wait_for_abort_literals(
+        job,
+        &spec.abort_on_text,
+        spec.abort_stream,
+        spec.case_insensitive,
+        opts,
+        child_cancel.clone(),
+    );
+    tokio::pin!(port_fut);
+    tokio::pin!(abort_fut);
+
+    enum FirstDone {
+        Port(PortWaitOutcome),
+        Abort(crate::jobs::text_wait::TextWaitOutcome),
+    }
+
+    let first = tokio::select! {
+        p = &mut port_fut => FirstDone::Port(p),
+        a = &mut abort_fut => FirstDone::Abort(a),
+    };
+
+    match first {
+        FirstDone::Port(mut port_out) => {
+            child_cancel.cancel();
+            let abort_out = abort_fut.await;
+            if let Some(fail_match) = abort_out.matched {
+                return PortWaitOutcome::aborted(spec.port, fail_match);
+            }
+            if matches!(port_out.wait_reason, "timeout" | "cancelled") {
+                port_out.search_resume = abort_out.search_resume;
+                return port_out;
+            }
+            if matches!(port_out.wait_reason, "listening" | "exited")
+                && let Some(fail_match) =
+                    drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
+            {
+                return PortWaitOutcome::aborted(spec.port, fail_match);
+            }
+            port_out
+        }
+        FirstDone::Abort(abort_out) => {
+            if let Some(fail_match) = abort_out.matched {
+                child_cancel.cancel();
+                let _ = port_fut.await;
+                return PortWaitOutcome::aborted(spec.port, fail_match);
+            }
+            let mut port_out = port_fut.await;
+            if matches!(port_out.wait_reason, "timeout" | "cancelled") {
+                port_out.search_resume = abort_out.search_resume;
+                return port_out;
+            }
+            if matches!(port_out.wait_reason, "listening" | "exited")
+                && let Some(fail_match) =
+                    drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
+            {
+                return PortWaitOutcome::aborted(spec.port, fail_match);
+            }
+            port_out
+        }
+    }
+}
+
+fn drain_buffered_abort_after(
+    job: &JobRecord,
+    spec: &ReadyPortSpec,
+    opts: &WaitOptions,
+    resume: Option<&SearchResume>,
+) -> Option<TextMatch> {
+    let drain_opts = WaitOptions {
+        offset_bytes: resume.and_then(|sr| sr.offset_bytes).or(opts.offset_bytes),
+        stderr_offset_bytes: resume
+            .and_then(|sr| sr.stderr_offset_bytes)
+            .or(opts.stderr_offset_bytes),
+        ..*opts
+    };
+    drain_buffered_abort_literals(
+        job,
+        &spec.abort_on_text,
+        spec.abort_stream,
+        spec.case_insensitive,
+        &drain_opts,
+    )
+}
+
+enum ProbeResult {
+    Listening {
+        host: &'static str,
+        owner: PortOwnerInfo,
+    },
+    Exited,
+}
+
+enum DualProbeStep {
+    Listening {
+        host: &'static str,
+        owner: PortOwnerInfo,
+    },
+    Foreign(PortOwnerInfo),
+    Unbound,
+    TableUnavailable,
+}
+
+fn verify_and_connect_owned(
+    host: &'static str,
+    ip: IpAddr,
+    port: u16,
+    pid: u32,
+    job: Option<&crate::win32::CommandJob>,
+) -> Option<PortOwnerInfo> {
+    let addr = SocketAddr::new(ip, port);
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS)).ok()?;
+    drop(stream);
+    lookup_port_owner(host, port, pid, job).ok()
+}
+
+fn probe_dual_stack_once(port: u16, pid: u32, job: Option<&crate::win32::CommandJob>) -> DualProbeStep {
+    let Ok((v4, v6)) = probe_loopback_port_owners(port, pid, job) else {
+        return DualProbeStep::TableUnavailable;
+    };
+
+    // Check job-owned listeners first (127.0.0.1 preferred over ::1), confirming real TCP
+    // accept readiness with a fast connect now that the kernel table guarantees `LISTEN`.
+    let candidates = [
+        ("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST), v4),
+        ("::1", IpAddr::V6(Ipv6Addr::LOCALHOST), v6),
+    ];
+    for (host, ip, info) in candidates {
+        if info.owned_by_job == Some(true)
+            && let Some(confirmed) = verify_and_connect_owned(host, ip, port, pid, job)
+            && confirmed.owned_by_job == Some(true)
+        {
+            return DualProbeStep::Listening {
+                host,
+                owner: confirmed,
+            };
+        }
+    }
+
+    // Preserve foreign-listener diagnostics for timeout reporting.
+    if v4.owner_pid.is_some() {
+        return DualProbeStep::Foreign(v4);
+    }
+    if v6.owner_pid.is_some() {
+        return DualProbeStep::Foreign(v6);
+    }
+    DualProbeStep::Unbound
+}
+
+async fn probe_single_host_fallback(
+    job: &JobRecord,
+    host: &'static str,
+    ip: IpAddr,
+    port: u16,
+    last_owner: Arc<Mutex<Option<PortOwnerInfo>>>,
+) -> ProbeResult {
+    let addr = SocketAddr::new(ip, port);
+    let mut foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
+
+    loop {
+        if job.handle.is_exited() || !job.is_running() {
+            return ProbeResult::Exited;
+        }
+
+        let handle = Arc::clone(&job.handle);
+        let pid = job.pid();
+        let probe_res = tokio::task::spawn_blocking(move || {
+            let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS)).ok()?;
+            drop(stream);
+            lookup_port_owner(host, port, pid, handle.command_job()).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(owner) = probe_res {
+            {
+                let mut slot = last_owner.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(owner);
+            }
+
+            if job.handle.is_exited() || !job.is_running() {
+                return ProbeResult::Exited;
+            }
+            if owner.owned_by_job == Some(true) {
+                return ProbeResult::Listening { host, owner };
+            }
+
+            let wait = Duration::from_millis(foreign_backoff_ms);
+            foreign_backoff_ms = (foreign_backoff_ms.saturating_mul(2)).min(FOREIGN_BACKOFF_MAX_MS);
+            tokio::time::sleep(wait).await;
+        } else {
+            foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
+            tokio::time::sleep(Duration::from_millis(RETRY_DISCONNECTED_MS)).await;
+        }
+    }
+}
+
+async fn probe_dual_stack(
+    job: &JobRecord,
+    port: u16,
+    last_owner: Arc<Mutex<Option<PortOwnerInfo>>>,
+) -> ProbeResult {
+    let mut poll_step = 0usize;
+    let mut foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
+
+    loop {
+        if job.handle.is_exited() || !job.is_running() {
+            return ProbeResult::Exited;
+        }
+
+        let handle = Arc::clone(&job.handle);
+        let pid = job.pid();
+        let step =
+            tokio::task::spawn_blocking(move || probe_dual_stack_once(port, pid, handle.command_job()))
+                .await
+                .unwrap_or(DualProbeStep::TableUnavailable);
+
+        if job.handle.is_exited() || !job.is_running() {
+            return ProbeResult::Exited;
+        }
+
+        match step {
+            DualProbeStep::Listening { host, owner } => {
+                let mut slot = last_owner.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(owner);
+                return ProbeResult::Listening { host, owner };
+            }
+            DualProbeStep::Foreign(owner) => {
+                {
+                    let mut slot = last_owner.lock().unwrap_or_else(|e| e.into_inner());
+                    *slot = Some(owner);
+                }
+                poll_step = 0;
+                let wait = Duration::from_millis(foreign_backoff_ms);
+                foreign_backoff_ms = (foreign_backoff_ms.saturating_mul(2)).min(FOREIGN_BACKOFF_MAX_MS);
+                tokio::time::sleep(wait).await;
+            }
+            DualProbeStep::Unbound => {
+                foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
+                let wait_ms = TABLE_POLL_SCHEDULE_MS[poll_step.min(TABLE_POLL_SCHEDULE_MS.len() - 1)];
+                poll_step = poll_step.saturating_add(1);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            DualProbeStep::TableUnavailable => {
+                let probe_v4 = probe_single_host_fallback(
+                    job,
+                    "127.0.0.1",
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                    Arc::clone(&last_owner),
+                );
+                let probe_v6 = probe_single_host_fallback(
+                    job,
+                    "::1",
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    port,
+                    Arc::clone(&last_owner),
+                );
+                return tokio::select! {
+                    biased;
+                    res = probe_v4 => res,
+                    res = probe_v6 => res,
+                };
+            }
+        }
+    }
+}
+
+async fn wait_for_port_only(
+    job: &JobRecord,
+    port: u16,
+    wait_ms: u64,
+    cancel: CancellationToken,
+) -> PortWaitOutcome {
+    if cancel.is_cancelled() {
+        return PortWaitOutcome::status("cancelled", port);
+    }
+    if !job.is_running() || job.handle.is_exited() {
+        return PortWaitOutcome::status("exited", port);
+    }
+
+    let last_owner: Arc<Mutex<Option<PortOwnerInfo>>> = Arc::new(Mutex::new(None));
+    let mut finished_rx = job.subscribe_finished();
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+    tokio::pin!(sleep);
+
+    let probe = probe_dual_stack(job, port, Arc::clone(&last_owner));
+    tokio::pin!(probe);
+
+    let outcome = tokio::select! {
+        biased;
+        () = cancel.cancelled() => ("cancelled", None, None),
+        _ = finished_rx.wait_for(|done| *done) => ("exited", None, None),
+        res = &mut probe => match res {
+            ProbeResult::Listening { host, owner } => ("listening", Some(host), Some(owner)),
+            ProbeResult::Exited => ("exited", None, None),
+        },
+        () = &mut sleep => ("timeout", None, None),
+    };
+
+    let owner_info = outcome
+        .2
+        .or_else(|| *last_owner.lock().unwrap_or_else(|e| e.into_inner()));
+
+    PortWaitOutcome {
+        host: outcome.1.map(str::to_string),
+        owner_pid: owner_info.and_then(|o| o.owner_pid),
+        owned_by_job: owner_info.and_then(|o| o.owned_by_job),
+        ..PortWaitOutcome::status(outcome.0, port)
+    }
+}
+
+#[cfg(test)]
+mod buffered_abort_tests {
+    use super::*;
+    use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
+    use crate::jobs::registry::{AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits};
+    use crate::output::StreamEncoding;
+    use crate::win32::{SpawnSpec, spawn_process};
+    use std::path::PathBuf;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn listening_port_drains_buffered_abort_on_text_deterministically() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let ps_exe = PathBuf::from(root)
+            .join("System32")
+            .join(r"WindowsPowerShell\v1.0\powershell.exe");
+        if !ps_exe.is_file() {
+            return;
+        }
+        // Emit >300 KiB single line ending in FATAL_PORT_ABORT and immediately bind the port.
+        // Multiple 64 KiB pages force abort_fut to yield while port_fut observes listening first.
+        let script = format!(
+            "[Console]::Out.Write(('x' * 300000) + \"FATAL_PORT_ABORT`n\"); [Console]::Out.Flush(); \
+             $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, {port}); \
+             $l.Start(); Start-Sleep -Seconds 15; $l.Stop()"
+        );
+        let spawned = spawn_process(&SpawnSpec {
+            executable: ps_exe,
+            args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                script,
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        })
+        .expect("spawn powershell listener");
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Pwsh,
+            cwd: std::env::temp_dir(),
+            merge_stderr: false,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .unwrap();
+        let reg = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+        let job = reg
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: None,
+                runtime: Runtime::Pwsh,
+                distro: None,
+                command: "port buffered abort test".to_string(),
+                cwd: r"C:\Temp".to_string(),
+                handle,
+                requested_timeout_ms: 0,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+
+        // Wait until BOTH the port is accepting connections AND all >300 KiB stdout bytes are buffered.
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        let mut listening = false;
+        while Instant::now() < ready_deadline {
+            if !listening && TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+                listening = true;
+            }
+            if listening && job.handle.stdout().readable_bytes() >= 300_016 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(listening, "child listener did not bind in time");
+        assert!(
+            job.handle.stdout().readable_bytes() >= 300_016,
+            "expected >300 KiB buffered stdout, got {}",
+            job.handle.stdout().readable_bytes()
+        );
+
+        let spec = ReadyPortSpec {
+            port,
+            abort_on_text: vec!["FATAL_PORT_ABORT".to_string()],
+            abort_stream: StreamSelection::Both,
+            case_insensitive: false,
+        };
+        let opts = WaitOptions {
+            wait_ms: 5_000,
+            ..WaitOptions::default()
+        };
+        for _ in 0..5 {
+            let outcome = wait_for_port(&job, &spec, &opts, CancellationToken::new()).await;
+            assert_eq!(
+                outcome.wait_reason, "aborted_on_text",
+                "listening must not swallow buffered abort_on_text: {outcome:?}"
+            );
+            let m = outcome.matched.expect("abort match");
+            assert_eq!(m.stream, "stdout");
+            assert_eq!(m.text, "FATAL_PORT_ABORT");
+        }
+
+        // Also verify pre-buffered stderr abort when port is already listening.
+        job.handle.stderr().push(b"FATAL_STDERR_BIND\n");
+        let stderr_spec = ReadyPortSpec {
+            port,
+            abort_on_text: vec!["FATAL_STDERR_BIND".to_string()],
+            abort_stream: StreamSelection::Stderr,
+            case_insensitive: false,
+        };
+        let drain_hit = drain_buffered_abort_after(&job, &stderr_spec, &opts, None);
+        assert_eq!(
+            drain_hit.as_ref().map(|m| m.text.as_str()),
+            Some("FATAL_STDERR_BIND")
+        );
+        let outcome2 = wait_for_port(&job, &stderr_spec, &opts, CancellationToken::new()).await;
+        assert_eq!(outcome2.wait_reason, "aborted_on_text");
+        assert_eq!(outcome2.matched.unwrap().stream, "stderr");
+
+        reg.kill_all_jobs().await;
+    }
+}
+
+#[cfg(test)]
+#[path = "port_wait_tests.rs"]
+mod tests;

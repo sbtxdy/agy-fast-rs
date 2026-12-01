@@ -1,0 +1,221 @@
+//! Shared complete-line raw reading, newline scanning, line-start rewinding,
+//! and byte-offset-to-char-index mapping primitives for `log_lines` and `text_wait`.
+
+use crate::output::channel::OutputChannel;
+use crate::output::spill::SpillReader;
+use crate::shared::limits::MAX_REGEX_LINE;
+
+const SCAN_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Single-handle sequential/random raw reader over an [`OutputChannel`], serving the in-memory
+/// head directly and reusing one verified [`SpillReader`] handle for spilled bytes.
+pub struct RawReader<'a> {
+    channel: &'a OutputChannel,
+    mem_len: u64,
+    spill: Option<SpillReader>,
+    readable: u64,
+    error: Option<String>,
+}
+
+impl<'a> RawReader<'a> {
+    pub fn new(channel: &'a OutputChannel) -> Self {
+        let head = channel.head_bytes() as u64;
+        let (spill, readable, error) = match channel.open_spill_reader() {
+            Ok(Some((reader, readable))) => (Some(reader), readable, channel.spill_error()),
+            Ok(None) => (None, head, channel.spill_error()),
+            Err(err) => (None, head, Some(err)),
+        };
+        Self {
+            channel,
+            mem_len: head.min(readable),
+            spill,
+            readable,
+            error,
+        }
+    }
+
+    pub fn has_spill(&self) -> bool {
+        self.spill.is_some()
+    }
+
+    pub fn readable(&self) -> u64 {
+        self.readable
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn into_error(self) -> Option<String> {
+        self.error
+    }
+
+    /// Read up to `dst.len()` bytes at `offset` directly into a reusable slice (zero-memset hot path).
+    pub fn read_slice(&mut self, offset: u64, dst: &mut [u8]) -> usize {
+        if offset >= self.readable || dst.is_empty() {
+            return 0;
+        }
+        let want = (self.readable - offset).min(dst.len() as u64) as usize;
+        let end_req = offset.saturating_add(want as u64);
+        if end_req <= self.mem_len || self.spill.is_none() {
+            let mut tmp = Vec::new();
+            self.channel
+                .read_memory_head_into(offset as usize, want, &mut tmp);
+            let n = tmp.len().min(want);
+            dst[..n].copy_from_slice(&tmp[..n]);
+            return n;
+        }
+        if let Some(ref mut reader) = self.spill {
+            match reader.read_at_slice(offset, &mut dst[..want]) {
+                Ok(n) => return n,
+                Err(err) => {
+                    self.spill = None;
+                    self.channel.record_spill_read_error(err.clone());
+                    self.readable = self.mem_len;
+                    self.error = Some(err);
+                }
+            }
+        }
+        if offset < self.readable {
+            let fallback_want = (self.readable - offset).min(dst.len() as u64) as usize;
+            let mut tmp = Vec::new();
+            self.channel
+                .read_memory_head_into(offset as usize, fallback_want, &mut tmp);
+            let n = tmp.len().min(fallback_want);
+            dst[..n].copy_from_slice(&tmp[..n]);
+            return n;
+        }
+        0
+    }
+
+    pub fn read_into(&mut self, offset: u64, max_len: usize, buf: &mut Vec<u8>) {
+        buf.clear();
+        if offset >= self.readable || max_len == 0 {
+            return;
+        }
+        let want = (self.readable - offset).min(max_len as u64) as usize;
+        let end_req = offset.saturating_add(want as u64);
+        if end_req <= self.mem_len || self.spill.is_none() {
+            self.channel.read_memory_head_into(offset as usize, want, buf);
+            return;
+        }
+        if let Some(ref mut reader) = self.spill {
+            match reader.read_at_into(offset, want, buf) {
+                Ok(()) => return,
+                Err(err) => {
+                    self.spill = None;
+                    self.channel.record_spill_read_error(err.clone());
+                    self.readable = self.mem_len;
+                    self.error = Some(err);
+                }
+            }
+        }
+        if offset < self.readable {
+            let fallback_want = (self.readable - offset).min(max_len as u64) as usize;
+            self.channel
+                .read_memory_head_into(offset as usize, fallback_want, buf);
+        }
+    }
+}
+
+/// Find the next LF byte (or aligned UTF-16LE `[0x0A, 0x00]`) at or after `pos`.
+pub fn newline_forward(bytes: &[u8], pos: usize, wide: bool) -> Option<usize> {
+    if !wide {
+        return memchr::memchr(b'\n', &bytes[pos..]).map(|r| pos + r);
+    }
+    let start = pos - (pos % 2);
+    let mut scan = start;
+    while scan + 1 < bytes.len() {
+        let rel = memchr::memchr(b'\n', &bytes[scan..])?;
+        let idx = scan + rel;
+        if idx.is_multiple_of(2) && idx + 1 < bytes.len() && bytes[idx + 1] == 0 {
+            return Some(idx);
+        }
+        scan = idx + 1;
+    }
+    None
+}
+
+/// Find the nearest LF byte (or aligned UTF-16LE `[0x0A, 0x00]`) at or before `pos`.
+pub fn newline_backward(bytes: &[u8], pos: usize, wide: bool) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if !wide {
+        let end = (pos + 1).min(bytes.len());
+        return memchr::memrchr(b'\n', &bytes[..end]);
+    }
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mut end = ((pos - (pos % 2)).min(bytes.len().saturating_sub(2))) + 1;
+    while end > 0 {
+        let idx = memchr::memrchr(b'\n', &bytes[..end])?;
+        if idx % 2 == 0 && idx + 1 < bytes.len() && bytes[idx + 1] == 0 {
+            return Some(idx);
+        }
+        end = idx;
+    }
+    None
+}
+
+/// Strip a trailing `\n` and optional preceding `\r` from a decoded line.
+pub fn strip_line_ending(s: &str) -> &str {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_suffix('\r').unwrap_or(s)
+}
+
+/// Rewind `offset` back to the start of its enclosing line within `4 * MAX_REGEX_LINE + 8` bytes.
+/// Returns `(line_start, scan_cursor, skipping_overlong_line)`.
+pub fn rewind_to_line_start(reader: &mut RawReader<'_>, offset: u64, wide: bool) -> (u64, u64, bool) {
+    let unit = if wide { 2u64 } else { 1u64 };
+    let aligned = offset - if wide { offset % 2 } else { 0 };
+    let max_lookback = (4 * MAX_REGEX_LINE + 8) as u64;
+    let floor = aligned.saturating_sub(max_lookback);
+    let mut end = aligned;
+    let mut raw = Vec::new();
+    while end > floor {
+        let begin = end.saturating_sub(SCAN_CHUNK_BYTES as u64).max(floor);
+        reader.read_into(begin, (end - begin) as usize, &mut raw);
+        if raw.len() as u64 != end - begin {
+            return (aligned, aligned, false);
+        }
+        if raw.len() >= unit as usize
+            && let Some(lf) = newline_backward(&raw, raw.len() - unit as usize, wide)
+        {
+            let line_start = begin + lf as u64 + unit;
+            return (line_start, line_start, false);
+        }
+        end = begin;
+    }
+    let skipping = floor > 0 && end == floor;
+    let scan_pos = if skipping { aligned } else { end };
+    (end, scan_pos, skipping)
+}
+
+/// Map a source byte offset into `raw_line` via monotonic `byte_at(char_idx)`, rounding down
+/// to a UTF-8 char boundary.
+pub fn index_at_byte<F>(raw_line: &str, line_end: u64, target_offset: u64, byte_at: &F) -> usize
+where
+    F: Fn(usize) -> u64,
+{
+    if target_offset <= byte_at(0) {
+        return 0;
+    }
+    if target_offset >= line_end {
+        return raw_line.len();
+    }
+    let mut boundaries: Vec<usize> = raw_line.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(raw_line.len());
+    let mut low = 0usize;
+    let mut high = boundaries.len() - 1;
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if byte_at(boundaries[mid]) <= target_offset {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    boundaries[low]
+}

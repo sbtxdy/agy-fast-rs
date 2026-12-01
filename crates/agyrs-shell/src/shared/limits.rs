@@ -1,0 +1,57 @@
+//! Canonical execution, job, output and protocol limits (SSOT).
+
+pub const MIN_TIMEOUT_MS: u64 = 1_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Ceiling for one foreground call: must return before typical 60s MCP client timeouts.
+pub const FOREGROUND_MS: u64 = 45_000;
+pub const QUEUE_FLOOR_MS: u64 = 250;
+pub const MAX_CONCURRENCY: usize = 4;
+
+pub const MAX_BACKGROUND_JOBS: usize = 16;
+pub const MAX_ACTIVE_PROCESSES: usize = 32;
+pub const MAX_RETAINED_JOBS: usize = 32;
+pub const SPILL_CAP_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_RETAINED_SPILL_BYTES: u64 = 256 * 1024 * 1024;
+pub const SPILL_TOTAL_CAP_BYTES: u64 = 512 * 1024 * 1024;
+
+pub const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
+pub const MAX_JOB_WAIT_MS: u64 = 50_000;
+pub const KILL_SETTLE_WAIT_MS: u64 = 2_400;
+
+pub const MAX_GRACEFUL_MS: u64 = 15_000;
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
+pub const HEARTBEAT_MS: u64 = 5_000;
+pub const MIN_HEARTBEAT_INTERVAL_MS: u64 = 3_000;
+pub const PROMPT_SILENCE_MS: u64 = 4_000;
+pub const KILL_GRACE_MS: u64 = 1_500;
+pub const EXIT_DRAIN_MS: u64 = 250;
+pub const SPILL_FLUSH_TIMEOUT_MS: u64 = 5_000;
+pub const SPAWN_PATH_CHECK_MS: u64 = 300;
+pub const AUDIT_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+pub const OUTPUT_CAP_BYTES: usize = 64 * 1024;
+pub const CHANNEL_MEMORY_CAP_BYTES: usize = 512 * 1024;
+pub const DEFAULT_PREVIEW_BYTES: usize = 16 * 1024;
+pub const MIN_PREVIEW_BYTES: usize = 1_024;
+pub const FAILURE_TAIL_BYTES: usize = 8 * 1024;
+pub const COMPACT_SCREEN_BYTES: usize = 4_096;
+
+pub const CWD_PROBE_TIMEOUT_MS: u64 = 2_500;
+pub const ROOTS_TIMEOUT_MS: u64 = 2_500;
+pub const ROOTS_CACHE_TTL_MS: u64 = 3_000;
+/// Extended roots cache TTL for verified client roots when the client advertises
+/// `capabilities.roots.listChanged: true`.
+pub const ROOTS_LIST_CHANGED_CACHE_TTL_MS: u64 = 60_000;
+
+pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
+pub const MAX_CLI_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PATTERN_LENGTH: usize = 4_096;
+pub const MAX_REGEX_LINE: usize = 256 * 1024;
+pub const MAX_MATCHES_CAP: usize = 1_000;
+pub const MAX_ABORT_TEXT_ITEMS: usize = 16;
+pub const MAX_BATCH_COMMANDS: usize = 8;
+pub const MAX_PORT: u16 = 65_535;
+
+pub const RUNTIME_NAMES: [&str; 4] = ["bash", "pwsh", "python", "wsl"];

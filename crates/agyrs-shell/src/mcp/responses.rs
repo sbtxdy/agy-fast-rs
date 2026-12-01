@@ -1,0 +1,214 @@
+//! MCP tool response formatting, `structuredContent` envelope wrapping, and error responses.
+//!
+//! All payload compacting, healthy `doctor` projection, `previewOverlap` deduplication,
+//! canonical key ordering, and 4 KiB screen checks live in [`crate::shared::present`].
+
+use crate::diag::PidSummary;
+use crate::jobs::StreamSelection;
+use crate::shared::limits::COMPACT_SCREEN_BYTES;
+use crate::shared::present::{PresentOptions, present_to_json_string, present_value};
+use crate::shared::settings::{configured_preview_bytes, is_structured_content_enabled, use_compact};
+use serde_json::{Map, Value, json};
+
+/// Returns `Some(4096)` when the active connection is in 4 KiB compact text-only mode
+/// (compact enabled, `structuredContent` disabled, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES == 4096`).
+pub fn compact_text_budget(compact: Option<bool>) -> Option<usize> {
+    if use_compact(compact)
+        && !is_structured_content_enabled()
+        && configured_preview_bytes() == COMPACT_SCREEN_BYTES
+    {
+        Some(COMPACT_SCREEN_BYTES)
+    } else {
+        None
+    }
+}
+
+fn stream_name(sel: Option<StreamSelection>) -> Option<&'static str> {
+    match sel {
+        Some(StreamSelection::Stdout) => Some("stdout"),
+        Some(StreamSelection::Stderr) => Some("stderr"),
+        Some(StreamSelection::Both) | None => None,
+    }
+}
+
+/// Apply the unified presentation pipeline to an MCP tool payload.
+pub(crate) fn present_mcp_payload(
+    payload: Value,
+    compact: bool,
+    omit_unselected_cursors: bool,
+    selected_stream: Option<StreamSelection>,
+) -> Value {
+    present_value(
+        payload,
+        PresentOptions::new(compact, omit_unselected_cursors, stream_name(selected_stream)),
+    )
+}
+
+fn wrap_presented_text(text: String, presented: Value, is_error: bool, include_structured: bool) -> Value {
+    let mut out = Map::new();
+    out.insert("content".to_string(), json!([{ "type": "text", "text": text }]));
+    if is_error {
+        out.insert("isError".to_string(), Value::Bool(true));
+    } else if include_structured {
+        out.insert("structuredContent".to_string(), presented);
+    }
+    Value::Object(out)
+}
+
+fn wrap_tool_result(presented: Value, is_error: bool, include_structured: bool) -> Value {
+    let text = serde_json::to_string(&presented).expect("JSON Value serializes to string");
+    wrap_presented_text(text, presented, is_error, include_structured)
+}
+
+/// Format a normal MCP JSON tool result, attaching `structuredContent` when enabled.
+pub fn tool_ok_json(payload: Value, compact: Option<bool>, omit_unselected_cursors: bool) -> Value {
+    tool_read_ok_json(payload, compact, omit_unselected_cursors, None)
+}
+
+/// Format a diagnostic JSON tool result, injecting `pid_summary` ahead of long listener/owner
+/// lists when 4 KiB compact text mode overflows.
+pub(crate) fn tool_ok_json_with_pid_summary(
+    mut payload: Value,
+    compact: Option<bool>,
+    build_summary: impl FnOnce() -> Option<PidSummary>,
+) -> Value {
+    if let Some(budget) = compact_text_budget(compact) {
+        let (presented, text) =
+            present_to_json_string(payload.clone(), PresentOptions::compact_screen(false));
+        if text.len() <= budget {
+            return wrap_presented_text(text, presented, false, false);
+        }
+        if let Some(summary) = build_summary()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "pid_summary".to_string(),
+                serde_json::to_value(summary).expect("PidSummary serializes to JSON"),
+            );
+            return tool_ok_json(payload, compact, false);
+        }
+        return wrap_presented_text(text, presented, false, false);
+    }
+    tool_ok_json(payload, compact, false)
+}
+
+/// Variant of [`tool_ok_json`] used by `log_read` and `job_wait` so unselected empty streams
+/// can be omitted cleanly in compact terminal reads.
+pub(crate) fn tool_read_ok_json(
+    payload: Value,
+    compact: Option<bool>,
+    omit_unselected_cursors: bool,
+    selected_stream: Option<StreamSelection>,
+) -> Value {
+    let presented = present_mcp_payload(
+        payload,
+        use_compact(compact),
+        omit_unselected_cursors,
+        selected_stream,
+    );
+    wrap_tool_result(presented, false, is_structured_content_enabled())
+}
+
+fn tool_error_text(text: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": true,
+    })
+}
+
+/// Format an invalid-arguments MCP `-32602` tool error result (without `structuredContent`).
+pub fn tool_invalid_params(tool_name: &str, message: &str) -> Value {
+    tool_error_text(format!(
+        "MCP error -32602: Invalid arguments for tool {tool_name}: {message}"
+    ))
+}
+
+/// Format an unknown-tool MCP `-32602` tool error result (without `structuredContent`).
+pub(crate) fn tool_not_found(tool_name: &str) -> Value {
+    tool_error_text(format!("MCP error -32602: Tool {tool_name} not found"))
+}
+
+/// Format a structured JSON tool error (used for `doctor` and `wsl_doctor` working directory timeouts).
+/// Always sets `isError: true` and omits `structuredContent`.
+pub fn tool_error_json(payload: Value, compact: Option<bool>) -> Value {
+    let presented = present_mcp_payload(payload, use_compact(compact), false, None);
+    wrap_tool_result(presented, true, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_invalid_params_matches_sdk_format_without_structured_content() {
+        let err = tool_invalid_params("doctor", "doctor.which expects one program name.");
+        assert_eq!(err["isError"], Value::Bool(true));
+        assert!(err.get("structuredContent").is_none());
+        let text = err["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "MCP error -32602: Invalid arguments for tool doctor: doctor.which expects one program name."
+        );
+    }
+
+    #[test]
+    fn tool_error_json_sets_is_error_and_omits_structured_content() {
+        let err = tool_error_json(json!({ "ok": false, "hint": "timed out" }), Some(true));
+        assert_eq!(err["isError"], Value::Bool(true));
+        assert!(err.get("structuredContent").is_none());
+        let body: Value = serde_json::from_str(err["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], Value::Bool(false));
+        assert_eq!(body["hint"], Value::String("timed out".to_string()));
+        assert!(body.get("error_code").is_none());
+    }
+
+    #[test]
+    fn diagnostic_ordering_places_pid_summary_ahead_of_owners_and_listeners() {
+        let payload = json!({
+            "owners": [{ "pid": 42 }],
+            "server": { "pid": 1 },
+            "ok": true,
+            "pid_summary": { "total": 1, "pids": [42] },
+            "path": "C:\\demo.txt",
+            "truncated": false
+        });
+        let presented = present_mcp_payload(payload, true, false, None);
+        let keys: Vec<&str> = presented
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let pid_pos = keys.iter().position(|k| *k == "pid_summary").unwrap();
+        let owners_pos = keys.iter().position(|k| *k == "owners").unwrap();
+        assert_eq!(keys[0], "ok");
+        assert!(pid_pos < owners_pos);
+        assert!(!keys.contains(&"truncated"));
+    }
+
+    #[test]
+    fn compact_terminal_single_stream_read_omits_empty_unselected_stream() {
+        let payload = json!({
+            "job_id": "job-1",
+            "status": "exited",
+            "still_running": false,
+            "exit_code": 0,
+            "stdout": "early",
+            "stdout_offset": 0,
+            "next_offset": 5,
+            "stdout_bytes": 5,
+            "stdout_readable_bytes": 5,
+            "stdout_log_truncated": false,
+            "stderr_bytes": 0,
+            "stderr_readable_bytes": 0,
+            "stderr_log_truncated": false,
+            "log_truncated": false
+        });
+        let presented = present_mcp_payload(payload, true, true, Some(StreamSelection::Stdout));
+        let obj = presented.as_object().unwrap();
+        assert_eq!(obj["stdout"], json!("early"));
+        assert!(!obj.contains_key("stderr_bytes"));
+        assert!(!obj.contains_key("stderr_readable_bytes"));
+        assert!(!obj.contains_key("next_offset"));
+    }
+}

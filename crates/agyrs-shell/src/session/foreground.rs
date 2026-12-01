@@ -1,0 +1,722 @@
+//! Foreground execution pipeline (`exec`, `exec_batch` items, and one-shot CLI commands)
+//! implemented on [`ExecutionService`]: process launch, foreground budget waiting, and
+//! completion or handoff settlement.
+
+use crate::exec::{
+    ExitSnapshot, ForegroundOutcome, Heartbeat, KillReason, ProcessHandle, launch, run_with_foreground_budget,
+};
+use crate::jobs::JobMode;
+use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
+use crate::session::foreground_queue::AcquiredForegroundSlot;
+use crate::session::foreground_result::{
+    CompletedResultContext, DeferredScreenLog, assemble_completed_result, assemble_handoff_result,
+};
+use crate::session::outcomes::ExecOutcome;
+use crate::session::semaphore::FifoPermit;
+use crate::session::service::{
+    CallCtx, ExecutionService, base_exec_audit, build_job_registration, ensure_server_job_attached,
+};
+use crate::session::validate::ExecuteRequest;
+use crate::shared::limits::{EXIT_DRAIN_MS, FOREGROUND_MS, KILL_GRACE_MS};
+use regex::Regex;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+pub(super) struct DrainedHandles {
+    pub(super) in_flight: Vec<(u64, Arc<ProcessHandle>)>,
+    pub(super) foreground_descendants: Vec<(u64, Arc<ProcessHandle>)>,
+}
+
+#[derive(Default)]
+struct TrackedHandlesInner {
+    closed: bool,
+    in_flight: HashMap<u64, Arc<ProcessHandle>>,
+    foreground_descendants: HashMap<u64, Arc<ProcessHandle>>,
+}
+
+/// Atomic tracker for in-flight foreground handles and residual foreground Job Object descendants,
+/// synchronizing completion/handoff transitions against [`ExecutionService::close`].
+pub(super) struct TrackedHandles {
+    next_key: AtomicU64,
+    inner: Arc<Mutex<TrackedHandlesInner>>,
+}
+
+fn spawn_shutdown_stop(handle: Arc<ProcessHandle>) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            let _ = handle.stop(KillReason::Shutdown, 0).await;
+        });
+    }
+}
+
+impl TrackedHandles {
+    pub(super) fn new() -> Self {
+        Self {
+            next_key: AtomicU64::new(1),
+            inner: Arc::new(Mutex::new(TrackedHandlesInner::default())),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TrackedHandlesInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.lock().in_flight.len()
+    }
+
+    pub(super) fn collect_running_pids(&self, seen: &mut HashSet<u32>) {
+        for h in self.lock().in_flight.values() {
+            if !h.is_exited() && h.pid() != 0 {
+                seen.insert(h.pid());
+            }
+        }
+    }
+
+    pub(super) fn register_in_flight(&self, handle: Arc<ProcessHandle>) -> u64 {
+        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+        let already_closed = {
+            let mut st = self.lock();
+            if st.closed {
+                true
+            } else {
+                st.in_flight.insert(key, Arc::clone(&handle));
+                false
+            }
+        };
+        if already_closed {
+            spawn_shutdown_stop(handle);
+        }
+        key
+    }
+
+    pub(super) fn remove_in_flight(&self, key: u64) -> bool {
+        let mut st = self.lock();
+        st.in_flight.remove(&key);
+        st.closed
+    }
+
+    pub(super) fn finish_in_flight(
+        &self,
+        key: u64,
+        live_descendant: Option<Arc<ProcessHandle>>,
+        shutdown: &CancellationToken,
+    ) {
+        let stop_now = {
+            let mut st = self.lock();
+            st.in_flight.remove(&key);
+            if let Some(handle) = live_descendant {
+                st.foreground_descendants.retain(|_, h| h.has_live_descendants());
+                if st.closed {
+                    Some(handle)
+                } else {
+                    st.foreground_descendants.insert(key, Arc::clone(&handle));
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let inner = Arc::clone(&self.inner);
+                        let shutdown = shutdown.clone();
+                        rt.spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    () = shutdown.cancelled() => break,
+                                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                }
+                                if !handle.has_live_descendants() {
+                                    inner
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .foreground_descendants
+                                        .remove(&key);
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = stop_now {
+            spawn_shutdown_stop(handle);
+        }
+    }
+
+    pub(super) fn drain_for_close(&self) -> DrainedHandles {
+        let mut st = self.lock();
+        st.closed = true;
+        DrainedHandles {
+            in_flight: st.in_flight.drain().collect(),
+            foreground_descendants: st.foreground_descendants.drain().collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ForegroundRunOpts {
+    pub(super) filter: Option<Regex>,
+    pub(super) batch_deadline: Option<Instant>,
+    pub(super) omit_passing_output: bool,
+    pub(super) compact_screen_budget: Option<usize>,
+    pub(super) defer_screen_log: bool,
+    pub(super) one_shot: bool,
+}
+
+struct ActiveForeground {
+    permit: FifoPermit,
+    handle: Arc<ProcessHandle>,
+    handle_key: u64,
+    queued_ms: u64,
+    waited_in_queue: bool,
+    rem_after_dir: Duration,
+}
+
+impl ExecutionService {
+    pub(super) async fn run_foreground(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+        call: CallCtx<'_>,
+        fg_opts: ForegroundRunOpts,
+    ) -> (Value, bool, Option<DeferredScreenLog>) {
+        let slot = match self
+            .acquire_foreground_slot(req, admitted, &call.cancel, call.heartbeat, fg_opts.one_shot)
+            .await
+        {
+            Ok(slot) => slot,
+            Err(rejection) => return (rejection, false, None),
+        };
+
+        let active = match self
+            .launch_foreground_process(req, admitted, slot, fg_opts.one_shot)
+            .await
+        {
+            Ok(active) => active,
+            Err(rejection) => return (rejection, false, None),
+        };
+
+        let outcome = self
+            .wait_foreground_outcome(
+                req,
+                admitted,
+                &active,
+                call.cancel,
+                call.heartbeat,
+                fg_opts.one_shot,
+            )
+            .await;
+
+        match outcome {
+            ForegroundOutcome::Completed(snapshot) => {
+                self.settle_foreground_completed(req, admitted, active, snapshot, &fg_opts)
+            }
+            ForegroundOutcome::HandedOff { .. } if fg_opts.one_shot || self.shutdown.is_cancelled() => {
+                self.settle_aborted_handoff(req, admitted, active, &fg_opts).await
+            }
+            ForegroundOutcome::HandedOff {
+                timed_out,
+                kill_failed,
+            } => {
+                self.settle_foreground_handoff(req, admitted, active, &fg_opts, timed_out, kill_failed)
+                    .await
+            }
+        }
+    }
+
+    async fn launch_foreground_process(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+        slot: AcquiredForegroundSlot,
+        one_shot: bool,
+    ) -> Result<ActiveForeground, Value> {
+        ensure_server_job_attached();
+        let launch_req = self.build_launch_request(req, admitted, one_shot);
+        let handle = match launch(launch_req).await {
+            Ok(h) => h,
+            Err(err) => {
+                drop(slot.permit);
+                let out = ExecOutcome::launch_error(&admitted.audit_id, err).with_timing(
+                    0,
+                    slot.queued_ms,
+                    admitted.requested_timeout_ms,
+                );
+                return Err(self.record_post_admit_failure(admitted, req, out, "error"));
+            }
+        };
+
+        let handle_key = self.tracked_handles.register_in_flight(Arc::clone(&handle));
+
+        let mut start_rec = base_exec_audit(admitted, req, "start");
+        start_rec.pid = Some(handle.pid());
+        spawn_session_audit(&self.audit_target, start_rec);
+
+        handle.arm_timeout(Duration::from_millis(admitted.requested_timeout_ms));
+
+        Ok(ActiveForeground {
+            permit: slot.permit,
+            handle,
+            handle_key,
+            queued_ms: slot.queued_ms,
+            waited_in_queue: slot.waited_in_queue,
+            rem_after_dir: slot.rem_after_dir,
+        })
+    }
+
+    async fn wait_foreground_outcome(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+        active: &ActiveForeground,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        one_shot: bool,
+    ) -> ForegroundOutcome {
+        let (budget, hb) = if one_shot {
+            (None, None)
+        } else {
+            let mcp_remaining =
+                Duration::from_millis(FOREGROUND_MS).saturating_sub(admitted.call_start.elapsed());
+            let mut wait_budget = if active.waited_in_queue {
+                active.rem_after_dir
+            } else {
+                active
+                    .rem_after_dir
+                    .max(Duration::from_millis(
+                        admitted.requested_timeout_ms.min(FOREGROUND_MS),
+                    ))
+                    .min(mcp_remaining)
+            };
+            if let Some(fms) = req.foreground_wait_ms {
+                wait_budget = wait_budget.min(Duration::from_millis(fms));
+            }
+            if let Some(batch_dl) = admitted.batch_deadline {
+                wait_budget = wait_budget.min(batch_dl.saturating_duration_since(Instant::now()));
+            }
+            (Some(wait_budget), heartbeat)
+        };
+        run_with_foreground_budget(
+            &active.handle,
+            budget,
+            admitted.explicit_timeout,
+            cancel,
+            self.shutdown.clone(),
+            hb,
+        )
+        .await
+    }
+
+    fn settle_foreground_completed(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+        active: ActiveForeground,
+        snapshot: ExitSnapshot,
+        fg_opts: &ForegroundRunOpts,
+    ) -> (Value, bool, Option<DeferredScreenLog>) {
+        let ActiveForeground {
+            permit,
+            handle,
+            handle_key,
+            queued_ms,
+            ..
+        } = active;
+        let retain_descendant = (!fg_opts.one_shot
+            && handle.command_job().is_some()
+            && handle.wsl_control().is_none()
+            && handle.has_live_descendants())
+        .then(|| Arc::clone(&handle));
+        self.tracked_handles
+            .finish_in_flight(handle_key, retain_descendant, &self.shutdown);
+        drop(permit);
+
+        let assembly = assemble_completed_result(
+            &handle,
+            &snapshot,
+            &CompletedResultContext {
+                admitted,
+                req,
+                fg_opts,
+                queued_ms,
+                registry: &self.jobs,
+                shutdown_cancelled: self.shutdown.is_cancelled(),
+                allow_screen_retention: true,
+            },
+        );
+        self.emit_foreground_finish_audit(admitted, req, &handle, &snapshot, &assembly.payload);
+        (assembly.payload, assembly.clean_success, assembly.deferred_log)
+    }
+
+    async fn settle_foreground_handoff(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+        active: ActiveForeground,
+        fg_opts: &ForegroundRunOpts,
+        timed_out: bool,
+        kill_failed: bool,
+    ) -> (Value, bool, Option<DeferredScreenLog>) {
+        let ActiveForeground {
+            permit,
+            handle,
+            handle_key,
+            queued_ms,
+            ..
+        } = active;
+
+        // Normal foreground handoff: transfer ownership of the SAME handle to JobRegistry
+        // before removing from `in_flight_handles` or releasing the FIFO permit.
+        let job_timeout = if handle.active_timeout_ms() > 0 {
+            admitted.requested_timeout_ms
+        } else {
+            0
+        };
+        let job = self
+            .jobs
+            .register_job(build_job_registration(
+                admitted,
+                &req.command,
+                &handle,
+                JobMode::Foreground,
+                job_timeout,
+                queued_ms,
+            ))
+            .expect("JobMode::Foreground reuses its pre-launch slot and cannot fail admission");
+
+        let closed_during_handoff = self.tracked_handles.remove_in_flight(handle_key);
+        drop(permit);
+        if closed_during_handoff {
+            let _ = handle.stop(KillReason::Shutdown, 0).await;
+            self.jobs.discard_job(&job.job_id);
+            let out = ExecOutcome::server_closed(
+                &admitted.audit_id,
+                "The session closed while handing off the command. The process tree was stopped.",
+            );
+            return (
+                self.record_post_admit_failure(admitted, req, out, "session-closed"),
+                false,
+                None,
+            );
+        }
+
+        let mut ho_rec = base_exec_audit(admitted, req, "handoff");
+        ho_rec.job_id = Some(job.job_id.clone());
+        ho_rec.pid = Some(job.pid());
+        spawn_session_audit(&self.audit_target, ho_rec);
+
+        if kill_failed {
+            let mut sf_rec = base_exec_audit(admitted, req, "stop-failed");
+            sf_rec.status = Some("running".to_string());
+            sf_rec.job_id = Some(job.job_id.clone());
+            sf_rec.pid = Some(job.pid());
+            sf_rec.reason =
+                Some("Process tree stop failed before handoff; process may still be running.".to_string());
+            spawn_session_audit(&self.audit_target, sf_rec);
+        }
+
+        let cancelled = !timed_out && !kill_failed;
+        let payload = assemble_handoff_result(
+            &handle,
+            &job,
+            admitted,
+            req,
+            fg_opts.compact_screen_budget,
+            cancelled,
+            kill_failed,
+        );
+        (payload, false, None)
+    }
+
+    async fn settle_aborted_handoff(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+        active: ActiveForeground,
+        fg_opts: &ForegroundRunOpts,
+    ) -> (Value, bool, Option<DeferredScreenLog>) {
+        let ActiveForeground {
+            permit,
+            handle,
+            handle_key,
+            queued_ms,
+            ..
+        } = active;
+
+        if !handle.kill_failed() && !handle.is_kill_pending() && !handle.is_exited() {
+            let reason = if self.shutdown.is_cancelled() {
+                KillReason::Shutdown
+            } else {
+                KillReason::Timeout
+            };
+            let _ = handle.stop(reason, 0).await;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(EXIT_DRAIN_MS + KILL_GRACE_MS),
+            handle.wait_settled(),
+        )
+        .await;
+        let _ = self.tracked_handles.remove_in_flight(handle_key);
+        drop(permit);
+
+        if let Some(snap) = handle.snapshot() {
+            let assembly = assemble_completed_result(
+                &handle,
+                &snap,
+                &CompletedResultContext {
+                    admitted,
+                    req,
+                    fg_opts,
+                    queued_ms,
+                    registry: &self.jobs,
+                    shutdown_cancelled: self.shutdown.is_cancelled(),
+                    allow_screen_retention: false,
+                },
+            );
+            self.emit_foreground_finish_audit(admitted, req, &handle, &snap, &assembly.payload);
+            return (assembly.payload, assembly.clean_success, None);
+        }
+
+        let mut out = if self.shutdown.is_cancelled() {
+            ExecOutcome::server_closed(
+                &admitted.audit_id,
+                "The session closed before the tree stop could be confirmed. Check the process by pid.",
+            )
+        } else {
+            let mut o = ExecOutcome::base_failure().with_audit_id(&admitted.audit_id);
+            o.hint = Some(
+                "The command outlived its timeout and the tree kill could not be confirmed. Check the process by pid."
+                    .to_string(),
+            );
+            o
+        }
+        .with_timing(handle.elapsed_ms(), queued_ms, admitted.requested_timeout_ms);
+        out.pid = Some(handle.pid());
+        out.exit_code = None;
+        out.still_running = true;
+        out.kill_failed = true;
+
+        let mut sf_rec = base_exec_audit(admitted, req, "stop-failed");
+        sf_rec.pid = Some(handle.pid());
+        sf_rec.duration_ms = Some(out.duration_ms);
+        sf_rec.error_code = out.error_code.map(|c| c.as_str().to_string());
+        spawn_session_audit(&self.audit_target, sf_rec);
+
+        (out.into_value(), false, None)
+    }
+
+    fn emit_foreground_finish_audit(
+        &self,
+        admitted: &AdmittedLaunch,
+        req: &ExecuteRequest,
+        handle: &ProcessHandle,
+        snapshot: &ExitSnapshot,
+        payload: &Value,
+    ) {
+        let error_code = payload
+            .get("error_code")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let still_running = payload
+            .get("still_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let phase = match (error_code.as_deref(), snapshot.killed_by) {
+            (Some("EXEC_CANCELLED"), _) => "preflight-cancelled",
+            (Some("SERVER_CLOSED"), _) | (_, Some(KillReason::Shutdown)) => "session-closed",
+            _ if still_running => "stop-failed",
+            (Some(_), _) => "error",
+            _ => "finish",
+        };
+        let mut rec = base_exec_audit(admitted, req, phase);
+        rec.exit_code = Some(snapshot.exit_code);
+        rec.error_code = error_code;
+        rec.duration_ms = Some(snapshot.duration_ms);
+        rec.pid = Some(handle.pid());
+        rec.stdout_log_path = handle
+            .stdout()
+            .spill_path()
+            .map(|p| p.to_string_lossy().into_owned());
+        rec.stderr_log_path = handle
+            .stderr()
+            .spill_path()
+            .map(|p| p.to_string_lossy().into_owned());
+        spawn_session_audit(&self.audit_target, rec);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::detect_bash;
+    use crate::exec::{ExecOptions, LaunchRequest, Runtime};
+    use crate::jobs::{AuditTarget, JobListRequest, JobRegistry, RegistryLimits, list_job_summaries};
+    use crate::session::admission::StaticWorkspaceProvider;
+    use crate::session::service::ExecutionServiceConfig;
+    use std::path::Path;
+
+    async fn launch_sleep_handle(bash: &Path, cwd: &Path) -> Arc<ProcessHandle> {
+        launch(LaunchRequest {
+            runtime: Runtime::Bash,
+            executable: bash.to_path_buf(),
+            command: "sleep 15".to_string(),
+            cwd: cwd.to_path_buf(),
+            wsl_context: None,
+            env: Vec::new(),
+            stdin: None,
+            login: false,
+            options: ExecOptions::default(),
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            one_shot: false,
+            session_id: None,
+            session_close: None,
+        })
+        .await
+        .expect("launch bash sleep handle")
+    }
+
+    #[tokio::test]
+    async fn tracked_handles_after_drain_for_close_rejects_new_in_flight_and_descendants() {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await else {
+            return;
+        };
+        let cwd = std::env::temp_dir();
+        let tracked = TrackedHandles::new();
+        let shutdown = CancellationToken::new();
+
+        // Pre-close: register + remove_in_flight returns false (`closed_during_handoff == false`).
+        let h_open = launch_sleep_handle(&bash.path, &cwd).await;
+        let k_open = tracked.register_in_flight(Arc::clone(&h_open));
+        assert_eq!(tracked.in_flight_count(), 1);
+        assert!(!tracked.remove_in_flight(k_open));
+        assert_eq!(tracked.in_flight_count(), 0);
+        let _ = h_open.stop(KillReason::Shutdown, 0).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), h_open.wait_settled()).await;
+
+        // Drain active handles during close.
+        let h_drain = launch_sleep_handle(&bash.path, &cwd).await;
+        let k_drain = tracked.register_in_flight(Arc::clone(&h_drain));
+        let drained = tracked.drain_for_close();
+        assert_eq!(drained.in_flight.len(), 1);
+        assert_eq!(drained.in_flight[0].0, k_drain);
+        assert_eq!(tracked.in_flight_count(), 0);
+        let _ = h_drain.stop(KillReason::Shutdown, 0).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), h_drain.wait_settled()).await;
+
+        // Post-close: register_in_flight must not insert and must stop the handle immediately.
+        let h_late = launch_sleep_handle(&bash.path, &cwd).await;
+        let k_late = tracked.register_in_flight(Arc::clone(&h_late));
+        assert_eq!(tracked.in_flight_count(), 0);
+        let snap_late = tokio::time::timeout(Duration::from_secs(5), h_late.wait_settled())
+            .await
+            .expect("register_in_flight after close must stop the handle");
+        assert_eq!(snap_late.killed_by, Some(KillReason::Shutdown));
+
+        // Post-close: finish_in_flight with a live descendant must not insert and must stop it.
+        let h_desc = launch_sleep_handle(&bash.path, &cwd).await;
+        tracked.finish_in_flight(k_late, Some(Arc::clone(&h_desc)), &shutdown);
+        assert!(tracked.lock().foreground_descendants.is_empty());
+        let snap_desc = tokio::time::timeout(Duration::from_secs(5), h_desc.wait_settled())
+            .await
+            .expect("finish_in_flight descendant after close must stop the handle");
+        assert_eq!(snap_desc.killed_by, Some(KillReason::Shutdown));
+
+        // Post-close: remove_in_flight must report `closed_during_handoff == true`.
+        assert!(tracked.remove_in_flight(k_late));
+    }
+
+    #[tokio::test]
+    async fn settle_foreground_handoff_during_close_stops_process_discards_job_and_returns_server_closed() {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await else {
+            return;
+        };
+        let cwd = std::env::temp_dir();
+        let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        }));
+        let svc = ExecutionService::with_config(ExecutionServiceConfig {
+            jobs,
+            workspace: Arc::new(StaticWorkspaceProvider::new(cwd.clone())),
+            audit_target: AuditTarget::Disabled,
+            ..ExecutionServiceConfig::default()
+        });
+
+        let handle = launch_sleep_handle(&bash.path, &cwd).await;
+        let handle_key = svc.tracked_handles.register_in_flight(Arc::clone(&handle));
+        let permit = svc
+            .semaphore
+            .acquire(
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("acquire semaphore permit");
+
+        // Simulate `ExecutionService::close()` racing right before `remove_in_flight` during handoff.
+        let _ = svc.tracked_handles.drain_for_close();
+
+        let admitted = AdmittedLaunch {
+            runtime: Runtime::Bash,
+            executable: bash.path.clone(),
+            cwd: cwd.clone(),
+            cwd_display: cwd.to_string_lossy().into_owned(),
+            cwd_verified: true,
+            wsl_context: None,
+            env: Vec::new(),
+            path_conversion: false,
+            known_python_dir: None,
+            warnings: Vec::new(),
+            audit_id: "aud-handoff-close-race".to_string(),
+            requested_timeout_ms: 5_000,
+            explicit_timeout: true,
+            foreground_budget_ms: 5_000,
+            call_start: Instant::now(),
+            batch_deadline: None,
+        };
+        let req = ExecuteRequest {
+            command: "sleep 15".to_string(),
+            ..ExecuteRequest::default()
+        };
+        let active = ActiveForeground {
+            permit,
+            handle: Arc::clone(&handle),
+            handle_key,
+            queued_ms: 0,
+            waited_in_queue: false,
+            rem_after_dir: Duration::from_secs(5),
+        };
+        let fg_opts = ForegroundRunOpts::default();
+
+        let (payload, clean_success, deferred) = svc
+            .settle_foreground_handoff(&req, &admitted, active, &fg_opts, true, false)
+            .await;
+
+        assert!(!clean_success);
+        assert!(deferred.is_none());
+        assert_eq!(payload["error_code"], "SERVER_CLOSED");
+        assert_eq!(payload["still_running"], false);
+        assert!(payload.get("job_id").is_none());
+
+        let snap = tokio::time::timeout(Duration::from_secs(5), handle.wait_settled())
+            .await
+            .expect("handoff aborted by close must stop the underlying process");
+        assert_eq!(snap.killed_by, Some(KillReason::Shutdown));
+
+        // JobRegistry must contain zero residual jobs after discard.
+        assert_eq!(svc.jobs().active_job_count(false), 0);
+        assert_eq!(svc.jobs().running_total(), 0);
+        let listed = list_job_summaries(svc.jobs(), &JobListRequest::default(), None);
+        assert!(
+            listed["jobs"].as_array().is_some_and(Vec::is_empty),
+            "JobRegistry must retain no discarded handoff job: {listed}"
+        );
+    }
+}

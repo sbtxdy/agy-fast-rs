@@ -1,0 +1,507 @@
+//! Top-level session execution service unifying `exec`, `job_start` (with optional `ready`),
+//! `exec_batch`, one-shot CLI execution, and deterministic session shutdown.
+
+pub(crate) use crate::session::validate::validate_execute_request_with_cache;
+pub use crate::session::validate::{
+    ExecuteRequest, JobStartReady, OneShotExecInput, ValidatedExec, validate_execute_request,
+};
+
+use crate::audit::AuditRecord;
+use crate::exec::{
+    Heartbeat, KillReason, LaunchRequest, ProcessHandle, drain_session_daemons_sync, drain_wsl_guards,
+};
+use crate::jobs::{
+    AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead, ReadJobRequest,
+    StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read, read_prepared_job, stop_job,
+    stop_jobs,
+};
+use crate::output::RawByteTap;
+use crate::session::admission::{
+    AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceProvider,
+    admit_execution, build_exec_audit, finalize_failure_outcome, flush_session_audits,
+};
+use crate::session::batch::{BatchRequest, prepare_batch_items, run_batch};
+use crate::session::foreground::{ForegroundRunOpts, TrackedHandles};
+use crate::session::foreground_result::DeferredScreenLog;
+use crate::session::outcomes::ExecOutcome;
+use crate::session::semaphore::FifoSemaphore;
+use crate::shared::error_code::ErrorCode;
+use crate::shared::limits::{
+    EXIT_DRAIN_MS, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_CONCURRENCY,
+};
+use crate::win32::{ServerJob, suppress_wer_dialogs};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// Process-wide outer Job Object guarding the entire server process. Stored in a `static OnceLock`
+// so dropping an individual `ExecutionService` (e.g. in tests or embedded sessions) never closes
+// the `KILL_ON_JOB_CLOSE` handle while the current process is still running.
+static OUTER_SERVER_JOB: OnceLock<Option<ServerJob>> = OnceLock::new();
+
+pub(super) fn ensure_server_job_attached() {
+    let _ = OUTER_SERVER_JOB.get_or_init(|| {
+        suppress_wer_dialogs();
+        match ServerJob::attach_current_process() {
+            Ok(job) => Some(job),
+            Err(err) => {
+                eprintln!(
+                    "agyrs-shell: Windows ServerJob unavailable (falling back to per-command stop): {err}"
+                );
+                None
+            }
+        }
+    });
+}
+
+fn new_audit_id() -> String {
+    let hex = Uuid::new_v4().simple().to_string();
+    format!("aud-{}", &hex[..16])
+}
+
+pub(super) fn base_exec_audit(admitted: &AdmittedLaunch, req: &ExecuteRequest, phase: &str) -> AuditRecord {
+    build_exec_audit(
+        &admitted.audit_id,
+        admitted.runtime,
+        Some(&admitted.cwd_display),
+        &req.command,
+        phase,
+    )
+}
+
+pub(super) fn build_job_registration(
+    admitted: &AdmittedLaunch,
+    command: &str,
+    handle: &Arc<ProcessHandle>,
+    mode: JobMode,
+    requested_timeout_ms: u64,
+    queued_ms: u64,
+) -> JobRegistration {
+    JobRegistration {
+        mode,
+        audit_id: Some(admitted.audit_id.clone()),
+        runtime: admitted.runtime,
+        distro: admitted.wsl_context.as_ref().map(|w| w.distro.clone()),
+        command: command.to_string(),
+        cwd: admitted.cwd_display.clone(),
+        handle: Arc::clone(handle),
+        requested_timeout_ms,
+        queued_ms,
+        warnings: admitted.warnings.clone(),
+        spawn_error: None,
+    }
+}
+
+/// Shared per-call transport inputs threaded across foreground and background execution stages.
+pub(super) struct CallCtx<'a> {
+    pub(super) cancel: CancellationToken,
+    pub(super) heartbeat: Option<&'a dyn Heartbeat>,
+    pub(super) compact_screen_budget: Option<usize>,
+}
+
+/// Optional configuration for constructing an [`ExecutionService`].
+#[derive(Clone)]
+pub struct ExecutionServiceConfig {
+    pub jobs: Arc<JobRegistry>,
+    pub semaphore: Arc<FifoSemaphore>,
+    pub workspace: Arc<dyn WorkspaceProvider>,
+    pub audit_target: AuditTarget,
+    pub spill_dir: Option<PathBuf>,
+    pub stdout_tap: Option<RawByteTap>,
+    pub stderr_tap: Option<RawByteTap>,
+    pub one_shot: bool,
+}
+
+impl Default for ExecutionServiceConfig {
+    fn default() -> Self {
+        let jobs = Arc::new(JobRegistry::new());
+        let audit_target = jobs.limits().audit_target.clone();
+        Self {
+            jobs,
+            semaphore: Arc::new(FifoSemaphore::new(MAX_CONCURRENCY)),
+            workspace: Arc::new(StaticWorkspaceProvider::current_dir()),
+            audit_target,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            one_shot: false,
+        }
+    }
+}
+
+/// Session-scoped execution orchestrator owning the foreground FIFO gate, job/log registry,
+/// workspace provider, and shutdown lifecycle.
+pub struct ExecutionService {
+    session_id: u64,
+    pub(super) jobs: Arc<JobRegistry>,
+    pub(super) semaphore: Arc<FifoSemaphore>,
+    pub(super) shutdown: CancellationToken,
+    workspace: Arc<dyn WorkspaceProvider>,
+    pub(super) audit_target: AuditTarget,
+    spill_dir: Option<PathBuf>,
+    stdout_tap: Option<RawByteTap>,
+    stderr_tap: Option<RawByteTap>,
+    one_shot_default: bool,
+    pub(super) tracked_handles: TrackedHandles,
+}
+
+impl fmt::Debug for ExecutionService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecutionService")
+            .field("session_id", &self.session_id)
+            .field("in_flight", &self.in_flight_count())
+            .field("jobs", &self.jobs)
+            .field("semaphore", &self.semaphore)
+            .finish()
+    }
+}
+
+impl ExecutionService {
+    /// Construct a new session execution service with default limits and current-dir workspace.
+    pub fn new(workspace: Arc<dyn WorkspaceProvider>) -> Arc<Self> {
+        Self::with_config(ExecutionServiceConfig {
+            workspace,
+            ..ExecutionServiceConfig::default()
+        })
+    }
+
+    /// Construct a new session execution service with explicit registries, limits and workspace.
+    pub fn with_config(cfg: ExecutionServiceConfig) -> Arc<Self> {
+        Arc::new(Self {
+            session_id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
+            jobs: cfg.jobs,
+            semaphore: cfg.semaphore,
+            shutdown: CancellationToken::new(),
+            workspace: cfg.workspace,
+            audit_target: cfg.audit_target,
+            spill_dir: cfg.spill_dir,
+            stdout_tap: cfg.stdout_tap,
+            stderr_tap: cfg.stderr_tap,
+            one_shot_default: cfg.one_shot,
+            tracked_handles: TrackedHandles::new(),
+        })
+    }
+
+    /// Session job and retained-log registry shared with `log_read`, `job_wait`, `job_list`, and `job_kill`.
+    pub fn jobs(&self) -> &Arc<JobRegistry> {
+        &self.jobs
+    }
+
+    /// Session foreground FIFO semaphore.
+    pub fn semaphore(&self) -> &Arc<FifoSemaphore> {
+        &self.semaphore
+    }
+
+    /// Session shutdown cancellation token.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Upfront validation and regex precompilation for `log_read` / `job_wait` against this session.
+    pub fn prepare_read(&self, req: &ReadJobRequest) -> Result<PreparedRead, String> {
+        prepare_read(req, &self.jobs)
+    }
+
+    /// Execute a previously validated `log_read` / `job_wait` request against this session's jobs/logs.
+    pub async fn read_prepared(
+        &self,
+        req: &ReadJobRequest,
+        prepared: PreparedRead,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+    ) -> Value {
+        read_prepared_job(
+            req,
+            &self.jobs,
+            prepared,
+            cancel,
+            heartbeat,
+            compact_screen_budget,
+        )
+        .await
+    }
+
+    /// Paginated `job_list` query against this session's jobs and retained foreground logs.
+    pub fn list_jobs(&self, req: &JobListRequest, compact_screen_budget: Option<usize>) -> Value {
+        list_job_summaries(&self.jobs, req, compact_screen_budget)
+    }
+
+    /// Stop one job's owned process tree in this session.
+    pub async fn stop_job(&self, req: &StopJobRequest) -> Value {
+        stop_job(req, &self.jobs).await
+    }
+
+    /// Stop 1–8 jobs concurrently in this session.
+    pub async fn stop_jobs(&self, req: &StopJobsRequest) -> Value {
+        stop_jobs(req, &self.jobs).await
+    }
+
+    /// Number of currently running foreground handles not yet handed off or settled.
+    pub fn in_flight_count(&self) -> usize {
+        self.tracked_handles.in_flight_count()
+    }
+
+    /// Live PIDs across both in-flight foreground commands and registered running jobs.
+    pub fn running_pids(&self) -> Vec<u32> {
+        let mut seen = HashSet::new();
+        self.tracked_handles.collect_running_pids(&mut seen);
+        for pid in self.jobs.running_pids() {
+            if pid != 0 {
+                seen.insert(pid);
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    /// Execute one foreground (`exec`), background (`job_start`), or one-shot CLI command.
+    ///
+    /// Returns `Err(message)` ONLY for upfront argument validation failures (MCP `-32602`).
+    /// All runtime errors, preflight errors, timeouts, cancellations, and handoffs return `Ok(Value)`.
+    pub async fn execute(
+        self: &Arc<Self>,
+        req: ExecuteRequest,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+    ) -> Result<Value, String> {
+        let validated = validate_execute_request(&req)?;
+        let one_shot = req.one_shot || self.one_shot_default;
+        let call = CallCtx {
+            cancel,
+            heartbeat,
+            compact_screen_budget,
+        };
+        let (val, _, _) = self
+            .execute_internal(
+                &req,
+                validated.ready_pattern,
+                call,
+                ForegroundRunOpts {
+                    filter: validated.filter,
+                    compact_screen_budget,
+                    one_shot,
+                    ..ForegroundRunOpts::default()
+                },
+            )
+            .await;
+        Ok(val)
+    }
+
+    /// Validate and execute a batch of 1–8 independent foreground commands within one shared budget.
+    pub async fn execute_batch(
+        self: &Arc<Self>,
+        req: BatchRequest,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+    ) -> Result<Value, String> {
+        let items = prepare_batch_items(&req)?;
+        Ok(run_batch(self, &req, &items, cancel, heartbeat, compact_screen_budget).await)
+    }
+
+    pub(crate) async fn execute_batch_item(
+        self: &Arc<Self>,
+        req: &ExecuteRequest,
+        filter: Option<Regex>,
+        batch_deadline: Instant,
+        omit_passing_output: bool,
+        compact_screen_budget: Option<usize>,
+        cancel: CancellationToken,
+    ) -> (Value, bool, Option<DeferredScreenLog>) {
+        let call = CallCtx {
+            cancel,
+            heartbeat: None,
+            compact_screen_budget,
+        };
+        self.execute_internal(
+            req,
+            None,
+            call,
+            ForegroundRunOpts {
+                filter,
+                batch_deadline: Some(batch_deadline),
+                omit_passing_output,
+                compact_screen_budget,
+                defer_screen_log: compact_screen_budget.is_some(),
+                ..ForegroundRunOpts::default()
+            },
+        )
+        .await
+    }
+
+    async fn execute_internal(
+        self: &Arc<Self>,
+        req: &ExecuteRequest,
+        ready_pattern: Option<Regex>,
+        call: CallCtx<'_>,
+        fg_opts: ForegroundRunOpts,
+    ) -> (Value, bool, Option<DeferredScreenLog>) {
+        let run_in_background = req.effective_background();
+        let admit_req = AdmissionRequest {
+            command: req.command.clone(),
+            runtime: req.shell,
+            cwd: req.cwd.clone(),
+            timeout_ms: req.timeout_ms,
+            run_in_background,
+            one_shot: fg_opts.one_shot,
+            audit_id: new_audit_id(),
+            batch_deadline: fg_opts.batch_deadline,
+            session_id: Some(self.session_id),
+        };
+
+        let admitted = match admit_execution(
+            &admit_req,
+            self.workspace.as_ref(),
+            &self.audit_target,
+            call.cancel.clone(),
+            self.shutdown.clone(),
+        )
+        .await
+        {
+            AdmissionOutcome::Admitted(a) => a,
+            AdmissionOutcome::Rejected(val) => return (val, false, None),
+        };
+
+        if self.shutdown.is_cancelled() {
+            let out =
+                ExecOutcome::server_closed(&admitted.audit_id, "The server session ended before launch.");
+            return (
+                self.record_post_admit_failure(&admitted, req, out, "session-closed"),
+                false,
+                None,
+            );
+        }
+
+        let (mut result, clean_success, deferred) = if run_in_background {
+            let v = self.run_background(req, &admitted, ready_pattern, call).await;
+            (v, false, None)
+        } else {
+            self.run_foreground(req, &admitted, call, fg_opts).await
+        };
+
+        // Attach WSL distro and Linux cwd metadata uniformly across foreground/background outcomes.
+        if let Some(ref wsl) = admitted.wsl_context
+            && let Some(obj) = result.as_object_mut()
+        {
+            obj.insert("shell".to_string(), json!("wsl"));
+            obj.insert("distro".to_string(), json!(wsl.distro));
+            obj.insert("cwd".to_string(), json!(wsl.linux_cwd));
+        }
+
+        (result, clean_success, deferred)
+    }
+
+    pub(super) fn capacity_failure(&self, audit_id: &str, background: bool) -> Option<ExecOutcome> {
+        let total = self.in_flight_count() + self.jobs.active_job_count(false);
+        let running_bg = self.jobs.running_background();
+        let limits = self.jobs.limits();
+        let full =
+            total >= limits.max_active_processes || (background && running_bg >= limits.max_background_jobs);
+        if !full {
+            return None;
+        }
+        let hint = format!(
+            "The session has {total}/{MAX_ACTIVE_PROCESSES} active processes and {running_bg}/{MAX_BACKGROUND_JOBS} background slots in use. Wait for completion or use job_kill."
+        );
+        Some(ExecOutcome::failure(ErrorCode::TooManyJobs, hint).with_audit_id(audit_id))
+    }
+
+    pub(super) fn record_post_admit_failure(
+        &self,
+        admitted: &AdmittedLaunch,
+        req: &ExecuteRequest,
+        outcome: ExecOutcome,
+        phase: &str,
+    ) -> Value {
+        finalize_failure_outcome(
+            outcome,
+            admitted.batch_deadline,
+            admitted.call_start,
+            admitted.requested_timeout_ms,
+            &admitted.warnings,
+            &self.audit_target,
+            base_exec_audit(admitted, req, phase),
+        )
+    }
+
+    pub(super) fn build_launch_request(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+        one_shot: bool,
+    ) -> LaunchRequest {
+        LaunchRequest {
+            runtime: admitted.runtime,
+            executable: admitted.executable.clone(),
+            command: req.command.clone(),
+            cwd: admitted.cwd.clone(),
+            wsl_context: admitted.wsl_context.clone(),
+            env: admitted.env.clone(),
+            stdin: req.stdin.clone(),
+            login: req.login,
+            options: req.options.clone(),
+            one_shot,
+            session_id: Some(self.session_id),
+            session_close: Some(self.shutdown.clone()),
+            spill_dir: self.spill_dir.clone(),
+            stdout_tap: self.stdout_tap.clone(),
+            stderr_tap: self.stderr_tap.clone(),
+        }
+    }
+
+    /// Gracefully cancel the session, stop all in-flight foreground commands, residual
+    /// foreground Job Object descendants, and all registered background/handed-off jobs,
+    /// drain WSL session scope guards, and flush all queued audit writes.
+    pub async fn close(&self) {
+        self.shutdown.cancel();
+
+        let drained = self.tracked_handles.drain_for_close();
+        let (in_flight, fg_descendants) = (drained.in_flight, drained.foreground_descendants);
+
+        let mut join_set = JoinSet::new();
+        for (_key, handle) in in_flight {
+            join_set.spawn(async move {
+                let _ = handle.stop(KillReason::Shutdown, 0).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(EXIT_DRAIN_MS + KILL_GRACE_MS),
+                    handle.wait_settled(),
+                )
+                .await;
+            });
+        }
+        for (_key, handle) in fg_descendants {
+            if handle.has_live_descendants() {
+                join_set.spawn(async move {
+                    let _ = handle.stop(KillReason::Shutdown, 0).await;
+                });
+            }
+        }
+        while join_set.join_next().await.is_some() {}
+
+        self.jobs.kill_all_jobs().await;
+        drain_wsl_guards(self.session_id).await;
+        flush_session_audits().await;
+    }
+}
+
+impl Drop for ExecutionService {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        drain_session_daemons_sync(self.session_id);
+    }
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

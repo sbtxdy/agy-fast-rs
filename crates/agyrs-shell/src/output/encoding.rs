@@ -1,0 +1,489 @@
+//! Process output decoding: UTF-8 fast path, Windows ANSI code page fallback,
+//! explicit UTF-16LE / GB18030 support, and character-boundary helpers.
+
+use crate::shared::settings::configured_output_encoding;
+use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16LE};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Output decoding mode selected when a command starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StreamEncoding {
+    #[default]
+    Auto,
+    #[serde(rename = "utf-16le")]
+    Utf16Le,
+    Gb18030,
+}
+
+impl StreamEncoding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Utf16Le => "utf-16le",
+            Self::Gb18030 => "gb18030",
+        }
+    }
+}
+
+impl fmt::Display for StreamEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Map a Windows ANSI code page number to a WHATWG canonical encoding label.
+pub fn windows_fallback_encoding(code_page: u32) -> &'static str {
+    match code_page {
+        65001 => "utf-8",
+        936 | 54936 => "gb18030",
+        950 => "big5",
+        932 => "shift_jis",
+        949 => "euc-kr",
+        874 => "windows-874",
+        866 => "ibm866",
+        1250 => "windows-1250",
+        1251 => "windows-1251",
+        1252 => "windows-1252",
+        1253 => "windows-1253",
+        1254 => "windows-1254",
+        1255 => "windows-1255",
+        1256 => "windows-1256",
+        1257 => "windows-1257",
+        1258 => "windows-1258",
+        20866 => "koi8-r",
+        21866 => "koi8-u",
+        28592 => "iso-8859-2",
+        28595 => "iso-8859-5",
+        28597 => "iso-8859-7",
+        28598 => "iso-8859-8",
+        28605 => "iso-8859-15",
+        _ => "utf-8",
+    }
+}
+
+/// Resolve the active legacy fallback decoder from an explicit override string and Windows code page.
+pub fn resolve_fallback_encoding(configured: &str, code_page: u32) -> &'static Encoding {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty()
+        && let Some(enc) = Encoding::for_label(trimmed.as_bytes())
+        && enc != encoding_rs::REPLACEMENT
+    {
+        return enc;
+    }
+    Encoding::for_label(windows_fallback_encoding(code_page).as_bytes()).unwrap_or(UTF_8)
+}
+
+/// Resolve the effective legacy fallback encoding for the current process.
+pub fn legacy_fallback_encoding() -> &'static Encoding {
+    let configured = configured_output_encoding();
+    resolve_fallback_encoding(&configured, crate::win32::active_code_page())
+}
+
+/// Canonical lowercase name of the process's active legacy fallback encoding.
+pub fn legacy_fallback_encoding_name() -> String {
+    legacy_fallback_encoding().name().to_ascii_lowercase()
+}
+
+pub fn is_gb_encoding(enc: &'static Encoding) -> bool {
+    enc == GB18030 || enc == encoding_rs::GBK
+}
+
+pub fn is_single_byte_encoding(enc: &'static Encoding) -> bool {
+    let name = enc.name();
+    name.starts_with("windows-")
+        || name.starts_with("ISO-8859-")
+        || name.starts_with("IBM")
+        || name.starts_with("KOI8-")
+        || name == "macintosh"
+        || name == "x-mac-cyrillic"
+}
+
+pub fn starts_with_utf8_bom(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+}
+
+pub fn starts_with_utf16_bom(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE
+}
+
+/// Byte length of the complete UTF-16LE prefix of `bytes` (excludes a trailing odd byte or lone high surrogate).
+pub fn complete_utf16_end(bytes: &[u8]) -> usize {
+    let even = bytes.len() - (bytes.len() % 2);
+    if even >= 2 && (0xD8..=0xDB).contains(&bytes[even - 1]) {
+        even - 2
+    } else {
+        even
+    }
+}
+
+/// Decode UTF-16LE bytes, stripping an opening `FF FE` BOM only when `is_stream_start` is true.
+pub fn decode_utf16(bytes: &[u8], is_stream_start: bool) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let slice = if is_stream_start && starts_with_utf16_bom(bytes) {
+        &bytes[2..]
+    } else {
+        bytes
+    };
+    UTF_16LE.decode_without_bom_handling(slice).0.into_owned()
+}
+
+/// Byte width of the GB18030 character at `bytes[i]`.
+/// Returns `0` when the sequence is still incomplete at the end of `bytes`.
+/// An invalid lead byte resynchronizes at the next byte (`1`).
+pub fn gb_char_width(bytes: &[u8], i: usize) -> usize {
+    if i >= bytes.len() {
+        return 0;
+    }
+    let first = bytes[i];
+    if !(0x81..=0xFE).contains(&first) {
+        return 1;
+    }
+    if i + 1 >= bytes.len() {
+        return 0;
+    }
+    let second = bytes[i + 1];
+    if ((0x40..=0xFE).contains(&second) && second != 0x7F) || second == 0xFF {
+        return 2;
+    }
+    if !(0x30..=0x39).contains(&second) {
+        return 1;
+    }
+    if i + 2 >= bytes.len() {
+        return 0;
+    }
+    if !(0x81..=0xFE).contains(&bytes[i + 2]) {
+        return 1;
+    }
+    if i + 3 >= bytes.len() {
+        return 0;
+    }
+    if (0x30..=0x39).contains(&bytes[i + 3]) {
+        4
+    } else {
+        1
+    }
+}
+
+/// Byte length of `bytes` excluding any trailing incomplete multi-byte UTF-8 sequence.
+pub fn complete_utf8_end(bytes: &[u8]) -> usize {
+    for trim in 1..=bytes.len().min(3) {
+        let tail = &bytes[bytes.len() - trim..];
+        if std::str::from_utf8(tail).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none()) {
+            return bytes.len() - trim;
+        }
+    }
+    bytes.len()
+}
+
+/// Check whether any `\n`-delimited line in `bytes` is strictly valid UTF-8 with multi-byte chars.
+pub fn has_valid_multibyte_utf8_line(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&b| b == b'\n')
+        .any(|line| !line.is_ascii() && std::str::from_utf8(line).is_ok())
+}
+
+/// Decode a GB18030 page, holding back incomplete trailing sequences when `at_eof` is false.
+pub fn decode_gb_page(bytes: &[u8], at_eof: bool) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if at_eof {
+        return GB18030.decode_without_bom_handling(bytes).0.into_owned();
+    }
+    decode_complete_fragment(GB18030, bytes)
+}
+
+/// Decode a complete fragment with a fresh streaming decoder so a trailing partial
+/// sequence is not flushed into a spurious replacement character.
+pub fn decode_complete_fragment(enc: &'static Encoding, bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut decoder = enc.new_decoder_without_bom_handling();
+    let cap = decoder
+        .max_utf8_buffer_length(bytes.len())
+        .unwrap_or(bytes.len().saturating_mul(4));
+    let mut out = String::with_capacity(cap);
+    let _ = decoder.decode_to_string(bytes, &mut out, false);
+    // Feed a newline sentinel and flush so any complete pending state emits cleanly,
+    // then trim the sentinel if it was appended.
+    let mut tail = String::with_capacity(16);
+    let _ = decoder.decode_to_string(b"\n", &mut tail, true);
+    if let Some(stripped) = tail.strip_suffix('\n') {
+        out.push_str(stripped);
+    } else {
+        out.push_str(&tail);
+    }
+    out
+}
+
+pub fn decode_legacy_fragment_with(
+    bytes: &[u8],
+    is_stream_start: bool,
+    fallback: &'static Encoding,
+) -> String {
+    let slice = if is_stream_start && starts_with_utf8_bom(bytes) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    if fallback == UTF_8 {
+        return String::from_utf8_lossy(slice).into_owned();
+    }
+    decode_complete_fragment(fallback, slice)
+}
+
+/// Decode raw process output bytes using the configured `StreamEncoding` and the active process fallback.
+pub fn decode_bytes(bytes: &[u8], encoding: StreamEncoding, is_stream_start: bool) -> String {
+    decode_bytes_with_fallback(bytes, encoding, is_stream_start, legacy_fallback_encoding())
+}
+
+/// Decode raw process output bytes with an explicit legacy fallback encoding (used in tests and window reads).
+pub fn decode_bytes_with_fallback(
+    bytes: &[u8],
+    encoding: StreamEncoding,
+    is_stream_start: bool,
+    fallback: &'static Encoding,
+) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    match encoding {
+        StreamEncoding::Utf16Le => decode_utf16(bytes, is_stream_start),
+        StreamEncoding::Gb18030 => GB18030.decode_without_bom_handling(bytes).0.into_owned(),
+        StreamEncoding::Auto => decode_auto(bytes, is_stream_start, fallback),
+    }
+}
+
+fn decode_auto(bytes: &[u8], is_stream_start: bool, fallback: &'static Encoding) -> String {
+    if is_stream_start && starts_with_utf8_bom(bytes) {
+        return decode_auto(&bytes[3..], false, fallback);
+    }
+    // Fast path: strictly valid UTF-8.
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    if fallback == UTF_8 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    // If any line has valid multi-byte UTF-8, split line-by-line so mixed UTF-8 + legacy
+    // output preserves both without cross-line corruption.
+    if bytes.contains(&b'\n') && has_valid_multibyte_utf8_line(bytes) {
+        return decode_auto_line_by_line(bytes, fallback);
+    }
+    // Try whole-chunk fallback decode: clean pure GB18030 / Windows-1252 stays on single-pass path.
+    let (decoded, had_errors) = fallback.decode_without_bom_handling(bytes);
+    if !had_errors {
+        return decoded.into_owned();
+    }
+    // Whole-chunk fallback had errors: if multi-line, recover per line so one damaged line
+    // cannot poison subsequent lines.
+    if bytes.contains(&b'\n') {
+        return decode_auto_line_by_line(bytes, fallback);
+    }
+    decoded.into_owned()
+}
+
+fn decode_auto_line_by_line(bytes: &[u8], fallback: &'static Encoding) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut first = true;
+    for line in bytes.split(|&b| b == b'\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        if let Ok(s) = std::str::from_utf8(line) {
+            out.push_str(s);
+        } else {
+            let (decoded, _) = fallback.decode_without_bom_handling(line);
+            out.push_str(&decoded);
+        }
+    }
+    out
+}
+
+fn advance_gb_chars(raw: &[u8], text: &str) -> usize {
+    let mut offset = 0usize;
+    for _ in text.chars() {
+        if offset >= raw.len() {
+            break;
+        }
+        let w = gb_char_width(raw, offset);
+        offset += if w == 0 { 1 } else { w };
+    }
+    offset.min(raw.len())
+}
+
+/// Map a UTF-8 byte length in `text` back to raw source bytes for non-GB multi-byte encodings
+/// (e.g. Shift_JIS, Big5, EUC-KR) via streaming decode when `bytes` decodes cleanly to `text`.
+fn fallback_byte_count(
+    bytes: &[u8],
+    text: &str,
+    wanted_utf8_len: usize,
+    fallback: &'static Encoding,
+) -> Option<usize> {
+    let (decoded, had_errors) = fallback.decode_without_bom_handling(bytes);
+    if had_errors || decoded != text {
+        return None;
+    }
+    let mut decoder = fallback.new_decoder_without_bom_handling();
+    let mut out = [0u8; 16];
+    let mut produced = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let (_, _, written, _) = decoder.decode_to_utf8(&[b], &mut out, false);
+        produced += written;
+        if produced >= wanted_utf8_len {
+            return Some(i + 1);
+        }
+    }
+    Some(bytes.len())
+}
+
+/// Convert a UTF-8 byte position `text_end` inside an already decoded string `text`
+/// back to the corresponding raw source byte count in `raw`.
+pub fn bytes_through_text(
+    raw: &[u8],
+    text: &str,
+    text_end: usize,
+    is_stream_start: bool,
+    encoding: StreamEncoding,
+) -> usize {
+    bytes_through_text_with_fallback(
+        raw,
+        text,
+        text_end,
+        is_stream_start,
+        encoding,
+        legacy_fallback_encoding(),
+    )
+}
+
+pub fn bytes_through_text_with_fallback(
+    raw: &[u8],
+    text: &str,
+    text_end: usize,
+    is_stream_start: bool,
+    encoding: StreamEncoding,
+    fallback: &'static Encoding,
+) -> usize {
+    if text_end == 0 {
+        return 0;
+    }
+    if text_end >= text.len() {
+        return raw.len();
+    }
+    // Snap forward to a char boundary if needed.
+    let mut end = text_end;
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    match encoding {
+        StreamEncoding::Utf16Le => {
+            let utf16_units: usize = text[..end].chars().map(char::len_utf16).sum();
+            let bom = if is_stream_start && starts_with_utf16_bom(raw) {
+                2
+            } else {
+                0
+            };
+            (utf16_units * 2 + bom).min(raw.len())
+        }
+        StreamEncoding::Gb18030 => advance_gb_chars(raw, &text[..end]),
+        StreamEncoding::Auto => {
+            if is_stream_start && starts_with_utf8_bom(raw) {
+                return 3 + bytes_through_text_with_fallback(&raw[3..], text, end, false, encoding, fallback);
+            }
+            let gb_fallback = is_gb_encoding(fallback);
+            let single_byte = is_single_byte_encoding(fallback);
+            if fallback != UTF_8
+                && !gb_fallback
+                && !single_byte
+                && std::str::from_utf8(raw).is_err()
+                && let Some(count) = fallback_byte_count(raw, text, end, fallback)
+            {
+                return count;
+            }
+            let mut byte_start = 0usize;
+            let mut text_start = 0usize;
+            while let Some(rel_nl) = text[text_start..].find('\n') {
+                let nl = text_start + rel_nl;
+                if nl >= end {
+                    break;
+                }
+                if let Some(raw_rel_nl) = raw[byte_start..].iter().position(|&b| b == b'\n') {
+                    byte_start += raw_rel_nl + 1;
+                    text_start = nl + 1;
+                } else {
+                    break;
+                }
+            }
+            if text_start == end {
+                return byte_start;
+            }
+            let next_text_nl = text[text_start..].find('\n').map(|r| text_start + r);
+            let byte_end = match next_text_nl {
+                Some(_) => raw[byte_start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(raw.len(), |r| byte_start + r),
+                None => raw.len(),
+            };
+            let raw_line = &raw[byte_start..byte_end];
+            let line = &text[text_start..next_text_nl.unwrap_or(text.len())];
+            let wanted = end - text_start;
+            if wanted >= line.len() {
+                return byte_end;
+            }
+            if std::str::from_utf8(raw_line).is_ok_and(|s| s == line) {
+                return byte_start + wanted;
+            }
+            if fallback != UTF_8 {
+                if (single_byte || gb_fallback) && decode_complete_fragment(fallback, raw_line) == line {
+                    let mapped = if single_byte {
+                        line[..wanted].chars().count()
+                    } else {
+                        advance_gb_chars(raw_line, &line[..wanted])
+                    };
+                    return (byte_start + mapped).min(byte_end);
+                }
+                if !single_byte
+                    && !gb_fallback
+                    && let Some(count) = fallback_byte_count(raw_line, line, wanted, fallback)
+                {
+                    return byte_start + count;
+                }
+            }
+            // Lossy UTF-8 mapping via `utf8_chunks`: valid spans map 1:1, each invalid span emits one U+FFFD.
+            let mut raw_pos = 0usize;
+            let mut rem = wanted;
+            for chunk in raw_line.utf8_chunks() {
+                let valid_len = chunk.valid().len();
+                if rem <= valid_len {
+                    return byte_start + raw_pos + rem;
+                }
+                rem -= valid_len;
+                raw_pos += valid_len;
+                let invalid_len = chunk.invalid().len();
+                if invalid_len > 0 {
+                    const FFFD_LEN: usize = '\u{FFFD}'.len_utf8();
+                    if rem < FFFD_LEN {
+                        return byte_start + raw_pos;
+                    }
+                    rem -= FFFD_LEN;
+                    raw_pos += invalid_len;
+                    if rem == 0 {
+                        return byte_start + raw_pos;
+                    }
+                }
+            }
+            byte_start + raw_pos.min(raw_line.len())
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "encoding_tests.rs"]
+mod tests;

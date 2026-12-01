@@ -1,0 +1,335 @@
+//! High-signal failure and spawn diagnostics: `apply_patch`, Windows DLL/MSYS crashes,
+//! file locks, access denied, long paths, WSL/Bash CRLF, Windows 10013/10048 socket errors,
+//! Store Python alias detection, TAP filtering, standalone sleep advice, and encoding hints.
+
+mod rules;
+
+pub use rules::is_long_standalone_sleep;
+
+use crate::env::{StatError, invalidate_runtime_by_path, shared_stat_info, windows_root};
+use crate::exec::process_handle::ProcessHandle;
+use crate::exec::runtimes::Runtime;
+#[cfg(test)]
+use crate::output::StreamEncoding;
+use crate::output::{OutputChannel, decode_bytes, read_retained_tail_text, strip_ansi};
+use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES, SPAWN_PATH_CHECK_MS};
+use regex::Regex;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Detailed startup failure text paired with a user-actionable repair hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnFailureDescription {
+    pub detail: String,
+    pub hint: String,
+}
+
+/// Inputs required by [`diagnose_failure_hint`].
+#[derive(Debug, Clone)]
+pub struct FailureHintContext<'a> {
+    pub exit_code: i32,
+    pub command: &'a str,
+    pub runtime: Runtime,
+    pub merge_stderr: bool,
+    pub stdout: &'a str,
+    pub stderr: &'a str,
+    pub stdout_tail: Option<&'a str>,
+    pub stderr_tail: Option<&'a str>,
+    pub stdout_channel: Option<&'a OutputChannel>,
+    pub stderr_channel: Option<&'a OutputChannel>,
+    pub one_shot: bool,
+    pub known_python_dir: Option<&'a Path>,
+}
+
+static TAP_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*(?:ok[ \t]+\d+\b|# Subtest:)[^\r\n]*").expect("valid TAP skip regex")
+});
+
+static COMMAND_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[;\r\n|&()]+").expect("valid command split regex"));
+
+static COMMAND_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""[^"]*"|'[^']*'|[^\s]+"#).expect("valid token regex"));
+
+static ENV_ASSIGN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_]\w*=").expect("valid env assign regex"));
+
+fn is_not_found_spawn_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    // Win32 ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3), ERROR_DIRECTORY (267).
+    matches!(err.raw_os_error(), Some(2 | 3 | 267))
+}
+
+fn is_name_too_long_spawn_error(err: &io::Error) -> bool {
+    // Win32 ERROR_FILENAME_EXCED_RANGE (206).
+    matches!(err.raw_os_error(), Some(206)) || err.to_string().contains("ENAMETOOLONG")
+}
+
+/// Produce a bounded diagnostic detail & repair hint when spawning a child process fails.
+///
+/// On `ENOENT` / Win32 path-not-found errors, concurrently re-checks `cwd` and `executable`
+/// within `SPAWN_PATH_CHECK_MS` (300 ms) via `shared_stat_info`, and immediately invalidates the
+/// cached runtime path if the executable is no longer confirmed as a file.
+pub async fn describe_spawn_failure(
+    err: &io::Error,
+    working_directory: &Path,
+    executable: &Path,
+    runtime: Runtime,
+    one_shot: bool,
+) -> SpawnFailureDescription {
+    let raw_msg = err.to_string();
+    if let Some(script_detail) = raw_msg.strip_prefix("SCRIPT_UNAVAILABLE: ") {
+        return SpawnFailureDescription {
+            detail: script_detail.to_string(),
+            hint: "The runtime needs a temporary script file to preserve this command. Check TMP/TEMP and write access, then retry. Nothing was executed.".to_string(),
+        };
+    }
+
+    if is_name_too_long_spawn_error(err) {
+        return SpawnFailureDescription {
+            detail: format!("{raw_msg}\nWrite the command to a script file and execute that file instead."),
+            hint: "The command line is too long for Windows (32767 characters). Write it to a script file and execute that file instead.".to_string(),
+        };
+    }
+
+    let mut detail = raw_msg.clone();
+    let mut hint = format!("The command could not be started: {raw_msg}");
+
+    if is_not_found_spawn_error(err) {
+        let cwd_path = if runtime.is_wsl() {
+            windows_root()
+        } else if !working_directory.as_os_str().is_empty() {
+            working_directory.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default()
+        };
+
+        let budget = Duration::from_millis(SPAWN_PATH_CHECK_MS);
+        let cancel = CancellationToken::new();
+        let (cwd_is_dir, exe_is_file) = tokio::join!(
+            check_stat_kind(cwd_path.clone(), true, budget, cancel.clone()),
+            check_stat_kind(executable.to_path_buf(), false, budget, cancel),
+        );
+
+        if exe_is_file != Some(true) && !executable.as_os_str().is_empty() {
+            invalidate_runtime_by_path(executable);
+        }
+
+        let doctor = runtime.doctor_command(one_shot);
+        let label = runtime.label();
+        let setting = runtime.setting_name();
+        let cwd_disp = cwd_path.display();
+        let exe_disp = executable.display();
+
+        if runtime.is_wsl() {
+            let status = |v: Option<bool>| match v {
+                None => "unknown",
+                Some(true) => "present",
+                Some(false) => "unavailable",
+            };
+            detail.push_str(&format!(
+                "\nHost directory {cwd_disp}: {}. WSL launcher {exe_disp}: {}.",
+                status(cwd_is_dir),
+                status(exe_is_file)
+            ));
+            hint = format!(
+                "Check the Windows host directory ({cwd_disp}) and WSL launcher ({exe_disp}). Run {doctor} to verify the installation."
+            );
+        } else {
+            let (extra_detail, next_hint) = match (cwd_is_dir, exe_is_file) {
+                (Some(false), Some(false)) => (
+                    format!(
+                        "\nThe bounded path check found that both the working directory and {label} path are unavailable."
+                    ),
+                    format!(
+                        "The command did not start. The working directory is not available: {cwd_disp}. The configured {label} executable is also not available as a file: {exe_disp}. Correct cwd and verify {setting} or run {doctor}, then retry."
+                    ),
+                ),
+                (Some(false), _) => (
+                    "\nThe bounded path check found that the working directory is not available.".to_string(),
+                    format!(
+                        "The command did not start because the working directory is no longer available or is not a directory: {cwd_disp}. Set cwd to an existing directory, then retry."
+                    ),
+                ),
+                (_, Some(false)) => (
+                    format!(
+                        "\nThe bounded path check found that the configured {label} executable is not available as a file."
+                    ),
+                    format!(
+                        "The command did not start because the configured {label} executable is unavailable: {exe_disp}. Verify {setting} or run {doctor}, then retry."
+                    ),
+                ),
+                (Some(true), Some(true)) => (
+                    format!(
+                        "\nA bounded path check found both the working directory and {label} executable, so the exact ENOENT cause remains unclear."
+                    ),
+                    format!(
+                        "{label} could not be started (ENOENT), although a bounded follow-up check found both paths present. Recheck that cwd and the {label} executable remain reachable and usable: cwd {cwd_disp}, {label} {exe_disp}."
+                    ),
+                ),
+                _ => (
+                    format!(
+                        "\nA bounded follow-up check could not determine whether cwd or the {label} executable disappeared."
+                    ),
+                    format!(
+                        "{label} could not be started (ENOENT), and a bounded check could not identify the missing path. Recheck cwd ({cwd_disp}) and the configured {label} executable ({exe_disp}), then retry."
+                    ),
+                ),
+            };
+            detail.push_str(&extra_detail);
+            hint = next_hint;
+        }
+    }
+
+    SpawnFailureDescription { detail, hint }
+}
+
+async fn check_stat_kind(
+    path: PathBuf,
+    expect_dir: bool,
+    budget: Duration,
+    cancel: CancellationToken,
+) -> Option<bool> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    match shared_stat_info(path, budget, cancel).await {
+        Ok(Some(info)) => Some(if expect_dir { info.is_dir } else { info.is_file }),
+        Ok(None)
+        | Err(StatError::Io {
+            kind: io::ErrorKind::NotFound | io::ErrorKind::NotADirectory,
+            ..
+        }) => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn command_programs(command: &str) -> Vec<String> {
+    if command.is_empty() {
+        return Vec::new();
+    }
+    let mut programs = Vec::new();
+    for segment in COMMAND_SPLIT_RE.split(command) {
+        for m in COMMAND_TOKEN_RE.find_iter(segment) {
+            let word = strip_outer_quotes(m.as_str());
+            if word.is_empty() || ENV_ASSIGN_RE.is_match(word) {
+                continue;
+            }
+            programs.push(word.to_string());
+            break;
+        }
+    }
+    programs
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    s.strip_prefix(['\'', '"'])
+        .and_then(|t| t.strip_suffix(['\'', '"']))
+        .unwrap_or(s)
+}
+
+/// Inspect a failed command's output streams and return a targeted repair hint if a known
+/// failure pattern is recognized.
+pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
+    // Skip clean exits (0) and pre-launch/admission sentinel (-1), while allowing negative Windows NTSTATUS crash codes.
+    if ctx.exit_code == 0 || ctx.exit_code == -1 {
+        return None;
+    }
+
+    let (stream_head, stream_tail) = if ctx.merge_stderr {
+        (ctx.stdout, ctx.stdout_tail)
+    } else {
+        (ctx.stderr, ctx.stderr_tail)
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if !stream_head.is_empty() {
+        parts.push(strip_ansi(stream_head));
+    }
+    if let Some(tail) = stream_tail
+        && !tail.is_empty()
+    {
+        parts.push(strip_ansi(tail));
+    }
+    let combined = parts.join("\n");
+    let detail = TAP_SKIP_RE.replace_all(&combined, "").into_owned();
+    let programs = command_programs(ctx.command);
+
+    // 1. `apply_patch` invoked in shell instead of using editing tool / `git apply`
+    if let Some(hint) = rules::match_apply_patch_hint(ctx.exit_code, &programs, &detail) {
+        return Some(hint);
+    }
+
+    // 2. WSL-specific CRLF diagnostics (skip Windows-only rules for Linux guests)
+    if ctx.runtime.is_wsl() {
+        return rules::match_wsl_hint(ctx.exit_code, ctx.command, &detail);
+    }
+
+    // 3. Windows DLL/MSYS crashes, CRLF, Store Python alias, locks, 10013/10048,
+    //    access denied, path too long, and GB18030 auto-decoding fallback.
+    rules::match_windows_crash_hint(ctx, &detail)
+        .or_else(|| rules::match_runtime_hint(ctx, &detail, &programs))
+        .or_else(|| rules::match_permission_lock_path_hint(ctx, &detail))
+        .or_else(|| rules::match_port_conflict_hint(&detail, ctx.one_shot))
+        .or_else(|| rules::match_encoding_hint(ctx, &detail))
+}
+
+/// Convenience helper diagnosing a settled [`ProcessHandle`], reading retained head and tail
+/// (at least `FAILURE_TAIL_BYTES`) directly from its diagnostic [`OutputChannel`].
+pub fn diagnose_handle_failure_hint(
+    handle: &ProcessHandle,
+    exit_code: i32,
+    command: &str,
+    one_shot: bool,
+    tail_bytes: usize,
+    known_python_dir: Option<&Path>,
+) -> Option<String> {
+    if exit_code == 0 || exit_code == -1 {
+        return None;
+    }
+    let stdout_head = decode_bytes(
+        &handle.stdout().memory_head_range(0, OUTPUT_CAP_BYTES),
+        handle.stdout().encoding(),
+        true,
+    );
+    let stderr_head = decode_bytes(
+        &handle.stderr().memory_head_range(0, OUTPUT_CAP_BYTES),
+        handle.stderr().encoding(),
+        true,
+    );
+    let effective_tail = tail_bytes.max(FAILURE_TAIL_BYTES);
+    let stdout_tail = if handle.merge_stderr() && handle.stdout().total_bytes() > OUTPUT_CAP_BYTES as u64 {
+        read_retained_tail_text(handle.stdout(), effective_tail, false)
+    } else {
+        None
+    };
+    let stderr_tail = if !handle.merge_stderr() && handle.stderr().total_bytes() > OUTPUT_CAP_BYTES as u64 {
+        read_retained_tail_text(handle.stderr(), effective_tail, false)
+    } else {
+        None
+    };
+    let ctx = FailureHintContext {
+        exit_code,
+        command,
+        runtime: handle.runtime(),
+        merge_stderr: handle.merge_stderr(),
+        stdout: &stdout_head,
+        stderr: &stderr_head,
+        stdout_tail: stdout_tail.as_deref(),
+        stderr_tail: stderr_tail.as_deref(),
+        stdout_channel: Some(handle.stdout()),
+        stderr_channel: Some(handle.stderr()),
+        one_shot,
+        known_python_dir,
+    };
+    diagnose_failure_hint(&ctx)
+}
+
+#[cfg(test)]
+#[path = "failure_hint_tests.rs"]
+mod tests;

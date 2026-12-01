@@ -1,0 +1,914 @@
+// End-to-end blackbox verification of the compiled Rust `agyrs-shell.exe` binary
+// driven by a zero-dependency native Node stdio JSON-RPC 2.0 MCP client.
+// Run: node --test tests/shell-blackbox/run.mjs
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { createServer } from 'node:net'
+import { existsSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const repoRoot = resolve(here, '..', '..')
+const binPath = process.env.AGYRS_SHELL_BIN || join(repoRoot, 'target', 'debug', 'agyrs-shell.exe')
+assert.ok(existsSync(binPath), `Missing compiled binary at ${binPath}. Run cargo build first.`)
+
+const LIST_ROOTS_METHOD = 'roots/list'
+
+class NativeStdioMcpClient {
+  constructor(clientInfo, opts = {}) {
+    this.clientInfo = clientInfo
+    this.capabilities = opts.capabilities || {}
+    this.proc = null
+    this.rl = null
+    this.nextId = 1
+    this.pending = new Map()
+    this.requestHandlers = new Map()
+    this.serverInfo = null
+    this.instructions = undefined
+    this.stderrChunks = []
+    this.closed = false
+    this.exitPromise = null
+  }
+
+  setRequestHandler(method, handler) {
+    this.requestHandlers.set(method, handler)
+  }
+
+  getServerVersion() {
+    return this.serverInfo
+  }
+
+  getInstructions() {
+    return this.instructions
+  }
+
+  _writeFrame(msg) {
+    if (!this.proc?.stdin || this.proc.stdin.destroyed) {
+      throw new Error('MCP stdio transport is closed')
+    }
+    this.proc.stdin.write(JSON.stringify(msg) + '\n')
+  }
+
+  async _handleIncomingLine(line) {
+    if (!line.trim()) return
+    let msg
+    try {
+      msg = JSON.parse(line)
+    } catch (err) {
+      this._rejectAll(new Error(`Invalid JSON-RPC frame from server: ${line}\n${err.message}`))
+      return
+    }
+
+    // Server-initiated bidirectional request (e.g. roots/list)
+    if (typeof msg.method === 'string' && msg.id !== undefined) {
+      const handler = this.requestHandlers.get(msg.method)
+      if (!handler) {
+        this._writeFrame({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: `Method not found: ${msg.method}` },
+        })
+        return
+      }
+      try {
+        const result = await handler(msg.params || {})
+        this._writeFrame({ jsonrpc: '2.0', id: msg.id, result })
+      } catch (err) {
+        this._writeFrame({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32603, message: err?.message || String(err) },
+        })
+      }
+      return
+    }
+
+    // Response to a client request
+    if (msg.id !== undefined && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id)
+      this.pending.delete(msg.id)
+      entry.cleanup()
+      if (msg.error) {
+        const err = new Error(`MCP error ${msg.error.code}: ${msg.error.message}`)
+        err.code = msg.error.code
+        err.data = msg.error.data
+        entry.reject(err)
+      } else {
+        entry.resolve(msg.result)
+      }
+    }
+  }
+
+  _rejectAll(err) {
+    for (const entry of this.pending.values()) {
+      entry.cleanup()
+      entry.reject(err)
+    }
+    this.pending.clear()
+  }
+
+  async connect({ command, args = [], cwd, env }) {
+    this.proc = spawn(command, args, {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    this.proc.stderr.on('data', chunk => {
+      if (this.stderrChunks.length < 64) this.stderrChunks.push(chunk.toString('utf8'))
+    })
+    this.exitPromise = new Promise(resolveExit => {
+      this.proc.once('close', (code, signal) => {
+        this.closed = true
+        const tail = this.stderrChunks.join('').trim()
+        const suffix = tail ? `\nstderr: ${tail}` : ''
+        this._rejectAll(new Error(`MCP server exited (code=${code}, signal=${signal})${suffix}`))
+        resolveExit()
+      })
+    })
+    this.rl = createInterface({ input: this.proc.stdout, crlfDelay: Infinity })
+    this.rl.on('line', line => {
+      void this._handleIncomingLine(line)
+    })
+
+    const init = await this.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: this.capabilities,
+      clientInfo: this.clientInfo,
+    })
+    this.serverInfo = init?.serverInfo ?? null
+    this.instructions = init?.instructions
+    await this.notification({ method: 'notifications/initialized' })
+  }
+
+  request(method, params = {}, reqOpts = {}) {
+    const id = this.nextId++
+    const signal = reqOpts?.signal
+    return new Promise((resolveReq, rejectReq) => {
+      if (signal?.aborted) {
+        rejectReq(signal.reason || new Error('Request aborted'))
+        return
+      }
+      const onAbort = () => {
+        if (!this.pending.has(id)) return
+        this.pending.delete(id)
+        try {
+          this._writeFrame({
+            jsonrpc: '2.0',
+            method: 'notifications/cancelled',
+            params: { requestId: id, reason: 'Request aborted' },
+          })
+        } catch { /* transport already closed */ }
+        rejectReq(signal.reason || new Error('Request aborted'))
+      }
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      this.pending.set(id, { resolve: resolveReq, reject: rejectReq, cleanup })
+      try {
+        this._writeFrame({ jsonrpc: '2.0', id, method, params })
+      } catch (err) {
+        this.pending.delete(id)
+        cleanup()
+        rejectReq(err)
+      }
+    })
+  }
+
+  async notification({ method, params }) {
+    const frame = params !== undefined
+      ? { jsonrpc: '2.0', method, params }
+      : { jsonrpc: '2.0', method }
+    this._writeFrame(frame)
+  }
+
+  listTools() {
+    return this.request('tools/list', {})
+  }
+
+  listPrompts() {
+    return this.request('prompts/list', {})
+  }
+
+  getPrompt(params) {
+    return this.request('prompts/get', params)
+  }
+
+  callTool(params, _resultSchema, reqOpts = {}) {
+    return this.request('tools/call', params, reqOpts)
+  }
+
+  async close() {
+    if (!this.proc || this.closed) return
+    this.closed = true
+    try { this.proc.stdin.end() } catch { /* ignore */ }
+    const timer = setTimeout(() => {
+      try { this.proc.kill() } catch { /* ignore */ }
+    }, 5000)
+    try {
+      await this.exitPromise
+    } finally {
+      clearTimeout(timer)
+      try { this.rl?.close() } catch { /* ignore */ }
+    }
+  }
+}
+
+const tempRoot = mkdtempSync(join(tmpdir(), 'gbm-rs-blackbox-'))
+const auditHome = join(tempRoot, 'localappdata')
+mkdirSync(auditHome, { recursive: true })
+
+async function openClient(extraEnv = {}, clientOpts = {}, extraArgs = []) {
+  const env = {
+    ...process.env,
+    LOCALAPPDATA: auditHome,
+    XDG_STATE_HOME: auditHome,
+    ...extraEnv,
+  }
+  const client = new NativeStdioMcpClient({ name: 'agyrs-shell-blackbox', version: '1.0.0' }, clientOpts)
+  await client.connect({ command: binPath, args: extraArgs, cwd: repoRoot, env })
+  const call = async (name, args = {}, reqOpts = {}) => {
+    const res = await client.callTool({ name, arguments: args }, undefined, reqOpts)
+    const text = res.content?.[0]?.text ?? ''
+    let parsed = null
+    try { parsed = JSON.parse(text) } catch { /* non-JSON tool error text */ }
+    return { raw: res, text, json: parsed }
+  }
+  return { client, call, close: () => client.close() }
+}
+
+test.after(() => {
+  try { rmSync(tempRoot, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
+})
+
+test('1. MCP stdio handshake, 11 tools, eager _meta, inline schemas, and prompt', async () => {
+  const session = await openClient()
+  try {
+    const info = session.client.getServerVersion()
+    assert.equal(info?.name, 'agyrs-shell')
+    const instructions = session.client.getInstructions() || ''
+    assert.match(instructions, /Windows native shell/)
+    assert.doesNotMatch(instructions, /default shell/i)
+
+    const { tools } = await session.client.listTools()
+    const names = tools.map(t => t.name)
+    assert.deepEqual(names, [
+      'exec', 'exec_batch', 'job_start',
+      'log_read', 'job_wait', 'job_list', 'job_kill',
+      'doctor', 'wsl_doctor', 'port_listeners', 'file_locks',
+    ])
+    const eager = tools.filter(t => t._meta?.['anthropic/alwaysLoad'] === true).map(t => t.name)
+    assert.deepEqual(eager, ['exec', 'exec_batch', 'log_read'])
+    for (const tool of tools) {
+      assert.equal(tool.outputSchema, undefined, `${tool.name} must not declare outputSchema`)
+      const serialized = JSON.stringify(tool.inputSchema)
+      assert.ok(!serialized.includes('"$ref"') && !serialized.includes('"$defs"'), `${tool.name} schema must be inline`)
+    }
+
+    const { prompts } = await session.client.listPrompts()
+    assert.ok(prompts.some(p => p.name === 'agyrs-shell-guide'))
+    const guide = await session.client.getPrompt({ name: 'agyrs-shell-guide' })
+    assert.match(guide.messages[0].content.text, /^# agyrs-shell/)
+  } finally {
+    await session.close()
+  }
+})
+
+test('2. Strict protocol validation rejects unknown/removed fields, oversized stdin, bad regex, and retired tools', async () => {
+  const session = await openClient()
+  try {
+    const unknown = await session.call('exec', { command: 'true', unexpected_key: 1 })
+    assert.equal(unknown.raw.isError, true)
+    assert.match(unknown.text, /-32602/)
+
+    const removedReqId = await session.call('exec', { command: 'true', request_id: 'legacy-key' })
+    assert.equal(removedReqId.raw.isError, true)
+    assert.match(removedReqId.text, /-32602/)
+
+    const removedCompact = await session.call('exec', { command: 'true', options: { compact_mode: 'verify' } })
+    assert.equal(removedCompact.raw.isError, true)
+    assert.match(removedCompact.text, /-32602/)
+
+    const oversized = await session.call('exec', { command: 'true', stdin: '中'.repeat(349526) })
+    assert.equal(oversized.raw.isError, true)
+
+    const badRegex = await session.call('exec', {
+      command: 'echo hi',
+      options: { filter_regex: '[' },
+    })
+    assert.equal(badRegex.raw.isError, true)
+
+    const badWhich = await session.call('doctor', { which: '   ' })
+    assert.equal(badWhich.raw.isError, true)
+    assert.match(badWhich.text, /-32602/)
+    assert.match(badWhich.text, /doctor\.which/)
+
+    const badWhichShell = await session.call('doctor', { which_shell: 'pwsh' })
+    assert.equal(badWhichShell.raw.isError, true)
+
+    for (const retiredTool of ['job_output', 'request_status']) {
+      const retired = await session.call(retiredTool, {})
+      assert.equal(retired.raw.isError, true)
+      assert.match(retired.text, /-32602/)
+    }
+  } finally {
+    await session.close()
+  }
+})
+
+test('3. Bash, PowerShell 7, and Python runtimes with UTF-8 stdin, cmd switch warning, and failure hint', async () => {
+  const session = await openClient()
+  try {
+    const stdinText = "中文测试\r\n'\"$x\0END"
+    const bashRes = await session.call('exec', {
+      cwd: repoRoot,
+      command: 'cat',
+      stdin: stdinText,
+    })
+    assert.equal(bashRes.raw.isError, undefined)
+    assert.equal(bashRes.json.exit_code, 0)
+    assert.equal(bashRes.json.stdout, stdinText)
+
+    const bigEarly = await session.call('exec', { cwd: repoRoot, command: 'exit 0', stdin: 'x'.repeat(1048576) })
+    assert.equal(bigEarly.json.exit_code, 0)
+
+    const warned = await session.call('exec', { cwd: repoRoot, command: 'cmd //c echo ok' })
+    assert.ok(warned.json.warnings?.some(w => w.includes('cmd /c')))
+
+    const unc = await session.call('exec', {
+      cwd: repoRoot,
+      command: "printf '%s' '\\\\server\\share' 'D:\\\\agyrs-shell'",
+    })
+    assert.equal(unc.json.exit_code, 0)
+    assert.equal(unc.json.stdout, '\\\\server\\shareD:\\\\agyrs-shell')
+
+    const patchFail = await session.call('exec', { cwd: repoRoot, command: 'apply_patch' })
+    assert.equal(patchFail.json.exit_code, 127)
+    assert.match(patchFail.json.hint || '', /git apply|file editing/i)
+
+    const pwshRes = await session.call('exec', {
+      cwd: repoRoot,
+      shell: 'pwsh',
+      command: 'begin { "ok" } clean { throw "boom" }',
+    })
+    assert.equal(pwshRes.json.exit_code, 1)
+
+    const pyRes = await session.call('exec', {
+      cwd: repoRoot,
+      shell: 'python',
+      command: 'print("中文🚀ok")',
+    })
+    assert.equal(pyRes.json.exit_code, 0)
+    assert.equal(pyRes.json.stdout.trim(), '中文🚀ok')
+  } finally {
+    await session.close()
+  }
+})
+
+test('4. Opt-in credential scrubbing filters secrets and preserves public config names', async () => {
+  const session = await openClient({
+    AGYRS_SHELL_SCRUB_ENV: '1',
+    AGYRS_SHELL_PRESERVE_ENV: '',
+    DOCKER_AUTH_CONFIG: 'secret-docker-val',
+    SESSION_COOKIE: 'secret-cookie-val',
+    COOKIE_DOMAIN: 'public.example',
+    TOKEN_EXPIRES_IN: '3600',
+    TOKEN_TYPE: 'Bearer',
+    AWS_DEFAULT_OUTPUT: 'json',
+  })
+  try {
+    const check = await session.call('exec', {
+      cwd: repoRoot,
+      command: '[[ ! -v DOCKER_AUTH_CONFIG && ! -v SESSION_COOKIE && "$COOKIE_DOMAIN" == public.example && "$TOKEN_EXPIRES_IN/$TOKEN_TYPE/$AWS_DEFAULT_OUTPUT" == 3600/Bearer/json ]]',
+    })
+    assert.equal(check.json.exit_code, 0, JSON.stringify(check.json))
+
+    const doc = await session.call('doctor', { cwd: repoRoot, compact: false })
+    assert.ok(doc.json.scrubbed_credentials.includes('DOCKER_AUTH_CONFIG'))
+    assert.ok(doc.json.scrubbed_credentials.includes('SESSION_COOKIE'))
+    assert.ok(!doc.text.includes('secret-docker-val') && !doc.text.includes('secret-cookie-val'))
+  } finally {
+    await session.close()
+  }
+})
+
+test('5. 4 KiB compact screen retention, read_hint paging, and clippedLineStart head jump', async () => {
+  const session = await openClient({
+    AGYRS_SHELL_COMPACT_DEFAULT: '1',
+    AGYRS_SHELL_STRUCTURED_CONTENT: '0',
+    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '4096',
+  })
+  try {
+    const longOut = await session.call('exec', {
+      cwd: repoRoot,
+      command: 'python -c "print(\'LINE:\' + \'A\'*4500)"',
+    })
+    assert.equal(longOut.raw.structuredContent, undefined, 'structuredContent must be omitted when =0')
+    assert.ok(longOut.json.log_id, 'overflow must retain log_id')
+    assert.ok(longOut.json.read_hint, 'overflow must attach read_hint')
+
+    let offset = 0
+    let rebuilt = ''
+    for (let i = 0; i < 16; i++) {
+      const page = await session.call('log_read', {
+        log_id: longOut.json.log_id,
+        stream: 'stdout',
+        offset_bytes: offset,
+        options: { tail_bytes: 1024 },
+      })
+      rebuilt += page.json.stdout || ''
+      if (page.json.next_offset === undefined || page.json.next_offset === offset) break
+      offset = page.json.next_offset
+    }
+    assert.ok(rebuilt.includes('LINE:' + 'A'.repeat(4500)), `rebuilt len=${rebuilt.length}`)
+
+    const job = await session.call('job_start', {
+      cwd: repoRoot,
+      command: 'python -c "print(\'PREFIX_START_\' + \'X\'*120 + \'_MATCH_END\')"',
+    })
+    await session.call('job_wait', { job_id: job.json.job_id, wait_ms: 5000 })
+    const tailHit = await session.call('log_read', {
+      job_id: job.json.job_id,
+      options: { filter_regex: 'MATCH_END', tail_bytes: 32 },
+    })
+    assert.ok(tailHit.json.read_hint, 'tail clip of matching line must attach read_hint')
+    assert.match(tailHit.json.read_hint, /"offset_bytes":0/, `expected line-start offset 0 in ${tailHit.json.read_hint}`)
+  } finally {
+    await session.close()
+  }
+})
+
+test('6. exec_batch concurrency, fail_fast, omit_passing_output, and handoff', async () => {
+  const session = await openClient({
+    AGYRS_SHELL_COMPACT_DEFAULT: '1',
+    AGYRS_SHELL_STRUCTURED_CONTENT: '0',
+    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '4096',
+  })
+  try {
+    const batch = await session.call('exec_batch', {
+      cwd: repoRoot,
+      concurrency: 2,
+      omit_passing_output: true,
+      commands: [
+        { name: 'pass-a', command: 'echo alpha-ok' },
+        { name: 'fail-b', command: 'echo err-boom >&2; exit 7' },
+        { name: 'pass-c', command: 'echo gamma-ok' },
+      ],
+    })
+    assert.equal(batch.json.ok, false)
+    assert.equal(batch.json.succeeded, 2)
+    assert.equal(batch.json.failed, 1)
+    assert.equal(batch.json.failure_summary.length, 1)
+    assert.equal(batch.json.failure_summary[0].index, 1)
+    assert.equal(batch.json.failure_summary[0].exit_code, 7)
+    assert.equal(batch.json.results[0].stdout, undefined, 'passing output should be omitted')
+    assert.ok(batch.json.results[0].log_id, 'omitted passing item with output must retain log_id')
+    assert.equal(batch.json.results[0].read_hint, undefined, 'untruncated omitted passing item should omit read_hint')
+    const recovered = await session.call('log_read', { log_id: batch.json.results[0].log_id })
+    assert.match(recovered.json.stdout || '', /alpha-ok/)
+
+    // fail_fast skips undispatched items with BATCH_FAIL_FAST
+    const ff = await session.call('exec_batch', {
+      cwd: repoRoot,
+      concurrency: 1,
+      fail_fast: true,
+      commands: [
+        { name: 'first-fail', command: 'exit 3' },
+        { name: 'skipped', command: 'echo should-not-run' },
+      ],
+    })
+    assert.equal(ff.json.failed, 1)
+    assert.equal(ff.json.not_started, 1)
+    assert.deepEqual(ff.json.not_started_summary, [{ index: 1, error_code: 'BATCH_FAIL_FAST' }])
+
+    // Batch handoff on 4 KiB compact screen retains success_log_summary when overflowing screen budget
+    const hb = await session.call('exec_batch', {
+      cwd: repoRoot,
+      foreground_wait_ms: 400,
+      commands: [
+        { name: 'fast', command: 'python -c "print(\'FAST_\' + \'A\'*4500)"' },
+        { name: 'slow', command: 'sleep 1.2; echo slow-done' },
+      ],
+    })
+    assert.equal(hb.json.handed_off, 1)
+    assert.ok(hb.json.success_log_summary?.some(r => r.index === 0 && r.log_id), JSON.stringify(hb.json))
+    const handoffJobId = hb.json.handoff_summary[0].job_id
+    const waited = await session.call('job_wait', { job_id: handoffJobId, wait_ms: 5000 })
+    assert.equal(waited.json.status, 'exited')
+    assert.match(waited.json.stdout || '', /slow-done/)
+  } finally {
+    await session.close()
+  }
+})
+
+test('7. Background job ready.text, ready.port ownership, merged stream validation, and job_kill', async () => {
+  const session = await openClient()
+  const foreignServer = createServer(s => s.end())
+  await new Promise(r => foreignServer.listen(0, '127.0.0.1', r))
+  const foreignPort = foreignServer.address().port
+  try {
+    const merged = await session.call('job_start', {
+      cwd: repoRoot,
+      command: 'echo ready-marker; sleep 5',
+      options: { merge_stderr: true },
+    })
+    const badStderr = await session.call('log_read', { job_id: merged.json.job_id, stream: 'stderr' })
+    assert.equal(badStderr.raw.isError, true)
+    assert.match(badStderr.text, /-32602/)
+
+    const waitText = await session.call('job_wait', {
+      job_id: merged.json.job_id,
+      wait_ms: 4000,
+      ready: { text: 'ready-marker', stream: 'stdout' },
+    })
+    assert.equal(waitText.json.wait_reason, 'matched')
+
+    const foreignCheck = await session.call('job_wait', {
+      job_id: merged.json.job_id,
+      wait_ms: 600,
+      ready: { port: foreignPort },
+      include_output: false,
+    })
+    assert.notEqual(foreignCheck.json.wait_reason, 'listening')
+    assert.equal(foreignCheck.json.owner_pid, process.pid)
+    assert.equal(foreignCheck.json.owned_by_job, false)
+
+    const ownPortSrv = createServer(s => s.end())
+    await new Promise(r => ownPortSrv.listen(0, '127.0.0.1', r))
+    const freePort = ownPortSrv.address().port
+    await new Promise(r => ownPortSrv.close(r))
+
+    const srvJob = await session.call('job_start', {
+      cwd: repoRoot,
+      shell: 'python',
+      command: `import socket, time\ns = socket.socket()\ns.bind(('127.0.0.1', ${freePort}))\ns.listen(1)\ntime.sleep(10)`,
+      ready: { port: freePort, wait_ms: 5000 },
+    })
+    assert.equal(srvJob.json.wait_reason, 'listening', JSON.stringify(srvJob.json))
+    assert.equal(srvJob.json.owned_by_job, true)
+
+    const killed = await session.call('job_kill', {
+      job_ids: [merged.json.job_id, srvJob.json.job_id],
+      discard: true,
+    })
+    assert.equal(killed.json.ok, true)
+    assert.equal(killed.json.results.length, 2)
+  } finally {
+    await new Promise(r => foreignServer.close(r))
+    await session.close()
+  }
+})
+
+test('8. Native diagnostics: doctor, port_listeners (+excluded), and file_locks', async () => {
+  const session = await openClient()
+  const srv = createServer(s => s.end())
+  await new Promise(r => srv.listen(0, '127.0.0.1', r))
+  const port = srv.address().port
+  const lockFile = join(tempRoot, 'held-file.txt')
+  writeFileSync(lockFile, 'locked-content')
+  const fd = openSync(lockFile, 'r+')
+  try {
+    const doc = await session.call('doctor', { cwd: repoRoot, which: 'git', compact: false })
+    assert.equal(doc.json.ok, true)
+    assert.ok(doc.json.bash_version)
+    assert.equal(doc.json.windows.job_object.ok, true)
+    assert.ok(doc.json.which.selected_path)
+    assert.ok(doc.json.available_tools.includes('git'))
+
+    const pl = await session.call('port_listeners', { port, check_excluded: true, compact: false })
+    assert.equal(pl.json.ok, true)
+    assert.ok(pl.json.port_listeners.listeners.some(l => l.pid === process.pid))
+    assert.ok(Array.isArray(pl.json.excluded_ranges))
+
+    const fl = await session.call('file_locks', { path: lockFile, compact: false })
+    assert.equal(fl.json.ok, true)
+    assert.ok(fl.json.owners.some(o => o.pid === process.pid), JSON.stringify(fl.json))
+  } finally {
+    closeSync(fd)
+    await new Promise(r => srv.close(r))
+    await session.close()
+  }
+})
+
+test('9. MCP roots/list workspace resolution and notifications/cancelled handoff', async () => {
+  let rootDir = join(tempRoot, 'ws-a')
+  const rootDirB = join(tempRoot, 'ws-b')
+  mkdirSync(rootDir, { recursive: true })
+  mkdirSync(rootDirB, { recursive: true })
+
+  const session = await openClient({}, { capabilities: { roots: { listChanged: true } } })
+  session.client.setRequestHandler(LIST_ROOTS_METHOD, async () => ({
+    roots: [{ uri: pathToFileURL(rootDir).href, name: 'ws' }],
+  }))
+  try {
+    const first = await session.call('exec', { command: 'pwd -W' })
+    assert.equal(first.json.exit_code, 0)
+    assert.ok(first.json.stdout.toLowerCase().includes('ws-a'), first.json.stdout)
+
+    rootDir = rootDirB
+    await session.client.notification({ method: 'notifications/roots/list_changed' })
+    const second = await session.call('exec', { command: 'pwd -W' })
+    assert.equal(second.json.exit_code, 0)
+    assert.ok(second.json.stdout.toLowerCase().includes('ws-b'), second.json.stdout)
+
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 300)
+    await assert.rejects(
+      () => session.client.callTool(
+        { name: 'exec', arguments: { cwd: repoRoot, command: 'sleep 10' } },
+        undefined,
+        { signal: ac.signal },
+      ),
+    )
+    let handedOffJobId = null
+    for (let i = 0; i < 20; i++) {
+      const list = await session.call('job_list', { status: 'running' })
+      if (list.json.jobs?.length > 0) {
+        handedOffJobId = list.json.jobs[0].job_id
+        break
+      }
+      await new Promise(r => setTimeout(r, 150))
+    }
+    assert.ok(handedOffJobId, 'expected running job in job_list after cancel handoff')
+    await session.call('job_kill', { job_id: handedOffJobId, discard: true })
+  } finally {
+    await session.close()
+  }
+})
+
+test('10. Real WSL 2 wsl_doctor, command execution, and graceful_ms descendant output', async (t) => {
+  if (process.env.AGYRS_SHELL_SKIP_WSL_TESTS === '1') {
+    t.skip('WSL 2 tests skipped via AGYRS_SHELL_SKIP_WSL_TESTS=1')
+    return
+  }
+  const session = await openClient()
+  try {
+    const wslDoc = await session.call('wsl_doctor', { cwd: repoRoot, compact: false })
+    assert.equal(wslDoc.json.ok, true, JSON.stringify(wslDoc.json))
+    assert.equal(wslDoc.json.wsl.cgroup_version, 2)
+
+    const wslRun = await session.call('exec', {
+      cwd: '/tmp',
+      shell: 'wsl',
+      command: 'uname -s && cat',
+      stdin: 'wsl-中文-stdin',
+    })
+    assert.equal(wslRun.json.exit_code, 0, JSON.stringify(wslRun.json))
+    assert.match(wslRun.json.stdout, /^Linux\n/)
+    assert.match(wslRun.json.stdout, /wsl-中文-stdin/)
+
+    const wslJob = await session.call('job_start', {
+      cwd: '/tmp',
+      shell: 'wsl',
+      command: "trap 'sleep 0.25; echo wsl-grace-cleanup; exit 0' TERM; echo wsl-ready; while true; do sleep 0.1; done",
+      ready: { text: 'wsl-ready', wait_ms: 8000 },
+    })
+    assert.equal(wslJob.json.wait_reason, 'matched', JSON.stringify(wslJob.json))
+    const stopRes = await session.call('job_kill', { job_id: wslJob.json.job_id, graceful_ms: 3000 })
+    assert.equal(stopRes.json.stop_method, 'graceful', JSON.stringify(stopRes.json))
+    const finalLog = await session.call('log_read', { job_id: wslJob.json.job_id })
+    assert.match(finalLog.json.stdout || '', /wsl-grace-cleanup/)
+  } finally {
+    await session.close()
+  }
+})
+
+test('11. Client disconnect cleanly terminates owned background process tree', async () => {
+  const session = await openClient()
+  const job = await session.call('job_start', {
+    cwd: repoRoot,
+    shell: 'python',
+    command: 'import os, time; print(os.getpid(), flush=True); time.sleep(30)',
+    ready: { text: '\n', wait_ms: 5000 },
+  })
+  const snap = await session.call('log_read', { job_id: job.json.job_id })
+  const childPid = Number((snap.json.stdout || '').trim())
+  assert.ok(childPid > 0, `expected valid child PID, got ${snap.json.stdout}`)
+
+  await session.close()
+  let alive = true
+  for (let i = 0; i < 20; i++) {
+    try { process.kill(childPid, 0) } catch { alive = false; break }
+    await new Promise(r => setTimeout(r, 150))
+  }
+  assert.equal(alive, false, `background child PID ${childPid} survived MCP disconnect`)
+})
+
+test('12. Native Windows job_kill graceful_ms delivers CTRL_BREAK_EVENT and escalates to forced when ignored', async () => {
+  const session = await openClient()
+  try {
+    // 1) Process handling SIGBREAK (CTRL_BREAK_EVENT) flushes cleanup output and exits gracefully.
+    const gracefulJob = await session.call('job_start', {
+      cwd: repoRoot,
+      shell: 'python',
+      command: [
+        'import signal, sys, time',
+        'def on_break(_sig, _frame):',
+        '    print("win-grace-cleanup", flush=True)',
+        '    sys.exit(0)',
+        'signal.signal(signal.SIGBREAK, on_break)',
+        'print("win-grace-ready", flush=True)',
+        'while True:',
+        '    time.sleep(0.05)',
+      ].join('\n'),
+      ready: { text: 'win-grace-ready', wait_ms: 8000 },
+    })
+    assert.equal(gracefulJob.json.wait_reason, 'matched', JSON.stringify(gracefulJob.json))
+
+    const stopGraceful = await session.call('job_kill', {
+      job_id: gracefulJob.json.job_id,
+      graceful_ms: 4000,
+    })
+    assert.equal(stopGraceful.json.stop_method, 'graceful', JSON.stringify(stopGraceful.json))
+
+    const finalLog = await session.call('log_read', { job_id: gracefulJob.json.job_id })
+    assert.match(finalLog.json.stdout || '', /win-grace-cleanup/, JSON.stringify(finalLog.json))
+
+    // 2) Process ignoring SIGBREAK escalates to forced TerminateJobObject after graceful_ms expires.
+    const stubbornJob = await session.call('job_start', {
+      cwd: repoRoot,
+      shell: 'python',
+      command: [
+        'import os, signal, time',
+        'signal.signal(signal.SIGBREAK, signal.SIG_IGN)',
+        'print(f"STUBBORN_PID={os.getpid()}", flush=True)',
+        'while True:',
+        '    time.sleep(0.05)',
+      ].join('\n'),
+      ready: { text: 'STUBBORN_PID=', line_end: true, wait_ms: 8000 },
+    })
+    assert.equal(stubbornJob.json.wait_reason, 'matched', JSON.stringify(stubbornJob.json))
+
+    const stubbornLog = await session.call('log_read', { job_id: stubbornJob.json.job_id })
+    const pidMatch = /STUBBORN_PID=(\d+)/.exec(stubbornLog.json.stdout || '')
+    assert.ok(pidMatch, `expected stubborn PID in stdout: ${JSON.stringify(stubbornLog.json)}`)
+    const stubbornPid = Number(pidMatch[1])
+
+    const stopForced = await session.call('job_kill', {
+      job_id: stubbornJob.json.job_id,
+      graceful_ms: 350,
+      discard: true,
+    })
+    assert.equal(stopForced.json.stop_method, 'forced', JSON.stringify(stopForced.json))
+
+    let alive = true
+    for (let i = 0; i < 20; i++) {
+      try { process.kill(stubbornPid, 0) } catch { alive = false; break }
+      await new Promise(r => setTimeout(r, 100))
+    }
+    assert.equal(alive, false, `stubborn PID ${stubbornPid} survived forced escalation`)
+  } finally {
+    await session.close()
+  }
+})
+
+test('13. Cold-spawn leaves zero idle bash processes and hard-killing server triggers ServerJob kernel cleanup', async () => {
+  const session = await openClient()
+  let hardKilled = false
+  try {
+    // 1) Bash runs cleanly via direct cold spawn and leaves 0 idle bash children.
+    const cold = await session.call('exec', { cwd: repoRoot, shell: 'bash', command: 'printf "cold-ok"' })
+    assert.equal(cold.json.exit_code, 0, JSON.stringify(cold.json))
+    assert.equal(cold.json.stdout, 'cold-ok')
+
+    const serverPid = session.client.proc.pid
+    await new Promise(r => setTimeout(r, 300))
+    const psCheck = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `@(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${serverPid} AND Name = 'bash.exe'").Count`,
+      ],
+      { encoding: 'utf8', windowsHide: true },
+    )
+    assert.equal(psCheck.status, 0, psCheck.stderr)
+    assert.equal(psCheck.stdout.trim(), '0', `expected 0 idle bash children, got: ${psCheck.stdout}`)
+
+    // 2) Hard-killing the server process (TerminateProcess, bypassing Rust Drop) must still
+    //    terminate owned background children via Windows ServerJob KILL_ON_JOB_CLOSE.
+    const bg = await session.call('job_start', {
+      cwd: repoRoot,
+      shell: 'python',
+      command: 'import os, time\nprint(f"SRVJOB_CHILD={os.getpid()}", flush=True)\ntime.sleep(30)\n',
+      ready: { text: 'SRVJOB_CHILD=', line_end: true, wait_ms: 8000 },
+    })
+    assert.equal(bg.json.wait_reason, 'matched', JSON.stringify(bg.json))
+
+    const bgLog = await session.call('log_read', { job_id: bg.json.job_id })
+    const m = /SRVJOB_CHILD=(\d+)/.exec(bgLog.json.stdout || '')
+    assert.ok(m, `expected SRVJOB_CHILD pid in stdout: ${JSON.stringify(bgLog.json)}`)
+    const childPid = Number(m[1])
+    process.kill(childPid, 0) // confirm alive before hard-killing server
+
+    session.client.proc.kill('SIGKILL')
+    hardKilled = true
+    await session.client.exitPromise
+
+    let alive = true
+    for (let i = 0; i < 20; i++) {
+      try { process.kill(childPid, 0) } catch { alive = false; break }
+      await new Promise(r => setTimeout(r, 100))
+    }
+    assert.equal(alive, false, `child PID ${childPid} survived hard-kill of server PID ${serverPid}`)
+  } finally {
+    if (!hardKilled) await session.close()
+  }
+})
+
+test('14. One-shot CLI exec receives real Windows CTRL_C_EVENT (SIGINT), stops process tree, and exits 130', async () => {
+  const workDir = mkdtempSync(join(tempRoot, 'cli-sigint-'))
+  const pidFile = join(workDir, 'child.pid')
+  const pyDriver = [
+    'import ctypes, json, subprocess, sys, time, pathlib',
+    'exe, work_dir, pid_file = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])',
+    'req = json.dumps({',
+    '    "shell": "python",',
+    '    "cwd": work_dir,',
+    '    "command": f"import os, time\\nopen({str(pid_file)!r}, \\"w\\").write(str(os.getpid()))\\ntime.sleep(30)\\n",',
+    '})',
+    'si = subprocess.STARTUPINFO()',
+    'si.dwFlags |= subprocess.STARTF_USESHOWWINDOW',
+    'si.wShowWindow = 0',
+    'ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)',
+    'proc = subprocess.Popen([exe, "exec", "--stdin-json"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=si, creationflags=0x00000010)',
+    'proc.stdin.write(req.encode("utf-8"))',
+    'proc.stdin.close()',
+    'deadline = time.time() + 10',
+    'while not pid_file.exists() and time.time() < deadline:',
+    '    time.sleep(0.05)',
+    'assert pid_file.exists(), "CLI child process did not start"',
+    'child_pid = int(pid_file.read_text().strip())',
+    'helper = "import ctypes, sys, time; k = ctypes.windll.kernel32; k.FreeConsole(); assert k.AttachConsole(int(sys.argv[1])); k.SetConsoleCtrlHandler(None, True); assert k.GenerateConsoleCtrlEvent(0, 0); time.sleep(0.1)"',
+    'hres = subprocess.run([sys.executable, "-c", helper, str(proc.pid)], creationflags=0x08000000, capture_output=True, text=True)',
+    'assert hres.returncode == 0, f"CTRL_C helper failed: {hres.stderr}"',
+    'out, err = proc.communicate(timeout=10)',
+    'alive = False',
+    'h = ctypes.windll.kernel32.OpenProcess(0x1000, False, child_pid)',
+    'if h:',
+    '    code = ctypes.c_ulong()',
+    '    if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259:',
+    '        alive = True',
+    '    ctypes.windll.kernel32.CloseHandle(h)',
+    'print(json.dumps({"rc": proc.returncode, "out": out.decode("utf-8", errors="replace").strip(), "err": err.decode("utf-8", errors="replace").strip(), "child_alive": alive}))',
+  ].join('\n')
+
+  const res = spawnSync('python', ['-c', pyDriver, binPath, workDir, pidFile], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 20_000,
+  })
+  assert.equal(res.status, 0, `SIGINT driver failed: ${res.stderr}`)
+  const summary = JSON.parse(res.stdout.trim())
+  assert.equal(summary.rc, 130, `expected exit code 130, got ${JSON.stringify(summary)}`)
+  assert.equal(summary.child_alive, false, `CLI child survived SIGINT: ${JSON.stringify(summary)}`)
+  const payload = JSON.parse(summary.out)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.error_code, 'EXEC_CANCELLED')
+  assert.match(payload.hint || '', /SIGINT/)
+})
+
+test('15. --tools and --eager-tools subset exposed tools, control eager metadata, block hidden calls, and reject bad CLI flags', async () => {
+  // 1) Subset + --eager-tools none
+  const session = await openClient({}, {}, ['--tools', 'exec,log_read', '--eager-tools', 'none'])
+  try {
+    const { tools } = await session.client.listTools()
+    assert.deepEqual(tools.map(t => t.name), ['exec', 'log_read'])
+    assert.ok(tools.every(t => t._meta === undefined), 'expected --eager-tools none to clear _meta')
+
+    const allowed = await session.call('exec', { cwd: repoRoot, command: 'printf "subset-ok"' })
+    assert.equal(allowed.raw.isError, undefined)
+    assert.equal(allowed.json.stdout, 'subset-ok')
+
+    const hidden = await session.call('doctor', { cwd: repoRoot })
+    assert.equal(hidden.raw.isError, true)
+    assert.match(hidden.text, /-32602/)
+  } finally {
+    await session.close()
+  }
+
+  // 2) Subset + custom non-none --eager-tools override
+  const customEager = await openClient({}, {}, ['--tools', 'exec,doctor', '--eager-tools', 'doctor'])
+  try {
+    const { tools } = await customEager.client.listTools()
+    assert.deepEqual(tools.map(t => t.name), ['exec', 'doctor'])
+    const eager = tools.filter(t => t._meta?.['anthropic/alwaysLoad'] === true).map(t => t.name)
+    assert.deepEqual(eager, ['doctor'])
+  } finally {
+    await customEager.close()
+  }
+
+  // 3) Invalid CLI flag combinations exit non-zero cleanly
+  for (const badArgs of [
+    ['--tools', ''],
+    ['--tools', 'doctor', '--eager-tools', 'exec'],
+    ['--tools', 'exec', 'doctor'],
+  ]) {
+    const res = spawnSync(binPath, badArgs, { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+    assert.equal(res.status, 1, `expected exit 1 for args ${JSON.stringify(badArgs)}, got ${res.status}`)
+  }
+})

@@ -55,8 +55,9 @@ pub(crate) fn parse_package_json(raw: &str, prefix: &str) -> Option<String> {
         .get("scripts")
         .and_then(Value::as_object)
         .map(|scripts| {
-            scripts
-                .keys()
+            let mut keys: Vec<&str> = scripts.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            keys.into_iter()
                 .take(32)
                 .map(|k| sanitize_snapshot_text(k, Some(48)))
                 .filter(|k| !k.is_empty())

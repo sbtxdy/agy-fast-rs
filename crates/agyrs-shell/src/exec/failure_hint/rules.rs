@@ -1,0 +1,309 @@
+//! Compiled diagnostic regexes and ordered domain matchers for [`super::diagnose_failure_hint`].
+
+use super::FailureHintContext;
+use crate::exec::runtimes::Runtime;
+use crate::output::{StreamEncoding, decode_bytes, strip_ansi};
+use crate::shared::limits::MAX_PORT;
+use regex::Regex;
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+const STATUS_DLL_INIT_FAILED: i32 = -1_073_741_502; // 0xC0000142
+
+static APPLY_PATCH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r": apply_patch: command not found\s*$").expect("valid apply_patch regex"));
+
+static MSYS_SHM_CONFLICT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)CreateFileMapping\s+S-[^\r\n]*Win32 error 5").expect("valid MSYS shared-section regex")
+});
+
+static CRLF_DIAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$'[^'\n]*\\r[^'\n]*'|bad interpreter:[^\n]*\^M").expect("valid CRLF regex")
+});
+
+static STORE_PY_DIAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^(?:Python was not found[;,]\s*run without arguments|(?:未找到|找不到)\s*Python[，；;][^\r\n]*参数)[^\r\n]*(?:Microsoft Store|微软商店)",
+    )
+    .expect("valid store python regex")
+});
+
+static WINDOWSAPPS_PY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)WindowsApps[\\/]python(?:3)?\.exe\b").expect("valid WindowsApps python regex")
+});
+
+static FILE_LOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\bEBUSY\b|(?i:Device or resource busy|Text file busy|sharing violation|另一个程序正在使用|being used by another process|正由另一进程使用)",
+    )
+    .expect("valid file lock regex")
+});
+
+static WINSOCK_10013_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:EACCES|WSAEACCES)\b|(?i:\b(?:WinError|os error) 10013\b|an attempt was made to access a socket in a way forbidden by its access permissions|以一种访问权限不允许的方式做了一个访问套接字的尝试)",
+    )
+    .expect("valid 10013 regex")
+});
+
+static LISTENER_OP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s:(])(?:listen|bind)(?:$|[\s:(])").expect("valid listener op regex")
+});
+
+static ACCESS_DENIED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bEACCES\b|(?i:Access is denied|Permission denied|拒绝访问|对路径的访问被拒绝)")
+        .expect("valid access denied regex")
+});
+
+static PATH_TOO_LONG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\bENAMETOOLONG\b|(?i:filename (?:or extension is )?too long|file name too long|文件名或扩展名太长)",
+    )
+    .expect("valid path too long regex")
+});
+
+static PORT_CONFLICT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:EADDRINUSE|WSAEADDRINUSE)\b|(?i:\b(?:WinError|os error) 10048\b|address already in use|通常每个套接字地址[(（][^)\r\n）]*[)）]只允许使用一次|only one usage of each socket address)",
+    )
+    .expect("valid port conflict regex")
+});
+
+static PORT_ENDPOINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bport\s+|(?:\[[a-f\d:.]+\]|localhost|\d+(?:\.\d+){3}|::)?\s*:)(\d{1,5})\b")
+        .expect("valid port endpoint regex")
+});
+
+static BASH_SLEEP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:[^\s;&|$`()<>\r\n]*[/\\])?sleep(?:\.exe)?[ \t]+([0-9]+(?:\.[0-9]+)?|\.[0-9]+)([smhd])?$",
+    )
+    .expect("valid bash sleep regex")
+});
+
+static PWSH_SLEEP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^start-sleep(?:[ \t]+-(s|sec|seconds|m|ms|milliseconds))?[ \t]+([0-9]+(?:\.[0-9]+)?|\.[0-9]+)$",
+    )
+    .expect("valid pwsh sleep regex")
+});
+
+fn program_base_in(programs: &[String], names: &[&str]) -> bool {
+    programs.iter().any(|word| {
+        let base = word
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .to_ascii_lowercase();
+        let stem = base.strip_suffix(".exe").unwrap_or(&base);
+        names.contains(&stem)
+    })
+}
+
+fn carriage_return_hint(detail: &str) -> Option<String> {
+    CRLF_DIAG_RE.is_match(detail).then(|| {
+        "Bash found a carriage return in the script. Save the script with LF line endings and retry."
+            .to_string()
+    })
+}
+
+pub(super) fn match_apply_patch_hint(exit_code: i32, programs: &[String], detail: &str) -> Option<String> {
+    if exit_code == 127 && programs.iter().any(|w| w == "apply_patch") && APPLY_PATCH_RE.is_match(detail) {
+        return Some(
+            "Use the file-editing tool apply_patch directly, or run git apply with a unified diff."
+                .to_string(),
+        );
+    }
+    None
+}
+
+pub(super) fn match_wsl_hint(exit_code: i32, command: &str, detail: &str) -> Option<String> {
+    if exit_code == 2 && command.contains("\r\n") {
+        return Some("The Bash command contains CRLF. Retry with LF line endings.".to_string());
+    }
+    carriage_return_hint(detail)
+}
+
+pub(super) fn match_windows_crash_hint(ctx: &FailureHintContext<'_>, detail: &str) -> Option<String> {
+    if ctx.exit_code == STATUS_DLL_INIT_FAILED || MSYS_SHM_CONFLICT_RE.is_match(detail) {
+        let doctor = ctx.runtime.doctor_command(ctx.one_shot);
+        return Some(format!(
+            "Windows DLL or MSYS shared-section initialization failed (0xC0000142 / Win32 error 5). Check for lingering external MSYS/Bash processes and run {doctor}. Prior side effects may exist; inspect state before retrying and do not switch shells to blindly replay."
+        ));
+    }
+    None
+}
+
+pub(super) fn match_runtime_hint(
+    ctx: &FailureHintContext<'_>,
+    detail: &str,
+    programs: &[String],
+) -> Option<String> {
+    if let Some(crlf) = carriage_return_hint(detail) {
+        return Some(crlf);
+    }
+
+    // Microsoft Store WindowsApps Python placeholder alias
+    if ctx.runtime == Runtime::Bash && program_base_in(programs, &["python", "python3"]) {
+        let output = if ctx.merge_stderr {
+            detail.to_string()
+        } else {
+            format!("{detail}\n{}", strip_ansi(ctx.stdout))
+        };
+        let alias_exit = matches!(ctx.exit_code, 49 | 9009) && WINDOWSAPPS_PY_RE.is_match(&output);
+        if STORE_PY_DIAG_RE.is_match(&output) || alias_exit {
+            return Some(match ctx.known_python_dir {
+                Some(dir) => format!(
+                    "Python resolved to a WindowsApps alias. Use shell: \"python\" for Python source. An installed python.exe was found in {}.",
+                    dir.display()
+                ),
+                None => "Python resolved to a WindowsApps alias. Use shell: \"python\" with an installed python.exe, or run py -3 if available.".to_string(),
+            });
+        }
+    }
+
+    None
+}
+
+pub(super) fn match_permission_lock_path_hint(ctx: &FailureHintContext<'_>, detail: &str) -> Option<String> {
+    // File locked / sharing violation (`EBUSY`)
+    if detail.split(['\r', '\n']).any(|line| FILE_LOCK_RE.is_match(line)) {
+        let lookup = if ctx.one_shot {
+            "Run agyrs-shell doctor --file-locks FILE --json with the absolute file path"
+        } else {
+            "Use file_locks with path set to the absolute file path"
+        };
+        return Some(format!(
+            "{lookup} to check which process holds the file. Retry after it releases the handle."
+        ));
+    }
+
+    // Windows 10013 / WSAEACCES on a listener (MUST have `listen` or `bind` on the SAME line!)
+    if detail
+        .split(['\r', '\n'])
+        .any(|line| LISTENER_OP_RE.is_match(line) && WINSOCK_10013_RE.is_match(line))
+    {
+        return Some(if ctx.one_shot {
+            "Windows refused the listener. For TCP, run agyrs-shell doctor --port PORT --check-excluded --json with the listener port."
+                .to_string()
+        } else {
+            "Windows refused the listener. For TCP, use port_listeners with port and check_excluded: true, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
+                .to_string()
+        });
+    }
+
+    if ACCESS_DENIED_RE.is_match(detail) {
+        return Some(
+            "Windows refused access to that path. Check the file's permissions and whether the directory is protected."
+                .to_string(),
+        );
+    }
+
+    if PATH_TOO_LONG_RE.is_match(detail) {
+        return Some("Retry with a shorter working directory or file path.".to_string());
+    }
+
+    None
+}
+
+pub(super) fn match_port_conflict_hint(detail: &str, one_shot: bool) -> Option<String> {
+    let mut ports: BTreeSet<u16> = BTreeSet::new();
+    let mut conflict = false;
+    for line in detail.split(['\r', '\n']) {
+        if !PORT_CONFLICT_RE.is_match(line) {
+            continue;
+        }
+        conflict = true;
+        for caps in PORT_ENDPOINT_RE.captures_iter(line) {
+            if let Ok(port) = caps[1].parse::<u32>()
+                && (1..=u32::from(MAX_PORT)).contains(&port)
+            {
+                ports.insert(port as u16);
+            }
+        }
+    }
+    if !conflict {
+        return None;
+    }
+
+    let single_port = (ports.len() == 1).then(|| *ports.iter().next().unwrap());
+    let port_suffix = single_port.map_or_else(String::new, |p| format!(" (port {p})"));
+    let lookup = if one_shot {
+        let lookup_port = single_port.map_or_else(|| "PORT".to_string(), |p| p.to_string());
+        format!("run agyrs-shell doctor --port {lookup_port} --json")
+    } else {
+        "call port_listeners with the port".to_string()
+    };
+    Some(format!(
+        "The address is already in use{port_suffix}. For TCP, {lookup} to inspect the listener."
+    ))
+}
+
+pub(super) fn match_encoding_hint(ctx: &FailureHintContext<'_>, detail: &str) -> Option<String> {
+    let stdout_only =
+        !ctx.merge_stderr && ctx.stderr_channel.is_some_and(|ch| ch.total_bytes() == 0) && detail.is_empty();
+    let enc_channel = if stdout_only || ctx.merge_stderr {
+        ctx.stdout_channel
+    } else {
+        ctx.stderr_channel
+    };
+    let channel = enc_channel?;
+    if channel.encoding() != StreamEncoding::Auto
+        || channel.head_bytes() as u64 != channel.total_bytes()
+        || channel.total_bytes() == 0
+    {
+        return None;
+    }
+    if !stdout_only && !detail.contains('\u{FFFD}') {
+        return None;
+    }
+    let raw = channel.memory_head();
+    if std::str::from_utf8(&raw).is_ok() {
+        return None;
+    }
+    if stdout_only {
+        let decoded = strip_ansi(&decode_bytes(&raw, StreamEncoding::Auto, true));
+        if !decoded.contains('\u{FFFD}') {
+            return None;
+        }
+    }
+    let field = if ctx.merge_stderr {
+        "output_encoding"
+    } else if stdout_only {
+        "stdout_encoding"
+    } else {
+        "stderr_encoding"
+    };
+    Some(format!(
+        "Check the program’s output encoding. For known GBK or GB18030 diagnostics, set options.{field} to \"gb18030\"."
+    ))
+}
+
+/// Returns `true` only for a standalone `sleep >= 20s` or `Start-Sleep >= 20s` command.
+pub fn is_long_standalone_sleep(command: &str, runtime: Runtime) -> bool {
+    let trimmed = command.trim();
+    match runtime {
+        Runtime::Bash | Runtime::Wsl => BASH_SLEEP_RE.captures(trimmed).is_some_and(|c| {
+            let mult = match c.get(2).map(|m| m.as_str().as_bytes()[0].to_ascii_lowercase()) {
+                Some(b'm') => 60.0,
+                Some(b'h') => 3_600.0,
+                Some(b'd') => 86_400.0,
+                _ => 1.0,
+            };
+            c[1].parse::<f64>()
+                .ok()
+                .is_some_and(|v| v.is_finite() && v * mult >= 20.0)
+        }),
+        Runtime::Pwsh => PWSH_SLEEP_RE.captures(trimmed).is_some_and(|c| {
+            let factor = if c.get(1).is_some_and(|m| m.as_str().starts_with(['m', 'M'])) {
+                0.001
+            } else {
+                1.0
+            };
+            c[2].parse::<f64>()
+                .ok()
+                .is_some_and(|v| v.is_finite() && v * factor >= 20.0)
+        }),
+        Runtime::Python => false,
+    }
+}

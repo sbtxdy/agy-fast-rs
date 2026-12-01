@@ -1,0 +1,210 @@
+//! Default workspace directory provider abstraction and preflight working directory
+//! resolution across Windows, MSYS2 drive paths, and WSL 2 runtimes.
+
+use super::{AdmissionAuditCtx, AdmissionOutcome};
+use crate::exec::{PreflightError, Runtime, normalize_windows_cwd, normalize_wsl_cwd};
+use crate::shared::win_path::{
+    is_direct_wsl_cwd, is_msys_drive_path, is_network_path, is_self_contained_windows_cwd,
+};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::time::Duration;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+/// Boxed future returned by [`WorkspaceProvider::resolve_default`].
+pub type WorkspaceFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<WorkspaceDefault, WorkspaceError>> + Send + 'a>>;
+
+/// Default workspace directory resolution result decoupled from MCP transport.
+#[derive(Debug, Clone)]
+pub struct WorkspaceDefault {
+    pub path: PathBuf,
+    pub fallback_reason: Option<String>,
+    pub configured: bool,
+    pub cwd_required: bool,
+    pub warn_fallback: bool,
+    pub freshly_verified: bool,
+}
+
+/// Errors returned while resolving a session's default workspace directory.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WorkspaceError {
+    #[error("workspace resolution timed out")]
+    Timeout,
+    #[error("workspace resolution cancelled")]
+    Cancelled,
+    #[error("session closed during workspace resolution")]
+    Closed,
+}
+
+/// Protocol-agnostic default workspace directory provider implemented by Tier 6 MCP workspace
+/// resolution or static CLI/test providers.
+pub trait WorkspaceProvider: Send + Sync {
+    fn resolve_default(
+        &self,
+        timeout: Duration,
+        cancel: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> WorkspaceFuture<'_>;
+}
+
+/// Simple static workspace provider for one-shot CLI execution and unit tests.
+#[derive(Debug, Clone)]
+pub struct StaticWorkspaceProvider {
+    default: WorkspaceDefault,
+}
+
+impl StaticWorkspaceProvider {
+    /// Create a provider returning `path` with no fallback warning and `cwd_required: false`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            default: WorkspaceDefault {
+                path: path.into(),
+                fallback_reason: None,
+                configured: false,
+                cwd_required: false,
+                warn_fallback: false,
+                freshly_verified: false,
+            },
+        }
+    }
+
+    /// Create a provider anchored at the process's current working directory.
+    pub fn current_dir() -> Self {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+        Self::new(dir)
+    }
+
+    /// Create a provider returning an explicit [`WorkspaceDefault`] (useful for testing
+    /// `CWD_REQUIRED` and fallback warnings).
+    pub fn with_default(default: WorkspaceDefault) -> Self {
+        Self { default }
+    }
+}
+
+impl WorkspaceProvider for StaticWorkspaceProvider {
+    fn resolve_default(
+        &self,
+        _timeout: Duration,
+        cancel: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> WorkspaceFuture<'_> {
+        let default = self.default.clone();
+        Box::pin(async move {
+            if shutdown.is_cancelled() {
+                return Err(WorkspaceError::Closed);
+            }
+            if cancel.is_cancelled() {
+                return Err(WorkspaceError::Cancelled);
+            }
+            Ok(default)
+        })
+    }
+}
+
+pub(crate) fn posix_system_dir_hint(raw_cwd: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw_cwd?.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let first = rest.split('/').next()?;
+    if matches!(first, "usr" | "bin" | "etc" | "home" | "var" | "opt" | "dev") {
+        Some(
+            "Use cygpath -w inside Git Bash to find the Windows path for this POSIX directory, then use that path as cwd.",
+        )
+    } else {
+        None
+    }
+}
+
+fn map_preflight_cwd_err(ctx: &AdmissionAuditCtx<'_>, raw: &str, err: PreflightError) -> AdmissionOutcome {
+    match err {
+        PreflightError::InvalidCwd { cwd, message, hint } => ctx.reject_invalid_cwd(&cwd, &message, &hint),
+        other => ctx.reject_invalid_cwd(raw, &other.to_string(), other.hint()),
+    }
+}
+
+fn finish_wsl_cwd(
+    ctx: &AdmissionAuditCtx<'_>,
+    raw: &str,
+) -> Result<(PathBuf, String, bool), AdmissionOutcome> {
+    normalize_wsl_cwd(raw)
+        .map(|norm| (PathBuf::from(&norm), norm, false))
+        .map_err(|err| map_preflight_cwd_err(ctx, raw, err))
+}
+
+pub(super) async fn resolve_cwd_stage(
+    ctx: &mut AdmissionAuditCtx<'_>,
+    workspace: &dyn WorkspaceProvider,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<(PathBuf, String, bool), AdmissionOutcome> {
+    let raw_cwd = ctx.req.cwd.as_deref();
+    let trimmed = raw_cwd.map(str::trim).unwrap_or("");
+    let raw_input = raw_cwd.unwrap_or("");
+
+    // Fast path for WSL direct paths (`/linux/path`, `~`, `D:\...`).
+    if ctx.req.runtime == Runtime::Wsl && !trimmed.is_empty() && is_direct_wsl_cwd(raw_input) {
+        return finish_wsl_cwd(ctx, raw_input);
+    }
+
+    // Self-contained Windows paths (drive paths, MSYS `/x/...`, UNC, `/tmp`, `~`, bare `D:`) do not need workspace base.
+    if !trimmed.is_empty()
+        && (is_self_contained_windows_cwd(raw_input)
+            || (ctx.req.runtime != Runtime::Wsl && is_msys_drive_path(trimmed)))
+    {
+        let resolved = normalize_windows_cwd(raw_input, None)
+            .map_err(|err| map_preflight_cwd_err(ctx, raw_input, err))?;
+        let display = resolved.to_string_lossy().into_owned();
+        if ctx.req.runtime == Runtime::Wsl {
+            return finish_wsl_cwd(ctx, &display);
+        }
+        return Ok((resolved, display, false));
+    }
+
+    // Omitted, relative, or root-relative cwd requires the session default workspace base.
+    let ws_budget = ctx.remaining_budget();
+    if ws_budget.is_zero() {
+        return Err(ctx.reject_preflight_timeout(ctx.foreground_budget_ms, ctx.elapsed_ms()));
+    }
+    let ws = match workspace
+        .resolve_default(ws_budget, cancel.clone(), shutdown.clone())
+        .await
+    {
+        Ok(ws) => ws,
+        Err(WorkspaceError::Closed) => {
+            return Err(ctx.reject_closed("The server session ended before this command could start."));
+        }
+        Err(WorkspaceError::Cancelled) => return Err(ctx.reject_cancelled()),
+        Err(WorkspaceError::Timeout) => {
+            return Err(ctx.reject_preflight_timeout(ctx.foreground_budget_ms, ctx.elapsed_ms()));
+        }
+    };
+
+    if ws.cwd_required {
+        return Err(ctx.reject_cwd_required());
+    }
+
+    let resolved = normalize_windows_cwd(raw_input, Some(&ws.path))
+        .map_err(|err| map_preflight_cwd_err(ctx, raw_input, err))?;
+    let display = resolved.to_string_lossy().into_owned();
+    if ws.warn_fallback
+        && let Some(ref reason) = ws.fallback_reason
+    {
+        let base_kind = if ws.configured {
+            "AGYRS_SHELL_DEFAULT_CWD"
+        } else {
+            "the server working directory"
+        };
+        ctx.warnings.push(format!(
+            "{reason} Using {base_kind} as the base; resolved cwd: {display}"
+        ));
+    }
+
+    if ctx.req.runtime == Runtime::Wsl {
+        return finish_wsl_cwd(ctx, &display);
+    }
+
+    let cwd_verified = trimmed.is_empty() && ws.freshly_verified && !is_network_path(&display);
+    Ok((resolved, display, cwd_verified))
+}

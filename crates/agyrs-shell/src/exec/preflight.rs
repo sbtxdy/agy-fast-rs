@@ -1,0 +1,322 @@
+//! Working directory normalization and bounded async preflight validation for Windows and WSL.
+
+use crate::env::{StatError, filesystem_root, shared_stat_info};
+use crate::shared::error_code::ErrorCode;
+use crate::shared::win_path::{
+    collapse_windows_segments, has_drive_prefix, has_drive_root_prefix, is_bare_drive, is_network_path,
+    is_root_relative, parse_msys_drive_path, split_windows_root,
+};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+/// Errors returned while normalizing or verifying a working directory before process launch.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PreflightError {
+    #[error("working directory check timed out")]
+    Timeout,
+    #[error("working directory check cancelled")]
+    Cancelled,
+    #[error("{message}")]
+    InvalidCwd {
+        cwd: String,
+        message: String,
+        hint: String,
+    },
+}
+
+impl PreflightError {
+    pub const fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Timeout => ErrorCode::ExecQueueTimeout,
+            Self::Cancelled => ErrorCode::ExecCancelled,
+            Self::InvalidCwd { .. } => ErrorCode::InvalidCwd,
+        }
+    }
+
+    pub fn hint(&self) -> &str {
+        match self {
+            Self::Timeout => {
+                "The working directory check timed out, so nothing was started. A network or offline working directory is the usual cause; verify the path or re-run with a local cwd."
+            }
+            Self::Cancelled => "The request was cancelled before the command started. Nothing was started.",
+            Self::InvalidCwd { hint, .. } => hint.as_str(),
+        }
+    }
+}
+
+fn invalid_cwd(
+    cwd: impl Into<String>,
+    message: impl Into<String>,
+    hint: impl Into<String>,
+) -> PreflightError {
+    PreflightError::InvalidCwd {
+        cwd: cwd.into(),
+        message: message.into(),
+        hint: hint.into(),
+    }
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn resolve_base_dir(base: Option<&Path>) -> PathBuf {
+    match base {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\")),
+    }
+}
+
+const WINDOWS_CWD_HINT: &str = "Set cwd to an existing, accessible directory. The command was not started.";
+const WSL_CWD_HINT: &str = "Use an absolute Linux directory or a Windows drive path for WSL.";
+
+fn lexical_clean_windows(raw: &str) -> PathBuf {
+    let slashed = raw.replace('/', "\\");
+    if !is_network_path(&slashed) && (slashed.starts_with(r"\\?\") || slashed.starts_with(r"\\.\")) {
+        let mut out = PathBuf::new();
+        for comp in Path::new(&slashed).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !out.pop() {
+                        out.push(comp.as_os_str());
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        return out;
+    }
+    let (mut root, tail, mut rooted) = split_windows_root(&slashed);
+    if has_drive_prefix(&root) {
+        let drive = (root.as_bytes()[0] as char).to_ascii_uppercase();
+        root = format!(r"{drive}:\");
+        rooted = true;
+    }
+    let collapsed = collapse_windows_segments(tail, rooted);
+    PathBuf::from(format!("{root}{collapsed}"))
+}
+
+fn join_root_relative(base: &Path, root_rel: &str) -> PathBuf {
+    let base_str = base.to_string_lossy();
+    let root = filesystem_root(&base_str);
+    let tail = root_rel.trim_start_matches(['\\', '/']).replace('/', "\\");
+    if root.is_empty() {
+        return lexical_clean_windows(&format!(r"\{tail}"));
+    }
+    let sep = if root.ends_with('\\') || root.ends_with('/') {
+        ""
+    } else {
+        "\\"
+    };
+    lexical_clean_windows(&format!("{root}{sep}{tail}"))
+}
+
+fn join_relative(base: &Path, rel: &str) -> PathBuf {
+    let base_str = base.to_string_lossy().replace('/', "\\");
+    let rel_str = rel.replace('/', "\\");
+    let sep = if base_str.ends_with('\\') { "" } else { "\\" };
+    lexical_clean_windows(&format!("{base_str}{sep}{rel_str}"))
+}
+
+fn has_valid_unc_share(raw: &str) -> bool {
+    let slashed = raw.replace('/', "\\");
+    let root = filesystem_root(&slashed);
+    // Valid UNC roots are `\\server\share\` or `\\?\UNC\server\share\`; bare `\` is incomplete.
+    root.len() > 2 && root.starts_with(r"\\")
+}
+
+/// Purely lexical normalization of a requested Windows working directory against an optional `base`.
+///
+/// Performs **no** blocking disk I/O so it is safe to call from async contexts.
+pub fn normalize_windows_cwd(raw: &str, base: Option<&Path>) -> Result<PathBuf, PreflightError> {
+    if raw.contains('\0') {
+        return Err(invalid_cwd(
+            raw,
+            "The working directory contains a NUL byte.",
+            "Set cwd to an existing, accessible directory without NUL characters.",
+        ));
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(lexical_clean_windows(&resolve_base_dir(base).to_string_lossy()));
+    }
+
+    // 1. Bare drive letter (`D:` -> `D:\`)
+    if is_bare_drive(trimmed) {
+        let drive = trimmed.as_bytes()[0].to_ascii_uppercase() as char;
+        return Ok(PathBuf::from(format!(r"{drive}:\")));
+    }
+
+    // 2. `/tmp` and `/tmp/...` -> system temp dir
+    if trimmed == "/tmp" || trimmed.starts_with("/tmp/") {
+        let tmp = std::env::temp_dir();
+        let rest = trimmed.strip_prefix("/tmp").unwrap_or("").trim_start_matches('/');
+        return if rest.is_empty() {
+            Ok(lexical_clean_windows(&tmp.to_string_lossy()))
+        } else {
+            Ok(join_relative(&tmp, rest))
+        };
+    }
+
+    // 3. Tilde home shorthand (`~`, `~/...`, `~\...`)
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let Some(home) = home_directory() else {
+            return Err(invalid_cwd(
+                raw,
+                "Could not resolve home directory for '~' cwd.",
+                "Pass an explicit absolute Windows directory path.",
+            ));
+        };
+        let rest = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+            .unwrap_or("");
+        return if rest.is_empty() {
+            Ok(lexical_clean_windows(&home.to_string_lossy()))
+        } else {
+            Ok(join_relative(&home, rest))
+        };
+    }
+
+    // 4. MSYS drive paths (`/x`, `/x/...`, `/cygdrive/x/...`)
+    if let Some((drive, rest)) = parse_msys_drive_path(trimmed) {
+        let converted = match rest {
+            Some(sub) if !sub.is_empty() => lexical_clean_windows(&format!(r"{drive}:\{sub}")),
+            _ => PathBuf::from(format!(r"{drive}:\")),
+        };
+        return Ok(converted);
+    }
+
+    // 5. UNC / extended paths and full drive paths (`C:\...`, `C:/...`, `\\server\share\...`)
+    if is_network_path(trimmed) {
+        if !has_valid_unc_share(trimmed) {
+            return Err(invalid_cwd(
+                raw,
+                format!("Incomplete UNC working directory (missing share name): {trimmed}"),
+                "Set cwd to a full UNC share path such as \\\\server\\share or a local Windows directory.",
+            ));
+        }
+        return Ok(lexical_clean_windows(trimmed));
+    }
+    if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
+        return Ok(lexical_clean_windows(trimmed));
+    }
+    if has_drive_prefix(trimmed) {
+        return Ok(lexical_clean_windows(trimmed));
+    }
+
+    // 6. Windows root-relative path (`\logs`, `/logs`) based on workspace drive or UNC share root
+    if is_root_relative(trimmed) {
+        let base_dir = resolve_base_dir(base);
+        return Ok(join_root_relative(&base_dir, trimmed));
+    }
+
+    let base_dir = resolve_base_dir(base);
+    Ok(join_relative(&base_dir, trimmed))
+}
+
+/// Verify asynchronously that `cwd` exists and is a directory within `timeout`, honoring `cancel`.
+pub async fn check_windows_cwd(
+    cwd: &Path,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<PathBuf, PreflightError> {
+    let cwd_display = cwd.to_string_lossy().into_owned();
+    match shared_stat_info(cwd.to_path_buf(), timeout, cancel).await {
+        Ok(Some(info)) if info.is_dir => Ok(cwd.to_path_buf()),
+        Ok(Some(_)) => Err(invalid_cwd(
+            &cwd_display,
+            format!("The working directory path is not a directory. cwd: {cwd_display}"),
+            WINDOWS_CWD_HINT,
+        )),
+        Ok(None) => Err(invalid_cwd(
+            &cwd_display,
+            format!("The working directory does not exist. cwd: {cwd_display}"),
+            WINDOWS_CWD_HINT,
+        )),
+        Err(StatError::Timeout) => Err(PreflightError::Timeout),
+        Err(StatError::Cancelled) => Err(PreflightError::Cancelled),
+        Err(StatError::Io { kind, message }) => Err(invalid_cwd(
+            &cwd_display,
+            format!("The working directory cannot be accessed ({kind:?}: {message}). cwd: {cwd_display}"),
+            WINDOWS_CWD_HINT,
+        )),
+    }
+}
+
+/// Normalize and validate a requested WSL working directory.
+///
+/// - Leading whitespace before `/` is stripped while internal and trailing spaces in Linux absolute
+///   paths are preserved verbatim.
+/// - Windows drive paths (`D:\repo`, `C:/work`, or bare `D:` -> `D:\`) are accepted.
+/// - `~`, `~/...`, relative paths and UNC paths are rejected with `PreflightError::InvalidCwd`.
+pub fn normalize_wsl_cwd(raw: &str) -> Result<String, PreflightError> {
+    if raw.contains('\0') {
+        return Err(invalid_cwd(
+            raw,
+            "The WSL working directory contains a NUL byte.",
+            WSL_CWD_HINT,
+        ));
+    }
+
+    let trimmed_start = raw.trim_start();
+    if trimmed_start.is_empty() {
+        return Err(invalid_cwd(
+            raw,
+            "The WSL working directory is empty.",
+            WSL_CWD_HINT,
+        ));
+    }
+
+    // Reject tilde shorthand explicitly so Windows host expansion never hijacks it.
+    if trimmed_start == "~"
+        || trimmed_start.trim_end() == "~"
+        || trimmed_start.starts_with("~/")
+        || trimmed_start.starts_with("~\\")
+    {
+        return Err(invalid_cwd(
+            trimmed_start,
+            format!("Home directory shorthand (~) is not supported for WSL cwd: {trimmed_start}"),
+            "Use an absolute Linux directory (for example /home/<user>/...) or a Windows drive path for WSL.",
+        ));
+    }
+
+    // Linux absolute path: preserve all spaces after the opening `/`, reject `//...` UNC paths.
+    if let Some(rest) = trimmed_start.strip_prefix('/') {
+        if rest.starts_with('/') {
+            return Err(invalid_cwd(
+                raw,
+                format!("Unsupported WSL cwd: {raw}"),
+                WSL_CWD_HINT,
+            ));
+        }
+        return Ok(trimmed_start.to_string());
+    }
+
+    // Windows drive path (bare `D:` -> `D:\`, or `D:\...` / `D:/...`)
+    let trimmed = raw.trim();
+    if is_bare_drive(trimmed) {
+        let drive = trimmed.as_bytes()[0].to_ascii_uppercase() as char;
+        return Ok(format!(r"{drive}:\"));
+    }
+    if has_drive_root_prefix(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+
+    Err(invalid_cwd(
+        raw,
+        format!("Unsupported WSL cwd: {raw}"),
+        WSL_CWD_HINT,
+    ))
+}
+
+#[cfg(test)]
+#[path = "preflight_tests.rs"]
+mod tests;

@@ -1,0 +1,130 @@
+#![cfg(windows)]
+//! Lightweight public MCP contract guard locking external tool names, eager metadata,
+//! `--tools`/`--eager-tools` filtering, strict inline JSON schemas
+//! (no `$ref`/`$defs`/`outputSchema`, `additionalProperties: false`),
+//! annotations, and the embedded `agyrs-shell-guide` prompt.
+
+use agyrs_shell::mcp::{tool_definitions, tool_definitions_for};
+use agyrs_shell::shared::tools::{EAGER_TOOLS, INSTRUCTIONS, TOOL_NAMES, ToolFilter, shell_guide_body};
+use serde_json::Value;
+
+const MAX_EAGER_SCHEMA_BYTES: usize = 8_500;
+const MAX_ALL_TOOLS_SCHEMA_BYTES: usize = 16_500;
+
+fn walk_schema_invariants(tool: &str, path: &str, schema: &Value, violations: &mut Vec<String>) {
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    for forbidden in ["$ref", "$defs", "definitions", "anyOf", "oneOf"] {
+        if obj.contains_key(forbidden) {
+            violations.push(format!(
+                "{tool}{path} uses forbidden schema keyword `{forbidden}`"
+            ));
+        }
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("object")
+        && obj.get("additionalProperties") != Some(&Value::Bool(false))
+    {
+        violations.push(format!(
+            "{tool}{path} object schema missing `additionalProperties: false`"
+        ));
+    }
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for (k, v) in props {
+            walk_schema_invariants(tool, &format!("{path}.{k}"), v, violations);
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        walk_schema_invariants(tool, &format!("{path}[]"), items, violations);
+    }
+}
+
+#[test]
+fn locks_public_11_tool_mcp_contract() {
+    let defs = tool_definitions();
+    let names: Vec<&str> = defs
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool must have string name"))
+        .collect();
+    assert_eq!(names, TOOL_NAMES, "exposed MCP tool names must match SSOT");
+    assert_eq!(names.len(), 11);
+
+    let mut eager = Vec::new();
+    let mut violations = Vec::new();
+    for def in &defs {
+        let name = def["name"].as_str().unwrap();
+        assert!(
+            def["title"].as_str().is_some_and(|s| !s.is_empty()),
+            "{name} missing title"
+        );
+        assert!(
+            def["description"].as_str().is_some_and(|s| !s.is_empty()),
+            "{name} missing description"
+        );
+        assert!(def.get("outputSchema").is_none(), "{name} must omit outputSchema");
+        assert!(def["annotations"].is_object(), "{name} missing annotations");
+
+        let is_always_load = def
+            .get("_meta")
+            .and_then(|m| m.get("anthropic/alwaysLoad"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_always_load {
+            eager.push(name);
+        }
+
+        let schema = &def["inputSchema"];
+        assert_eq!(
+            schema["type"].as_str(),
+            Some("object"),
+            "{name} inputSchema must be object"
+        );
+        walk_schema_invariants(name, "", schema, &mut violations);
+    }
+
+    assert_eq!(
+        eager, EAGER_TOOLS,
+        "eager tool set must be exactly exec/exec_batch/log_read"
+    );
+    assert!(
+        violations.is_empty(),
+        "MCP schema contract violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Check neutral guidance (no global default-shell hijacking) and embedded prompt invariants.
+    assert!(INSTRUCTIONS.contains("Windows native shell"));
+    assert!(!INSTRUCTIONS.to_ascii_lowercase().contains("default shell"));
+    let guide = shell_guide_body();
+    assert!(guide.starts_with("# agyrs-shell"));
+    assert!(guide.contains("exec_batch"));
+    assert!(guide.contains("log_read"));
+
+    // Guard serialized MCP tool schema token/byte budgets.
+    // IMPORTANT: When over budget, tighten redundant prose descriptions only; NEVER drop
+    // parameter bounds, enums, `additionalProperties: false`, or mutual-exclusion rules.
+    let eager_defs: Vec<&Value> = defs
+        .iter()
+        .filter(|d| EAGER_TOOLS.contains(&d["name"].as_str().unwrap()))
+        .collect();
+    let eager_bytes = serde_json::to_string(&eager_defs).unwrap().len();
+    let all_bytes = serde_json::to_string(&defs).unwrap().len();
+    assert!(
+        eager_bytes <= MAX_EAGER_SCHEMA_BYTES,
+        "eager tool schemas grew to {eager_bytes} bytes (budget {MAX_EAGER_SCHEMA_BYTES}); trim redundant prose without dropping constraints"
+    );
+    assert!(
+        all_bytes <= MAX_ALL_TOOLS_SCHEMA_BYTES,
+        "all 11 tool schemas grew to {all_bytes} bytes (budget {MAX_ALL_TOOLS_SCHEMA_BYTES}); trim redundant prose without dropping constraints"
+    );
+
+    // Verify subsetting and eager override via ToolFilter.
+    let subset = ToolFilter::parse(Some("exec,log_read"), Some("none")).unwrap();
+    let filtered = tool_definitions_for(&subset);
+    let filtered_names: Vec<&str> = filtered.iter().map(|d| d["name"].as_str().unwrap()).collect();
+    assert_eq!(filtered_names, vec!["exec", "log_read"]);
+    assert!(
+        filtered.iter().all(|d| d.get("_meta").is_none()),
+        "--eager-tools none must omit _meta"
+    );
+}

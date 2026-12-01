@@ -1,0 +1,128 @@
+//! Tier 1 Windows native FFI & RAII layer.
+//!
+//! This module is the sole location in the crate permitted to use `unsafe`. All Win32 handles and
+//! Restart Manager sessions are wrapped in RAII guards with deterministic cleanup on `Drop`.
+
+#![allow(unsafe_code)]
+
+mod console_break;
+mod file_locks;
+mod handle;
+mod job;
+mod pipe_lock;
+mod proc_info;
+mod registry;
+mod reparse;
+mod spawn;
+mod tcp;
+
+pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
+pub use file_locks::{FileLockOwner, FileLocksInfo, query_file_locks};
+pub use handle::{OwnedHandle, from_wide_slice, to_wide_null};
+pub use job::{CommandJob, ServerJob, StopOutcome};
+pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
+pub use proc_info::{ProcessMetadata, query_process_metadata};
+pub use registry::{RegistryPathSnapshot, read_registry_paths};
+pub use reparse::read_link_or_app_exec_target;
+pub use spawn::{
+    SpawnSpec, SpawnedProcess, is_process_alive, quote_win32_arg, resolve_working_directory, spawn_process,
+    spawn_process_no_console, terminate_process_handle, wait_process_handle, wait_process_handle_timeout,
+};
+pub use tcp::{
+    PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, lookup_port_owner, probe_loopback_port_owners,
+};
+
+pub use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, FALSE, STILL_ACTIVE, WAIT_TIMEOUT};
+use windows_sys::Win32::Globalization::GetACP;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
+};
+
+use handle::{last_error_code, open_process_query, process_creation_100ns, ticks_100ns_to_unix_ms};
+
+const STILL_ACTIVE_CODE: u32 = STILL_ACTIVE as u32;
+
+/// Suppresses Windows Error Reporting and critical-error dialogs for this process and inherited children.
+pub fn suppress_wer_dialogs() {
+    let mask = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+    // SAFETY: `SetErrorMode` configures process-wide dialog suppression with valid `SEM_*` bits.
+    unsafe {
+        let previous = SetErrorMode(mask);
+        SetErrorMode(previous | mask);
+    }
+}
+
+/// Returns the system's active Windows ANSI code page (`GetACP`).
+pub fn active_code_page() -> u32 {
+    // SAFETY: `GetACP` takes no arguments and returns the current ANSI code page identifier.
+    unsafe { GetACP() }
+}
+
+/// Checks whether a Windows process with `pid` is currently alive.
+///
+/// Prefers `WaitForSingleObject(handle, 0) == WAIT_TIMEOUT` to avoid ambiguity when a process
+/// exits with code `259` (`STILL_ACTIVE`), falling back to `GetExitCodeProcess` if `SYNCHRONIZE`
+/// access is denied.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+
+    // SAFETY: `OpenProcess` with `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` is safe for any PID.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE,
+            pid,
+        )
+    };
+    // SAFETY: Ownership transfers exclusively to `OwnedHandle`.
+    if let Some(handle) = unsafe { OwnedHandle::from_raw(raw) } {
+        // SAFETY: `handle` has `SYNCHRONIZE` access and timeout is 0 (non-blocking poll).
+        return unsafe { WaitForSingleObject(handle.as_raw(), 0) } == WAIT_TIMEOUT;
+    }
+    let Some(handle) = open_process_query(pid) else {
+        // `ERROR_ACCESS_DENIED` means the PID exists (e.g. elevated/protected process).
+        return last_error_code() == ERROR_ACCESS_DENIED;
+    };
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is a valid process handle opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    let ok = unsafe { GetExitCodeProcess(handle.as_raw(), &mut exit_code) };
+    ok != 0 && exit_code == STILL_ACTIVE_CODE
+}
+
+/// Returns the process creation timestamp as Unix epoch milliseconds via `GetProcessTimes`.
+pub fn process_start_ms(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+
+    let handle = open_process_query(pid)?;
+    let created_100ns = process_creation_100ns(&handle)?;
+    ticks_100ns_to_unix_ms(created_100ns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_process_and_locale_queries_work() {
+        suppress_wer_dialogs();
+        assert!(active_code_page() > 0);
+        assert!(!is_pid_alive(0));
+        assert!(process_start_ms(0).is_none());
+
+        let self_pid = std::process::id();
+        assert!(is_pid_alive(self_pid));
+        let started = process_start_ms(self_pid).expect("self process start time should be Some");
+        // Must be a plausible Unix epoch ms after 2020-01-01.
+        assert!(started > 1_577_836_800_000, "unexpected start_ms: {started}");
+    }
+}
