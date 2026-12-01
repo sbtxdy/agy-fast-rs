@@ -1,6 +1,5 @@
 //! In-process Rust `text` / `regex` search orchestrator backed by `rayon` and `matcher`.
 
-use super::decode::{DecodeSkip, decode_bytes_for_search};
 use super::discover::{
     DiscoveryParams, SingleFileDiscovery, TargetFile, discover_target_files,
     prepare_single_file_target,
@@ -14,6 +13,7 @@ use crate::ast::ast_filter::{
     AstBatchFilter, AstCaches, AstPostprocessStats, count_defs_and_refs,
     count_defs_and_refs_in_lines,
 };
+use crate::decode::{DecodeSkip, decode_bytes_for_search};
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, FileMatches, OutputMode, QueryBudget,
     SINGLE_FILE_SEARCH_MAX_BYTES, SearchLine, SearchQuery, SkipTracker, TextSearchResult,

@@ -4,15 +4,15 @@ use super::format::{
     ContentCapFooterParams, TruncatedNoticeParams, build_content_cap_footer,
     build_truncated_notice, file_omission_marker, fit_shrunk_match_line, format_annotated_line,
 };
+use super::locator::{
+    DemotableFile, MAX_LOCATOR_LINES_PER_FILE, fits_budget, format_demoted_locators,
+    format_file_locator,
+};
 use super::summary::{
     format_incomplete_scan_banner, resolve_base_display, resolve_skip_note_suffix,
     summarize_omitted_dirs_for_base,
 };
 use crate::parse::types::{ContentSectionData, SearchLine, TextCost, measure_cost};
-use crate::scan::locator::{
-    DemotableFile, MAX_LOCATOR_LINES_PER_FILE, fits_budget, format_demoted_locators,
-    format_file_locator,
-};
 
 struct BudgetedLineEntry {
     line_number: usize,

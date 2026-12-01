@@ -1,11 +1,11 @@
 //! Target file discovery, shared walk setup, and single-file preflight for `text` / `regex` searches.
 
-use super::decode::is_single_file_binary;
 use super::glob_filter::{
     ParsedGlobFilter, build_glob_path_mismatch_hint, resolve_unignored_dirs, should_skip_lockfile,
 };
 use super::matcher::FileTypeMatcher;
 use super::walk::{WalkOptions, walk_files};
+use crate::decode::is_single_file_binary;
 use crate::parse::types::{
     GlobKind, QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES, SearchQuery, SortBy, TextSearchResult,
     abs_posix_display, display_path_for_file_target, relative_prefix, sort_by_mtime_desc,

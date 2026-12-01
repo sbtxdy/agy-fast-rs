@@ -39,10 +39,7 @@ const FORBIDDEN_BUCKET_NAMES = new Set([
 const BASELINE_EXEMPTIONS = {
   badNames: [],
   prodUnwrap: [],
-  intraCrateCycles: [
-    "agyrs-search: ast -> scan -> ast",
-    "agyrs-search: render -> scan -> render",
-  ],
+  intraCrateCycles: [],
 };
 
 const errors = [];

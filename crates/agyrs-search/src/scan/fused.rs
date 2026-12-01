@@ -1,6 +1,5 @@
 //! Shared per-batch directory walk cache and fused single-pass multi-query text/regex scanner.
 
-use super::decode::{DecodeSkip, decode_bytes_for_search};
 use super::discover::{
     DIR_DISCOVERY_MAX_FILES, TargetFile, build_walk_options, map_walked_display_path,
 };
@@ -16,6 +15,7 @@ use super::glob_filter::{
 use super::matcher::{CompiledMatcher, FileTypeMatcher, compile_matcher};
 use super::walk::{WalkOptions, WalkResult, walk_files};
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches, annotate_enclosing_postpass};
+use crate::decode::{DecodeSkip, decode_bytes_for_search};
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, GlobKind, OutputMode,
     QueryBudget, SearchQuery, SkipTracker, SortBy, abs_posix_display, relative_prefix,

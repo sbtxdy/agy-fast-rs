@@ -3,8 +3,8 @@
 pub mod ast_filter;
 pub mod enclosing;
 
+use crate::decode::decode_bytes_for_search;
 use crate::parse::types::encoding_cache_key;
-use crate::scan::decode::decode_bytes_for_search;
 use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, NoiseSpan};

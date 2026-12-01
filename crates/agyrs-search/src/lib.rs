@@ -1,6 +1,7 @@
 //! Parallel `batch_search` engine backed by ripgrep crates.
 
 mod ast;
+mod decode;
 mod parse;
 mod render;
 mod scan;
