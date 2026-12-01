@@ -3,8 +3,8 @@
 use crate::env::{StatError, filesystem_root, shared_stat_info};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::win_path::{
-    collapse_windows_segments, has_drive_prefix, has_drive_root_prefix, is_bare_drive, is_network_path,
-    is_root_relative, parse_msys_drive_path, split_windows_root,
+    collapse_windows_segments, has_drive_prefix, has_drive_root_prefix, is_bare_drive,
+    is_network_path, is_root_relative, parse_msys_drive_path, split_windows_root,
 };
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -40,7 +40,9 @@ impl PreflightError {
             Self::Timeout => {
                 "The working directory check timed out, so nothing was started. A network or offline working directory is the usual cause; verify the path or re-run with a local cwd."
             }
-            Self::Cancelled => "The request was cancelled before the command started. Nothing was started.",
+            Self::Cancelled => {
+                "The request was cancelled before the command started. Nothing was started."
+            }
             Self::InvalidCwd { hint, .. } => hint.as_str(),
         }
     }
@@ -72,12 +74,14 @@ fn resolve_base_dir(base: Option<&Path>) -> PathBuf {
     }
 }
 
-const WINDOWS_CWD_HINT: &str = "Set cwd to an existing, accessible directory. The command was not started.";
+const WINDOWS_CWD_HINT: &str =
+    "Set cwd to an existing, accessible directory. The command was not started.";
 const WSL_CWD_HINT: &str = "Use an absolute Linux directory or a Windows drive path for WSL.";
 
 fn lexical_clean_windows(raw: &str) -> PathBuf {
     let slashed = raw.replace('/', "\\");
-    if !is_network_path(&slashed) && (slashed.starts_with(r"\\?\") || slashed.starts_with(r"\\.\")) {
+    if !is_network_path(&slashed) && (slashed.starts_with(r"\\?\") || slashed.starts_with(r"\\.\"))
+    {
         let mut out = PathBuf::new();
         for comp in Path::new(&slashed).components() {
             match comp {
@@ -145,7 +149,9 @@ pub fn normalize_windows_cwd(raw: &str, base: Option<&Path>) -> Result<PathBuf, 
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(lexical_clean_windows(&resolve_base_dir(base).to_string_lossy()));
+        return Ok(lexical_clean_windows(
+            &resolve_base_dir(base).to_string_lossy(),
+        ));
     }
 
     // 1. Bare drive letter (`D:` -> `D:\`)
@@ -157,7 +163,10 @@ pub fn normalize_windows_cwd(raw: &str, base: Option<&Path>) -> Result<PathBuf, 
     // 2. `/tmp` and `/tmp/...` -> system temp dir
     if trimmed == "/tmp" || trimmed.starts_with("/tmp/") {
         let tmp = std::env::temp_dir();
-        let rest = trimmed.strip_prefix("/tmp").unwrap_or("").trim_start_matches('/');
+        let rest = trimmed
+            .strip_prefix("/tmp")
+            .unwrap_or("")
+            .trim_start_matches('/');
         return if rest.is_empty() {
             Ok(lexical_clean_windows(&tmp.to_string_lossy()))
         } else {
@@ -245,7 +254,9 @@ pub async fn check_windows_cwd(
         Err(StatError::Cancelled) => Err(PreflightError::Cancelled),
         Err(StatError::Io { kind, message }) => Err(invalid_cwd(
             &cwd_display,
-            format!("The working directory cannot be accessed ({kind:?}: {message}). cwd: {cwd_display}"),
+            format!(
+                "The working directory cannot be accessed ({kind:?}: {message}). cwd: {cwd_display}"
+            ),
             WINDOWS_CWD_HINT,
         )),
     }

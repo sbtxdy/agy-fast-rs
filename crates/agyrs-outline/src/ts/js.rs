@@ -149,7 +149,14 @@ fn collect_ts_js_statement<'tree>(
                 {
                     return;
                 }
-                collect_ts_default_value(val, ctx, export_span, &outer_decorators, stmt_ctx.depth, out);
+                collect_ts_default_value(
+                    val,
+                    ctx,
+                    export_span,
+                    &outer_decorators,
+                    stmt_ctx.depth,
+                    out,
+                );
             } else if let Some(source_node) = node.child_by_field_name("source") {
                 emit_ts_js_reexport(node, source_node, ctx, export_span, out);
             } else {
@@ -225,9 +232,9 @@ fn collect_ts_js_statement<'tree>(
             };
             let is_exported = stmt_ctx.exported || stmt_ctx.scope.deferred_exports.contains(&name);
             let kind = match node.kind() {
-                "function_declaration" | "generator_function_declaration" | "function_signature" => {
-                    "function"
-                }
+                "function_declaration"
+                | "generator_function_declaration"
+                | "function_signature" => "function",
                 "interface_declaration" => "interface",
                 "type_alias_declaration" => "type",
                 "enum_declaration" => "enum",
@@ -387,7 +394,8 @@ fn format_reexport_clause(is_type_only: bool, items: &[String], src_display: &st
     } else {
         format!("...{suffix_base}")
     };
-    let avail = MAX_REEXPORT_NAME_CHARS.saturating_sub(head_prefix.chars().count() + tail.chars().count());
+    let avail =
+        MAX_REEXPORT_NAME_CHARS.saturating_sub(head_prefix.chars().count() + tail.chars().count());
     if avail >= 3 {
         let first_cut = slice_safe_chars(&items[0], avail).trim_end_matches([' ', ',']);
         return format!("{head_prefix}{first_cut}{tail}");
@@ -509,10 +517,25 @@ pub(super) fn collect_ts_default_value<'tree>(
             let name = ctx
                 .field_text(val, "name")
                 .unwrap_or_else(|| "default".to_string());
-            out.push(build_js_class(val, name, span, true, outer_decorators, depth, ctx));
+            out.push(build_js_class(
+                val,
+                name,
+                span,
+                true,
+                outer_decorators,
+                depth,
+                ctx,
+            ));
         }
         _ => {
-            out.push(make_symbol("default", "default", span, true, None, Vec::new()));
+            out.push(make_symbol(
+                "default",
+                "default",
+                span,
+                true,
+                None,
+                Vec::new(),
+            ));
         }
     }
 }
@@ -531,11 +554,7 @@ pub(super) fn is_js_class_expr(node: Node<'_>) -> bool {
     )
 }
 
-pub(super) fn collect_js_pattern_idents(
-    node: Node<'_>,
-    ctx: &TsCtx<'_>,
-    out: &mut Vec<String>,
-) {
+pub(super) fn collect_js_pattern_idents(node: Node<'_>, ctx: &TsCtx<'_>, out: &mut Vec<String>) {
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => {
             let name = clean_name(ctx.text(node), 80);
@@ -585,7 +604,11 @@ fn ts_member_span_and_detail(
     if let Some(first) = decorators.first() {
         start_line = start_line.min(first.start_position().row + 1);
     }
-    ((start_line, end_line), decl_line, summarize_ts_decorators(&decorators, ctx))
+    (
+        (start_line, end_line),
+        decl_line,
+        summarize_ts_decorators(&decorators, ctx),
+    )
 }
 
 pub(super) fn collect_ts_class_members(
@@ -664,5 +687,12 @@ fn try_extract_js_test_call(
             }
         }
     }
-    out.push(make_symbol(kind, label, ctx.span(expr), false, None, children));
+    out.push(make_symbol(
+        kind,
+        label,
+        ctx.span(expr),
+        false,
+        None,
+        children,
+    ));
 }

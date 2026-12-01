@@ -36,13 +36,15 @@ impl ExecutionService {
             hb.beat("queued", None);
         }
 
-        let call_deadline = admitted.call_start + Duration::from_millis(admitted.foreground_budget_ms);
+        let call_deadline =
+            admitted.call_start + Duration::from_millis(admitted.foreground_budget_ms);
         let gate_enter = Instant::now();
 
         // Check admission budget before acquiring the gate so an already-exhausted preflight
         // attributes to `preflight-timeout` rather than the concurrency gate.
         if !one_shot
-            && call_deadline.saturating_duration_since(gate_enter) <= Duration::from_millis(QUEUE_FLOOR_MS)
+            && call_deadline.saturating_duration_since(gate_enter)
+                <= Duration::from_millis(QUEUE_FLOOR_MS)
         {
             let out = ExecOutcome::queue_timeout(
                 &admitted.audit_id,
@@ -102,34 +104,45 @@ impl ExecutionService {
 
         // Post-queue working directory check: verify unverified CWDs (e.g. explicit or cached
         // roots) and re-check verified CWDs if the call waited in the FIFO queue.
-        let dir_elapsed_ms = if admitted.wsl_context.is_none() && (!admitted.cwd_verified || queued_ms > 0) {
-            let dir_start = Instant::now();
-            if let Some(rejection) = self
-                .recheck_directory_after_queue(req, admitted, avail, queued_ms, cancel)
-                .await
-            {
-                drop(permit);
-                return Err(rejection);
-            }
-            elapsed_ms_since(dir_start)
-        } else {
-            if admitted.wsl_context.is_none() {
-                if self.shutdown.is_cancelled() {
+        let dir_elapsed_ms =
+            if admitted.wsl_context.is_none() && (!admitted.cwd_verified || queued_ms > 0) {
+                let dir_start = Instant::now();
+                if let Some(rejection) = self
+                    .recheck_directory_after_queue(req, admitted, avail, queued_ms, cancel)
+                    .await
+                {
                     drop(permit);
-                    let out = ExecOutcome::server_closed(
-                        &admitted.audit_id,
-                        "The server session ended before this command could start.",
-                    );
-                    return Err(self.record_post_admit_failure(admitted, req, out, "session-closed"));
+                    return Err(rejection);
                 }
-                if cancel.is_cancelled() {
-                    drop(permit);
-                    let out = ExecOutcome::cancelled_before_start(&admitted.audit_id);
-                    return Err(self.record_post_admit_failure(admitted, req, out, "preflight-cancelled"));
+                elapsed_ms_since(dir_start)
+            } else {
+                if admitted.wsl_context.is_none() {
+                    if self.shutdown.is_cancelled() {
+                        drop(permit);
+                        let out = ExecOutcome::server_closed(
+                            &admitted.audit_id,
+                            "The server session ended before this command could start.",
+                        );
+                        return Err(self.record_post_admit_failure(
+                            admitted,
+                            req,
+                            out,
+                            "session-closed",
+                        ));
+                    }
+                    if cancel.is_cancelled() {
+                        drop(permit);
+                        let out = ExecOutcome::cancelled_before_start(&admitted.audit_id);
+                        return Err(self.record_post_admit_failure(
+                            admitted,
+                            req,
+                            out,
+                            "preflight-cancelled",
+                        ));
+                    }
                 }
-            }
-            0
-        };
+                0
+            };
 
         let rem_after_dir = acquire_deadline.saturating_duration_since(Instant::now());
         if !one_shot && rem_after_dir <= Duration::from_millis(QUEUE_FLOOR_MS) {
@@ -137,7 +150,12 @@ impl ExecutionService {
             let elapsed = elapsed_ms_since(admitted.call_start);
             if queued_ms == 0 || dir_elapsed_ms >= queued_ms {
                 let out = preflight_timeout_outcome(admitted, elapsed, queued_ms);
-                return Err(self.record_post_admit_failure(admitted, req, out, "preflight-timeout"));
+                return Err(self.record_post_admit_failure(
+                    admitted,
+                    req,
+                    out,
+                    "preflight-timeout",
+                ));
             }
             let out = queue_timeout_outcome(admitted, queued_ms, elapsed, one_shot);
             return Err(self.record_post_admit_failure(admitted, req, out, "queue-timeout"));
@@ -186,8 +204,11 @@ impl ExecutionService {
                 Some(self.record_post_admit_failure(admitted, req, out, "preflight-cancelled"))
             }
             Ok(Err(PreflightError::Timeout)) => {
-                let out =
-                    preflight_timeout_outcome(admitted, elapsed_ms_since(admitted.call_start), queued_ms);
+                let out = preflight_timeout_outcome(
+                    admitted,
+                    elapsed_ms_since(admitted.call_start),
+                    queued_ms,
+                );
                 Some(self.record_post_admit_failure(admitted, req, out, "preflight-timeout"))
             }
             Ok(Err(PreflightError::InvalidCwd { cwd, message, hint })) => {
@@ -200,7 +221,11 @@ impl ExecutionService {
     }
 }
 
-fn preflight_timeout_outcome(admitted: &AdmittedLaunch, elapsed_ms: u64, queued_ms: u64) -> ExecOutcome {
+fn preflight_timeout_outcome(
+    admitted: &AdmittedLaunch,
+    elapsed_ms: u64,
+    queued_ms: u64,
+) -> ExecOutcome {
     ExecOutcome::queue_timeout(
         &admitted.audit_id,
         elapsed_ms,
@@ -325,7 +350,13 @@ mod tests {
         });
         let queued_verified = test_admitted(missing, true);
         let err_queued = svc
-            .acquire_foreground_slot(&req, &queued_verified, &CancellationToken::new(), None, false)
+            .acquire_foreground_slot(
+                &req,
+                &queued_verified,
+                &CancellationToken::new(),
+                None,
+                false,
+            )
             .await
             .err()
             .expect("queued call must re-check directory even when cwd_verified is true");

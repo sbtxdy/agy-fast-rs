@@ -172,7 +172,11 @@ fn keep_match_line_after_noise(
 pub(crate) fn count_defs_and_refs_in_lines(lines: &[SearchLine]) -> (usize, usize) {
     let (mut defs, mut refs) = (0usize, 0usize);
     for line in lines.iter().filter(|l| l.is_match) {
-        if line.annotation.as_ref().is_some_and(crate::parse::types::EnclosingTag::is_def) {
+        if line
+            .annotation
+            .as_ref()
+            .is_some_and(crate::parse::types::EnclosingTag::is_def)
+        {
             defs += 1;
         } else {
             refs += 1;
@@ -208,12 +212,14 @@ impl<'a> AstBatchFilter<'a> {
             && matches!(query.output_mode, OutputMode::Content | OutputMode::Count))
             || query.enclosing_role != EnclosingRole::All;
         let scanner = run_noise.then(|| LineMatchScanner::from_query(query));
-        let line_regex = run_enclosing.then(|| {
-            scanner
-                .as_ref()
-                .and_then(|s| s.regex.clone())
-                .or_else(|| build_query_line_regex(query, false))
-        }).flatten();
+        let line_regex = run_enclosing
+            .then(|| {
+                scanner
+                    .as_ref()
+                    .and_then(|s| s.regex.clone())
+                    .or_else(|| build_query_line_regex(query, false))
+            })
+            .flatten();
         Self {
             query,
             analyzer,
@@ -267,12 +273,8 @@ impl<'a> AstBatchFilter<'a> {
                     if !line.is_match {
                         return true;
                     }
-                    let is_def = classify_matched_line(
-                        line,
-                        symbols,
-                        self.query,
-                        self.line_regex.as_ref(),
-                    );
+                    let is_def =
+                        classify_matched_line(line, symbols, self.query, self.line_regex.as_ref());
                     match self.query.enclosing_role {
                         EnclosingRole::All => true,
                         EnclosingRole::Def if is_def => true,
@@ -300,8 +302,8 @@ pub fn annotate_enclosing_postpass(
     analyzer: &dyn AstAnalyzer,
     caches: &AstCaches,
 ) -> AstPostprocessStats {
-    let run_enclosing = query.enclosing
-        && matches!(query.output_mode, OutputMode::Content | OutputMode::Count);
+    let run_enclosing =
+        query.enclosing && matches!(query.output_mode, OutputMode::Content | OutputMode::Count);
     if res.files.is_empty() || !run_enclosing {
         return AstPostprocessStats::default();
     }

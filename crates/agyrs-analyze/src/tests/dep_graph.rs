@@ -115,8 +115,16 @@ export const bVal = aVal + helper();
     )
     .await;
     assert!(!deps_deep.is_error, "unexpected error: {}", deps_deep.text);
-    assert!(deps_deep.text.contains("[d1] src/a.ts"), "{}", deps_deep.text);
-    assert!(deps_deep.text.contains("[d2] src/b.ts"), "{}", deps_deep.text);
+    assert!(
+        deps_deep.text.contains("[d1] src/a.ts"),
+        "{}",
+        deps_deep.text
+    );
+    assert!(
+        deps_deep.text.contains("[d2] src/b.ts"),
+        "{}",
+        deps_deep.text
+    );
     assert!(
         deps_deep.text.contains("[d3] src/utils/helper.ts"),
         "{}",
@@ -277,7 +285,9 @@ mod tests {
     // Genuine sibling mutual `use` cycle is still reported, while parent `mod` <-> child `use crate::` is not.
     assert!(
         out.text.contains("## Cycles (1 detected)")
-            && out.text.contains("src/peer_a.rs -> src/peer_b.rs -> src/peer_a.rs"),
+            && out
+                .text
+                .contains("src/peer_a.rs -> src/peer_b.rs -> src/peer_a.rs"),
         "expected exactly the real sibling use cycle, got:\n{}",
         out.text
     );
@@ -298,20 +308,30 @@ mod tests {
 #[tokio::test]
 async fn dep_graph_request_enforces_constraints_and_runs_typed_request() {
     let dir = TempDirGuard::new("dep-graph-typed-req");
-    dir.write("src/a.ts", "import { b } from './b';\nexport const a = b;\n");
+    dir.write(
+        "src/a.ts",
+        "import { b } from './b';\nexport const a = b;\n",
+    );
     dir.write("src/b.ts", "export const b = 1;\n");
 
     let cfg = AnalyzeRuntimeConfig::default();
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
 
     // Empty paths and oversized path lists must be rejected even when bypassing JSON parsing.
-    let empty = run_dep_graph_request(DepGraphRequest::default(), dir.path(), cfg, analyzer.clone())
-        .await;
+    let empty = run_dep_graph_request(
+        DepGraphRequest::default(),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
     assert!(empty.is_error);
 
     let too_many = run_dep_graph_request(
         DepGraphRequest {
-            paths: (0..=MAX_DEP_GRAPH_PATHS).map(|i| format!("src/f{i}.ts")).collect(),
+            paths: (0..=MAX_DEP_GRAPH_PATHS)
+                .map(|i| format!("src/f{i}.ts"))
+                .collect(),
             ..Default::default()
         },
         dir.path(),
@@ -342,15 +362,25 @@ async fn dep_graph_request_enforces_constraints_and_runs_typed_request() {
         "expected depth clamped to {MAX_DEP_GRAPH_DEPTH}, got:\n{}",
         ok.text
     );
-    assert!(ok.text.contains("Upstream (deps) (1): src/b.ts"), "{}", ok.text);
+    assert!(
+        ok.text.contains("Upstream (deps) (1): src/b.ts"),
+        "{}",
+        ok.text
+    );
 }
 
 #[tokio::test]
 async fn dep_graph_skips_non_code_and_lockfiles_in_scan_and_dir_focus() {
     let dir = TempDirGuard::new("dep-graph-skip-non-code");
-    dir.write("src/a.ts", "import { b } from './b';\nexport const a = b;\n");
+    dir.write(
+        "src/a.ts",
+        "import { b } from './b';\nexport const a = b;\n",
+    );
     dir.write("src/b.ts", "export const b = 1;\n");
-    dir.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
     dir.write("Cargo.lock", "version = 3\n");
     dir.write("package-lock.json", "{\"name\":\"demo\"}\n");
     dir.write("README.md", "# Demo\n");
@@ -414,7 +444,10 @@ async fn dep_graph_preserves_cycles_and_compacts_deep_hops_under_tight_budget() 
         } else {
             format!("export const v{i} = a + 1;\n")
         };
-        dir.write(&format!("packages/mod/src/node_{i:02}.ts"), &format!("{next}{body}"));
+        dir.write(
+            &format!("packages/mod/src/node_{i:02}.ts"),
+            &format!("{next}{body}"),
+        );
     }
 
     let cap = 1_400usize;
@@ -451,7 +484,8 @@ async fn dep_graph_preserves_cycles_and_compacts_deep_hops_under_tight_budget() 
         out.text
     );
     assert!(
-        out.text.contains("## Focus Nodes\n[Base: \"packages/mod/src\"]"),
+        out.text
+            .contains("## Focus Nodes\n[Base: \"packages/mod/src\"]"),
         "expected compact common base header in Focus Nodes:\n{}",
         out.text
     );

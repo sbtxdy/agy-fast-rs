@@ -161,7 +161,9 @@ impl OutputChannel {
             }
 
             let inner = &mut *inner;
-            if !inner.head_truncated && inner.memory.len().saturating_add(chunk.len()) <= inner.memory_cap {
+            if !inner.head_truncated
+                && inner.memory.len().saturating_add(chunk.len()) <= inner.memory_cap
+            {
                 inner.memory.extend_from_slice(chunk);
                 inner.total_bytes = inner.total_bytes.saturating_add(chunk.len() as u64);
             } else {
@@ -265,7 +267,10 @@ impl OutputChannel {
     }
 
     pub fn spill_bytes(&self) -> u64 {
-        self.lock().spill.as_ref().map_or(0, SpillSink::bytes_written)
+        self.lock()
+            .spill
+            .as_ref()
+            .map_or(0, SpillSink::bytes_written)
     }
 
     pub fn spill_error(&self) -> Option<String> {

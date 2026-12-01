@@ -196,8 +196,11 @@ fn reindent_anchored_replacement(
         return (ctx.norm_replacement.to_string(), false);
     };
     let target_base_indent = get_leading_whitespace(start_anchor_lines[base_line_idx]);
-    let file_base_line =
-        get_line_info(ctx.normalized_content, ctx.line_starts, s_line + base_line_idx);
+    let file_base_line = get_line_info(
+        ctx.normalized_content,
+        ctx.line_starts,
+        s_line + base_line_idx,
+    );
     let file_base_indent = get_leading_whitespace(file_base_line.text);
     let file_style = detect_file_indent_step(ctx.normalized_content, file_base_indent);
     let replacement = reindent_replacement(
@@ -245,7 +248,9 @@ pub(crate) fn match_anchored_range_hunk(
 ) -> SingleHunkOutcome {
     let label = format!("{} hunk #{}", ctx.display_path, ctx.idx + 1);
     if raw_end_target.is_empty() {
-        return SingleHunkOutcome::Error(format!("{label}: 'endTarget' must be a non-empty string"));
+        return SingleHunkOutcome::Error(format!(
+            "{label}: 'endTarget' must be a non-empty string"
+        ));
     }
     for (bad, flag) in [
         (ctx.hunk.insert.is_some(), "'insert'"),
@@ -289,7 +294,10 @@ pub(crate) fn match_anchored_range_hunk(
         return finish_anchored_range_match(ctx, req_start, req_end, &start_anchor_lines, None);
     }
 
-    let win_end = ctx.hunk.end_line.map_or(doc.line_count, |e| e.min(doc.line_count));
+    let win_end = ctx
+        .hunk
+        .end_line
+        .map_or(doc.line_count, |e| e.min(doc.line_count));
     let start_matches = if doc.line_count > 0 && win_start <= win_end {
         find_anchor_start_rows(&doc, win_start, win_end, &start_anchor_lines)
     } else {
@@ -314,8 +322,10 @@ pub(crate) fn match_anchored_range_hunk(
             && req_start <= doc.line_count
             && ctx.hunk.end_line.is_some()
         {
-            let actual =
-                clip_chars_with_ellipsis(get_line_info(doc.content, doc.line_starts, req_start).text, 160);
+            let actual = clip_chars_with_ellipsis(
+                get_line_info(doc.content, doc.line_starts, req_start).text,
+                160,
+            );
             format!(" (actual L{req_start}: {actual:?})")
         } else {
             String::new()
@@ -380,7 +390,13 @@ pub(crate) fn match_anchored_range_hunk(
     }
 
     let e_line = end_matches[0] + e_len - 1;
-    finish_anchored_range_match(ctx, s_line, e_line, &start_anchor_lines, start_disambig_note)
+    finish_anchored_range_match(
+        ctx,
+        s_line,
+        e_line,
+        &start_anchor_lines,
+        start_disambig_note,
+    )
 }
 
 pub(crate) fn convert_spans_to_line_insertions(
@@ -405,10 +421,20 @@ pub(crate) fn convert_spans_to_line_insertions(
     for span in spans {
         let anchor_start_line = offset_to_line(line_starts, span.start);
         if span.replacement.is_empty() {
-            push_unique(line_starts[anchor_start_line - 1], String::new(), span.hunk_index);
+            push_unique(
+                line_starts[anchor_start_line - 1],
+                String::new(),
+                span.hunk_index,
+            );
             continue;
         }
-        let with_trailing_nl = |s: String| if s.ends_with('\n') { s } else { format!("{s}\n") };
+        let with_trailing_nl = |s: String| {
+            if s.ends_with('\n') {
+                s
+            } else {
+                format!("{s}\n")
+            }
+        };
         if mode == InsertMode::Before {
             push_unique(
                 line_starts[anchor_start_line - 1],
@@ -428,7 +454,10 @@ pub(crate) fn convert_spans_to_line_insertions(
                 span.hunk_index,
             );
         } else {
-            let body = span.replacement.strip_suffix('\n').unwrap_or(&span.replacement);
+            let body = span
+                .replacement
+                .strip_suffix('\n')
+                .unwrap_or(&span.replacement);
             push_unique(end_info.text_end, format!("\n{body}"), span.hunk_index);
         }
     }

@@ -13,7 +13,8 @@ const MASK: &str = "[REDACTED]";
 const PYTHON_OMITTED: &str = "[python source omitted]";
 
 static PEM_BEGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----").expect("valid PEM begin regex")
+    Regex::new(r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----")
+        .expect("valid PEM begin regex")
 });
 
 static TOKEN_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -24,7 +25,8 @@ static TOKEN_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\b").expect("valid JWT regex")
+    Regex::new(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\b")
+        .expect("valid JWT regex")
 });
 
 static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -283,7 +285,11 @@ fn split_quote_aware_tokens(body: &str, allow_backtick_escape: bool) -> Vec<(&st
             continue;
         }
         if matches!(bytes[i], b'&' | b'|') {
-            let len = if bytes.get(i + 1) == Some(&bytes[i]) { 2 } else { 1 };
+            let len = if bytes.get(i + 1) == Some(&bytes[i]) {
+                2
+            } else {
+                1
+            };
             segments.push((&body[i..i + len], false));
             i += len;
             continue;
@@ -380,7 +386,8 @@ fn strip_outer_quotes(seg: &str, allow_backtick_escape: bool) -> Option<(&str, &
         }
         return Some(("'", &seg[1..end], "'"));
     }
-    if bytes.len() >= 3 && bytes[0] == b'$' && bytes[1] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+    if bytes.len() >= 3 && bytes[0] == b'$' && bytes[1] == b'\'' && bytes[bytes.len() - 1] == b'\''
+    {
         let end = bytes.len() - 1;
         let mut i = 2;
         while i < end {
@@ -457,14 +464,16 @@ fn mask_tokens_and_assignments(body: &str, allow_backtick_escape: bool) -> Strin
         if pending_assign_lhs {
             pending_assign_lhs = false;
             if let Some(after_eq) = seg.strip_prefix('=') {
-                (mask_next_word, mask_rest_of_line) = mask_assignment_rhs(&mut out, "", after_eq, in_cmd_set);
+                (mask_next_word, mask_rest_of_line) =
+                    mask_assignment_rhs(&mut out, "", after_eq, in_cmd_set);
                 continue;
             }
         }
         if after_setx {
             after_setx = false;
             out.push_str(seg);
-            let candidate = strip_outer_quotes(seg, allow_backtick_escape).map_or(seg, |(_, inner, _)| inner);
+            let candidate =
+                strip_outer_quotes(seg, allow_backtick_escape).map_or(seg, |(_, inner, _)| inner);
             if is_credential_name(candidate) {
                 mask_next_word = true;
             }
@@ -524,7 +533,8 @@ fn mask_tokens_and_assignments(body: &str, allow_backtick_escape: bool) -> Strin
             if let Some(var_name) = extract_assignment_var_name(lhs)
                 && is_credential_name(var_name)
             {
-                (mask_next_word, mask_rest_of_line) = mask_assignment_rhs(&mut out, lhs, rhs, in_cmd_set);
+                (mask_next_word, mask_rest_of_line) =
+                    mask_assignment_rhs(&mut out, lhs, rhs, in_cmd_set);
                 continue;
             }
         } else if let Some(var_name) = extract_assignment_var_name(seg)
@@ -549,7 +559,11 @@ fn redact_shell_source(command: &str, allow_backtick_escape: bool) -> String {
         let step2 = TOKEN_LITERAL_RE.replace_all(&step1, "$1[REDACTED]");
         let step3 = JWT_RE.replace_all(&step2, MASK);
         let step4 = BEARER_RE.replace_all(&step3, "$1$2[REDACTED]");
-        Cow::Owned(BASIC_AUTH_RE.replace_all(&step4, "$1$2[REDACTED]").into_owned())
+        Cow::Owned(
+            BASIC_AUTH_RE
+                .replace_all(&step4, "$1$2[REDACTED]")
+                .into_owned(),
+        )
     } else {
         Cow::Borrowed(command)
     };

@@ -65,7 +65,10 @@ pub(crate) async fn check_post_probe_cwd_error(
     }
 }
 
-async fn check_audit_dir_bounded(dir: PathBuf, cancel: &CancellationToken) -> Result<AuditDirCheck, ()> {
+async fn check_audit_dir_bounded(
+    dir: PathBuf,
+    cancel: &CancellationToken,
+) -> Result<AuditDirCheck, ()> {
     let dir_clone = dir.clone();
     match run_blocking_cancellable(cancel, Some(AUDIT_DIR_PROBE_TIMEOUT), move || {
         check_audit_directory_writable(&dir_clone)
@@ -154,7 +157,10 @@ pub(crate) async fn finalize_post_probe_checks(
     if let Some(ref err) = independent.audit_directory.error {
         warnings.push(format!("Audit directory write probe failed: {err}"));
     }
-    if let Some(job) = independent.windows.as_ref().and_then(|w| w.job_object.as_ref())
+    if let Some(job) = independent
+        .windows
+        .as_ref()
+        .and_then(|w| w.job_object.as_ref())
         && !job.ok
     {
         let err = job.error.as_deref().unwrap_or("unknown error");

@@ -189,7 +189,10 @@ impl JobRegistry {
 
     /// Retain a completed foreground command's output channels as a read-only `log_id` handle.
     pub fn register_log(&self, reg: RetainedLogRegistration) -> Arc<RetainedLogRecord> {
-        let spill_bytes = reg.stdout.spill_bytes().saturating_add(reg.stderr.spill_bytes());
+        let spill_bytes = reg
+            .stdout
+            .spill_bytes()
+            .saturating_add(reg.stderr.spill_bytes());
         let log_id = new_log_id();
 
         let (record, actions) = {
@@ -231,7 +234,11 @@ impl JobRegistry {
                     }
                 }
             }
-            enforce_spill_budget(&mut st, self.inner.limits.max_retained_spill_bytes, &mut actions);
+            enforce_spill_budget(
+                &mut st,
+                self.inner.limits.max_retained_spill_bytes,
+                &mut actions,
+            );
             (rec, actions)
         };
 
@@ -246,7 +253,10 @@ impl JobRegistry {
         }
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.prune_settled_evicted_controls();
-        st.jobs.get(id).or_else(|| st.evicted_controls.get(id)).cloned()
+        st.jobs
+            .get(id)
+            .or_else(|| st.evicted_controls.get(id))
+            .cloned()
     }
 
     /// Look up a retained read-only foreground log by `log_id`.
@@ -524,7 +534,11 @@ fn check_background_admission(
     if st.running_job_count(Some(JobMode::Background)) >= limits.max_background_jobs {
         return Err(ErrorCode::TooManyJobs);
     }
-    if st.active_job_count(false).saturating_add(extra_foreground_active) >= limits.max_active_processes {
+    if st
+        .active_job_count(false)
+        .saturating_add(extra_foreground_active)
+        >= limits.max_active_processes
+    {
         return Err(ErrorCode::TooManyJobs);
     }
     Ok(())

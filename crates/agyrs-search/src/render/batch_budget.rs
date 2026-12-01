@@ -48,10 +48,7 @@ fn compute_section_floors(
     (char_floors, byte_floors)
 }
 
-fn should_emit_broad_scan_tip(
-    executed: &[ExecutedQuerySection],
-    over_budget: bool,
-) -> bool {
+fn should_emit_broad_scan_tip(executed: &[ExecutedQuerySection], over_budget: bool) -> bool {
     executed.iter().any(|ex| {
         let Some(cr) = &ex.content_result else {
             return false;
@@ -99,7 +96,13 @@ fn apply_section_budgets(
         let adjusted: Vec<usize> = raw_char_lens
             .iter()
             .enumerate()
-            .map(|(i, &len)| if raw_byte_lens[i] > byte_budgets[i] { max_chars } else { len })
+            .map(|(i, &len)| {
+                if raw_byte_lens[i] > byte_budgets[i] {
+                    max_chars
+                } else {
+                    len
+                }
+            })
             .collect();
         compute_floored_water_fill_budgets(&adjusted, &char_floors, avail_chars)
     };
@@ -138,7 +141,10 @@ pub fn format_batch_search_output(
     let failed_count = executed.iter().filter(|e| e.is_error).count();
     let all_failed = !executed.is_empty() && failed_count == executed.len();
     let partial_note = if failed_count > 0 && !all_failed {
-        format!("\n[partial: {failed_count}/{} queries failed]", executed.len())
+        format!(
+            "\n[partial: {failed_count}/{} queries failed]",
+            executed.len()
+        )
     } else {
         String::new()
     };
@@ -152,7 +158,8 @@ pub fn format_batch_search_output(
         .map(|e| e.text.as_str())
         .collect::<Vec<_>>()
         .join(separator);
-    let over_budget = raw_joined.chars().count() > body_max_chars || raw_joined.len() > body_max_bytes;
+    let over_budget =
+        raw_joined.chars().count() > body_max_chars || raw_joined.len() > body_max_bytes;
     let tip = measure_cost(BROAD_SCAN_TIP);
     let reserve_tip = should_emit_broad_scan_tip(executed, over_budget)
         && body_max_chars >= MIN_BODY_FOR_TIP + tip.chars

@@ -1,8 +1,8 @@
 //! MCP JSON-RPC 2.0 request/notification dispatch, protocol negotiation, and response emission.
 
 use super::{
-    DEFAULT_PROTOCOL_VERSION, InFlightEntry, McpHandler, PeerHandle, RequestContext, RequestIdKey, RpcError,
-    SUPPORTED_PROTOCOL_VERSIONS,
+    DEFAULT_PROTOCOL_VERSION, InFlightEntry, McpHandler, PeerHandle, RequestContext, RequestIdKey,
+    RpcError, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use crate::shared::tools::INSTRUCTIONS;
 use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION};
@@ -93,9 +93,8 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                 Ok(json!({ "tools": handler.list_tools() }))
             }
         }
-        "prompts/list" => {
-            check_optional_object_params(params.as_ref(), "prompts/list").map(|()| handler.list_prompts())
-        }
+        "prompts/list" => check_optional_object_params(params.as_ref(), "prompts/list")
+            .map(|()| handler.list_prompts()),
         "prompts/get" => match params.as_ref().and_then(Value::as_object) {
             Some(obj) => match obj.get("name").and_then(Value::as_str) {
                 Some(name) if !name.is_empty() => handler.get_prompt(name),
@@ -103,7 +102,9 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                     "prompts/get requires a non-empty string params.name.",
                 )),
             },
-            None => Err(RpcError::invalid_params("prompts/get requires an object params.")),
+            None => Err(RpcError::invalid_params(
+                "prompts/get requires an object params.",
+            )),
         },
         "tools/call" => match parse_tool_call_params(params) {
             Ok((name, arguments, progress_token)) => {
@@ -126,7 +127,9 @@ pub(super) async fn handle_client_request<H: McpHandler>(
 
 fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Result<Value, RpcError> {
     let Some(obj) = params.as_ref().and_then(Value::as_object) else {
-        return Err(RpcError::invalid_params("initialize requires an object params."));
+        return Err(RpcError::invalid_params(
+            "initialize requires an object params.",
+        ));
     };
     let requested_version = match obj.get("protocolVersion") {
         Some(Value::String(s)) => Some(s.as_str()),
@@ -162,12 +165,16 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
     }))
 }
 
-fn parse_tool_call_params(params: Option<Value>) -> Result<(String, Value, Option<Value>), RpcError> {
+fn parse_tool_call_params(
+    params: Option<Value>,
+) -> Result<(String, Value, Option<Value>), RpcError> {
     let Some(mut obj) = params.and_then(|v| match v {
         Value::Object(m) => Some(m),
         _ => None,
     }) else {
-        return Err(RpcError::invalid_params("tools/call requires an object params."));
+        return Err(RpcError::invalid_params(
+            "tools/call requires an object params.",
+        ));
     };
 
     let Some(name) = obj.remove("name").and_then(|v| match v {
@@ -189,7 +196,10 @@ fn parse_tool_call_params(params: Option<Value>) -> Result<(String, Value, Optio
         }
     };
 
-    let progress_token = obj.get("_meta").and_then(|m| m.get("progressToken")).cloned();
+    let progress_token = obj
+        .get("_meta")
+        .and_then(|m| m.get("progressToken"))
+        .cloned();
 
     Ok((name, arguments, progress_token))
 }

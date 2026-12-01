@@ -161,7 +161,9 @@ pub(crate) fn validate_execute_request_with_cache(
             if let Some(wms) = ready.wait_ms
                 && (wms == 0 || wms > MAX_JOB_WAIT_MS)
             {
-                return Err(format!("ready.wait_ms must be between 1 and {MAX_JOB_WAIT_MS}."));
+                return Err(format!(
+                    "ready.wait_ms must be between 1 and {MAX_JOB_WAIT_MS}."
+                ));
             }
             validate_readiness(&ready.spec, req.options.effective_merge_stderr())?
         }
@@ -230,7 +232,8 @@ mod tests {
         assert!(!with_nulls.login);
         assert_eq!(with_nulls.options, ExecOptions::default());
 
-        let unknown = serde_json::from_str::<OneShotExecInput>(r#"{"command":"echo ok","extra":true}"#);
+        let unknown =
+            serde_json::from_str::<OneShotExecInput>(r#"{"command":"echo ok","extra":true}"#);
         assert!(unknown.is_err(), "unknown fields must still be rejected");
     }
 }

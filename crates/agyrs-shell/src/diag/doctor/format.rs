@@ -15,7 +15,11 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
     let candidates = doc.candidates.as_deref().unwrap_or(&[]);
     let mut lines = vec![
         "agyrs-shell doctor".to_string(),
-        format!("platform : {} {}", std::env::consts::OS, std::env::consts::ARCH),
+        format!(
+            "platform : {} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
         format!("version  : {}", doc.server.package_version),
         format!("execPath : {}", doc.server.entry),
         format!("cwd      : {}", doc.cwd),
@@ -92,7 +96,10 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
     if let Some(scrubbed) = doc.scrubbed_credentials.as_deref()
         && !scrubbed.is_empty()
     {
-        lines.push(format!("scrubbed credential names: {}", scrubbed.join(", ")));
+        lines.push(format!(
+            "scrubbed credential names: {}",
+            scrubbed.join(", ")
+        ));
     }
     for &name in &DOCTOR_TOOLS {
         let val = doc
@@ -176,9 +183,13 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
     if !verified {
         lines.push(String::new());
         lines.push("HOW TO FIX:".to_string());
-        lines.push(format!("  1. Install Git for Windows: {GIT_FOR_WINDOWS_URL}"));
-        lines
-            .push("  2. Or set AGYRS_SHELL_BASH to your bash.exe path, then restart the MCP server.".to_string());
+        lines.push(format!(
+            "  1. Install Git for Windows: {GIT_FOR_WINDOWS_URL}"
+        ));
+        lines.push(
+            "  2. Or set AGYRS_SHELL_BASH to your bash.exe path, then restart the MCP server."
+                .to_string(),
+        );
     }
     lines.join("\n")
 }

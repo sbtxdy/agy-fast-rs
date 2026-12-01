@@ -2,7 +2,9 @@
 //! (`ready.text` / `ready.port`) implemented on [`ExecutionService`].
 
 use crate::exec::{KillReason, launch};
-use crate::jobs::{JobMode, PreparedRead, ReadJobRequest, ReadOptions, ReadTarget, read_prepared_job};
+use crate::jobs::{
+    JobMode, PreparedRead, ReadJobRequest, ReadOptions, ReadTarget, read_prepared_job,
+};
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::outcomes::{BackgroundStartedOutcome, ExecOutcome};
 use crate::session::service::{
@@ -96,7 +98,9 @@ impl ExecutionService {
             status: "running",
             still_running: true,
             pid: job.pid(),
-            started_at: job.started_at().to_rfc3339_opts(SecondsFormat::Millis, true),
+            started_at: job
+                .started_at()
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
             timeout_ms: job.timeout_ms(),
             queued_ms: 0,
             command: req.command.clone(),

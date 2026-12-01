@@ -40,7 +40,8 @@ fn rust_cfg_attr_before_long_doc_block_preserves_signature_and_doc_summary() {
         out.text
     );
     assert!(
-        out.text.contains("pub fn run_platform(") && out.text.contains(") -> Result<usize, String>"),
+        out.text.contains("pub fn run_platform(")
+            && out.text.contains(") -> Result<usize, String>"),
         "signature header dropped behind long doc block:\n{}",
         out.text
     );
@@ -67,13 +68,23 @@ mod inner {
     let rs = extract("nested.rs", rs_src);
     assert_eq!(rs.len(), 1);
     assert_eq!((rs[0].kind.as_str(), rs[0].name.as_str()), ("mod", "inner"));
-    assert!(rs[0].children.iter().any(|s| s.kind == "struct" && s.name == "S"));
+    assert!(
+        rs[0]
+            .children
+            .iter()
+            .any(|s| s.kind == "struct" && s.name == "S")
+    );
     let impl_s = rs[0]
         .children
         .iter()
         .find(|s| s.kind == "impl" && s.name == "S")
         .expect("impl S inside mod inner");
-    assert!(impl_s.children.iter().any(|s| s.kind == "fn" && s.name == "m" && s.exported));
+    assert!(
+        impl_s
+            .children
+            .iter()
+            .any(|s| s.kind == "fn" && s.name == "m" && s.exported)
+    );
     assert!(
         !impl_s.children.iter().any(|s| s.name == "local_helper"),
         "function-local fn must not be emitted: {:?}",
@@ -93,14 +104,27 @@ export namespace Api {
 ";
     let ts = extract("api.ts", ts_src);
     assert_eq!(ts.len(), 1);
-    assert_eq!((ts[0].kind.as_str(), ts[0].name.as_str()), ("namespace", "Api"));
+    assert_eq!(
+        (ts[0].kind.as_str(), ts[0].name.as_str()),
+        ("namespace", "Api")
+    );
     let client = ts[0]
         .children
         .iter()
         .find(|s| s.kind == "class" && s.name == "Client")
         .expect("class Client inside namespace Api");
-    assert!(client.children.iter().any(|m| m.kind == "method" && m.name == "get" && m.exported));
-    assert!(client.children.iter().any(|m| m.kind == "method" && m.name == "secret" && !m.exported));
+    assert!(
+        client
+            .children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "get" && m.exported)
+    );
+    assert!(
+        client
+            .children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "secret" && !m.exported)
+    );
     assert!(
         !client.children.iter().any(|m| m.name == "localFn"),
         "method-local arrow must not be emitted: {:?}",
@@ -120,14 +144,27 @@ class Outer:
 ";
     let py = extract("nested.py", py_src);
     assert_eq!(py.len(), 1);
-    assert_eq!((py[0].kind.as_str(), py[0].name.as_str()), ("class", "Outer"));
+    assert_eq!(
+        (py[0].kind.as_str(), py[0].name.as_str()),
+        ("class", "Outer")
+    );
     let inner = py[0]
         .children
         .iter()
         .find(|s| s.kind == "class" && s.name == "Inner")
         .expect("nested class Inner");
-    assert!(inner.children.iter().any(|m| m.kind == "method" && m.name == "run" && m.exported));
-    assert!(inner.children.iter().any(|m| m.kind == "method" && m.name == "_hidden" && !m.exported));
+    assert!(
+        inner
+            .children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "run" && m.exported)
+    );
+    assert!(
+        inner
+            .children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "_hidden" && !m.exported)
+    );
     assert!(
         !inner.children.iter().any(|m| m.name == "local_step"),
         "method-local def must not be emitted: {:?}",
@@ -151,9 +188,17 @@ class App {
     let ts = extract("app.ts", ts_src);
     assert_eq!(ts.len(), 1);
     assert_eq!((ts[0].start_line, ts[0].decl_line), (1, 2));
-    let fetch = ts[0].children.iter().find(|m| m.name == "fetch").expect("fetch");
+    let fetch = ts[0]
+        .children
+        .iter()
+        .find(|m| m.name == "fetch")
+        .expect("fetch");
     assert_eq!((fetch.start_line, fetch.decl_line), (3, 4));
-    let on_click = ts[0].children.iter().find(|m| m.name == "onClick").expect("onClick");
+    let on_click = ts[0]
+        .children
+        .iter()
+        .find(|m| m.name == "onClick")
+        .expect("onClick");
     assert_eq!((on_click.start_line, on_click.decl_line), (7, 8));
 
     let js_src = "\
@@ -167,7 +212,10 @@ class Box {
 ";
     let js = extract("box.js", js_src);
     assert_eq!((js[0].start_line, js[0].decl_line), (1, 2));
-    assert_eq!((js[0].children[0].start_line, js[0].children[0].decl_line), (3, 4));
+    assert_eq!(
+        (js[0].children[0].start_line, js[0].children[0].decl_line),
+        (3, 4)
+    );
 
     let java_src = "\
 @Service
@@ -185,9 +233,16 @@ public interface Mapper<T, R> {
 public record UserDto(String id) {}
 ";
     let java = extract("UserService.java", java_src);
-    let user_svc = java.iter().find(|s| s.name == "UserService").expect("UserService");
+    let user_svc = java
+        .iter()
+        .find(|s| s.name == "UserService")
+        .expect("UserService");
     assert_eq!((user_svc.start_line, user_svc.decl_line), (1, 2));
-    let save = user_svc.children.iter().find(|m| m.name == "save").expect("save");
+    let save = user_svc
+        .children
+        .iter()
+        .find(|m| m.name == "save")
+        .expect("save");
     assert_eq!((save.start_line, save.decl_line), (3, 4));
     let mapper = java.iter().find(|s| s.name == "Mapper").expect("Mapper");
     assert_eq!((mapper.start_line, mapper.decl_line), (7, 8));
@@ -208,11 +263,18 @@ public class ItemsController {
 public record Order(int Id);
 ";
     let cs = extract("ItemsController.cs", cs_src);
-    let ctrl = cs.iter().find(|s| s.name == "ItemsController").expect("ItemsController");
+    let ctrl = cs
+        .iter()
+        .find(|s| s.name == "ItemsController")
+        .expect("ItemsController");
     assert_eq!((ctrl.start_line, ctrl.decl_line), (1, 2));
     let bar = ctrl.children.iter().find(|m| m.name == "Bar").expect("Bar");
     assert_eq!((bar.start_line, bar.decl_line), (3, 4));
-    let count = ctrl.children.iter().find(|m| m.name == "Count").expect("Count");
+    let count = ctrl
+        .children
+        .iter()
+        .find(|m| m.name == "Count")
+        .expect("Count");
     assert_eq!((count.start_line, count.decl_line), (6, 7));
     let order = cs.iter().find(|s| s.name == "Order").expect("Order");
     assert_eq!((order.start_line, order.decl_line), (10, 11));
@@ -236,13 +298,26 @@ template <typename T>
 using List = Box<T>;
 ";
     let cpp = extract("box.hpp", cpp_src);
-    let cpp_box = cpp.iter().find(|s| s.kind == "class" && s.name == "Box").expect("Box");
+    let cpp_box = cpp
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "Box")
+        .expect("Box");
     assert_eq!((cpp_box.start_line, cpp_box.decl_line), (1, 2));
-    let convert = cpp_box.children.iter().find(|m| m.name == "convert").expect("convert");
+    let convert = cpp_box
+        .children
+        .iter()
+        .find(|m| m.name == "convert")
+        .expect("convert");
     assert_eq!((convert.start_line, convert.decl_line), (4, 5));
-    let add = cpp.iter().find(|s| s.kind == "function" && s.name == "add").expect("add");
+    let add = cpp
+        .iter()
+        .find(|s| s.kind == "function" && s.name == "add")
+        .expect("add");
     assert_eq!((add.start_line, add.decl_line), (10, 11));
-    let list = cpp.iter().find(|s| s.kind == "type" && s.name == "List").expect("List");
+    let list = cpp
+        .iter()
+        .find(|s| s.kind == "type" && s.name == "List")
+        .expect("List");
     assert_eq!((list.start_line, list.decl_line), (15, 16));
 }
 
@@ -267,10 +342,22 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
 }
 ";
     let syms = extract("cache.go", go_src);
-    assert!(syms.iter().any(|s| s.kind == "const" && s.name == "Alpha" && s.exported));
-    assert!(syms.iter().any(|s| s.kind == "const" && s.name == "beta" && !s.exported));
-    assert!(syms.iter().any(|s| s.kind == "const" && s.name == "Gamma" && s.exported));
-    assert!(!syms.iter().any(|s| s.name == "_"), "blank const `_` must be skipped: {syms:?}");
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "const" && s.name == "Alpha" && s.exported)
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "const" && s.name == "beta" && !s.exported)
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "const" && s.name == "Gamma" && s.exported)
+    );
+    assert!(
+        !syms.iter().any(|s| s.name == "_"),
+        "blank const `_` must be skipped: {syms:?}"
+    );
 
     let ws = TempWorkspace::new("go_generic_recv");
     ws.write("cache.go", go_src);
@@ -280,7 +367,11 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
         OutlineRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
-    assert!(out.text.contains("Get"), "Cache.Get should match generic receiver:\n{}", out.text);
+    assert!(
+        out.text.contains("Get"),
+        "Cache.Get should match generic receiver:\n{}",
+        out.text
+    );
     assert!(!out.text.contains("Alpha"), "{}", out.text);
 }
 
@@ -299,12 +390,19 @@ export { internal as publicApi, InternalCls as PublicCls };
     let ts = extract("exports.ts", ts_src);
     for expected in ["a", "renamedB", "c", "first", "second"] {
         assert!(
-            ts.iter().any(|s| s.kind == "const" && s.name == expected && s.exported),
+            ts.iter()
+                .any(|s| s.kind == "const" && s.name == expected && s.exported),
             "missing exported destructured const {expected}: {ts:?}"
         );
     }
-    assert!(!ts.iter().any(|s| s.name == "b"), "property key `b` must not emit binding: {ts:?}");
-    assert!(!ts.iter().any(|s| s.name == "localOnly"), "unexported destructuring leaked: {ts:?}");
+    assert!(
+        !ts.iter().any(|s| s.name == "b"),
+        "property key `b` must not emit binding: {ts:?}"
+    );
+    assert!(
+        !ts.iter().any(|s| s.name == "localOnly"),
+        "unexported destructuring leaked: {ts:?}"
+    );
     assert!(
         ts.iter().any(|s| {
             s.kind == "function"
@@ -338,20 +436,43 @@ exports.PublicWorker = Worker;
 exports.PublicBuilder = Builder;
 ";
     let cjs = extract("cjs.js", cjs_src);
-    assert!(cjs.iter().any(|s| s.kind == "function" && s.name == "k" && s.exported));
-    assert!(cjs.iter().any(|s| s.kind == "const" && s.name == "doubleKey" && s.exported));
-    assert!(cjs.iter().any(|s| s.kind == "class" && s.name == "Service" && s.exported));
-    assert!(cjs.iter().any(|s| s.kind == "class" && s.name == "PublicWorker" && s.exported));
-    assert!(cjs.iter().any(|s| s.kind == "class" && s.name == "PublicBuilder" && s.exported));
+    assert!(
+        cjs.iter()
+            .any(|s| s.kind == "function" && s.name == "k" && s.exported)
+    );
+    assert!(
+        cjs.iter()
+            .any(|s| s.kind == "const" && s.name == "doubleKey" && s.exported)
+    );
+    assert!(
+        cjs.iter()
+            .any(|s| s.kind == "class" && s.name == "Service" && s.exported)
+    );
+    assert!(
+        cjs.iter()
+            .any(|s| s.kind == "class" && s.name == "PublicWorker" && s.exported)
+    );
+    assert!(
+        cjs.iter()
+            .any(|s| s.kind == "class" && s.name == "PublicBuilder" && s.exported)
+    );
 
     let cjs_expr_cls = extract(
         "widget.js",
         "const Widget = class {\n  ping() {}\n};\nmodule.exports = Widget;\n",
     );
     assert_eq!(cjs_expr_cls.len(), 1);
-    assert_eq!((cjs_expr_cls[0].kind.as_str(), cjs_expr_cls[0].name.as_str()), ("class", "Widget"));
+    assert_eq!(
+        (cjs_expr_cls[0].kind.as_str(), cjs_expr_cls[0].name.as_str()),
+        ("class", "Widget")
+    );
     assert!(cjs_expr_cls[0].exported);
-    assert!(cjs_expr_cls[0].children.iter().any(|m| m.name == "ping" && m.exported));
+    assert!(
+        cjs_expr_cls[0]
+            .children
+            .iter()
+            .any(|m| m.name == "ping" && m.exported)
+    );
 }
 
 #[test]
@@ -370,8 +491,16 @@ fn filter_treats_path_literals_as_substring_and_slash_regex_as_regex() {
     ));
     assert!(!api_ui.is_error, "{}", api_ui.text);
     assert!(api_ui.text.contains("Route /api/ui"), "{}", api_ui.text);
-    assert!(!api_ui.text.contains("Route /v1/users/list"), "{}", api_ui.text);
-    assert!(!api_ui.text.contains("Route /v1/users/ui"), "{}", api_ui.text);
+    assert!(
+        !api_ui.text.contains("Route /v1/users/list"),
+        "{}",
+        api_ui.text
+    );
+    assert!(
+        !api_ui.text.contains("Route /v1/users/ui"),
+        "{}",
+        api_ui.text
+    );
 
     let multi_seg = block_on(run_quick_outline(
         json!({ "paths": ["routes.md"], "filter": "/v1/users/ui" }),
@@ -379,8 +508,16 @@ fn filter_treats_path_literals_as_substring_and_slash_regex_as_regex() {
         cfg,
     ));
     assert!(!multi_seg.is_error, "{}", multi_seg.text);
-    assert!(multi_seg.text.contains("Route /v1/users/ui"), "{}", multi_seg.text);
-    assert!(!multi_seg.text.contains("Route /api/ui"), "{}", multi_seg.text);
+    assert!(
+        multi_seg.text.contains("Route /v1/users/ui"),
+        "{}",
+        multi_seg.text
+    );
+    assert!(
+        !multi_seg.text.contains("Route /api/ui"),
+        "{}",
+        multi_seg.text
+    );
 
     let regex_out = block_on(run_quick_outline(
         json!({ "paths": ["routes.md"], "filter": "/^get/i" }),
@@ -391,7 +528,11 @@ fn filter_treats_path_literals_as_substring_and_slash_regex_as_regex() {
     assert!(regex_out.text.contains("getUser"), "{}", regex_out.text);
     assert!(regex_out.text.contains("GET_ALL"), "{}", regex_out.text);
     assert!(!regex_out.text.contains("setUser"), "{}", regex_out.text);
-    assert!(!regex_out.text.contains("Route /api/ui"), "{}", regex_out.text);
+    assert!(
+        !regex_out.text.contains("Route /api/ui"),
+        "{}",
+        regex_out.text
+    );
 }
 
 #[test]
@@ -507,25 +648,55 @@ function fetchItems(
     assert!(!out.is_error, "{}", out.text);
 
     // Vue <script lang="ts"> multiline generics + inline return type without leaking body
-    assert!(out.text.contains("export function loadItem<T extends { id: string }>("), "{}", out.text);
-    assert!(out.text.contains("ok: boolean;") && out.text.contains("id: string;"), "{}", out.text);
+    assert!(
+        out.text
+            .contains("export function loadItem<T extends { id: string }>("),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("ok: boolean;") && out.text.contains("id: string;"),
+        "{}",
+        out.text
+    );
     assert!(!out.text.contains("hidden_vue_body"), "{}", out.text);
 
     // Svelte <script lang="ts"> multiline generics without leaking body
-    assert!(out.text.contains("export function formatRecord<T extends { name: string }>("), "{}", out.text);
-    assert!(out.text.contains("): Promise<{ label: string }>"), "{}", out.text);
+    assert!(
+        out.text
+            .contains("export function formatRecord<T extends { name: string }>("),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("): Promise<{ label: string }>"),
+        "{}",
+        out.text
+    );
     assert!(!out.text.contains("hidden_svelte_body"), "{}", out.text);
 
     // HTML embedded <script> multiline function without leaking body
     assert!(out.text.contains("function fetchItems("), "{}", out.text);
-    assert!(out.text.contains("opts = { method: \"GET\" }"), "{}", out.text);
+    assert!(
+        out.text.contains("opts = { method: \"GET\" }"),
+        "{}",
+        out.text
+    );
     assert!(!out.text.contains("hidden_html_body"), "{}", out.text);
 
     // Multiline JSON keys stay single-line summaries without flattening array/object bodies
     assert!(out.text.contains("\"name\": \"demo-app\","), "{}", out.text);
-    assert!(out.text.contains("\"dependencies\": { ... }"), "{}", out.text);
+    assert!(
+        out.text.contains("\"dependencies\": { ... }"),
+        "{}",
+        out.text
+    );
     assert!(out.text.contains("\"files\": [ ... ]"), "{}", out.text);
-    assert!(!out.text.contains("dist/b.js"), "multiline JSON array leaked into signature:\n{}", out.text);
+    assert!(
+        !out.text.contains("dist/b.js"),
+        "multiline JSON array leaked into signature:\n{}",
+        out.text
+    );
 }
 
 #[test]
@@ -591,7 +762,13 @@ fn filter_matches_code_symbol_literals_without_regex_misinterpretation() {
         cfg,
     ));
     assert!(!bare_alt.is_error, "{}", bare_alt.text);
-    assert!(bare_alt.text.contains("Engine") && bare_alt.text.contains("start") && bare_alt.text.contains("stop"), "{}", bare_alt.text);
+    assert!(
+        bare_alt.text.contains("Engine")
+            && bare_alt.text.contains("start")
+            && bare_alt.text.contains("stop"),
+        "{}",
+        bare_alt.text
+    );
     assert!(!bare_alt.text.contains("Step (1)"), "{}", bare_alt.text);
 
     let slash_re = block_on(run_quick_outline(

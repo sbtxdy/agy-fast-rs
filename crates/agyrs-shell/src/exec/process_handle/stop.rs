@@ -43,15 +43,24 @@ impl ProcessHandle {
     }
 
     pub fn kill_failed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).kill_failed
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill_failed
     }
 
     pub fn killed_by(&self) -> Option<KillReason> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).killed_by
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .killed_by
     }
 
     pub fn stop_method(&self) -> Option<&'static str> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).stop_method
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_method
     }
 
     pub fn subscribe_kill_failure(&self) -> watch::Receiver<u64> {
@@ -130,18 +139,24 @@ impl ProcessHandle {
                 .await;
             match wsl_res.confirmed {
                 None => RawTreeStop::Failed(
-                    "Could not verify that the WSL systemd user scope stopped completely.".to_string(),
+                    "Could not verify that the WSL systemd user scope stopped completely."
+                        .to_string(),
                 ),
                 Some(did_stop) if !self.is_exited() => {
                     // Ensure the Windows `wsl.exe` wrapper process itself is also torn down if still alive.
                     let host_res = if self.job.is_some() {
                         self.stop_windows_job(0).await
                     } else {
-                        RawTreeStop::Failed("missing Windows Job Object for wsl.exe wrapper".to_string())
+                        RawTreeStop::Failed(
+                            "missing Windows Job Object for wsl.exe wrapper".to_string(),
+                        )
                     };
                     // If a session-bound scope looked inactive while `wsl.exe` was still launching,
                     // re-verify and stop any scope that raced past `StartTransientUnit` before dying.
-                    if wsl.is_session_bound() && !did_stop && !matches!(host_res, RawTreeStop::Failed(_)) {
+                    if wsl.is_session_bound()
+                        && !did_stop
+                        && !matches!(host_res, RawTreeStop::Failed(_))
+                    {
                         wsl_res = wsl.stop_wsl_scope_with_exit(0, true).await;
                         if wsl_res.confirmed.is_none() {
                             return self.fail_stop_after_in_flight(
@@ -154,11 +169,17 @@ impl ProcessHandle {
                     let effective_did_stop =
                         did_stop || host_stopped_early || wsl_res.confirmed == Some(true);
                     match host_res {
-                        RawTreeStop::Failed(detail) if !self.is_exited() => RawTreeStop::Failed(format!(
-                            "The WSL scope stopped, but terminating the Windows wsl.exe wrapper failed: {detail}"
-                        )),
-                        RawTreeStop::Stopped(_) => RawTreeStop::Stopped(wsl_res.method.or(Some("forced"))),
-                        _ if effective_did_stop => RawTreeStop::Stopped(wsl_res.method.or(Some("forced"))),
+                        RawTreeStop::Failed(detail) if !self.is_exited() => {
+                            RawTreeStop::Failed(format!(
+                                "The WSL scope stopped, but terminating the Windows wsl.exe wrapper failed: {detail}"
+                            ))
+                        }
+                        RawTreeStop::Stopped(_) => {
+                            RawTreeStop::Stopped(wsl_res.method.or(Some("forced")))
+                        }
+                        _ if effective_did_stop => {
+                            RawTreeStop::Stopped(wsl_res.method.or(Some("forced")))
+                        }
                         _ => RawTreeStop::AlreadyEmpty,
                     }
                 }
@@ -172,7 +193,8 @@ impl ProcessHandle {
             RawTreeStop::AlreadyEmpty
         } else {
             RawTreeStop::Failed(
-                "Process was launched without a Windows Job Object and cannot be tree-stopped.".to_string(),
+                "Process was launched without a Windows Job Object and cannot be tree-stopped."
+                    .to_string(),
             )
         };
 

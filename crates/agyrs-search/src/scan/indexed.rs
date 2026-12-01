@@ -27,8 +27,8 @@ use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, canonicalize_best_effort, rel_posix_under};
 use agyrs_core::workspace::{
-    FileFingerprint, IndexedDecodeKind, RepoHandle, RepoState, TrigramQueryResult,
-    WorkspaceEngine, cmp_dfs_posix,
+    FileFingerprint, IndexedDecodeKind, RepoHandle, RepoState, TrigramQueryResult, WorkspaceEngine,
+    cmp_dfs_posix,
 };
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -68,7 +68,10 @@ fn can_use_repo_index(
     if query.include_ignored {
         return None;
     }
-    if filters.iter().any(|f| f.is_some_and(|gf| gf.targets_hidden)) {
+    if filters
+        .iter()
+        .any(|f| f.is_some_and(|gf| gf.targets_hidden))
+    {
         return None;
     }
     if !resolve_unignored_dirs(false, filters).is_empty() {
@@ -190,9 +193,9 @@ pub(crate) fn try_run_indexed_glob(
             .map(|prefix| format!("{prefix}/{rel_from_search}"));
         (is_dir || type_matcher.matches(rel_from_search))
             && pattern_filter.matches_paths(rel_from_search, display_rel.as_deref(), is_dir)
-            && extra_glob_filter
-                .as_ref()
-                .is_none_or(|extra| extra.matches_paths(rel_from_search, display_rel.as_deref(), is_dir))
+            && extra_glob_filter.as_ref().is_none_or(|extra| {
+                extra.matches_paths(rel_from_search, display_rel.as_deref(), is_dir)
+            })
     };
 
     let mut matched: Vec<String> = Vec::new();

@@ -11,10 +11,13 @@ use crate::jobs::service::{
 };
 use crate::jobs::text_wait::WaitOptions;
 use crate::jobs::wait::{
-    observe_readiness, validate_merged_readiness, validate_readiness, wait_for_new_output, with_heartbeat,
+    observe_readiness, validate_merged_readiness, validate_readiness, wait_for_new_output,
+    with_heartbeat,
 };
 use crate::output::{ReadHintArgs, ReadHintHandle, build_read_hint, compile_log_pattern};
-use crate::shared::limits::{COMPACT_SCREEN_BYTES, DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP};
+use crate::shared::limits::{
+    COMPACT_SCREEN_BYTES, DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP,
+};
 use crate::shared::present::compact_wire_len;
 use crate::shared::settings::configured_preview_bytes;
 use regex::Regex;
@@ -102,12 +105,16 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     validate_read_options(&req.options)?;
 
     if req.wait_for_output && (readiness || req.options.tail_lines.is_some()) {
-        return Err("wait_for_output needs forward byte cursors. Omit ready and tail_lines.".to_string());
+        return Err(
+            "wait_for_output needs forward byte cursors. Omit ready and tail_lines.".to_string(),
+        );
     }
     if req.log_id.is_some()
         && (req.job_id.is_some() || readiness || req.wait_ms.is_some() || req.wait_for_output)
     {
-        return Err("A foreground log supports immediate reads only. Use log_read with log_id.".to_string());
+        return Err(
+            "A foreground log supports immediate reads only. Use log_read with log_id.".to_string(),
+        );
     }
 
     let include_output = req.include_output.unwrap_or(!readiness);
@@ -127,7 +134,10 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     };
     let output_stream = req.stream.unwrap_or(StreamSelection::Both);
 
-    for (stream_name, offset) in [("stdout", req.offset_bytes), ("stderr", req.stderr_offset_bytes)] {
+    for (stream_name, offset) in [
+        ("stdout", req.offset_bytes),
+        ("stderr", req.stderr_offset_bytes),
+    ] {
         if offset.is_none() || (!search && !include_output && !req.wait_for_output) {
             continue;
         }
@@ -142,7 +152,9 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
         } else {
             "stderr_offset_bytes"
         };
-        return Err(format!("{key} must refer to a selected stream ({stream_name})."));
+        return Err(format!(
+            "{key} must refer to a selected stream ({stream_name})."
+        ));
     }
 
     let filter_pattern = if req.include_output == Some(false) {
@@ -186,11 +198,14 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
 
     if target.merge_stderr() {
         if req.stream == Some(StreamSelection::Stderr) {
-            return Err("stderr is merged into stdout. Use stream \"stdout\" or \"both\".".to_string());
+            return Err(
+                "stderr is merged into stdout. Use stream \"stdout\" or \"both\".".to_string(),
+            );
         }
         if req.stderr_offset_bytes.is_some() {
             return Err(
-                "stderr is merged into stdout. Use offset_bytes instead of stderr_offset_bytes.".to_string(),
+                "stderr is merged into stdout. Use offset_bytes instead of stderr_offset_bytes."
+                    .to_string(),
             );
         }
         if let Some(ref ready) = req.ready {
@@ -214,7 +229,15 @@ pub async fn read_job(
     compact_screen_budget: Option<usize>,
 ) -> Result<Value, String> {
     let prepared = prepare_read(req, registry)?;
-    Ok(read_prepared_job(req, registry, prepared, cancel, heartbeat, compact_screen_budget).await)
+    Ok(read_prepared_job(
+        req,
+        registry,
+        prepared,
+        cancel,
+        heartbeat,
+        compact_screen_budget,
+    )
+    .await)
 }
 
 /// Execute an already-validated [`PreparedRead`] request.
@@ -291,7 +314,10 @@ async fn read_target_body(
 ) -> (Value, ClippedLineStarts) {
     let readiness = req.ready.is_some();
     let include_output = req.include_output.unwrap_or(!readiness);
-    let wait_ms = req.wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS).min(MAX_JOB_WAIT_MS);
+    let wait_ms = req
+        .wait_ms
+        .unwrap_or(DEFAULT_JOB_WAIT_MS)
+        .min(MAX_JOB_WAIT_MS);
     let strip_ansi = req.options.effective_strip_ansi();
 
     let mut eff_offset = req.offset_bytes;
@@ -313,7 +339,11 @@ async fn read_target_body(
     let mut render_opts = PayloadRenderOptions {
         offset_bytes: eff_offset,
         stderr_offset_bytes: eff_stderr_offset,
-        tail_bytes: Some(req.options.tail_bytes.unwrap_or_else(configured_preview_bytes)),
+        tail_bytes: Some(
+            req.options
+                .tail_bytes
+                .unwrap_or_else(configured_preview_bytes),
+        ),
         stream: req.stream,
         include_command: req.include_command.unwrap_or(!readiness && !omit_command),
         summary: !include_output,
@@ -359,7 +389,8 @@ async fn read_target_body(
                 page_tail_bytes = Some(diag_tail);
             }
         } else if req.wait_for_output {
-            let reason = wait_for_new_output(job, eff_offset, eff_stderr_offset, wait_ms, &cancel).await;
+            let reason =
+                wait_for_new_output(job, eff_offset, eff_stderr_offset, wait_ms, &cancel).await;
             observation.insert("wait_reason".to_string(), json!(reason));
         } else if req.wait_ms.is_some() && job.is_running() {
             wait_for_job_event(job, wait_ms, &cancel, false).await;
@@ -498,7 +529,10 @@ fn attach_job_read_hint(
         && !req.wait_for_output
         && req.options.filter_regex.is_none()
         && result.get("command").is_none();
-    let caller_budget = req.options.tail_bytes.unwrap_or_else(configured_preview_bytes);
+    let caller_budget = req
+        .options
+        .tail_bytes
+        .unwrap_or_else(configured_preview_bytes);
     let effective_page = if paging && raw_page && page_bytes >= caller_budget {
         if caller_budget <= 64 {
             return;

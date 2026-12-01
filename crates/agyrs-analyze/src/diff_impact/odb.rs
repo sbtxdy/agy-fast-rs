@@ -1,8 +1,6 @@
 //! Fast pure-Rust Git ODB reader (`gix-odb`) with automatic `git cat-file --batch` fallback.
 
-use super::git::{
-    GIT_SHOW_TIMEOUT_MS, MAX_AST_FILE_BYTES, fetch_git_blob, remaining_timeout_ms,
-};
+use super::git::{GIT_SHOW_TIMEOUT_MS, MAX_AST_FILE_BYTES, fetch_git_blob, remaining_timeout_ms};
 use agyrs_core::encoding::{
     BoundedTextRead, RequestedEncoding, TextEncodingError, decode_text_buffer, decode_text_vec,
     read_text_file_bounded,
@@ -198,11 +196,7 @@ fn resolve_ref_file_oid(
     lookup_packed_ref_oid(packed_refs, ref_path)
 }
 
-fn resolve_named_ref_oid(
-    dirs: &GitDirs,
-    packed_refs: Option<&str>,
-    name: &str,
-) -> Option<String> {
+fn resolve_named_ref_oid(dirs: &GitDirs, packed_refs: Option<&str>, name: &str) -> Option<String> {
     let candidates = [
         name.to_string(),
         format!("refs/{name}"),
@@ -498,11 +492,10 @@ pub(super) async fn batch_load_git_blobs(
     let root_owned = repo_root.to_path_buf();
     let reqs_arc = Arc::new(requests);
     let reqs_for_odb = Arc::clone(&reqs_arc);
-    let mut resolved = tokio::task::spawn_blocking(move || {
-        try_load_blobs_via_odb(&root_owned, &reqs_for_odb)
-    })
-    .await
-    .unwrap_or_else(|_| vec![None; reqs_arc.len()]);
+    let mut resolved =
+        tokio::task::spawn_blocking(move || try_load_blobs_via_odb(&root_owned, &reqs_for_odb))
+            .await
+            .unwrap_or_else(|_| vec![None; reqs_arc.len()]);
 
     let unresolved_indices: Vec<usize> = resolved
         .iter()
@@ -601,7 +594,10 @@ mod tests {
         // Updating non-HEAD `main` without touching HEAD/index must invalidate the fingerprint!
         fs::write(repo.join(".git/refs/heads/main"), format!("{oid_b}\n")).unwrap();
         let fp2 = try_git_state_fingerprint(&repo, &["main"]).expect("resolve updated main");
-        assert_ne!(fp1, fp2, "updating loose branch ref must change fingerprint");
+        assert_ne!(
+            fp1, fp2,
+            "updating loose branch ref must change fingerprint"
+        );
 
         // Linked worktree pointing at `.git` common dir must also see `main` ref updates.
         let wt = make_temp_git_dir("worktree");
@@ -610,12 +606,15 @@ mod tests {
         fs::create_dir_all(&wt_gitdir).unwrap();
         fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
         fs::write(wt_gitdir.join("HEAD"), format!("{oid_a}\n")).unwrap();
-        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_gitdir.display())).unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
 
         let wt_fp1 = try_git_state_fingerprint(&wt, &["main"]).expect("worktree resolves main");
         fs::write(repo.join(".git/refs/heads/main"), format!("{oid_a}\n")).unwrap();
-        let wt_fp2 =
-            try_git_state_fingerprint(&wt, &["main"]).expect("worktree sees updated main");
+        let wt_fp2 = try_git_state_fingerprint(&wt, &["main"]).expect("worktree sees updated main");
         assert_ne!(wt_fp1, wt_fp2);
 
         // Complex / unresolvable ref specs must conservatively skip cache (`None`).

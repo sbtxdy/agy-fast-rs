@@ -112,7 +112,11 @@ async fn glob_negated_dir_preserves_regular_files_all_kind_trailing_slash_and_wi
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     let starts: Vec<usize> = (1..=6)
-        .map(|i| out.text.find(&format!("## Query {i} ")).expect("query start"))
+        .map(|i| {
+            out.text
+                .find(&format!("## Query {i} "))
+                .expect("query start")
+        })
         .collect();
     let section = |idx: usize| -> &str {
         let start = starts[idx];
@@ -235,7 +239,11 @@ async fn file_type_and_text_glob_match_uppercase_extensions_case_insensitively()
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     let starts: Vec<usize> = (1..=5)
-        .map(|i| out.text.find(&format!("## Query {i} ")).expect("query start"))
+        .map(|i| {
+            out.text
+                .find(&format!("## Query {i} "))
+                .expect("query start")
+        })
         .collect();
     let section = |idx: usize| -> &str {
         let start = starts[idx];
@@ -328,7 +336,10 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
     if link_res.is_err() {
         // Unprivileged Windows environments without Developer Mode cannot create symlinks;
         // still verify basic ordering on regular files.
-        let mut basic = vec!["target_old.txt".to_string(), "z_regular_newer.txt".to_string()];
+        let mut basic = vec![
+            "target_old.txt".to_string(),
+            "z_regular_newer.txt".to_string(),
+        ];
         sort_by_mtime_desc(&mut basic, |n| ws.root.join(n), String::as_str);
         assert_eq!(basic[0], "z_regular_newer.txt");
         return;
@@ -405,7 +416,11 @@ async fn real_treesitter_multiline_multi_match_exclude_strings_and_comments() {
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     let starts: Vec<usize> = (1..=4)
-        .map(|i| out.text.find(&format!("## Query {i} ")).expect("query start"))
+        .map(|i| {
+            out.text
+                .find(&format!("## Query {i} "))
+                .expect("query start")
+        })
         .collect();
     let section = |idx: usize| -> &str {
         let start = starts[idx];
@@ -415,7 +430,10 @@ async fn real_treesitter_multiline_multi_match_exclude_strings_and_comments() {
 
     let q1 = section(0);
     assert!(q1.contains("(filtered 1 noise)"), "q1:\n{q1}");
-    assert!(q1.contains("let a = \"needle\"; let b = needle();"), "q1:\n{q1}");
+    assert!(
+        q1.contains("let a = \"needle\"; let b = needle();"),
+        "q1:\n{q1}"
+    );
     assert!(q1.contains("let c = \"needle\"; // needle"), "q1:\n{q1}");
     assert!(!q1.contains("only needle in string"), "q1:\n{q1}");
 
@@ -426,7 +444,10 @@ async fn real_treesitter_multiline_multi_match_exclude_strings_and_comments() {
 
     let q3 = section(2);
     assert!(q3.contains("(filtered 3 noise)"), "q3:\n{q3}");
-    assert!(q3.contains("let a = \"needle\"; let b = needle();"), "q3:\n{q3}");
+    assert!(
+        q3.contains("let a = \"needle\"; let b = needle();"),
+        "q3:\n{q3}"
+    );
     assert!(q3.contains("let d = /* needle */ needle();"), "q3:\n{q3}");
     assert!(!q3.contains("let c ="), "q3:\n{q3}");
     assert!(!q3.contains("only needle in comment"), "q3:\n{q3}");
@@ -496,7 +517,11 @@ async fn real_treesitter_enclosing_role_def_with_syntactic_regex_and_attributes(
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     let starts: Vec<usize> = (1..=4)
-        .map(|i| out.text.find(&format!("## Query {i} ")).expect("query start"))
+        .map(|i| {
+            out.text
+                .find(&format!("## Query {i} "))
+                .expect("query start")
+        })
         .collect();
     let section = |idx: usize| -> &str {
         let start = starts[idx];
@@ -510,7 +535,10 @@ async fn real_treesitter_enclosing_role_def_with_syntactic_regex_and_attributes(
         "syntactic regex fn\\s+foo should match foo def and reject foobar:\n{q1}"
     );
     assert!(q1.contains("[def fn foo L1-L4]"), "q1:\n{q1}");
-    assert!(!q1.contains("foobar"), "q1 should not classify foobar as foo def:\n{q1}");
+    assert!(
+        !q1.contains("foobar"),
+        "q1 should not classify foobar as foo def:\n{q1}"
+    );
 
     let q2 = section(1);
     assert!(q2.contains("(1 def, 0 ref)"), "q2:\n{q2}");

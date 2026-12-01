@@ -9,8 +9,8 @@ use crate::exec::wsl_process::{
 };
 use crate::shared::limits::MAX_GRACEFUL_MS;
 use crate::win32::{
-    OwnedHandle, SpawnSpec, spawn_process_no_console, terminate_process_handle, wait_process_handle,
-    wait_process_handle_timeout,
+    OwnedHandle, SpawnSpec, spawn_process_no_console, terminate_process_handle,
+    wait_process_handle, wait_process_handle_timeout,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -79,7 +79,11 @@ impl SessionWslGuard {
         let _ = self.write_line(&format!("STOP {seq} {unit_name}\n"));
     }
 
-    pub(super) async fn query_active_state(&self, unit_name: &str, timeout: Duration) -> Option<String> {
+    pub(super) async fn query_active_state(
+        &self,
+        unit_name: &str,
+        timeout: Duration,
+    ) -> Option<String> {
         let reply = self.rpc("STATE", unit_name, timeout).await?;
         let mut parts = reply.splitn(2, ' ');
         let rc: i32 = parts.next()?.parse().ok()?;
@@ -101,7 +105,11 @@ impl SessionWslGuard {
         (rc == 0).then(|| state.to_string())
     }
 
-    async fn verify_cwd(&self, linux_candidate: &str, timeout: Duration) -> Option<Result<String, ()>> {
+    async fn verify_cwd(
+        &self,
+        linux_candidate: &str,
+        timeout: Duration,
+    ) -> Option<Result<String, ()>> {
         let encoded = BASE64_STANDARD.encode(linux_candidate.as_bytes());
         let reply = self.rpc("CWD", &encoded, timeout).await?;
         let mut parts = reply.splitn(2, ' ');
@@ -125,7 +133,10 @@ impl SessionWslGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(seq, tx);
-        if self.write_line(&format!("{verb} {seq} {unit_name}\n")).is_err() {
+        if self
+            .write_line(&format!("{verb} {seq} {unit_name}\n"))
+            .is_err()
+        {
             self.pending_replies
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -179,7 +190,9 @@ impl SessionWslGuard {
             if rem.is_zero() {
                 return false;
             }
-            let (guard, wait_res) = cvar.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
+            let (guard, wait_res) = cvar
+                .wait_timeout(state, rem)
+                .unwrap_or_else(|e| e.into_inner());
             state = guard;
             if wait_res.timed_out() && state.is_none() {
                 return false;
@@ -202,7 +215,8 @@ impl SessionWslGuard {
         };
         if !finished && !*rx.borrow() {
             let _ = terminate_process_handle(&self.guard_proc, 1);
-            let _ = tokio::time::timeout(Duration::from_millis(500), rx.wait_for(|done| *done)).await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), rx.wait_for(|done| *done)).await;
         }
     }
 
@@ -252,7 +266,9 @@ impl SessionWslGuard {
 }
 
 fn remove_daemon_if_same(key: &SessionDaemonKey, target: &Arc<SessionWslGuard>) {
-    let mut map = WSL_SESSION_DAEMONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = WSL_SESSION_DAEMONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, target)) {
         map.remove(key);
     }
@@ -272,12 +288,15 @@ pub(super) fn acquire_session_guard(
     }
     let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
     let existing = {
-        let map = WSL_SESSION_DAEMONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = WSL_SESSION_DAEMONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         map.get(&key).filter(|g| g.is_alive()).cloned()
     };
     if let Some(guard) = existing {
         let ready = guard.wait_ready_blocking(SESSION_GUARD_READY_TIMEOUT);
-        if !ready || !guard.is_alive() || session_close.is_some_and(CancellationToken::is_cancelled) {
+        if !ready || !guard.is_alive() || session_close.is_some_and(CancellationToken::is_cancelled)
+        {
             return None;
         }
         return Some(guard);
@@ -343,7 +362,9 @@ pub(super) fn acquire_session_guard(
         Aborted,
     }
     let outcome = {
-        let mut map = WSL_SESSION_DAEMONS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = WSL_SESSION_DAEMONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if session_close.is_some_and(CancellationToken::is_cancelled) {
             InsertOutcome::Aborted
         } else if let Some(cur) = map.get(&key).filter(|g| g.is_alive()) {
@@ -363,7 +384,10 @@ pub(super) fn acquire_session_guard(
             guard.close_stdin();
             let _ = terminate_process_handle(&guard.guard_proc, 1);
             let ready = other.wait_ready_blocking(SESSION_GUARD_READY_TIMEOUT);
-            if !ready || !other.is_alive() || session_close.is_some_and(CancellationToken::is_cancelled) {
+            if !ready
+                || !other.is_alive()
+                || session_close.is_some_and(CancellationToken::is_cancelled)
+            {
                 return None;
             }
             return Some(other);
@@ -416,7 +440,11 @@ pub(super) fn acquire_session_guard(
     Some(guard)
 }
 
-fn run_session_guard_monitor(guard: Arc<SessionWslGuard>, mut stdout: File, ended_tx: watch::Sender<bool>) {
+fn run_session_guard_monitor(
+    guard: Arc<SessionWslGuard>,
+    mut stdout: File,
+    ended_tx: watch::Sender<bool>,
+) {
     let mut buf = [0u8; 1024];
     let mut pending = String::new();
     while let Ok(n) = stdout.read(&mut buf) {
@@ -433,7 +461,12 @@ fn run_session_guard_monitor(guard: Arc<SessionWslGuard>, mut stdout: File, ende
         }
     }
     let _ = wait_process_handle(&guard.guard_proc);
-    let was_ready = *guard.ready_state.0.lock().unwrap_or_else(|e| e.into_inner()) == Some(true);
+    let was_ready = *guard
+        .ready_state
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        == Some(true);
     if !was_ready {
         invalidate_wsl_probe_cache();
     }
@@ -471,10 +504,18 @@ pub async fn probe_wsl_cwd_via_session_guard(
 ) -> Option<Result<String, ()>> {
     let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
     let guard = {
-        let map = WSL_SESSION_DAEMONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = WSL_SESSION_DAEMONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         map.get(&key).filter(|g| g.is_alive()).cloned()
     }?;
-    if *guard.ready_state.0.lock().unwrap_or_else(|e| e.into_inner()) != Some(true) {
+    if *guard
+        .ready_state
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        != Some(true)
+    {
         return None;
     }
     guard.verify_cwd(linux_candidate, timeout).await
@@ -496,7 +537,9 @@ async fn stop_or_fallback(sg: &SessionWslGuard, ctrl: &WslScopeControl) -> Optio
         Some(st) => Some(st),
         None => {
             let stop_args = ["/usr/bin/systemctl", "--user", "stop", ctrl.scope_unit()];
-            let _ = ctrl.run_guest_capture(&stop_args, WSL_CONTROL_TIMEOUT).await;
+            let _ = ctrl
+                .run_guest_capture(&stop_args, WSL_CONTROL_TIMEOUT)
+                .await;
             ctrl.query_active_state(WSL_CONTROL_TIMEOUT).await
         }
     }
@@ -521,7 +564,14 @@ pub(super) async fn stop_session_bound_scope(
             Some(ok) => ok,
             None => ctrl
                 .run_guest_capture(
-                    &["/bin/bash", "-p", "-c", GRACEFUL_SIGNAL_SCRIPT, "stop", unit_name],
+                    &[
+                        "/bin/bash",
+                        "-p",
+                        "-c",
+                        GRACEFUL_SIGNAL_SCRIPT,
+                        "stop",
+                        unit_name,
+                    ],
                     grace,
                 )
                 .await
@@ -536,7 +586,8 @@ pub(super) async fn stop_session_bound_scope(
                 if remaining.is_zero() {
                     break;
                 }
-                let observed = query_or_fallback(sg, ctrl, remaining.min(WSL_CONTROL_TIMEOUT)).await;
+                let observed =
+                    query_or_fallback(sg, ctrl, remaining.min(WSL_CONTROL_TIMEOUT)).await;
                 if observed
                     .as_deref()
                     .is_some_and(|s| matches!(s, "inactive" | "failed"))
@@ -588,7 +639,9 @@ pub(super) async fn stop_session_bound_scope(
 }
 
 fn take_session_daemons(session_id: u64) -> Vec<Arc<SessionWslGuard>> {
-    let mut map = WSL_SESSION_DAEMONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = WSL_SESSION_DAEMONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let keys: Vec<SessionDaemonKey> = map
         .keys()
         .filter(|(sid, _)| *sid == session_id)

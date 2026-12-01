@@ -55,10 +55,7 @@ async fn dep_graph_honors_subproject_cwd_and_keeps_enclosing_cargo_workspace() {
 
     let ws = TempDirGuard::new("dep-graph-cargo-ws-member");
     run_git_sync(ws.path(), &["init"]);
-    ws.write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/*\"]\n",
-    );
+    ws.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     ws.write(
         "crates/my_core/Cargo.toml",
         "[package]\nname = \"my_core\"\nversion = \"0.1.0\"\n",
@@ -225,7 +222,10 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
         "tsconfig.base.json",
         r#"{ "compilerOptions": { "baseUrl": "src" } }"#,
     );
-    arr.write("tsconfig.left.json", r#"{ "extends": "./tsconfig.base.json" }"#);
+    arr.write(
+        "tsconfig.left.json",
+        r#"{ "extends": "./tsconfig.base.json" }"#,
+    );
     arr.write(
         "tsconfig.right.json",
         r#"{
@@ -265,10 +265,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
 #[tokio::test]
 async fn dep_graph_resolves_rust_custom_lib_name() {
     let dir = TempDirGuard::new("dep-graph-rust-lib-name");
-    dir.write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/*\"]\n",
-    );
+    dir.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     dir.write(
         "crates/my-pkg/Cargo.toml",
         "\
@@ -280,7 +277,10 @@ version = \"0.1.0\"
 name = \"custom_core\"
 ",
     );
-    dir.write("crates/my-pkg/src/lib.rs", "pub fn answer() -> i32 { 42 }\n");
+    dir.write(
+        "crates/my-pkg/src/lib.rs",
+        "pub fn answer() -> i32 { 42 }\n",
+    );
     dir.write(
         "crates/app/Cargo.toml",
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
@@ -392,10 +392,7 @@ export const b = [bHelper, bCfg, onlyA];
 ",
     );
     dir.write("apps/web/src/lib.js", "export const libVal = 10;\n");
-    dir.write(
-        "apps/web/src/components/btn.js",
-        "export const btn = 20;\n",
-    );
+    dir.write("apps/web/src/components/btn.js", "export const btn = 20;\n");
     dir.write(
         "apps/web/src/app.js",
         "\
@@ -503,7 +500,11 @@ export const total = libVal + btn;
         analyzer,
     )
     .await;
-    assert!(!out_no_root.is_error, "unexpected error: {}", out_no_root.text);
+    assert!(
+        !out_no_root.is_error,
+        "unexpected error: {}",
+        out_no_root.text
+    );
     assert!(
         out_no_root
             .text
@@ -529,10 +530,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
         "packages/shared/src/index.ts",
         "export const SHARED_TOKEN = 'ok';\n",
     );
-    pnpm_repo.write(
-        "packages/app/package.json",
-        r#"{ "name": "@acme/app" }"#,
-    );
+    pnpm_repo.write("packages/app/package.json", r#"{ "name": "@acme/app" }"#);
     pnpm_repo.write(
         "packages/app/src/index.ts",
         "import { SHARED_TOKEN } from '@acme/shared';\nexport const app = SHARED_TOKEN;\n",
@@ -577,10 +575,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
         "packages/shared/src/index.ts",
         "export const SHARED_VAL = 99;\n",
     );
-    npm_ws.write(
-        "packages/app/package.json",
-        r#"{ "name": "@acme/app" }"#,
-    );
+    npm_ws.write("packages/app/package.json", r#"{ "name": "@acme/app" }"#);
     npm_ws.write(
         "packages/app/src/index.ts",
         "import { SHARED_VAL } from '@acme/shared';\nexport const out = SHARED_VAL;\n",

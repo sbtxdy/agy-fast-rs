@@ -82,7 +82,9 @@ impl ImportResolver {
         let raw_trimmed = path_str.trim();
         let has_leading_root_sep = raw_trimmed.starts_with("::");
         let trimmed = raw_trimmed.trim_start_matches("::").trim_end_matches(';');
-        let no_alias = trimmed.split_once(" as ").map_or(trimmed, |(l, _)| l.trim());
+        let no_alias = trimmed
+            .split_once(" as ")
+            .map_or(trimmed, |(l, _)| l.trim());
         let segs: Vec<&str> = no_alias
             .split("::")
             .map(str::trim)
@@ -201,7 +203,10 @@ impl ImportResolver {
             if first_seg.is_empty()
                 || (!matches!(first_seg, "crate" | "self" | "super")
                     && !self.rust_workspace.crates_by_ident.contains_key(first_seg)
-                    && first_seg.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    && first_seg
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase()))
             {
                 return ResolvedImport::Local(Vec::new());
             }
@@ -289,7 +294,11 @@ fn expand_rust_use_paths(raw: &str) -> Vec<String> {
                 out.push(prefix.to_string());
             }
         } else if item_clean.contains('{') {
-            out.extend(expand_rust_use_paths(item_clean).into_iter().map(&join_prefix));
+            out.extend(
+                expand_rust_use_paths(item_clean)
+                    .into_iter()
+                    .map(&join_prefix),
+            );
         } else {
             out.push(join_prefix(item_clean.to_string()));
         }
@@ -309,10 +318,17 @@ fn expand_workspace_member(root: &Path, member: &str) -> Vec<String> {
         return Vec::new();
     }
     if let Some(prefix) = cleaned.strip_suffix("/*") {
-        let dir_abs = if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) };
+        let dir_abs = if prefix.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(prefix)
+        };
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&dir_abs) {
-            for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir())) {
+            for entry in entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            {
                 let rel = join_posix(prefix, &entry.file_name().to_string_lossy());
                 if root.join(&rel).join("Cargo.toml").is_file() {
                     out.push(rel);
@@ -358,7 +374,8 @@ pub(super) fn discover_rust_workspace(
 
     let mut info = RustWorkspaceInfo::default();
     for crate_dir in candidate_dirs {
-        let Some(raw) = read_bounded_text(&manifest_path_for(root, &crate_dir), MAX_CONFIG_BYTES) else {
+        let Some(raw) = read_bounded_text(&manifest_path_for(root, &crate_dir), MAX_CONFIG_BYTES)
+        else {
             continue;
         };
         let parsed = parse_cargo_toml_str(&raw);

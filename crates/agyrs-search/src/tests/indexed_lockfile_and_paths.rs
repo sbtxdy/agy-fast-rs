@@ -95,11 +95,7 @@ async fn indexed_hidden_default_ignored_and_gitignored_subdirs_fallback_cleanly(
             Arc::clone(&analyzer),
         )
         .await;
-        assert!(
-            !by_cwd.is_error,
-            "cwd={subdir} failed:\n{}",
-            by_cwd.text
-        );
+        assert!(!by_cwd.is_error, "cwd={subdir} failed:\n{}", by_cwd.text);
         let secs = split_sections(&by_cwd.text, 2);
         assert!(
             secs[0].contains(expected_file) && secs[0].contains(token),
@@ -124,11 +120,7 @@ async fn indexed_hidden_default_ignored_and_gitignored_subdirs_fallback_cleanly(
             Arc::clone(&analyzer),
         )
         .await;
-        assert!(
-            !by_path.is_error,
-            "path={subdir} failed:\n{}",
-            by_path.text
-        );
+        assert!(!by_path.is_error, "path={subdir} failed:\n{}", by_path.text);
         let p_secs = split_sections(&by_path.text, 2);
         assert!(
             p_secs[0].contains(expected_file) && p_secs[0].contains(token),
@@ -250,7 +242,11 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
         )
         .await;
         assert!(!single.is_error, "{mode} single error: {}", single.text);
-        assert!(single.text.contains("src/app.rs"), "{mode} single:\n{}", single.text);
+        assert!(
+            single.text.contains("src/app.rs"),
+            "{mode} single:\n{}",
+            single.text
+        );
         assert!(
             !single.text.contains("Cargo.lock")
                 && !single.text.contains("package-lock.json")
@@ -310,7 +306,12 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
         );
 
         // `includeIgnored: true` includes all lockfiles.
-        for expected in ["src/app.rs", "Cargo.lock", "package-lock.json", "pnpm-lock.yaml"] {
+        for expected in [
+            "src/app.rs",
+            "Cargo.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+        ] {
             assert!(
                 secs[3].contains(expected),
                 "{mode} includeIgnored missed {expected}:\n{}",
@@ -319,8 +320,16 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
         }
 
         // Explicit lockfile globs match lockfiles.
-        assert!(secs[4].contains("Cargo.lock"), "{mode} glob *.lock:\n{}", secs[4]);
-        assert!(secs[5].contains("Cargo.lock"), "{mode} glob Cargo.lock:\n{}", secs[5]);
+        assert!(
+            secs[4].contains("Cargo.lock"),
+            "{mode} glob *.lock:\n{}",
+            secs[4]
+        );
+        assert!(
+            secs[5].contains("Cargo.lock"),
+            "{mode} glob Cargo.lock:\n{}",
+            secs[5]
+        );
         assert!(
             secs[6].contains("pnpm-lock.yaml"),
             "{mode} glob pnpm-lock.yaml:\n{}",
@@ -335,7 +344,12 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
         );
 
         // `type: "glob"` never skips lockfiles.
-        for expected in ["Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "src/app.rs"] {
+        for expected in [
+            "Cargo.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "src/app.rs",
+        ] {
             assert!(
                 secs[8].contains(expected),
                 "{mode} glob **/* missed {expected}:\n{}",
@@ -457,7 +471,11 @@ async fn checked_path_rejects_drive_relative_and_control_char_paths() {
         Arc::clone(&analyzer),
     )
     .await;
-    assert!(ctrl_out.is_error, "expected control-char rejection:\n{}", ctrl_out.text);
+    assert!(
+        ctrl_out.is_error,
+        "expected control-char rejection:\n{}",
+        ctrl_out.text
+    );
     assert!(
         ctrl_out.text.contains("control characters"),
         "unexpected error:\n{}",

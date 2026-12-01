@@ -42,7 +42,10 @@ mod tests {
         .iter()
         .find(|s| s.kind == "struct" && s.name == "Config")
         .expect("struct Config");
-    assert_eq!(cfg_sym.start_line, 2, "must start at #[derive], not doc comment");
+    assert_eq!(
+        cfg_sym.start_line, 2,
+        "must start at #[derive], not doc comment"
+    );
     assert_eq!(cfg_sym.end_line, 5);
     assert_eq!(cfg_sym.detail.as_deref(), Some("#[derive(Debug, Clone)]"));
 
@@ -58,14 +61,20 @@ mod tests {
         .find(|s| s.kind == "fn" && s.name == "run_unix")
         .expect("fn run_unix");
     assert_eq!(run_sym.start_line, 12);
-    assert_eq!(run_sym.detail.as_deref(), Some("#[cfg(unix)], #[inline], +1"));
+    assert_eq!(
+        run_sym.detail.as_deref(),
+        Some("#[cfg(unix)], #[inline], +1")
+    );
 
     let doc_sym = syms
         .iter()
         .find(|s| s.kind == "fn" && s.name == "doc_only")
         .expect("fn doc_only");
     assert_eq!(doc_sym.start_line, 18);
-    assert_eq!(doc_sym.detail, None, "pure #[doc = ...] must be omitted from detail");
+    assert_eq!(
+        doc_sym.detail, None,
+        "pure #[doc = ...] must be omitted from detail"
+    );
 
     let tests_mod = syms
         .iter()
@@ -88,12 +97,34 @@ mod tests {
     ws.write("lib.rs", rs_src);
     let cfg = OutlineRuntimeConfig::default();
 
-    let std_out = block_on(run_quick_outline(json!({ "paths": ["lib.rs"] }), &ws.dir, cfg));
+    let std_out = block_on(run_quick_outline(
+        json!({ "paths": ["lib.rs"] }),
+        &ws.dir,
+        cfg,
+    ));
     assert!(!std_out.is_error, "{}", std_out.text);
-    assert!(std_out.text.contains("L2-L5 [struct] Config (#[derive(Debug, Clone)])"), "{}", std_out.text);
-    assert!(std_out.text.contains("L7-L10 [fn] main (#[tokio::main])"), "{}", std_out.text);
-    assert!(std_out.text.contains("L21-L27 [mod] tests (#[cfg(test)])"), "{}", std_out.text);
-    assert!(std_out.text.contains("L23-L26 [fn] it_works (#[test])"), "{}", std_out.text);
+    assert!(
+        std_out
+            .text
+            .contains("L2-L5 [struct] Config (#[derive(Debug, Clone)])"),
+        "{}",
+        std_out.text
+    );
+    assert!(
+        std_out.text.contains("L7-L10 [fn] main (#[tokio::main])"),
+        "{}",
+        std_out.text
+    );
+    assert!(
+        std_out.text.contains("L21-L27 [mod] tests (#[cfg(test)])"),
+        "{}",
+        std_out.text
+    );
+    assert!(
+        std_out.text.contains("L23-L26 [fn] it_works (#[test])"),
+        "{}",
+        std_out.text
+    );
 
     let sig_out = block_on(run_quick_outline(
         json!({ "paths": ["lib.rs"], "signatures": true }),
@@ -101,8 +132,16 @@ mod tests {
         cfg,
     ));
     assert!(!sig_out.is_error, "{}", sig_out.text);
-    assert!(sig_out.text.contains("/// Configuration payload."), "{}", sig_out.text);
-    assert!(sig_out.text.contains("pub struct Config { pub port: u16 }"), "{}", sig_out.text);
+    assert!(
+        sig_out.text.contains("/// Configuration payload."),
+        "{}",
+        sig_out.text
+    );
+    assert!(
+        sig_out.text.contains("pub struct Config { pub port: u16 }"),
+        "{}",
+        sig_out.text
+    );
 
     let body_out = block_on(run_quick_outline(
         json!({ "paths": ["lib.rs"], "filter": "tests::it_works", "includeBody": true }),
@@ -110,8 +149,16 @@ mod tests {
         cfg,
     ));
     assert!(!body_out.is_error, "{}", body_out.text);
-    assert!(body_out.text.contains("L23:     #[test]"), "{}", body_out.text);
-    assert!(body_out.text.contains("L24:     fn it_works() {"), "{}", body_out.text);
+    assert!(
+        body_out.text.contains("L23:     #[test]"),
+        "{}",
+        body_out.text
+    );
+    assert!(
+        body_out.text.contains("L24:     fn it_works() {"),
+        "{}",
+        body_out.text
+    );
 }
 
 #[test]
@@ -155,7 +202,10 @@ export class UsersController {
         .iter()
         .find(|m| m.name == "plainMethod")
         .expect("plainMethod");
-    assert_eq!(plain.start_line, 6, "@Column on preceding field must not bleed into plainMethod");
+    assert_eq!(
+        plain.start_line, 6,
+        "@Column on preceding field must not bleed into plainMethod"
+    );
     assert_eq!(plain.detail, None);
 
     let find_one = ctrl
@@ -173,7 +223,10 @@ export class UsersController {
         .find(|m| m.name == "create")
         .expect("create");
     assert_eq!(create.start_line, 15);
-    assert_eq!(create.detail.as_deref(), Some("@Post(), @UseGuards(AuthGuard)"));
+    assert_eq!(
+        create.detail.as_deref(),
+        Some("@Post(), @UseGuards(AuthGuard)")
+    );
 
     let on_click = ctrl
         .children
@@ -212,12 +265,16 @@ class Widget {
     ));
     assert!(!std_out.is_error, "{}", std_out.text);
     assert!(
-        std_out.text.contains("L1-L24 [class] UsersController (@Controller('users'))"),
+        std_out
+            .text
+            .contains("L1-L24 [class] UsersController (@Controller('users'))"),
         "{}",
         std_out.text
     );
     assert!(
-        std_out.text.contains("L10-L13 [method] findOne (@Get(':id'))"),
+        std_out
+            .text
+            .contains("L10-L13 [method] findOne (@Get(':id'))"),
         "{}",
         std_out.text
     );
@@ -232,8 +289,16 @@ class Widget {
         cfg,
     ));
     assert!(!body_out.is_error, "{}", body_out.text);
-    assert!(body_out.text.contains("L10:   @Get(':id')"), "{}", body_out.text);
-    assert!(body_out.text.contains("L11:   findOne(id: string) {"), "{}", body_out.text);
+    assert!(
+        body_out.text.contains("L10:   @Get(':id')"),
+        "{}",
+        body_out.text
+    );
+    assert!(
+        body_out.text.contains("L11:   findOne(id: string) {"),
+        "{}",
+        body_out.text
+    );
 }
 
 #[test]
@@ -251,16 +316,33 @@ const unusedConst = 99;
 export { a, b as bee, C };
 ";
     let clause = extract("barrel.ts", clause_src);
-    assert!(clause.iter().any(|s| s.kind == "function" && s.name == "a" && s.exported));
-    assert!(clause.iter().any(|s| s.kind == "const" && s.name == "b" && s.exported));
+    assert!(
+        clause
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "a" && s.exported)
+    );
+    assert!(
+        clause
+            .iter()
+            .any(|s| s.kind == "const" && s.name == "b" && s.exported)
+    );
     let cls_c = clause
         .iter()
         .find(|s| s.kind == "class" && s.name == "C")
         .expect("class C");
     assert!(cls_c.exported);
     assert!(cls_c.children.iter().any(|m| m.name == "run" && m.exported));
-    assert!(cls_c.children.iter().any(|m| m.name == "secret" && !m.exported));
-    assert!(clause.iter().any(|s| s.name == "internalOnly" && !s.exported));
+    assert!(
+        cls_c
+            .children
+            .iter()
+            .any(|m| m.name == "secret" && !m.exported)
+    );
+    assert!(
+        clause
+            .iter()
+            .any(|s| s.name == "internalOnly" && !s.exported)
+    );
     assert!(!clause.iter().any(|s| s.name == "unusedConst"));
 
     // 2. Re-export (`export { x } from './other'`) must NOT falsely export local `x`
@@ -271,10 +353,16 @@ export { a, b as bee, C };
     // 3. `export default App;` marks App exported without creating fake `[default] default`
     let def_src = "function App() {}\nfunction helper() {}\nexport default App;\n";
     let def_syms = extract("App.tsx", def_src);
-    assert!(def_syms.iter().any(|s| s.kind == "function" && s.name == "App" && s.exported));
+    assert!(
+        def_syms
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "App" && s.exported)
+    );
     assert!(def_syms.iter().any(|s| s.name == "helper" && !s.exported));
     assert!(
-        !def_syms.iter().any(|s| s.kind == "default" && s.name == "default"),
+        !def_syms
+            .iter()
+            .any(|s| s.kind == "default" && s.name == "default"),
         "must not emit pseudo [default] default when App is declared locally: {def_syms:?}"
     );
 
@@ -298,22 +386,51 @@ module.exports = {
 };
 ";
     let cjs_obj = extract("cjs_obj.js", cjs_obj_src);
-    assert!(cjs_obj.iter().any(|s| s.kind == "function" && s.name == "foo" && s.exported));
-    assert!(cjs_obj.iter().any(|s| s.kind == "const" && s.name == "baz" && s.exported));
-    assert!(cjs_obj.iter().any(|s| s.kind == "function" && s.name == "inlineFn" && s.exported));
-    assert!(cjs_obj.iter().any(|s| s.kind == "function" && s.name == "arrow" && s.exported));
-    assert!(cjs_obj.iter().any(|s| s.kind == "const" && s.name == "PORT" && s.exported));
+    assert!(
+        cjs_obj
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "foo" && s.exported)
+    );
+    assert!(
+        cjs_obj
+            .iter()
+            .any(|s| s.kind == "const" && s.name == "baz" && s.exported)
+    );
+    assert!(
+        cjs_obj
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "inlineFn" && s.exported)
+    );
+    assert!(
+        cjs_obj
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "arrow" && s.exported)
+    );
+    assert!(
+        cjs_obj
+            .iter()
+            .any(|s| s.kind == "const" && s.name == "PORT" && s.exported)
+    );
     assert!(cjs_obj.iter().any(|s| s.name == "localOnly" && !s.exported));
 
     let cjs_cls_src = "class Service {\n  ping() {}\n}\nmodule.exports = Service;\n";
     let cjs_cls = extract("cjs_cls.js", cjs_cls_src);
     assert_eq!(cjs_cls.len(), 1);
     assert!(cjs_cls[0].exported && cjs_cls[0].name == "Service");
-    assert!(cjs_cls[0].children.iter().any(|m| m.name == "ping" && m.exported));
+    assert!(
+        cjs_cls[0]
+            .children
+            .iter()
+            .any(|m| m.name == "ping" && m.exported)
+    );
 
     let cjs_fn_src = "module.exports = function init() { return 1; };\n";
     let cjs_fn = extract("cjs_fn.js", cjs_fn_src);
-    assert!(cjs_fn.iter().any(|s| s.kind == "function" && s.name == "init" && s.exported));
+    assert!(
+        cjs_fn
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "init" && s.exported)
+    );
 
     let cjs_props_src = "\
 function helper() {}
@@ -330,9 +447,21 @@ module.exports.LIMIT = 10;
         "exports.same = same must not duplicate symbol: {cjs_props:?}"
     );
     assert!(cjs_props.iter().any(|s| s.name == "same" && s.exported));
-    assert!(cjs_props.iter().any(|s| s.kind == "function" && s.name == "renamed" && s.exported));
-    assert!(cjs_props.iter().any(|s| s.kind == "function" && s.name == "run" && s.exported));
-    assert!(cjs_props.iter().any(|s| s.kind == "const" && s.name == "LIMIT" && s.exported));
+    assert!(
+        cjs_props
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "renamed" && s.exported)
+    );
+    assert!(
+        cjs_props
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "run" && s.exported)
+    );
+    assert!(
+        cjs_props
+            .iter()
+            .any(|s| s.kind == "const" && s.name == "LIMIT" && s.exported)
+    );
 
     // E2E: exportedOnly via run_quick_outline
     let ws = TempWorkspace::new("b8_exported_only");
@@ -375,14 +504,38 @@ var (
 )
 ";
     let go = extract("errs.go", go_src);
-    assert!(go.iter().any(|s| s.kind == "const" && s.name == "MaxRetry" && s.exported));
-    assert!(go.iter().any(|s| s.kind == "var" && s.name == "ErrNotFound" && s.exported));
-    assert!(go.iter().any(|s| s.kind == "var" && s.name == "errInternal" && !s.exported));
-    assert!(go.iter().any(|s| s.kind == "var" && s.name == "ErrTimeout" && s.exported));
-    assert!(go.iter().any(|s| s.kind == "var" && s.name == "defaultPort" && !s.exported));
-    assert!(go.iter().any(|s| s.kind == "var" && s.name == "ErrA" && s.exported));
-    assert!(go.iter().any(|s| s.kind == "var" && s.name == "ErrB" && s.exported));
-    assert!(!go.iter().any(|s| s.name == "_"), "blank identifier `_` must be skipped: {go:?}");
+    assert!(
+        go.iter()
+            .any(|s| s.kind == "const" && s.name == "MaxRetry" && s.exported)
+    );
+    assert!(
+        go.iter()
+            .any(|s| s.kind == "var" && s.name == "ErrNotFound" && s.exported)
+    );
+    assert!(
+        go.iter()
+            .any(|s| s.kind == "var" && s.name == "errInternal" && !s.exported)
+    );
+    assert!(
+        go.iter()
+            .any(|s| s.kind == "var" && s.name == "ErrTimeout" && s.exported)
+    );
+    assert!(
+        go.iter()
+            .any(|s| s.kind == "var" && s.name == "defaultPort" && !s.exported)
+    );
+    assert!(
+        go.iter()
+            .any(|s| s.kind == "var" && s.name == "ErrA" && s.exported)
+    );
+    assert!(
+        go.iter()
+            .any(|s| s.kind == "var" && s.name == "ErrB" && s.exported)
+    );
+    assert!(
+        !go.iter().any(|s| s.name == "_"),
+        "blank identifier `_` must be skipped: {go:?}"
+    );
 
     let py_src = "\
 CONST = 1
@@ -405,12 +558,33 @@ def run():
     return INNER_CONST
 ";
     let py = extract("settings.py", py_src);
-    assert!(py.iter().any(|s| s.kind == "const" && s.name == "CONST" && s.exported));
-    assert!(py.iter().any(|s| s.kind == "const" && s.name == "TIMEOUT" && s.exported));
-    assert!(py.iter().any(|s| s.kind == "var" && s.name == "config" && s.exported));
-    assert!(py.iter().any(|s| s.kind == "const" && s.name == "_INTERNAL_CONST" && !s.exported));
-    assert!(py.iter().any(|s| s.kind == "var" && s.name == "_private_cfg" && !s.exported));
-    for excluded in ["plain_var", "CLASS_CONST", "typed_field", "LOCAL_CONST", "INNER_CONST"] {
+    assert!(
+        py.iter()
+            .any(|s| s.kind == "const" && s.name == "CONST" && s.exported)
+    );
+    assert!(
+        py.iter()
+            .any(|s| s.kind == "const" && s.name == "TIMEOUT" && s.exported)
+    );
+    assert!(
+        py.iter()
+            .any(|s| s.kind == "var" && s.name == "config" && s.exported)
+    );
+    assert!(
+        py.iter()
+            .any(|s| s.kind == "const" && s.name == "_INTERNAL_CONST" && !s.exported)
+    );
+    assert!(
+        py.iter()
+            .any(|s| s.kind == "var" && s.name == "_private_cfg" && !s.exported)
+    );
+    for excluded in [
+        "plain_var",
+        "CLASS_CONST",
+        "typed_field",
+        "LOCAL_CONST",
+        "INNER_CONST",
+    ] {
         assert!(
             !py.iter().any(|s| s.name == excluded),
             "non-module/untyped variable {excluded} must not appear at top level: {py:?}"
@@ -427,8 +601,16 @@ def run():
     ));
     assert!(!sig_out.is_error, "{}", sig_out.text);
     assert!(sig_out.text.contains("CONST = 1"), "{}", sig_out.text);
-    assert!(sig_out.text.contains("TIMEOUT: int = 5"), "{}", sig_out.text);
-    assert!(sig_out.text.contains("config: dict[str, int] = {}"), "{}", sig_out.text);
+    assert!(
+        sig_out.text.contains("TIMEOUT: int = 5"),
+        "{}",
+        sig_out.text
+    );
+    assert!(
+        sig_out.text.contains("config: dict[str, int] = {}"),
+        "{}",
+        sig_out.text
+    );
 }
 
 #[test]
@@ -471,19 +653,55 @@ pub fn small_after_two() -> i32 {{
         OutlineRuntimeConfig::with_inline_max_bytes(cap),
     ));
     assert!(!res.is_error, "{}", res.text);
-    assert!(res.text.len() <= cap, "exceeded byte cap: {} > {cap}", res.text.len());
+    assert!(
+        res.text.len() <= cap,
+        "exceeded byte cap: {} > {cap}",
+        res.text.len()
+    );
     assert!(res.text.chars().count() <= cap, "exceeded char cap");
     assert!(res.text.contains("pub fn small_first()"), "{}", res.text);
-    assert!(res.text.contains("pub fn small_after_one()"), "should continue past huge_middle:\n{}", res.text);
-    assert!(res.text.contains("pub fn small_after_two()"), "should continue past huge_second:\n{}", res.text);
-    assert!(!res.text.contains("padding_line_for_huge_block_0"), "{}", res.text);
+    assert!(
+        res.text.contains("pub fn small_after_one()"),
+        "should continue past huge_middle:\n{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("pub fn small_after_two()"),
+        "should continue past huge_second:\n{}",
+        res.text
+    );
+    assert!(
+        !res.text.contains("padding_line_for_huge_block_0"),
+        "{}",
+        res.text
+    );
 
     let footer = res.text.lines().last().unwrap_or("");
-    assert!(footer.contains("huge_middle"), "footer must list huge_middle:\n{}", res.text);
-    assert!(footer.contains("huge_second"), "footer must list huge_second:\n{}", res.text);
-    assert!(!footer.contains("small_first"), "expanded block must not appear in footer:\n{}", res.text);
-    assert!(!footer.contains("small_after_one"), "expanded block must not appear in footer:\n{}", res.text);
-    assert!(!footer.contains("small_after_two"), "expanded block must not appear in footer:\n{}", res.text);
+    assert!(
+        footer.contains("huge_middle"),
+        "footer must list huge_middle:\n{}",
+        res.text
+    );
+    assert!(
+        footer.contains("huge_second"),
+        "footer must list huge_second:\n{}",
+        res.text
+    );
+    assert!(
+        !footer.contains("small_first"),
+        "expanded block must not appear in footer:\n{}",
+        res.text
+    );
+    assert!(
+        !footer.contains("small_after_one"),
+        "expanded block must not appear in footer:\n{}",
+        res.text
+    );
+    assert!(
+        !footer.contains("small_after_two"),
+        "expanded block must not appear in footer:\n{}",
+        res.text
+    );
 
     // Case 2: huge block is first, followed by two small blocks
     let huge_first = format!(
@@ -509,7 +727,11 @@ pub fn tiny_two() -> i32 {{
         OutlineRuntimeConfig::with_inline_max_bytes(cap2),
     ));
     assert!(!res2.is_error, "{}", res2.text);
-    assert!(res2.text.len() <= cap2, "exceeded byte cap: {} > {cap2}", res2.text.len());
+    assert!(
+        res2.text.len() <= cap2,
+        "exceeded byte cap: {} > {cap2}",
+        res2.text.len()
+    );
     assert!(res2.text.contains("pub fn tiny_one()"), "{}", res2.text);
     assert!(res2.text.contains("pub fn tiny_two()"), "{}", res2.text);
     assert!(
@@ -519,7 +741,11 @@ pub fn tiny_two() -> i32 {{
     );
     let footer2 = res2.text.lines().last().unwrap_or("");
     assert!(footer2.contains("huge_lead"), "{}", res2.text);
-    assert!(!footer2.contains("tiny_one") && !footer2.contains("tiny_two"), "{}", res2.text);
+    assert!(
+        !footer2.contains("tiny_one") && !footer2.contains("tiny_two"),
+        "{}",
+        res2.text
+    );
 }
 
 #[test]
@@ -588,7 +814,8 @@ pub use crate::opt::Opt;
     assert_eq!(rs[3].decl_line, 12);
     assert_eq!(rs[3].detail.as_deref(), Some("#[cfg(feature = \"extra\")]"));
     assert!(
-        !rs.iter().any(|s| s.name.contains("HashMap") || s.name.contains("Secret")),
+        !rs.iter()
+            .any(|s| s.name.contains("HashMap") || s.name.contains("Secret")),
         "private use leaked into outline: {rs:?}"
     );
 
@@ -602,11 +829,37 @@ pub use crate::opt::Opt;
         OutlineRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
-    assert!(out.text.contains("[reexport] { a, b as c } from './x'"), "{}", out.text);
-    assert!(out.text.contains("[reexport] type { T, U as V } from './types'"), "{}", out.text);
-    assert!(out.text.contains("[reexport] * from './all'"), "{}", out.text);
-    assert!(out.text.contains("[reexport] * as ns from './ns'"), "{}", out.text);
-    assert!(out.text.contains("[reexport] crate::foo::Bar"), "{}", out.text);
-    assert!(out.text.contains("[reexport] crate::multi::{Alpha, Beta as B}"), "{}", out.text);
+    assert!(
+        out.text.contains("[reexport] { a, b as c } from './x'"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("[reexport] type { T, U as V } from './types'"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("[reexport] * from './all'"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("[reexport] * as ns from './ns'"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("[reexport] crate::foo::Bar"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("[reexport] crate::multi::{Alpha, Beta as B}"),
+        "{}",
+        out.text
+    );
     assert!(!out.text.contains("HashMap"), "{}", out.text);
 }

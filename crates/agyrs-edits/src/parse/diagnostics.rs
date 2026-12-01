@@ -20,14 +20,8 @@ pub(crate) const TOP_LEVEL_EXTRA_ALLOWED: &[&str] = &["toolSummary"];
 
 pub const VERIFY_SPEC_KEYS: &[&str] = &["command", "cwd", "timeoutSec"];
 
-pub const EDIT_ENTRY_KEYS: &[&str] = &[
-    "path",
-    "hunks",
-    "create",
-    "overwrite",
-    "delete",
-    "renameTo",
-];
+pub const EDIT_ENTRY_KEYS: &[&str] =
+    &["path", "hunks", "create", "overwrite", "delete", "renameTo"];
 
 pub const HUNK_KEYS: &[&str] = &[
     "target",

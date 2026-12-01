@@ -88,7 +88,10 @@ pub fn parse_spill_filename(name: &str) -> Option<SpillNameInfo> {
 fn generate_nonce_hex() -> String {
     let raw = Uuid::new_v4();
     let bytes = raw.as_bytes();
-    format!("{:02x}{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2], bytes[3])
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3]
+    )
 }
 
 fn open_exclusive_write(path: &Path) -> io::Result<File> {
@@ -100,7 +103,11 @@ pub fn write_command_script(extension: &str, source: &str) -> Result<PathBuf, St
     write_command_script_in_dir(&spill_root_dir(), extension, source)
 }
 
-pub fn write_command_script_in_dir(dir: &Path, extension: &str, source: &str) -> Result<PathBuf, String> {
+pub fn write_command_script_in_dir(
+    dir: &Path,
+    extension: &str,
+    source: &str,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("Could not write the temporary script: {e}"))?;
     let file_name = format!(
         "{}-cmd-{}-{}.{}",
@@ -110,9 +117,12 @@ pub fn write_command_script_in_dir(dir: &Path, extension: &str, source: &str) ->
         extension
     );
     let path = dir.join(file_name);
-    let mut file =
-        open_exclusive_write(&path).map_err(|e| format!("Could not write the temporary script: {e}"))?;
-    if let Err(err) = file.write_all(source.as_bytes()).and_then(|()| file.flush()) {
+    let mut file = open_exclusive_write(&path)
+        .map_err(|e| format!("Could not write the temporary script: {e}"))?;
+    if let Err(err) = file
+        .write_all(source.as_bytes())
+        .and_then(|()| file.flush())
+    {
         drop(file);
         let _ = fs::remove_file(&path);
         return Err(format!("Could not write the temporary script: {err}"));
@@ -424,7 +434,12 @@ impl SpillReader {
         }
     }
 
-    pub fn read_at_into(&mut self, start: u64, max_len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    pub fn read_at_into(
+        &mut self,
+        start: u64,
+        max_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         out.clear();
         if start >= self.len || max_len == 0 {
             return Ok(());

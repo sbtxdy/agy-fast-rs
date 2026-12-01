@@ -73,7 +73,9 @@ fn parse_positive_timeout_sec(val: &Value, field: &str) -> Result<u64, String> {
             return Ok(f as u64);
         }
     }
-    Err(format!("Invalid '{field}': {val} (must be an integer >= 1)"))
+    Err(format!(
+        "Invalid '{field}': {val} (must be an integer >= 1)"
+    ))
 }
 
 struct TopLevelOptions {
@@ -237,7 +239,10 @@ pub fn parse_apply_edits_from_json(
     let unknown_top =
         collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, TOP_LEVEL_EXTRA_ALLOWED, &[], "");
     if !unknown_top.is_empty() {
-        return Err(format_validation_errors_with_example(&unknown_top, max_bytes));
+        return Err(format_validation_errors_with_example(
+            &unknown_top,
+            max_bytes,
+        ));
     }
 
     let parsed_edits = parse_and_normalize_input_edits(obj.get("edits"), max_bytes)?;
@@ -249,8 +254,12 @@ pub fn parse_apply_edits_from_json(
     for (i, entry) in parsed_edits.into_iter().enumerate() {
         let Some(raw_path) = entry.path else {
             entry_validation_errors.push(format!("edits[{i}]: 'path' must be a non-empty string"));
-            entry_validation_errors
-                .extend(entry.entry_errors.into_iter().map(|e| format!("edits[{i}] {e}")));
+            entry_validation_errors.extend(
+                entry
+                    .entry_errors
+                    .into_iter()
+                    .map(|e| format!("edits[{i}] {e}")),
+            );
             continue;
         };
         if !entry.entry_errors.is_empty() {
@@ -425,7 +434,10 @@ pub(crate) fn prepare_request_batch(
     let max_verify_chars = request
         .max_verify_chars
         .unwrap_or(DEFAULT_VERIFY_MAX_CHARS)
-        .clamp(MIN_VERIFY_MAX_CHARS.min(verify_chars_upper), verify_chars_upper);
+        .clamp(
+            MIN_VERIFY_MAX_CHARS.min(verify_chars_upper),
+            verify_chars_upper,
+        );
 
     let (all_entries, errors) =
         merge_and_validate_entries(request.edits, &norm_base, allow_outside_cwd);

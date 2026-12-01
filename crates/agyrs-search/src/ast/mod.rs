@@ -167,7 +167,9 @@ impl AstFileEntry {
             },
         );
         if need_noise {
-            let _ = self.noise.set(Arc::new(noise_spans_to_by_line(&bundle.noise_spans)));
+            let _ = self
+                .noise
+                .set(Arc::new(noise_spans_to_by_line(&bundle.noise_spans)));
         }
         if need_symbols {
             let indexed = flatten_outline_symbols(&bundle.symbols);
@@ -282,11 +284,21 @@ impl AstCaches {
         }
     }
 
-    pub(crate) fn seed_source(&self, abs_path: &Path, encoding: RequestedEncoding, source: Arc<String>) {
+    pub(crate) fn seed_source(
+        &self,
+        abs_path: &Path,
+        encoding: RequestedEncoding,
+        source: Arc<String>,
+    ) {
         self.entry(abs_path, encoding).seed_source(source);
     }
 
-    pub(crate) fn seed_source_arc(&self, abs_path: &Path, encoding: RequestedEncoding, source: Arc<str>) {
+    pub(crate) fn seed_source_arc(
+        &self,
+        abs_path: &Path,
+        encoding: RequestedEncoding,
+        source: Arc<str>,
+    ) {
         self.entry(abs_path, encoding).seed_source_arc(source);
     }
 

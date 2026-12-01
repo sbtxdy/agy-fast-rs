@@ -199,16 +199,13 @@ pub(crate) fn to_workspace_relative_status_line(
         let matches_ws_prefix = |count: usize| -> bool {
             ws_segs.is_empty()
                 || (ws_segs.len() >= count
-                    && segs[..count]
-                        .iter()
-                        .zip(&ws_segs[..count])
-                        .all(|(a, b)| {
-                            if cfg!(any(windows, target_os = "macos")) {
-                                a.eq_ignore_ascii_case(b)
-                            } else {
-                                a == b
-                            }
-                        }))
+                    && segs[..count].iter().zip(&ws_segs[..count]).all(|(a, b)| {
+                        if cfg!(any(windows, target_os = "macos")) {
+                            a.eq_ignore_ascii_case(b)
+                        } else {
+                            a == b
+                        }
+                    }))
         };
         if name_count <= nesting_depth {
             if is_dir_entry && matches_ws_prefix(name_count) {
@@ -554,9 +551,9 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
     let status_ok =
         status_res.error.is_none() && !status_res.timed_out && status_res.exit_code == Some(0);
     let log_ok = fast_log_lines.is_some()
-        || log_res_opt.as_ref().is_some_and(|r| {
-            r.error.is_none() && !r.timed_out && r.exit_code == Some(0)
-        });
+        || log_res_opt
+            .as_ref()
+            .is_some_and(|r| r.error.is_none() && !r.timed_out && r.exit_code == Some(0));
     let status_truncated = status_res.stdout.len() >= STATUS_MAX_OUTPUT_BYTES;
     let head_confirmed_missing = head_tree_res.as_ref().is_some_and(|r| {
         r.error.is_none() && !r.timed_out && r.exit_code.is_some_and(|code| code != 0)

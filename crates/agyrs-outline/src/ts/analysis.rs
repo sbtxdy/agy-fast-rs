@@ -466,7 +466,14 @@ pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
 
     let line_index = build_line_index(clean);
     let mut issues = Vec::new();
-    collect_syntax_issues(root, lang, clean, &line_index, MAX_SYNTAX_ISSUES, &mut issues);
+    collect_syntax_issues(
+        root,
+        lang,
+        clean,
+        &line_index,
+        MAX_SYNTAX_ISSUES,
+        &mut issues,
+    );
 
     SyntaxCheckReport {
         supported: true,

@@ -1,7 +1,9 @@
 use super::*;
 use crate::env::detect_bash;
 use crate::exec::ExecOptions;
-use crate::jobs::{JobListRequest, ReadySpec, RegistryLimits, StopJobRequest, list_job_summaries, stop_job};
+use crate::jobs::{
+    JobListRequest, ReadySpec, RegistryLimits, StopJobRequest, list_job_summaries, stop_job,
+};
 use crate::session::batch::BatchCommandItem;
 use crate::shared::limits::COMPACT_SCREEN_BYTES;
 use uuid::Uuid;
@@ -278,10 +280,11 @@ async fn service_close_stops_in_flight_foreground_and_background_jobs() {
         svc.close().await;
     };
 
-    let (fg_res, ()) =
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(fg_fut, close_fut) })
-            .await
-            .expect("foreground task should finish promptly on close");
+    let (fg_res, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(fg_fut, close_fut)
+    })
+    .await
+    .expect("foreground task should finish promptly on close");
     let fg_res = fg_res.unwrap();
     assert_eq!(fg_res["still_running"], false);
 
@@ -432,7 +435,8 @@ async fn exec_batch_omit_passing_omits_redundant_read_hint_for_short_passes() {
                     },
                     BatchCommandItem {
                         name: Some("over-budget-pass".to_string()),
-                        command: "printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n'".to_string(),
+                        command: "printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n'"
+                            .to_string(),
                         options: Some(ExecOptions {
                             max_output_bytes: Some(32),
                             ..ExecOptions::default()
@@ -478,7 +482,10 @@ async fn exec_batch_omit_passing_omits_redundant_read_hint_for_short_passes() {
     assert!(trunc_pass.get("stdout").is_none());
     assert!(trunc_pass.get("log_id").and_then(Value::as_str).is_some());
     assert!(
-        trunc_pass.get("read_hint").and_then(Value::as_str).is_some(),
+        trunc_pass
+            .get("read_hint")
+            .and_then(Value::as_str)
+            .is_some(),
         "truly truncated passing item must still preserve read_hint: {trunc_pass}"
     );
 
@@ -522,7 +529,9 @@ async fn exec_batch_omit_passing_omits_redundant_read_hint_for_short_passes() {
     assert!(
         screen_batch["success_log_summary"]
             .as_array()
-            .is_some_and(|rows| rows.iter().any(|r| r["index"] == 0 && r["log_id"] == sp_log_id)),
+            .is_some_and(|rows| rows
+                .iter()
+                .any(|r| r["index"] == 0 && r["log_id"] == sp_log_id)),
         "success_log_summary must record omitted pass log_id: {screen_batch}"
     );
 
@@ -764,7 +773,8 @@ async fn real_git_bash_exec_batch_mixed_stream_overflow_preserves_precise_stdout
             "L{i:03}:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL\n"
         ));
     }
-    expected_stdout.push_str("END:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\n");
+    expected_stdout
+        .push_str("END:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\n");
     assert_eq!(expected_stdout.len(), 5467);
 
     let mut expected_stderr = String::with_capacity(200);
@@ -882,7 +892,8 @@ async fn real_git_bash_exec_batch_mixed_stream_overflow_preserves_precise_stdout
 }
 
 #[tokio::test]
-async fn real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reconstructs_exact_bytes() {
+async fn real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reconstructs_exact_bytes()
+ {
     use crate::jobs::{ReadJobRequest, ReadOptions, StreamSelection, read_job};
     use crate::shared::present::{PresentOptions, present_to_json_string};
 
@@ -965,8 +976,10 @@ async fn real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reco
         )
         .await
         .unwrap();
-        let (_, page_wire) =
-            present_to_json_string(page.clone(), PresentOptions::new(true, true, Some("stdout")));
+        let (_, page_wire) = present_to_json_string(
+            page.clone(),
+            PresentOptions::new(true, true, Some("stdout")),
+        );
         assert!(
             page_wire.len() <= COMPACT_SCREEN_BYTES,
             "follow-up CJK + escape page must stay <= 4096 B, got {}",

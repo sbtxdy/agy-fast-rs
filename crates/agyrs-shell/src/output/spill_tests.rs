@@ -137,7 +137,11 @@ fn clean_spill_dir_enforces_multi_session_global_cap_protecting_live_owners() {
 
     let make_file = |name: String, size: usize, age_secs: u64| {
         let p = dir.join(name);
-        let f = OpenOptions::new().write(true).create_new(true).open(&p).unwrap();
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .unwrap();
         f.set_len(size as u64).unwrap();
         let ts = SystemTime::now()
             .checked_sub(Duration::from_secs(age_secs))

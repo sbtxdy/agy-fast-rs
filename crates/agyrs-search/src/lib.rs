@@ -163,7 +163,9 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
             {
                 Ok(Ok(out)) => ExecutedQuerySection::ok(header, &out),
                 Ok(Err(msg)) => ExecutedQuerySection::err(header, &msg),
-                Err(err) => ExecutedQuerySection::err(header, &format!("search task failed: {err}")),
+                Err(err) => {
+                    ExecutedQuerySection::err(header, &format!("search task failed: {err}"))
+                }
             }
         }
         SearchQueryType::Text | SearchQueryType::Regex => {
@@ -245,82 +247,91 @@ fn execute_indexed_batch(
         Fallback(Box<IndexedCandidate>),
     }
 
-    let run_one = |(idx, header, query, search_root, target_meta): IndexedCandidate|
-     -> IndexedOutcome {
-        let root_key = engine.resolve_tracked_root(&search_root);
-        let pre_repo = repo_plan.get(&root_key).map(|(r, _)| r);
-        match query.query_type {
-            SearchQueryType::Glob => {
-                match try_run_indexed_glob(&query, &search_root, base_cwd, budget, engine, pre_repo)
-                {
-                    Some(Ok(out)) => {
-                        IndexedOutcome::Done(idx, Box::new(ExecutedQuerySection::ok(header, &out)))
-                    }
-                    Some(Err(msg)) => {
-                        IndexedOutcome::Done(idx, Box::new(ExecutedQuerySection::err(header, &msg)))
-                    }
-                    None => IndexedOutcome::Fallback(Box::new((
-                        idx,
-                        header,
-                        query,
-                        search_root,
-                        target_meta,
-                    ))),
-                }
-            }
-            SearchQueryType::Text | SearchQueryType::Regex => {
-                let res_opt = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
-                    query: &query,
-                    search_root: &search_root,
-                    base_cwd,
-                    budget,
-                    ast_analyzer,
-                    ast_caches,
-                    engine,
-                    pre_synced_repo: pre_repo,
-                });
-                match res_opt {
-                    Some(Ok((mut res, mut ast_stats))) => {
-                        if !query.has_ast_filters() {
-                            ast_stats = annotate_enclosing_postpass(
-                                &query,
-                                &mut res,
-                                ast_analyzer,
-                                ast_caches,
-                            );
-                        }
-                        let suffix = ast_stats.format_header_suffix();
-                        let section_header = if suffix.is_empty() {
-                            header
-                        } else {
-                            format!("{header}{suffix}")
-                        };
-                        IndexedOutcome::Done(
+    let run_one =
+        |(idx, header, query, search_root, target_meta): IndexedCandidate| -> IndexedOutcome {
+            let root_key = engine.resolve_tracked_root(&search_root);
+            let pre_repo = repo_plan.get(&root_key).map(|(r, _)| r);
+            match query.query_type {
+                SearchQueryType::Glob => {
+                    match try_run_indexed_glob(
+                        &query,
+                        &search_root,
+                        base_cwd,
+                        budget,
+                        engine,
+                        pre_repo,
+                    ) {
+                        Some(Ok(out)) => IndexedOutcome::Done(
                             idx,
-                            Box::new(format_text_or_regex_section(&query, section_header, res)),
-                        )
+                            Box::new(ExecutedQuerySection::ok(header, &out)),
+                        ),
+                        Some(Err(msg)) => IndexedOutcome::Done(
+                            idx,
+                            Box::new(ExecutedQuerySection::err(header, &msg)),
+                        ),
+                        None => IndexedOutcome::Fallback(Box::new((
+                            idx,
+                            header,
+                            query,
+                            search_root,
+                            target_meta,
+                        ))),
                     }
-                    Some(Err(msg)) => {
-                        IndexedOutcome::Done(idx, Box::new(ExecutedQuerySection::err(header, &msg)))
-                    }
-                    None => IndexedOutcome::Fallback(Box::new((
-                        idx,
-                        header,
-                        query,
-                        search_root,
-                        target_meta,
-                    ))),
                 }
+                SearchQueryType::Text | SearchQueryType::Regex => {
+                    let res_opt = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+                        query: &query,
+                        search_root: &search_root,
+                        base_cwd,
+                        budget,
+                        ast_analyzer,
+                        ast_caches,
+                        engine,
+                        pre_synced_repo: pre_repo,
+                    });
+                    match res_opt {
+                        Some(Ok((mut res, mut ast_stats))) => {
+                            if !query.has_ast_filters() {
+                                ast_stats = annotate_enclosing_postpass(
+                                    &query,
+                                    &mut res,
+                                    ast_analyzer,
+                                    ast_caches,
+                                );
+                            }
+                            let suffix = ast_stats.format_header_suffix();
+                            let section_header = if suffix.is_empty() {
+                                header
+                            } else {
+                                format!("{header}{suffix}")
+                            };
+                            IndexedOutcome::Done(
+                                idx,
+                                Box::new(format_text_or_regex_section(&query, section_header, res)),
+                            )
+                        }
+                        Some(Err(msg)) => IndexedOutcome::Done(
+                            idx,
+                            Box::new(ExecutedQuerySection::err(header, &msg)),
+                        ),
+                        None => IndexedOutcome::Fallback(Box::new((
+                            idx,
+                            header,
+                            query,
+                            search_root,
+                            target_meta,
+                        ))),
+                    }
+                }
+                SearchQueryType::Git => IndexedOutcome::Fallback(Box::new((
+                    idx,
+                    header,
+                    query,
+                    search_root,
+                    target_meta,
+                ))),
             }
-            SearchQueryType::Git => IndexedOutcome::Fallback(Box::new((
-                idx,
-                header,
-                query,
-                search_root,
-                target_meta,
-            ))),
-        }
-    };
+        };
 
     let results: Vec<IndexedOutcome> = if candidates.len() >= 2 {
         candidates.into_par_iter().map(run_one).collect()
@@ -451,8 +462,10 @@ async fn run_prepared_queries(
 
                 if maybe_indexed {
                     indexed_candidates.push((idx, header, query, search_root, target_meta));
-                } else if matches!(query.query_type, SearchQueryType::Text | SearchQueryType::Regex)
-                    && target_meta.is_dir()
+                } else if matches!(
+                    query.query_type,
+                    SearchQueryType::Text | SearchQueryType::Regex
+                ) && target_meta.is_dir()
                 {
                     let key = FusedGroupKey {
                         search_root,
@@ -498,8 +511,10 @@ async fn run_prepared_queries(
             executed[idx] = Some(section);
         }
         for (idx, header, query, search_root, target_meta) in fallbacks {
-            if matches!(query.query_type, SearchQueryType::Text | SearchQueryType::Regex)
-                && target_meta.is_dir()
+            if matches!(
+                query.query_type,
+                SearchQueryType::Text | SearchQueryType::Regex
+            ) && target_meta.is_dir()
             {
                 let key = FusedGroupKey {
                     search_root,

@@ -54,7 +54,10 @@ static WSL_PROBE_CACHE: LazyLock<Mutex<HashMap<Option<String>, CachedWslDistroPr
 /// Invalidate cached WSL distribution probe entries (e.g. after a launch error so stopped or
 /// reconfigured distributions are re-probed immediately).
 pub fn invalidate_wsl_probe_cache() {
-    WSL_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WSL_PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 fn normalized_distro_cache_key(configured_distro: Option<&str>) -> Option<String> {
@@ -171,10 +174,15 @@ impl WslError {
         }
     }
 
-    pub fn with_detail(error_code: ErrorCode, hint: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn with_detail(
+        error_code: ErrorCode,
+        hint: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
         let raw = detail.into();
         let trimmed = raw.trim();
-        let bounded = (!trimmed.is_empty()).then(|| trimmed.chars().take(MAX_DETAIL_CHARS).collect());
+        let bounded =
+            (!trimmed.is_empty()).then(|| trimmed.chars().take(MAX_DETAIL_CHARS).collect());
         Self {
             error_code,
             hint: hint.into(),
@@ -204,7 +212,9 @@ pub fn build_wsl_launcher_env() -> BuiltEnv {
     let host_vars: Vec<(String, String)> = std::env::vars().collect();
     let hash = hash_env_pairs(&host_vars);
     {
-        let mut cache = WSL_LAUNCHER_ENV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = WSL_LAUNCHER_ENV_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = cache
             .iter()
             .position(|e| e.hash == hash && e.host_vars == host_vars)
@@ -217,7 +227,9 @@ pub fn build_wsl_launcher_env() -> BuiltEnv {
         }
     }
     let built = build_wsl_launcher_env_from(&host_vars);
-    let mut cache = WSL_LAUNCHER_ENV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = WSL_LAUNCHER_ENV_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if cache.len() >= WSL_ENV_CACHE_SLOTS {
         cache.pop();
     }
@@ -298,7 +310,9 @@ pub fn select_wsl_distro<'a>(
     };
     let Some(row) = found else {
         let hint = match requested {
-            Some(target) => format!("Select a registered WSL distribution in AGYRS_SHELL_WSL_DISTRO: {target}"),
+            Some(target) => {
+                format!("Select a registered WSL distribution in AGYRS_SHELL_WSL_DISTRO: {target}")
+            }
             None => "Install a WSL 2 distribution and select it as the default.".to_string(),
         };
         return Err(WslError::new(ErrorCode::WslDistroNotFound, hint));
@@ -439,7 +453,8 @@ struct GuestProbePayload {
 }
 
 fn map_guest_error_code(raw: &str) -> ErrorCode {
-    serde_json::from_value(serde_json::Value::String(raw.to_string())).unwrap_or(ErrorCode::WslUnavailable)
+    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .unwrap_or(ErrorCode::WslUnavailable)
 }
 
 /// Parse the JSON output emitted by `assets/wsl-probe.py` into a [`WslProbeResult`].
@@ -468,7 +483,10 @@ fn parse_guest_probe_json_with_drives(
     })?;
 
     if let Some(fail) = payload.failure {
-        return Err(WslError::new(map_guest_error_code(&fail.error_code), fail.hint));
+        return Err(WslError::new(
+            map_guest_error_code(&fail.error_code),
+            fail.hint,
+        ));
     }
 
     let identity_err = || {
@@ -541,7 +559,10 @@ pub async fn probe_wsl_for_distro(
     cancel: CancellationToken,
 ) -> Result<WslProbeResult, WslError> {
     if cancel.is_cancelled() {
-        return Err(WslError::new(ErrorCode::Cancelled, "WSL probe was cancelled."));
+        return Err(WslError::new(
+            ErrorCode::Cancelled,
+            "WSL probe was cancelled.",
+        ));
     }
     if timeout.is_zero() {
         return Err(WslError::new(
@@ -588,24 +609,31 @@ pub async fn probe_wsl_for_distro(
     }
     ensure_wsl_success(&out)?;
 
-    let (mut result, drives) =
-        parse_guest_probe_json_with_drives(&out.stdout, &selected.name, executable.clone(), detail_doctor)?;
+    let (mut result, drives) = parse_guest_probe_json_with_drives(
+        &out.stdout,
+        &selected.name,
+        executable.clone(),
+        detail_doctor,
+    )?;
 
     if result.context.home.is_some() {
         let key = normalized_distro_cache_key(configured_distro);
-        WSL_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            key,
-            CachedWslDistroProbe {
-                cached_at: Instant::now(),
-                info: CachedWslDistroInfo {
-                    executable: executable.clone(),
-                    distro: result.context.distro.clone(),
-                    home: result.context.home.clone(),
-                    mount_root: result.context.mount_root.clone(),
-                    drives,
+        WSL_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key,
+                CachedWslDistroProbe {
+                    cached_at: Instant::now(),
+                    info: CachedWslDistroInfo {
+                        executable: executable.clone(),
+                        distro: result.context.distro.clone(),
+                        home: result.context.home.clone(),
+                        mount_root: result.context.mount_root.clone(),
+                        drives,
+                    },
                 },
-            },
-        );
+            );
     }
 
     if detail_doctor && let Some(ref mut doctor) = result.doctor {
@@ -685,7 +713,8 @@ mod tests {
     #[test]
     fn parses_guest_json_payloads() {
         let ok_json = r#"{"distro":"Ubuntu","cwd":"/home/u/repo","home":"/home/u","mountRoot":"/mnt","kernel":"6.6.0","drives":{"c":"/mnt/c"},"interop":true,"systemd_user":"255","cgroup_version":2,"tools":{"bash":"/usr/bin/bash","gcc":null}}"#;
-        let parsed = parse_guest_probe_json(ok_json, "ubuntu", PathBuf::from("wsl.exe"), true).unwrap();
+        let parsed =
+            parse_guest_probe_json(ok_json, "ubuntu", PathBuf::from("wsl.exe"), true).unwrap();
         assert_eq!(parsed.context.distro, "Ubuntu");
         assert_eq!(parsed.context.linux_cwd, "/home/u/repo");
         assert_eq!(parsed.context.mount_root.as_deref(), Some("/mnt"));
@@ -693,12 +722,16 @@ mod tests {
         assert_eq!(doc.kernel, "6.6.0");
         assert!(doc.interop);
         assert_eq!(doc.cgroup_version, 2);
-        assert_eq!(doc.tools.get("bash"), Some(&Some("/usr/bin/bash".to_string())));
+        assert_eq!(
+            doc.tools.get("bash"),
+            Some(&Some("/usr/bin/bash".to_string()))
+        );
         assert_eq!(doc.tools.get("gcc"), Some(&None));
 
         let fail_json =
             r#"{"failure":{"error_code":"WSL_JOB_CONTROL_UNAVAILABLE","hint":"Enable systemd."}}"#;
-        let err = parse_guest_probe_json(fail_json, "Ubuntu", PathBuf::from("wsl.exe"), false).unwrap_err();
+        let err = parse_guest_probe_json(fail_json, "Ubuntu", PathBuf::from("wsl.exe"), false)
+            .unwrap_err();
         assert_eq!(err.error_code, ErrorCode::WslJobControlUnavailable);
         assert_eq!(err.hint, "Enable systemd.");
     }
@@ -736,9 +769,10 @@ mod tests {
         .expect("missing wsl executable must error");
         assert_eq!(missing.error_code, ErrorCode::WslNotFound);
 
-        let ping_exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
-            .join("System32")
-            .join("ping.exe");
+        let ping_exe =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+                .join("System32")
+                .join("ping.exe");
         let timed = run_wsl_command(
             &ping_exe,
             &["-n", "30", "127.0.0.1"],

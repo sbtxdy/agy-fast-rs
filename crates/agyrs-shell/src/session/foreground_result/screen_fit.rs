@@ -1,12 +1,13 @@
 //! 4 KiB compact-screen log retention, deferred screen retention, and head/tail screen fitting.
 
 use super::{
-    CompletedResultContext, active_streams, effective_preview_budget, set_stream_tail, set_stream_text,
-    stream_channel,
+    CompletedResultContext, active_streams, effective_preview_budget, set_stream_tail,
+    set_stream_text, stream_channel,
 };
 use crate::exec::{ExitSnapshot, ProcessHandle};
 use crate::jobs::{
-    JobRegistry, ReadTarget, RetainedLogRecord, RetainedLogRegistration, StreamPair, suggested_log_page_bytes,
+    JobRegistry, ReadTarget, RetainedLogRecord, RetainedLogRegistration, StreamPair,
+    suggested_log_page_bytes,
 };
 use crate::output::{ReadHintArgs, ReadHintHandle, build_read_hint, preview_head_and_tail};
 use crate::session::outcomes::{ExecOutcome, PreviewOverlap};

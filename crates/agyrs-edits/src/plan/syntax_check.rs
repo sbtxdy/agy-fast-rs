@@ -59,7 +59,10 @@ fn filter_net_new_syntax_issues(
 
 fn format_issue_line(prefix: &str, rel_path: &str, issue: &SyntaxIssue, sep: &str) -> String {
     if issue.snippet.is_empty() {
-        format!("{prefix}{rel_path}:{}:{} [{}]", issue.line, issue.column, issue.kind)
+        format!(
+            "{prefix}{rel_path}:{}:{} [{}]",
+            issue.line, issue.column, issue.kind
+        )
     } else {
         format!(
             "{prefix}{rel_path}:{}:{} [{}]{sep}{}",
@@ -68,10 +71,7 @@ fn format_issue_line(prefix: &str, rel_path: &str, issue: &SyntaxIssue, sep: &st
     }
 }
 
-fn check_plan_net_new_issues(
-    plan: &PlannedWrite,
-    analyzer: &dyn AstAnalyzer,
-) -> Vec<SyntaxIssue> {
+fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) -> Vec<SyntaxIssue> {
     if plan.kind == PlanKind::Delete
         || plan.is_no_op
         || (plan.kind == PlanKind::Rename && plan.original_symlink_target.is_some())
@@ -114,7 +114,11 @@ fn check_plan_net_new_issues(
         };
         if let Some(old_src) = old_text {
             let old_report = analyzer.check_syntax(&plan.write_target_path, &old_src);
-            if old_report.supported { old_report.issues } else { Vec::new() }
+            if old_report.supported {
+                old_report.issues
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         }
@@ -154,7 +158,11 @@ pub(crate) fn run_syntax_preflight(
                 if net_new.is_empty() {
                     continue;
                 }
-                let rel_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path).to_string();
+                let rel_path = plan
+                    .rename_rel_path
+                    .as_deref()
+                    .unwrap_or(&plan.rel_path)
+                    .to_string();
                 let target_key = plan_target_key(plan);
                 for issue in net_new {
                     warnings.push(SyntaxWarningEntry {

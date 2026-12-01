@@ -25,7 +25,9 @@ pub(super) fn strip_exe_suffix(name: &str) -> &str {
 }
 
 fn normalize_home_compare(path: &str) -> String {
-    path.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+    path.replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
 }
 
 pub(super) fn build_which_probe(name: &str) -> String {
@@ -98,9 +100,9 @@ pub(super) fn parse_bash_probe_output(
         .lines()
         .any(|line| line.trim_end_matches('\r') == "git.checks=begin");
     if input.timed_out && git_started {
-        targets
-            .warnings
-            .push("Git version or configuration lookup timed out after Bash was verified.".to_string());
+        targets.warnings.push(
+            "Git version or configuration lookup timed out after Bash was verified.".to_string(),
+        );
     }
 
     let mut bash_version: Option<String> = None;
@@ -157,7 +159,9 @@ pub(super) fn parse_bash_probe_output(
             && !path.is_empty()
             && DOCTOR_TOOLS.contains(&name)
         {
-            targets.native_tools.insert(name.to_string(), path.to_string());
+            targets
+                .native_tools
+                .insert(name.to_string(), path.to_string());
             if matches!(name, "find" | "sort") && is_system32_path(path) {
                 targets.warnings.push(format!(
                     "{name} resolves to System32. Use /usr/bin/{name} explicitly or put /usr/bin before System32 in the command PATH."

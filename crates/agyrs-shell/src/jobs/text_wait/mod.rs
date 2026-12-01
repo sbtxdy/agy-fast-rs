@@ -256,7 +256,12 @@ struct LiteralFinder {
 
 impl LiteralFinder {
     fn new(needles: &[String], case_insensitive: bool) -> Self {
-        let raw_max = needles.iter().map(|n| utf16_len(n)).max().unwrap_or(1).max(1);
+        let raw_max = needles
+            .iter()
+            .map(|n| utf16_len(n))
+            .max()
+            .unwrap_or(1)
+            .max(1);
         if case_insensitive {
             let expr = needles
                 .iter()
@@ -289,7 +294,9 @@ impl LiteralFinder {
             return None;
         }
         match &self.kind {
-            LiteralFinderKind::CaseInsensitive(re) => re.find_at(text, from).map(|m| (m.start(), m.end())),
+            LiteralFinderKind::CaseInsensitive(re) => {
+                re.find_at(text, from).map(|m| (m.start(), m.end()))
+            }
             LiteralFinderKind::CaseSensitive(needles) => {
                 let mut best: Option<(usize, usize)> = None;
                 for needle in needles {
@@ -360,7 +367,9 @@ impl<'a> ReadyEngine<'a> {
     fn scan_page(&mut self, query: &ScanQuery<'_>, cfg: PageCfg) -> (Option<TextMatch>, bool) {
         match (self, query.ready) {
             (Self::Regex(r), Some(TextMatcher::Regex(re))) => r.scan_page(re, cfg),
-            (Self::Literal(l), Some(TextMatcher::Literal(f))) => l.scan_page(f, query.ready_line_end, cfg),
+            (Self::Literal(l), Some(TextMatcher::Literal(f))) => {
+                l.scan_page(f, query.ready_line_end, cfg)
+            }
             _ => (None, false),
         }
     }
@@ -381,17 +390,29 @@ impl<'a> StreamScanner<'a> {
         watch_abort: bool,
         query: &ScanQuery<'_>,
     ) -> Self {
-        let ready = watch_ready.then_some(query.ready).flatten().map(|m| match m {
-            TextMatcher::Regex(_) => ReadyEngine::Regex(RegexLineState::new(stream, channel, start)),
-            TextMatcher::Literal(f) => {
-                ReadyEngine::Literal(LiteralStreamState::new(stream, channel, start, f.max_utf16()))
-            }
-        });
+        let ready = watch_ready
+            .then_some(query.ready)
+            .flatten()
+            .map(|m| match m {
+                TextMatcher::Regex(_) => {
+                    ReadyEngine::Regex(RegexLineState::new(stream, channel, start))
+                }
+                TextMatcher::Literal(f) => ReadyEngine::Literal(LiteralStreamState::new(
+                    stream,
+                    channel,
+                    start,
+                    f.max_utf16(),
+                )),
+            });
         let abort = watch_abort
             .then_some(query.abort)
             .flatten()
             .map(|af| LiteralStreamState::new(stream, channel, start, af.max_utf16()));
-        Self { stream, ready, abort }
+        Self {
+            stream,
+            ready,
+            abort,
+        }
     }
 
     fn skipped(&self) -> usize {
@@ -407,7 +428,12 @@ impl<'a> StreamScanner<'a> {
         }
     }
 
-    fn settle_ready_hit(&mut self, ready_match: TextMatch, query: &ScanQuery<'_>, cfg: PageCfg) -> ScanHit {
+    fn settle_ready_hit(
+        &mut self,
+        ready_match: TextMatch,
+        query: &ScanQuery<'_>,
+        cfg: PageCfg,
+    ) -> ScanHit {
         if let (Some(abort_state), Some(af)) = (&mut self.abort, query.abort)
             && let Some(a) = abort_state.drain_buffered(af, cfg.with_limit(ready_match.next_offset))
             && a.next_offset <= ready_match.next_offset
@@ -486,7 +512,11 @@ fn build_scanners<'a, T: WaitTarget>(
     let mut scanners = Vec::with_capacity(2);
     for (name, ch, start) in [
         ("stdout", target.stdout(), opts.offset_bytes.unwrap_or(0)),
-        ("stderr", target.stderr(), opts.stderr_offset_bytes.unwrap_or(0)),
+        (
+            "stderr",
+            target.stderr(),
+            opts.stderr_offset_bytes.unwrap_or(0),
+        ),
     ] {
         if name == "stderr" && target.merge_stderr() {
             continue;
@@ -551,7 +581,10 @@ async fn run_wait_loop<T: WaitTarget>(
 
         let mut wake_at = deadline;
         let exited = !backlog && !target.is_running();
-        if abort_hit.is_none() && ready_hit.is_none() && (exited || plan.query.ready_line_end.is_none()) {
+        if abort_hit.is_none()
+            && ready_hit.is_none()
+            && (exited || plan.query.ready_line_end.is_none())
+        {
             let now = Instant::now();
             for (idx, scanner) in scanners.iter_mut().enumerate() {
                 match scanner.poll_pending(now, &mut wake_at, exited, &plan.query, page_cfg) {
@@ -609,7 +642,9 @@ async fn run_wait_loop<T: WaitTarget>(
                 .saturating_duration_since(now)
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
-            target.wait_event(wait_ms.max(1), &cancel, before_scan).await;
+            target
+                .wait_event(wait_ms.max(1), &cancel, before_scan)
+                .await;
         }
     }
 

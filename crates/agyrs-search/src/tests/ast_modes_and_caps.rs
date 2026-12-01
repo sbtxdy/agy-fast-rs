@@ -214,9 +214,7 @@ async fn ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches(
     for i in 0..75 {
         ws.write_file(
             &format!("src/ref_{i:03}.rs"),
-            &format!(
-                "fn caller_{i:03}() {{\n    target_symbol();\n    target_symbol();\n}}\n"
-            ),
+            &format!("fn caller_{i:03}() {{\n    target_symbol();\n    target_symbol();\n}}\n"),
         );
     }
     ws.write_file(
@@ -262,7 +260,10 @@ async fn ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches(
     assert!(q1.contains("src/zzz_def.rs"), "q1:\n{q1}");
     assert!(q1.contains("[def fn target_symbol L2-L4]"), "q1:\n{q1}");
     assert!(!q1.contains("ref_000.rs"), "q1 leaked ref:\n{q1}");
-    assert!(!q1.contains("[truncated"), "q1 prematurely truncated:\n{q1}");
+    assert!(
+        !q1.contains("[truncated"),
+        "q1 prematurely truncated:\n{q1}"
+    );
 
     assert!(
         q2.contains("(1 def, 0 ref; filtered 150 ref, 1 noise)"),
@@ -328,7 +329,9 @@ async fn ast_filter_in_loop_respects_mtime_order_and_truncates_on_surviving_matc
         out.text
     );
     assert!(
-        out.text.contains("[truncated at 1 matches; 2 files total (1 omitted); omitted dirs: src/ (1)]"),
+        out.text.contains(
+            "[truncated at 1 matches; 2 files total (1 omitted); omitted dirs: src/ (1)]"
+        ),
         "expected truncation with total files and omitted dirs because a second surviving def exists:\n{}",
         out.text
     );
@@ -389,7 +392,10 @@ async fn count_mode_with_enclosing_renders_per_symbol_breakdown() {
     let q3 = &out.text[q3_start..q4_start];
     let q4 = &out.text[q4_start..];
 
-    assert!(q1.contains("## Query 1 [text] needle (1 def, 7 ref)"), "q1:\n{q1}");
+    assert!(
+        q1.contains("## Query 1 [text] needle (1 def, 7 ref)"),
+        "q1:\n{q1}"
+    );
     assert!(
         q1.contains("src/def_file.rs: 3 matching lines [fn needle (2, def), fn caller (1)]"),
         "q1:\n{q1}"
@@ -412,13 +418,22 @@ async fn count_mode_with_enclosing_renders_per_symbol_breakdown() {
         "q2:\n{q2}"
     );
 
-    assert!(q3.contains("## Query 3 [text] needle (1 def, 2 ref)"), "q3:\n{q3}");
+    assert!(
+        q3.contains("## Query 3 [text] needle (1 def, 2 ref)"),
+        "q3:\n{q3}"
+    );
     assert!(
         q3.contains("src/def_file.rs: 3 matching lines [fn needle (2, def), fn caller (1)]"),
         "q3:\n{q3}"
     );
     assert!(q3.contains("showing 1 of 2 files"), "q3:\n{q3}");
 
-    assert!(q4.contains("src/def_file.rs: 3 matching lines\n"), "q4:\n{q4}");
-    assert!(!q4.contains("[fn needle"), "q4 without enclosing should omit symbols:\n{q4}");
+    assert!(
+        q4.contains("src/def_file.rs: 3 matching lines\n"),
+        "q4:\n{q4}"
+    );
+    assert!(
+        !q4.contains("[fn needle"),
+        "q4 without enclosing should omit symbols:\n{q4}"
+    );
 }

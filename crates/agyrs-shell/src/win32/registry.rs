@@ -73,7 +73,8 @@ fn expand_env_strings(raw: &str) -> Option<String> {
     }
     let mut dst = vec![0u16; required as usize];
     // SAFETY: `wide_src` is NUL-terminated and `dst` has capacity for `required` UTF-16 units.
-    let written = unsafe { ExpandEnvironmentStringsW(wide_src.as_ptr(), dst.as_mut_ptr(), required) };
+    let written =
+        unsafe { ExpandEnvironmentStringsW(wide_src.as_ptr(), dst.as_mut_ptr(), required) };
     if written == 0 || written > required {
         return None;
     }
@@ -104,7 +105,10 @@ fn read_string_value(root: HKEY, subkey: &str, value_name: &str) -> Option<Strin
     }
 
     for _ in 0..=MAX_QUERY_RETRIES {
-        if !matches!(value_type, REG_SZ | REG_EXPAND_SZ) || byte_len == 0 || byte_len > MAX_REG_STRING_BYTES {
+        if !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
+            || byte_len == 0
+            || byte_len > MAX_REG_STRING_BYTES
+        {
             return None;
         }
         let unit_len = (byte_len as usize).div_ceil(2);
@@ -167,8 +171,8 @@ mod tests {
     #[test]
     fn expands_environment_strings_and_preserves_plain_paths() {
         if let Ok(root) = std::env::var("SystemRoot") {
-            let expanded =
-                expand_env_strings(r"%SystemRoot%\System32").expect("SystemRoot expansion should succeed");
+            let expanded = expand_env_strings(r"%SystemRoot%\System32")
+                .expect("SystemRoot expansion should succeed");
             assert_eq!(expanded, format!(r"{root}\System32"));
         }
         assert_eq!(
@@ -184,7 +188,10 @@ mod tests {
             .system_path
             .as_deref()
             .expect("HKLM system Path should be readable on Windows");
-        assert!(!sys.trim().is_empty(), "system registry Path should be non-empty");
+        assert!(
+            !sys.trim().is_empty(),
+            "system registry Path should be non-empty"
+        );
         assert!(
             !sys.to_ascii_lowercase().contains("%systemroot%"),
             "expected %SystemRoot% to be expanded in system Path: {sys}"

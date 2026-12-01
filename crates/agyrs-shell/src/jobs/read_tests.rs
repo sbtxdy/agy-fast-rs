@@ -241,7 +241,8 @@ fn parse_read_hint_json(hint: &str) -> Value {
 }
 
 #[tokio::test]
-async fn heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly() {
+async fn heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly()
+{
     let reg = test_registry();
     let mut expected = String::new();
     // >4 KiB plain ASCII prefix so head-4KiB sampling estimates a generous page size.
@@ -683,7 +684,9 @@ Start-Sleep -Milliseconds 150
     // Deterministically wait for the initial ping banner + first reply (after which ping is
     // silent for ~1s), then verify a short wait_for_output times out cleanly.
     let wait_initial = tokio::time::Instant::now() + Duration::from_secs(3);
-    while quiet_job.handle.stdout().readable_bytes() < 60 && tokio::time::Instant::now() < wait_initial {
+    while quiet_job.handle.stdout().readable_bytes() < 60
+        && tokio::time::Instant::now() < wait_initial
+    {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let cur = quiet_job.handle.stdout().readable_bytes();

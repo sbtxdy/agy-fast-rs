@@ -243,7 +243,9 @@ pub(super) fn try_execute_dep_graph_cached(
         let meta = match std::fs::metadata(&abs) {
             Ok(m) => m,
             Err(_) => {
-                return Some(ToolOutput::err(format!("Error: path does not exist: {raw}")));
+                return Some(ToolOutput::err(format!(
+                    "Error: path does not exist: {raw}"
+                )));
             }
         };
         let canon = canonicalize_best_effort(&abs);

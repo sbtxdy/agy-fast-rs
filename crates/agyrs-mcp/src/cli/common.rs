@@ -199,9 +199,9 @@ pub(crate) fn unknown_option_error(subcmd: &str, flag: &str) -> CliOutcome {
         Some(h) => format!(
             "Error: unknown option '{flag}' for `{subcmd}`. {h} Run `agyrs {subcmd} --help`."
         ),
-        None => format!(
-            "Error: unknown option '{flag}' for `{subcmd}`. Run `agyrs {subcmd} --help`."
-        ),
+        None => {
+            format!("Error: unknown option '{flag}' for `{subcmd}`. Run `agyrs {subcmd} --help`.")
+        }
     };
     CliOutcome::usage_err(msg)
 }
@@ -214,9 +214,7 @@ fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
         "--maxChars" if subcmd == "apply" => {
             Some("Hint: `apply` uses '--max-verify-chars <N>' or '--max-bytes <N>'.")
         }
-        "--maxChars" if subcmd == "snapshot" => {
-            Some("Hint: `snapshot` uses '--max-bytes <N>'.")
-        }
+        "--maxChars" if subcmd == "snapshot" => Some("Hint: `snapshot` uses '--max-bytes <N>'."),
         "--maxBytes" => Some("Hint: use '--max-bytes'."),
         "--toolSummary" => Some("Hint: 'toolSummary' is MCP-only metadata; omit it in CLI."),
         "--queries" if subcmd == "search" => {
@@ -225,9 +223,9 @@ fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
         "--edits" if subcmd == "apply" => {
             Some("Hint: pass edits JSON via --json-stdin or --json-file <FILE>.")
         }
-        "--paths" if matches!(subcmd, "outline" | "diff-impact" | "dep-graph") => {
-            Some("Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.")
-        }
+        "--paths" if matches!(subcmd, "outline" | "diff-impact" | "dep-graph") => Some(
+            "Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.",
+        ),
         "--outputMode" if subcmd == "search" => Some("Hint: use '-m' / '--mode'."),
         "--fileType" if subcmd == "search" => Some("Hint: use '--file-type'."),
         "--sortBy" if subcmd == "search" => Some("Hint: use '--sort'."),
@@ -249,9 +247,7 @@ fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
             Some("Hint: use '--no-strings' (or '--code-only').")
         }
         "--exportedOnly" if subcmd == "outline" => Some("Hint: use '-e' / '--exported'."),
-        "--includeBody" if subcmd == "outline" => {
-            Some("Hint: use '--include-body' (or '--body').")
-        }
+        "--includeBody" if subcmd == "outline" => Some("Hint: use '--include-body' (or '--body')."),
         "--dryRun" if subcmd == "apply" => Some("Hint: use '--dry-run'."),
         "--bestEffort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
         "--showDiff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
@@ -262,25 +258,17 @@ fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
             Some("Hint: use '--rollback-on-verify-fail'.")
         }
         "--verifyCwd" if subcmd == "apply" => Some("Hint: use '--verify-cwd <DIR>'."),
-        "--verifyTimeoutSec" if subcmd == "apply" => {
-            Some("Hint: use '--verify-timeout <SEC>'.")
-        }
-        "--maxVerifyChars" if subcmd == "apply" => {
-            Some("Hint: use '--max-verify-chars <N>'.")
-        }
+        "--verifyTimeoutSec" if subcmd == "apply" => Some("Hint: use '--verify-timeout <SEC>'."),
+        "--maxVerifyChars" if subcmd == "apply" => Some("Hint: use '--max-verify-chars <N>'."),
         "--withCallers" if subcmd == "diff-impact" => {
             Some("Hint: use '--with-callers' or '--no-callers'.")
         }
         "--maxCallersPerSymbol" if subcmd == "diff-impact" => {
             Some("Hint: use '--max-callers <N>'.")
         }
-        "--detectCycles" if subcmd == "dep-graph" => {
-            Some("Hint: use '--cycles' or '--no-cycles'.")
-        }
+        "--detectCycles" if subcmd == "dep-graph" => Some("Hint: use '--cycles' or '--no-cycles'."),
         "--includeExternal" if subcmd == "dep-graph" => Some("Hint: use '--external'."),
-        "--gitTimeoutMs" if subcmd == "snapshot" => {
-            Some("Hint: use '--git-timeout-ms <MS>'.")
-        }
+        "--gitTimeoutMs" if subcmd == "snapshot" => Some("Hint: use '--git-timeout-ms <MS>'."),
         _ => None,
     }
 }
@@ -309,12 +297,7 @@ pub(crate) fn take_value(
     })
 }
 
-pub(crate) fn parse_int_flag<T>(
-    raw: &str,
-    flag_name: &str,
-    min: T,
-    max: T,
-) -> Result<T, CliOutcome>
+pub(crate) fn parse_int_flag<T>(raw: &str, flag_name: &str, min: T, max: T) -> Result<T, CliOutcome>
 where
     T: FromStr + Ord + Display,
 {

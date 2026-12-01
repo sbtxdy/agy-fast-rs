@@ -242,8 +242,11 @@ pub(crate) fn scan_decoded_content(
         && (ctx.ast_filter.is_some() || ctx.query.enclosing)
         && ctx.ast_analyzer.is_supported_path(&target.abs)
     {
-        ctx.ast_caches
-            .seed_source(&target.abs, ctx.query.encoding, Arc::new(content.to_string()));
+        ctx.ast_caches.seed_source(
+            &target.abs,
+            ctx.query.encoding,
+            Arc::new(content.to_string()),
+        );
     }
 
     let (mut filtered_noise, mut filtered_defs, mut filtered_refs) = (0, 0, 0);
@@ -311,9 +314,8 @@ fn probe_omitted_content_files(
     omitted_names: &mut Vec<String>,
     skips: &mut SkipTracker,
 ) -> bool {
-    let probe_deadline = (Instant::now()
-        + Duration::from_millis(CONTENT_OMITTED_PROBE_TIMEOUT_MS))
-    .min(base_ctx.budget.deadline);
+    let probe_deadline = (Instant::now() + Duration::from_millis(CONTENT_OMITTED_PROBE_TIMEOUT_MS))
+        .min(base_ctx.budget.deadline);
     let mut probe_budget = *base_ctx.budget;
     probe_budget.deadline = probe_deadline;
     let probe_ctx = ScanContext {
@@ -437,7 +439,9 @@ pub fn run_text_or_regex_search(
 
     let ast_filter =
         has_ast_filters.then(|| AstBatchFilter::new(query, params.ast_analyzer, params.ast_caches));
-    let run_enclosing = ast_filter.as_ref().is_some_and(AstBatchFilter::run_enclosing);
+    let run_enclosing = ast_filter
+        .as_ref()
+        .is_some_and(AstBatchFilter::run_enclosing);
     let scan_ctx = ScanContext {
         query,
         compiled: &compiled,
@@ -453,7 +457,13 @@ pub fn run_text_or_regex_search(
         budget,
     };
 
-    let mut acc = QueryAccumulator::new(query, is_file_target, post_per_file_cap, run_enclosing, skips);
+    let mut acc = QueryAccumulator::new(
+        query,
+        is_file_target,
+        post_per_file_cap,
+        run_enclosing,
+        skips,
+    );
     acc.next_unscanned_offset = discovery.target_files.len();
 
     for (chunk_idx, chunk) in discovery.target_files.chunks(SCAN_BATCH_SIZE).enumerate() {
@@ -660,8 +670,8 @@ impl<'a> QueryAccumulator<'a> {
                 } else {
                     m.count.min(remaining)
                 };
-                let needs_trim = keep_limit < m.count
-                    || (self.has_ast_filters && self.query.context_lines > 0);
+                let needs_trim =
+                    keep_limit < m.count || (self.has_ast_filters && self.query.context_lines > 0);
                 let (kept_lines, kept_count) = if needs_trim {
                     trim_lines_to_matches(m.lines, keep_limit, self.query.context_lines)
                 } else {

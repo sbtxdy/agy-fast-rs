@@ -231,7 +231,8 @@ pub fn parse_path_list(raw: &Value, opts: &PathListOptions<'_>) -> Result<Vec<St
                         value: item.clone(),
                         expected: format!("a non-empty {}", opts.item_label),
                     });
-                } else if let Some(trimmed) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                } else if let Some(trimmed) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                {
                     valid.push(trimmed.to_string());
                 } else if format_error.is_none() {
                     format_error = Some(with_validation_example(

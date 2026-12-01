@@ -35,12 +35,18 @@ pub(super) fn pick_top_level_omission_footer(
     avail_chars: usize,
     avail_bytes: usize,
 ) -> Option<String> {
-    let nested_tag = if nested_total_count > 0 { ", plus nested" } else { "" };
+    let nested_tag = if nested_total_count > 0 {
+        ", plus nested"
+    } else {
+        ""
+    };
     let full = format!(
         "\n... (+{omitted_top} more top-level symbols in L{min_start}-L{max_end} omitted{nested_tag}; use batch_search or read_file)"
     );
     let compact = if nested_total_count > 0 {
-        format!("\n... (+{omitted_top} more + {nested_total_count} nested, L{min_start}-L{max_end})")
+        format!(
+            "\n... (+{omitted_top} more + {nested_total_count} nested, L{min_start}-L{max_end})"
+        )
     } else {
         format!("\n... (+{omitted_top} more in L{min_start}-L{max_end})")
     };
@@ -58,7 +64,11 @@ fn pick_exported_priority_footer(
     avail_chars: usize,
     avail_bytes: usize,
 ) -> Option<String> {
-    let nested_tag = if nested_total_count > 0 { ", plus nested" } else { "" };
+    let nested_tag = if nested_total_count > 0 {
+        ", plus nested"
+    } else {
+        ""
+    };
     let full = if only_private_omitted {
         format!(
             "\n... (+{omitted_top} non-exported top-level symbols omitted across L{min_start}-L{max_end}{nested_tag}; pass 'filter' to narrow)"
@@ -186,9 +196,15 @@ pub(super) fn try_pack_exported_priority_sample(
         .collect();
 
     let exp_chars: usize = ctx.header_chars
-        + exported_top.iter().map(|&idx| ctx.items[idx].chars).sum::<usize>();
+        + exported_top
+            .iter()
+            .map(|&idx| ctx.items[idx].chars)
+            .sum::<usize>();
     let exp_bytes: usize = ctx.header_bytes
-        + exported_top.iter().map(|&idx| ctx.items[idx].bytes).sum::<usize>();
+        + exported_top
+            .iter()
+            .map(|&idx| ctx.items[idx].bytes)
+            .sum::<usize>();
 
     let mut picked_set: HashSet<usize> = HashSet::new();
     let only_private_omitted: bool;
@@ -235,7 +251,8 @@ pub(super) fn try_pack_exported_priority_sample(
     }
 
     let mut picked = Vec::with_capacity(picked_set.len());
-    let (mut used_chars, mut used_bytes, mut omitted_top) = (ctx.header_chars, ctx.header_bytes, 0usize);
+    let (mut used_chars, mut used_bytes, mut omitted_top) =
+        (ctx.header_chars, ctx.header_bytes, 0usize);
     let (mut min_start, mut max_end) = (usize::MAX, 0usize);
     for &idx in ctx.top_indices {
         if picked_set.contains(&idx) {
@@ -271,7 +288,8 @@ pub(super) fn try_pack_top_prefix(
     suffix_max_end: &[usize],
 ) -> (usize, String) {
     let m = ctx.top_indices.len();
-    let (mut used_chars, mut used_bytes, mut picked_count) = (ctx.header_chars, ctx.header_bytes, 0usize);
+    let (mut used_chars, mut used_bytes, mut picked_count) =
+        (ctx.header_chars, ctx.header_bytes, 0usize);
     let mut chosen_footer = String::new();
 
     for k in 0..m.saturating_sub(1) {

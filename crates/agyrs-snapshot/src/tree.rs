@@ -133,7 +133,9 @@ fn build_child_tree_entry(
 
     let mut valid: Vec<&TopEntry> = entries
         .iter()
-        .filter(|e| !(is_skipped_metadata_file(&e.name) || (e.is_dir && is_ignored_subdir(&e.name))))
+        .filter(|e| {
+            !(is_skipped_metadata_file(&e.name) || (e.is_dir && is_ignored_subdir(&e.name)))
+        })
         .collect();
 
     valid.sort_by(|a, b| {
@@ -240,7 +242,10 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
     }
 }
 
-pub(crate) fn read_subdir_once(workspace_dir: &Path, dir_name: &str) -> Option<(Vec<TopEntry>, HashSet<String>)> {
+pub(crate) fn read_subdir_once(
+    workspace_dir: &Path,
+    dir_name: &str,
+) -> Option<(Vec<TopEntry>, HashSet<String>)> {
     let read_dir = std::fs::read_dir(workspace_dir.join(dir_name)).ok()?;
     let mut entries = Vec::new();
     let mut files = HashSet::new();

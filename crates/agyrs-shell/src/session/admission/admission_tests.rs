@@ -37,7 +37,12 @@ async fn enforces_cwd_required_for_omitted_and_relative_paths() {
     match omitted {
         AdmissionOutcome::Rejected(v) => {
             assert_eq!(v["error_code"], "CWD_REQUIRED");
-            assert!(v["stderr"].as_str().unwrap().contains("AGYRS_SHELL_REQUIRE_CWD"));
+            assert!(
+                v["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .contains("AGYRS_SHELL_REQUIRE_CWD")
+            );
         }
         AdmissionOutcome::Admitted(_) => panic!("expected CWD_REQUIRED"),
     }
@@ -99,7 +104,8 @@ async fn handles_preflight_cancel_and_session_closed_immediately() {
 
 #[tokio::test]
 async fn background_admission_rejects_missing_cwd_and_writes_audit() {
-    let audit_path = std::env::temp_dir().join(format!("gitbash-admit-audit-{}.jsonl", Uuid::new_v4()));
+    let audit_path =
+        std::env::temp_dir().join(format!("gitbash-admit-audit-{}.jsonl", Uuid::new_v4()));
     let missing = std::env::temp_dir().join(format!("gitbash-no-such-dir-{}", Uuid::new_v4()));
     let ws = StaticWorkspaceProvider::new(std::env::temp_dir());
 
@@ -190,7 +196,13 @@ async fn cwd_verified_propagates_only_for_freshly_verified_local_omitted_cwd() {
         ),
         ("unverified provider", None, &unverified_ws, false, false),
         ("network workspace root", None, &network_ws, false, false),
-        ("background check verifies cwd", None, &unverified_ws, true, true),
+        (
+            "background check verifies cwd",
+            None,
+            &unverified_ws,
+            true,
+            true,
+        ),
     ];
 
     for (label, cwd, provider, bg, expected_verified) in cases {

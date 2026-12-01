@@ -8,9 +8,7 @@ use super::sample::{
 };
 use super::signatures::{format_compact_signature_item, format_signature_item};
 use crate::lang::split_normalized_lines;
-use agyrs_core::budget::{
-    TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
-};
+use agyrs_core::budget::{TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget};
 use agyrs_core::lang::FileLang;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -27,11 +25,7 @@ pub(crate) struct LazySignatureSource {
 }
 
 impl LazySignatureSource {
-    pub(crate) fn new(
-        normalized: Arc<str>,
-        lang: Option<FileLang>,
-        has_name_filter: bool,
-    ) -> Self {
+    pub(crate) fn new(normalized: Arc<str>, lang: Option<FileLang>, has_name_filter: bool) -> Self {
         Self {
             normalized,
             lang,
@@ -184,10 +178,7 @@ fn build_formatted_items(
         .collect()
 }
 
-fn build_hybrid_signature_items(
-    symbols: &[FlatSymbol],
-    compact: &[String],
-) -> Option<Vec<String>> {
+fn build_hybrid_signature_items(symbols: &[FlatSymbol], compact: &[String]) -> Option<Vec<String>> {
     let has_exported = symbols.iter().any(FlatSymbol::is_public_api);
     let has_private = symbols.iter().any(|s| !s.is_public_api());
     if !has_exported || !has_private {
@@ -382,9 +373,7 @@ fn pack_outline_to_budget(
     };
 
     // Branch B0: Prioritize exported top-level APIs over private helpers.
-    if !is_filtered
-        && let Some((picked, footer)) = try_pack_exported_priority_sample(&ctx)
-    {
+    if !is_filtered && let Some((picked, footer)) = try_pack_exported_priority_sample(&ctx) {
         let body = picked
             .iter()
             .map(|&idx| fallback_items[idx].line.as_str())

@@ -219,7 +219,9 @@ fn resolve_audit_dir_lock_key(dir: &Path, force_refresh: bool) -> io::Result<Str
     fs::create_dir_all(dir)?;
     let physical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let lock_key = physical_dir.to_string_lossy().to_ascii_lowercase();
-    let mut cache = CANON_DIR_LOCK_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = CANON_DIR_LOCK_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 64 {
         cache.clear();
     }
@@ -235,7 +237,11 @@ fn append_line_locked_sync(path: &Path, line: &str, max_bytes: u64) -> io::Resul
         let write_body = || -> io::Result<()> {
             let open_append = || {
                 retry_sharing(SHARING_RETRY_ATTEMPTS, SHARING_RETRY_BASE_MS, || {
-                    OpenOptions::new().read(true).create(true).append(true).open(path)
+                    OpenOptions::new()
+                        .read(true)
+                        .create(true)
+                        .append(true)
+                        .open(path)
                 })
             };
             let mut file = open_append()?;
@@ -306,7 +312,8 @@ impl WriteCoordinator {
     }
 }
 
-static COORDINATOR: LazyLock<Mutex<WriteCoordinator>> = LazyLock::new(|| Mutex::new(WriteCoordinator::new()));
+static COORDINATOR: LazyLock<Mutex<WriteCoordinator>> =
+    LazyLock::new(|| Mutex::new(WriteCoordinator::new()));
 
 struct InFlightGuard {
     key: String,
@@ -329,7 +336,9 @@ impl Drop for InFlightGuard {
 }
 
 fn queue_key_for(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
 }
 
 fn enqueue_audit_write(
@@ -362,9 +371,11 @@ fn enqueue_audit_write(
         if let Some(mut prev) = prev_rx {
             let _ = prev.wait_for(|&done| done).await;
         }
-        let res = tokio::task::spawn_blocking(move || append_line_locked_sync(&path_owned, &line, max_bytes))
-            .await
-            .unwrap_or_else(|err| Err(io::Error::other(err.to_string())));
+        let res = tokio::task::spawn_blocking(move || {
+            append_line_locked_sync(&path_owned, &line, max_bytes)
+        })
+        .await
+        .unwrap_or_else(|err| Err(io::Error::other(err.to_string())));
         if log_errors && let Err(ref err) = res {
             eprintln!("agyrs-shell: audit write failed: {err}");
         }

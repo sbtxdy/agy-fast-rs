@@ -89,7 +89,8 @@ pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
     for w in bytes.windows(3) {
         if w[0] >= 0x80
             && ((w[0] == 0xC5 && w[1] == 0xBF) // U+017F 'ſ'
-                || (w[0] == 0xE2 && w[1] == 0x84 && w[2] == 0xAA)) // U+212A 'K'
+                || (w[0] == 0xE2 && w[1] == 0x84 && w[2] == 0xAA))
+        // U+212A 'K'
         {
             return None;
         }
@@ -645,8 +646,8 @@ fn extract_mandatory_runs(branch: &[u8], case_sensitive: bool) -> Option<Vec<Vec
                 // Escaped punctuation/metacharacters are literal bytes; character-class
                 // and multi-byte escapes (\d, \w, \s, \b, \p, \x, \u, \U) break the run.
                 let literal_byte = match esc {
-                    b'.' | b'+' | b'*' | b'?' | b'^' | b'$' | b'(' | b')' | b'[' | b']'
-                    | b'{' | b'}' | b'|' | b'\\' | b'/' | b'-' | b':' | b'_' => Some(esc),
+                    b'.' | b'+' | b'*' | b'?' | b'^' | b'$' | b'(' | b')' | b'[' | b']' | b'{'
+                    | b'}' | b'|' | b'\\' | b'/' | b'-' | b':' | b'_' => Some(esc),
                     _ => None,
                 };
                 if let Some(lit) = literal_byte {
@@ -707,7 +708,8 @@ fn extract_mandatory_runs(branch: &[u8], case_sensitive: bool) -> Option<Vec<Vec
                     let inner = &branch[inner_start..group_end - 1];
                     if let Some(sub_branches) = split_top_level_alternations(inner)
                         && sub_branches.len() == 1
-                        && let Some(sub_runs) = extract_mandatory_runs(sub_branches[0], case_sensitive)
+                        && let Some(sub_runs) =
+                            extract_mandatory_runs(sub_branches[0], case_sensitive)
                     {
                         runs.extend(sub_runs);
                     }
@@ -767,8 +769,14 @@ mod tests {
 
     fn build_sample_index() -> TrigramIndex {
         let docs = [
-            (0u32, b"fn extract_symbols(path: &Path) -> Vec<OutlineSymbol>".as_slice()),
-            (1u32, b"pub fn dispatch_bus_event(ev: &Event) { coreComputeOrder(); }".as_slice()),
+            (
+                0u32,
+                b"fn extract_symbols(path: &Path) -> Vec<OutlineSymbol>".as_slice(),
+            ),
+            (
+                1u32,
+                b"pub fn dispatch_bus_event(ev: &Event) { coreComputeOrder(); }".as_slice(),
+            ),
             (2u32, b"let fobar = 1; // missing second o".as_slice()),
             (3u32, b"let foobar = 2; // has both o".as_slice()),
             (4u32, "中文测试函数 handle_utf8_payload()".as_bytes()),
@@ -815,7 +823,10 @@ mod tests {
             TrigramQueryResult::Candidates(vec![1])
         );
         // Unbounded alternation branch falls back to All soundly.
-        assert_eq!(idx.query_regex(r"extract_symbols|ab", true), TrigramQueryResult::All);
+        assert_eq!(
+            idx.query_regex(r"extract_symbols|ab", true),
+            TrigramQueryResult::All
+        );
     }
 
     #[test]
@@ -845,7 +856,10 @@ mod tests {
             (2u32, b"Xfoo".as_slice()),
             (3u32, b"afoo".as_slice()),
             (4u32, b"]foo".as_slice()),
-            (5u32, "kelvin_\u{212A}elvin and long_\u{017F}tring".as_bytes()),
+            (
+                5u32,
+                "kelvin_\u{212A}elvin and long_\u{017F}tring".as_bytes(),
+            ),
         ];
         let entries = docs
             .iter()
@@ -872,8 +886,14 @@ mod tests {
         assert!(contains(idx.query_regex(r"[]a]foo", true), 3));
         assert!(contains(idx.query_regex(r"[]a]foo", true), 4));
         assert!(contains(idx.query_regex(r"[^]b]foo", true), 3));
-        assert!(contains(idx.query_regex(r"[[:alpha:]]foo|bar\u0041?foo", true), 1));
-        assert!(contains(idx.query_regex(r"[[:alpha:]]foo|bar\u0041?foo", true), 3));
+        assert!(contains(
+            idx.query_regex(r"[[:alpha:]]foo|bar\u0041?foo", true),
+            1
+        ));
+        assert!(contains(
+            idx.query_regex(r"[[:alpha:]]foo|bar\u0041?foo", true),
+            3
+        ));
 
         // Rare Unicode characters folding to ASCII ('K' -> 'k', 'ſ' -> 's') stay in overflow_files.
         assert!(contains(idx.query_literal("kelvin", false), 5));

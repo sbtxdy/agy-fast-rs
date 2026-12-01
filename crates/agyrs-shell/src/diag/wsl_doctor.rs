@@ -127,7 +127,10 @@ fn build_wsl_success_report(res: WslProbeResult) -> WslDoctorReport {
         ),
     ];
     for (name, path) in &details.tools {
-        report_lines.push(format!("{name}: {}", path.as_deref().unwrap_or("not found")));
+        report_lines.push(format!(
+            "{name}: {}",
+            path.as_deref().unwrap_or("not found")
+        ));
     }
     WslDoctorReport {
         ok: true,
@@ -258,7 +261,12 @@ mod tests {
         let no_distro = build_wsl_error_report(no_distro_err);
         assert!(!no_distro.ok);
         assert_eq!(no_distro.error_code, Some(ErrorCode::WslDistroNotFound));
-        assert!(no_distro.hint.as_deref().is_some_and(|h| h.contains("WSL 2")));
+        assert!(
+            no_distro
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("WSL 2"))
+        );
         assert!(no_distro.wsl.is_none());
 
         // 2. WSL 1 distro rejected with actionable error.
@@ -272,7 +280,11 @@ mod tests {
         let wsl1 = build_wsl_error_report(wsl1_err);
         assert!(!wsl1.ok);
         assert_eq!(wsl1.error_code, Some(ErrorCode::WslVersionUnsupported));
-        assert!(wsl1.hint.as_deref().is_some_and(|h| h.contains("LegacyUbuntu")));
+        assert!(
+            wsl1.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("LegacyUbuntu"))
+        );
 
         // 3. systemd user manager disabled, probe timeout, cancelled, and missing doctor metadata.
         for (code, hint) in [

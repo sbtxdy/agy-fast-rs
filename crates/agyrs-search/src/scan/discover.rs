@@ -54,8 +54,10 @@ pub(crate) fn build_walk_options<'a>(
     kind: GlobKind,
     budget: &'a QueryBudget,
 ) -> WalkOptions<'a> {
-    let include_hidden =
-        query.include_ignored || filters.iter().any(|f| f.is_some_and(|gf| gf.targets_hidden));
+    let include_hidden = query.include_ignored
+        || filters
+            .iter()
+            .any(|f| f.is_some_and(|gf| gf.targets_hidden));
     let unignored_dirs = resolve_unignored_dirs(query.include_ignored, filters);
     let exclude_filters: Vec<ParsedGlobFilter> = filters
         .iter()

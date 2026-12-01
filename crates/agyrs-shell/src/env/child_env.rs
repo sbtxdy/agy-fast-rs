@@ -26,7 +26,8 @@ struct CachedChildEnv {
     built: BuiltEnv,
 }
 
-static CHILD_ENV_CACHE: LazyLock<Mutex<Vec<CachedChildEnv>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static CHILD_ENV_CACHE: LazyLock<Mutex<Vec<CachedChildEnv>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 pub(super) fn hash_env_pairs(vars: &[(String, String)]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -77,8 +78,10 @@ pub const PIPE_DEFAULTS: &[(&str, &str)] = &[
 ];
 
 /// Additional host-first defaults kept local to Windows host runtimes.
-const HOST_ONLY_DEFAULTS: &[(&str, &str)] =
-    &[("POWERSHELL_UPDATECHECK", "Off"), ("MSYS2_PATH_TYPE", "inherit")];
+const HOST_ONLY_DEFAULTS: &[(&str, &str)] = &[
+    ("POWERSHELL_UPDATECHECK", "Off"),
+    ("MSYS2_PATH_TYPE", "inherit"),
+];
 
 const WSL_FORWARDED_ENV_ARRAY: [&str; NON_INTERACTIVE_ENV.len() + PIPE_DEFAULTS.len()] = {
     let mut out = [""; NON_INTERACTIVE_ENV.len() + PIPE_DEFAULTS.len()];
@@ -117,7 +120,10 @@ impl BuiltEnv {
 }
 
 fn is_server_control_key(upper: &str) -> bool {
-    if upper == COMMAND_SCRIPT_ENV || upper == COMMAND_SOURCE_ENV || RETIRED_ENV_KEYS.contains(&upper) {
+    if upper == COMMAND_SCRIPT_ENV
+        || upper == COMMAND_SOURCE_ENV
+        || RETIRED_ENV_KEYS.contains(&upper)
+    {
         return true;
     }
     // Keep AGYRS_SHELL_BASH for child tools; all other server settings stay local to the host service.
@@ -325,7 +331,9 @@ pub fn build_child_env_from(
         });
     match (table.get("HOME").map(str::to_string), fallback_home) {
         (None, Some(fb)) => table.set("HOME", fb),
-        (Some(cur), Some(fb)) if cur.is_empty() || (!fb.is_ascii() && same_windows_path(&cur, &fb)) => {
+        (Some(cur), Some(fb))
+            if cur.is_empty() || (!fb.is_ascii() && same_windows_path(&cur, &fb)) =>
+        {
             table.set("HOME", fb);
         }
         (Some(cur), _) => table.set("HOME", cur),
@@ -420,7 +428,8 @@ fn rebuild_path(
             .position(|(k, _)| k == system32_key)
             .unwrap_or(entries.len());
         let tail = entries.split_off(insert_pos);
-        let mut placed: HashSet<String> = HashSet::with_capacity(entries.len() + companion_dirs.len());
+        let mut placed: HashSet<String> =
+            HashSet::with_capacity(entries.len() + companion_dirs.len());
         for (k, d) in entries {
             placed.insert(k);
             final_dirs.push(d);

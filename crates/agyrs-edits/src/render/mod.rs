@@ -33,7 +33,8 @@ pub(crate) fn render_syntax_warnings_budgeted(
     if warnings.is_empty() {
         return String::new();
     }
-    let warnings_budget = ((max_bytes * share_pct) / 100).clamp(min_budget.min(upper_cap), upper_cap);
+    let warnings_budget =
+        ((max_bytes * share_pct) / 100).clamp(min_budget.min(upper_cap), upper_cap);
     format_syntax_warnings_section(warnings, warnings_budget)
 }
 

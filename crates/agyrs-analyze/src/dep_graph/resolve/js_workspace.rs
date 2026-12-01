@@ -48,12 +48,18 @@ fn parse_pnpm_workspace_yaml(content: &str) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let indent = stripped.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let indent = stripped
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
 
         if !in_packages {
             if let Some(rest) = trimmed.strip_prefix("packages:") {
                 let rest_trimmed = rest.trim();
-                if let Some(inner) = rest_trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                if let Some(inner) = rest_trimmed
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                {
                     for part in inner.split(',') {
                         push_unique_str(&mut patterns, unquote_yaml_scalar(part));
                     }
@@ -249,8 +255,15 @@ fn collect_export_targets(val: &Value, depth: usize, out: &mut Vec<String>) {
         }
         Value::Object(map) => {
             const PRIORITY_CONDITIONS: &[&str] = &[
-                "source", "development", "import", "types", "module", "default", "require",
-                "browser", "node",
+                "source",
+                "development",
+                "import",
+                "types",
+                "module",
+                "default",
+                "require",
+                "browser",
+                "node",
             ];
             for &key in PRIORITY_CONDITIONS {
                 if let Some(v) = map.get(key) {
@@ -329,7 +342,10 @@ fn parse_workspace_package(root: &Path, dir_rel: &str) -> Option<JsWorkspacePack
         .filter(|s| !s.is_empty())?
         .to_string();
 
-    let exports = val.get("exports").map(parse_package_exports).unwrap_or_default();
+    let exports = val
+        .get("exports")
+        .map(parse_package_exports)
+        .unwrap_or_default();
     let mut root_entries = Vec::new();
     for field in ["source", "module", "main", "types", "typings"] {
         if let Some(s) = val.get(field).and_then(Value::as_str) {

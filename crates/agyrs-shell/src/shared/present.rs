@@ -51,10 +51,21 @@ const OUTCOME_TRAILING_KEYS: &[&str] = &[
     "stderr_tail",
 ];
 
-const HOST_DOCTOR_PRIORITY_KEYS: &[&str] = &["probe_exit_code", "server", "which", "windows", "candidates"];
+const HOST_DOCTOR_PRIORITY_KEYS: &[&str] = &[
+    "probe_exit_code",
+    "server",
+    "which",
+    "windows",
+    "candidates",
+];
 const DIAGNOSTIC_LEADING_KEYS: &[&str] = &["ok", "error_code", "hint"];
-const DIAGNOSTIC_TRAILING_PRIORITY_KEYS: &[&str] =
-    &["warnings", "port", "excluded", "pid_summary", "port_listeners"];
+const DIAGNOSTIC_TRAILING_PRIORITY_KEYS: &[&str] = &[
+    "warnings",
+    "port",
+    "excluded",
+    "pid_summary",
+    "port_listeners",
+];
 
 /// Options configuring the unified presentation pipeline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -102,7 +113,11 @@ fn no_error(map: &Map<String, Value>) -> bool {
     map.get("error").is_none_or(Value::is_null)
 }
 
-fn remove_object_if(map: &mut Map<String, Value>, key: &str, pred: impl FnOnce(&Map<String, Value>) -> bool) {
+fn remove_object_if(
+    map: &mut Map<String, Value>,
+    key: &str,
+    pred: impl FnOnce(&Map<String, Value>) -> bool,
+) {
     if map.get(key).and_then(Value::as_object).is_some_and(pred) {
         map.shift_remove(key);
     }
@@ -131,7 +146,12 @@ fn is_settled_handle(map: &Map<String, Value>) -> bool {
     has_any_key(map, &["job_id", "log_id"]) && bool_at(map, "still_running") != Some(true)
 }
 
-fn prune_stream_cursors(map: &mut Map<String, Value>, stream: &str, next_key: &str, require_full_read: bool) {
+fn prune_stream_cursors(
+    map: &mut Map<String, Value>,
+    stream: &str,
+    next_key: &str,
+    require_full_read: bool,
+) {
     let bytes_key = format!("{stream}_bytes");
     let Some(total) = map.get(&bytes_key).and_then(Value::as_u64) else {
         return;
@@ -158,7 +178,11 @@ fn prune_stream_cursors(map: &mut Map<String, Value>, stream: &str, next_key: &s
     }
 }
 
-fn reorder_map(mut map: Map<String, Value>, leading: &[&str], trailing: &[&str]) -> Map<String, Value> {
+fn reorder_map(
+    mut map: Map<String, Value>,
+    leading: &[&str],
+    trailing: &[&str],
+) -> Map<String, Value> {
     let mut ordered = Map::with_capacity(map.len());
     for &key in leading {
         if let Some(v) = map.shift_remove(key) {
@@ -175,16 +199,22 @@ fn reorder_map(mut map: Map<String, Value>, leading: &[&str], trailing: &[&str])
 }
 
 /// Remove inactive diagnostics and redundant defaults from an execution/job/diagnostic JSON object.
-pub fn compact_object(mut map: Map<String, Value>, omit_unselected_cursors: bool) -> Map<String, Value> {
+pub fn compact_object(
+    mut map: Map<String, Value>,
+    omit_unselected_cursors: bool,
+) -> Map<String, Value> {
     for &key in OPTIONAL_ZERO_DIAGNOSTICS {
         if map.get(key).is_some_and(is_empty_or_false) {
             map.shift_remove(key);
         }
     }
-    let dup_log = map.get("log_path").and_then(Value::as_str).is_some_and(|lp| {
-        map.get("stdout_log_path").and_then(Value::as_str) == Some(lp)
-            || map.get("stderr_log_path").and_then(Value::as_str) == Some(lp)
-    });
+    let dup_log = map
+        .get("log_path")
+        .and_then(Value::as_str)
+        .is_some_and(|lp| {
+            map.get("stdout_log_path").and_then(Value::as_str) == Some(lp)
+                || map.get("stderr_log_path").and_then(Value::as_str) == Some(lp)
+        });
     if dup_log {
         map.shift_remove("log_path");
     }
@@ -271,7 +301,8 @@ pub fn compact_doctor_json(val: Value) -> Value {
         bool_at(dir, "writable") == Some(true) && no_error(dir)
     });
     remove_object_if(&mut map, "home_encoding", |home| {
-        bool_at(home, "directory_exists") == Some(true) && bool_at(home, "matches_userprofile") != Some(false)
+        bool_at(home, "directory_exists") == Some(true)
+            && bool_at(home, "matches_userprofile") != Some(false)
     });
     remove_object_if(&mut map, "windows", |win| {
         no_error(win)
@@ -462,12 +493,16 @@ fn clone_with_text_delta(val: &Value, extra_bytes: &mut usize) -> Value {
     let mut out = Map::with_capacity(map.len());
     for (k, v) in map {
         let cloned = if !has_overlap
-            && matches!(k.as_str(), "stdout" | "stderr" | "stdout_tail" | "stderr_tail")
+            && matches!(
+                k.as_str(),
+                "stdout" | "stderr" | "stdout_tail" | "stderr_tail"
+            )
             && let Value::String(s) = v
             && s.len() > 64
         {
             let actual = json_serialized_len(s.as_str());
-            *extra_bytes = extra_bytes.saturating_add(actual.saturating_sub(PLACEHOLDER_JSON_BYTES));
+            *extra_bytes =
+                extra_bytes.saturating_add(actual.saturating_sub(PLACEHOLDER_JSON_BYTES));
             Value::String("x".to_string())
         } else if k == "result" && v.is_object() {
             clone_with_text_delta(v, extra_bytes)
@@ -492,12 +527,19 @@ fn clone_with_text_delta(val: &Value, extra_bytes: &mut usize) -> Value {
 pub fn compact_wire_len(payload: &Value, omit_unselected_cursors: bool) -> usize {
     let mut extra_bytes = 0usize;
     let skeleton = clone_with_text_delta(payload, &mut extra_bytes);
-    let presented = present_value(skeleton, PresentOptions::compact_screen(omit_unselected_cursors));
+    let presented = present_value(
+        skeleton,
+        PresentOptions::compact_screen(omit_unselected_cursors),
+    );
     json_serialized_len(&presented).saturating_add(extra_bytes)
 }
 
 /// Returns `true` when the compact JSON wire representation of `payload` exceeds `budget` bytes.
-pub fn exceeds_screen_budget(payload: &Value, budget: usize, omit_unselected_cursors: bool) -> bool {
+pub fn exceeds_screen_budget(
+    payload: &Value,
+    budget: usize,
+    omit_unselected_cursors: bool,
+) -> bool {
     compact_wire_len(payload, omit_unselected_cursors) > budget
 }
 
@@ -523,7 +565,14 @@ mod tests {
         let keys: Vec<&str> = ordered.keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            vec!["exit_code", "hint", "log_id", "duration_ms", "stderr", "stdout"]
+            vec![
+                "exit_code",
+                "hint",
+                "log_id",
+                "duration_ms",
+                "stderr",
+                "stdout"
+            ]
         );
     }
 
@@ -565,9 +614,10 @@ mod tests {
             "truncated": false
         });
         for omit in [false, true] {
-            let expected = present_to_json_string(payload.clone(), PresentOptions::compact_screen(omit))
-                .1
-                .len();
+            let expected =
+                present_to_json_string(payload.clone(), PresentOptions::compact_screen(omit))
+                    .1
+                    .len();
             assert_eq!(compact_wire_len(&payload, omit), expected, "omit={omit}");
         }
 
@@ -578,9 +628,10 @@ mod tests {
                 { "exit_code": 1, "still_running": false, "stdout": "head".repeat(80), "stdout_tail": "tail".repeat(50) }
             ]
         });
-        let expected_batch = present_to_json_string(batch.clone(), PresentOptions::compact_screen(false))
-            .1
-            .len();
+        let expected_batch =
+            present_to_json_string(batch.clone(), PresentOptions::compact_screen(false))
+                .1
+                .len();
         assert_eq!(compact_wire_len(&batch, false), expected_batch);
     }
 }

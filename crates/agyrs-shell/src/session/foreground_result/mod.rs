@@ -12,8 +12,8 @@ use crate::exec::{
 use crate::jobs::{JobRecord, JobRegistry, ReadTarget, StreamPair, suggested_log_page_bytes};
 use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint, decode_bytes,
-    describe_fatal_exit_code, probe_silence, read_retained_tail_text, read_window, select_log_lines,
-    strip_ansi,
+    describe_fatal_exit_code, probe_silence, read_retained_tail_text, read_window,
+    select_log_lines, strip_ansi,
 };
 use crate::session::admission::{AdmittedLaunch, elapsed_ms_since};
 use crate::session::foreground::ForegroundRunOpts;
@@ -22,8 +22,8 @@ use crate::session::validate::ExecuteRequest;
 use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
 use screen_fit::{
-    DeferredScreenSpec, captured_streams, exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
-    render_head_tail_streams, retain_completed_log,
+    DeferredScreenSpec, captured_streams, exceeds_compact_screen_outcome,
+    fit_outcome_to_compact_screen, render_head_tail_streams, retain_completed_log,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -91,7 +91,11 @@ pub(super) fn effective_preview_budget(options: &ExecOptions) -> usize {
         .unwrap_or_else(configured_preview_bytes)
 }
 
-fn stream_filtered_out_any_bytes(ch: &OutputChannel, selected_text: &str, strip_ansi_out: bool) -> bool {
+fn stream_filtered_out_any_bytes(
+    ch: &OutputChannel,
+    selected_text: &str,
+    strip_ansi_out: bool,
+) -> bool {
     if ch.total_bytes() == 0 {
         return false;
     }
@@ -140,7 +144,10 @@ fn completed_hint(
             "killed after the {}ms timeout (whole process tree). Increase timeout_ms for a longer run.{suffix} Prior side effects may exist; inspect state before retrying.",
             ctx.admitted.requested_timeout_ms
         ))
-    } else if matches!(snapshot.killed_by, Some(KillReason::Kill | KillReason::Shutdown)) {
+    } else if matches!(
+        snapshot.killed_by,
+        Some(KillReason::Kill | KillReason::Shutdown)
+    ) {
         Some(
             "Execution was cancelled and the process tree was stopped. Prior side effects may exist; inspect state before retrying."
                 .to_string(),
@@ -279,7 +286,8 @@ pub(crate) fn assemble_completed_result(
                 && (stream_trunc
                     || sel.offset > 0
                     || sel.next_offset < ch.total_bytes()
-                    || (filter.is_some() && stream_filtered_out_any_bytes(ch, &sel.text, strip_ansi_out)));
+                    || (filter.is_some()
+                        && stream_filtered_out_any_bytes(ch, &sel.text, strip_ansi_out)));
             if incomplete {
                 unread_streams.push(stream);
             }
@@ -462,7 +470,11 @@ pub(crate) fn assemble_handoff_result(
         warnings: admitted.warnings.clone(),
         ..ExecOutcome::base_failure()
             .with_audit_id(&admitted.audit_id)
-            .with_timing(elapsed_ms_since(admitted.call_start), job.queued_ms, timeout_ms)
+            .with_timing(
+                elapsed_ms_since(admitted.call_start),
+                job.queued_ms,
+                timeout_ms,
+            )
     };
     outcome.populate_spill_stats(handle);
 
@@ -542,7 +554,9 @@ pub(crate) fn assemble_handoff_result(
                 "{trigger}; the command is still running in the background. Wait for completion with {wait_call} instead of rerunning.{lifetime} Inspect with log_read or stop with job_kill."
             )
         } else {
-            format!("{trigger}, and the command has since finished. Read the final result with {read_call}.")
+            format!(
+                "{trigger}, and the command has since finished. Read the final result with {read_call}."
+            )
         }
     };
     outcome.hint = Some(hint);
@@ -585,7 +599,8 @@ mod tests {
 
     #[tokio::test]
     async fn completed_hints_cover_crash_side_effects_and_standalone_sleep_with_bg_job() {
-        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await else {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
+        else {
             return;
         };
         let cwd = std::env::temp_dir();
@@ -765,7 +780,10 @@ mod tests {
         assert_eq!(effective_head_end_offset(1000, None, true), 1000);
 
         // Truncated fitted stream keeps its continuous head offset.
-        assert_eq!(deferred_head_offset(true, true, Some(1800), 5467), Some(1800));
+        assert_eq!(
+            deferred_head_offset(true, true, Some(1800), 5467),
+            Some(1800)
+        );
         // Untruncated stream (`offset == total_bytes`) must never emit EOF as offset.
         assert_eq!(deferred_head_offset(true, true, Some(120), 120), Some(0));
         // Unfitted single-screen overflow or non-head modes must fall back to offset 0.

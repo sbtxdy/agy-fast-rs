@@ -10,11 +10,13 @@ use std::sync::LazyLock;
 
 const STATUS_DLL_INIT_FAILED: i32 = -1_073_741_502; // 0xC0000142
 
-static APPLY_PATCH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r": apply_patch: command not found\s*$").expect("valid apply_patch regex"));
+static APPLY_PATCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r": apply_patch: command not found\s*$").expect("valid apply_patch regex")
+});
 
 static MSYS_SHM_CONFLICT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)CreateFileMapping\s+S-[^\r\n]*Win32 error 5").expect("valid MSYS shared-section regex")
+    Regex::new(r"(?i)CreateFileMapping\s+S-[^\r\n]*Win32 error 5")
+        .expect("valid MSYS shared-section regex")
 });
 
 static CRLF_DIAG_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -107,8 +109,15 @@ fn carriage_return_hint(detail: &str) -> Option<String> {
     })
 }
 
-pub(super) fn match_apply_patch_hint(exit_code: i32, programs: &[String], detail: &str) -> Option<String> {
-    if exit_code == 127 && programs.iter().any(|w| w == "apply_patch") && APPLY_PATCH_RE.is_match(detail) {
+pub(super) fn match_apply_patch_hint(
+    exit_code: i32,
+    programs: &[String],
+    detail: &str,
+) -> Option<String> {
+    if exit_code == 127
+        && programs.iter().any(|w| w == "apply_patch")
+        && APPLY_PATCH_RE.is_match(detail)
+    {
         return Some(
             "Use the file-editing tool apply_patch directly, or run git apply with a unified diff."
                 .to_string(),
@@ -124,7 +133,10 @@ pub(super) fn match_wsl_hint(exit_code: i32, command: &str, detail: &str) -> Opt
     carriage_return_hint(detail)
 }
 
-pub(super) fn match_windows_crash_hint(ctx: &FailureHintContext<'_>, detail: &str) -> Option<String> {
+pub(super) fn match_windows_crash_hint(
+    ctx: &FailureHintContext<'_>,
+    detail: &str,
+) -> Option<String> {
     if ctx.exit_code == STATUS_DLL_INIT_FAILED || MSYS_SHM_CONFLICT_RE.is_match(detail) {
         let doctor = ctx.runtime.doctor_command(ctx.one_shot);
         return Some(format!(
@@ -165,9 +177,15 @@ pub(super) fn match_runtime_hint(
     None
 }
 
-pub(super) fn match_permission_lock_path_hint(ctx: &FailureHintContext<'_>, detail: &str) -> Option<String> {
+pub(super) fn match_permission_lock_path_hint(
+    ctx: &FailureHintContext<'_>,
+    detail: &str,
+) -> Option<String> {
     // File locked / sharing violation (`EBUSY`)
-    if detail.split(['\r', '\n']).any(|line| FILE_LOCK_RE.is_match(line)) {
+    if detail
+        .split(['\r', '\n'])
+        .any(|line| FILE_LOCK_RE.is_match(line))
+    {
         let lookup = if ctx.one_shot {
             "Run agyrs-shell doctor --file-locks FILE --json with the absolute file path"
         } else {
@@ -240,8 +258,9 @@ pub(super) fn match_port_conflict_hint(detail: &str, one_shot: bool) -> Option<S
 }
 
 pub(super) fn match_encoding_hint(ctx: &FailureHintContext<'_>, detail: &str) -> Option<String> {
-    let stdout_only =
-        !ctx.merge_stderr && ctx.stderr_channel.is_some_and(|ch| ch.total_bytes() == 0) && detail.is_empty();
+    let stdout_only = !ctx.merge_stderr
+        && ctx.stderr_channel.is_some_and(|ch| ch.total_bytes() == 0)
+        && detail.is_empty();
     let enc_channel = if stdout_only || ctx.merge_stderr {
         ctx.stdout_channel
     } else {
@@ -284,7 +303,10 @@ pub fn is_long_standalone_sleep(command: &str, runtime: Runtime) -> bool {
     let trimmed = command.trim();
     match runtime {
         Runtime::Bash | Runtime::Wsl => BASH_SLEEP_RE.captures(trimmed).is_some_and(|c| {
-            let mult = match c.get(2).map(|m| m.as_str().as_bytes()[0].to_ascii_lowercase()) {
+            let mult = match c
+                .get(2)
+                .map(|m| m.as_str().as_bytes()[0].to_ascii_lowercase())
+            {
                 Some(b'm') => 60.0,
                 Some(b'h') => 3_600.0,
                 Some(b'd') => 86_400.0,

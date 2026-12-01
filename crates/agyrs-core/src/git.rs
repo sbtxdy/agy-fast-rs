@@ -195,7 +195,13 @@ fn validate_branch_or_tag_args(subcmd: &str, rest: &[String]) -> Result<(), Stri
             }
             if matches!(
                 flag_name,
-                "--list" | "--verify" | "--merged" | "--no-merged" | "--contains" | "--no-contains" | "--points-at"
+                "--list"
+                    | "--verify"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--points-at"
             ) {
                 allows_positionals = true;
             }
@@ -495,7 +501,10 @@ mod tests {
             diff_args.get(diff_idx + 1).map(String::as_str),
             Some("--no-ext-diff")
         );
-        assert_eq!(diff_args.get(diff_idx + 2).map(String::as_str), Some("HEAD"));
+        assert_eq!(
+            diff_args.get(diff_idx + 2).map(String::as_str),
+            Some("HEAD")
+        );
 
         let show_args = harden_git_exec_args(&["show".to_string(), "HEAD".to_string()]);
         let show_idx = show_args.iter().position(|a| a == "show").expect("show");
@@ -504,7 +513,8 @@ mod tests {
             Some("--no-ext-diff")
         );
 
-        let stash_args = harden_git_exec_args(&["stash".to_string(), "show".to_string(), "-p".to_string()]);
+        let stash_args =
+            harden_git_exec_args(&["stash".to_string(), "show".to_string(), "-p".to_string()]);
         let stash_idx = stash_args.iter().position(|a| a == "stash").expect("stash");
         assert_eq!(
             stash_args.get(stash_idx + 1).map(String::as_str),
@@ -528,8 +538,15 @@ mod tests {
         ]);
         assert_eq!(dedup.iter().filter(|a| *a == "--no-ext-diff").count(), 1);
 
-        let remote_show = harden_git_exec_args(&["remote".to_string(), "show".to_string(), "origin".to_string()]);
-        let rs_idx = remote_show.iter().position(|a| a == "show").expect("remote show");
+        let remote_show = harden_git_exec_args(&[
+            "remote".to_string(),
+            "show".to_string(),
+            "origin".to_string(),
+        ]);
+        let rs_idx = remote_show
+            .iter()
+            .position(|a| a == "show")
+            .expect("remote show");
         assert_eq!(remote_show.get(rs_idx + 1).map(String::as_str), Some("-n"));
 
         let shortlog = harden_git_exec_args(&[

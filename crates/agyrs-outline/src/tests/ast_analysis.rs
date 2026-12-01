@@ -12,9 +12,9 @@ fn assert_span_exact(
     expected: &str,
 ) {
     assert!(
-        spans
-            .iter()
-            .any(|s| s.line == line && s.kind == kind && &lines[line - 1][s.start_byte..s.end_byte] == expected),
+        spans.iter().any(|s| s.line == line
+            && s.kind == kind
+            && &lines[line - 1][s.start_byte..s.end_byte] == expected),
         "missing {kind:?} span {expected:?} on line {line}: {spans:?}"
     );
 }
@@ -51,12 +51,21 @@ fn check_syntax_reports_clean_broken_and_unsupported_paths() {
     let analyzer = TreeSitterAstAnalyzer;
 
     for (name, src) in [
-        ("lib.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
-        ("index.ts", "export const sum = (a: number, b: number): number => a + b;\n"),
+        (
+            "lib.rs",
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        ),
+        (
+            "index.ts",
+            "export const sum = (a: number, b: number): number => a + b;\n",
+        ),
         ("data.json", "{\"ok\": true, \"n\": 42}\n"),
     ] {
         let rep = analyzer.check_syntax(Path::new(name), src);
-        assert!(rep.supported && rep.issues.is_empty(), "expected clean for {name}: {rep:?}");
+        assert!(
+            rep.supported && rep.issues.is_empty(),
+            "expected clean for {name}: {rep:?}"
+        );
     }
 
     let broken_rs = analyzer.check_syntax(
@@ -91,26 +100,46 @@ fn check_syntax_reports_clean_broken_and_unsupported_paths() {
         "jsconfig.base.json",
     ] {
         let rep = analyzer.check_syntax(Path::new(jsonc_name), jsonc_src);
-        assert!(!rep.supported && rep.issues.is_empty(), "expected unsupported for {jsonc_name}: {rep:?}");
+        assert!(
+            !rep.supported && rep.issues.is_empty(),
+            "expected unsupported for {jsonc_name}: {rep:?}"
+        );
     }
 
     // Approximate dialect extensions must return unsupported to avoid false syntax warnings
     for (name, sample) in [
-        ("theme.scss", "$primary: #333;\n@mixin btn { color: $primary; }\n"),
+        (
+            "theme.scss",
+            "$primary: #333;\n@mixin btn { color: $primary; }\n",
+        ),
         ("vars.less", "@base: #f938ab;\n.box { color: @base; }\n"),
-        ("header.h", "namespace demo { class Widget { public: int id; }; }\n"),
+        (
+            "header.h",
+            "namespace demo { class Widget { public: int id; }; }\n",
+        ),
         (".zshrc", "setopt HIST_IGNORE_DUPS\n(( count++ ))\n"),
         ("env.zsh", "typeset -A map=(a 1 b 2)\n"),
     ] {
         let rep = analyzer.check_syntax(Path::new(name), sample);
-        assert!(!rep.supported && rep.issues.is_empty(), "expected unsupported for {name}: {rep:?}");
+        assert!(
+            !rep.supported && rep.issues.is_empty(),
+            "expected unsupported for {name}: {rep:?}"
+        );
     }
 
     // Non-Tree-sitter path and > 2 MiB file return unsupported
-    assert!(!analyzer.check_syntax(Path::new("README.md"), "# Heading\n").supported);
+    assert!(
+        !analyzer
+            .check_syntax(Path::new("README.md"), "# Heading\n")
+            .supported
+    );
     let oversized = "fn a() {}\n".repeat(250_000);
     assert!(oversized.len() > 2 * 1024 * 1024);
-    assert!(!analyzer.check_syntax(Path::new("huge.rs"), &oversized).supported);
+    assert!(
+        !analyzer
+            .check_syntax(Path::new("huge.rs"), &oversized)
+            .supported
+    );
 }
 
 #[test]
@@ -185,7 +214,10 @@ fn extract_noise_spans_handles_comments_strings_templates_and_crlf() {
     // Rust: single-line comment, inline string + trailing comment, multi-line block comment, CRLF
     let rs_src = "// header comment\r\nfn demo() {\r\n    let msg = \"hello world\"; // trailing\r\n    /* block\r\n       comment */\r\n}\r\n";
     let rs_spans = analyzer.extract_noise_spans(Path::new("demo.rs"), rs_src);
-    let rs_lines: Vec<&str> = rs_src.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let rs_lines: Vec<&str> = rs_src
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
 
     assert!(
         rs_spans
@@ -194,16 +226,37 @@ fn extract_noise_spans_handles_comments_strings_templates_and_crlf() {
     );
     for sp in &rs_spans {
         let line_text = rs_lines[sp.line - 1];
-        assert!(sp.end_byte <= line_text.len(), "span {sp:?} exceeds line: {line_text:?}");
+        assert!(
+            sp.end_byte <= line_text.len(),
+            "span {sp:?} exceeds line: {line_text:?}"
+        );
         let slice = &line_text[sp.start_byte..sp.end_byte];
         assert!(!slice.contains('\r') && !slice.contains('\n'));
     }
 
-    assert_span_exact(&rs_spans, &rs_lines, 1, NoiseKind::Comment, "// header comment");
-    assert_span_exact(&rs_spans, &rs_lines, 3, NoiseKind::StringLiteral, "\"hello world\"");
+    assert_span_exact(
+        &rs_spans,
+        &rs_lines,
+        1,
+        NoiseKind::Comment,
+        "// header comment",
+    );
+    assert_span_exact(
+        &rs_spans,
+        &rs_lines,
+        3,
+        NoiseKind::StringLiteral,
+        "\"hello world\"",
+    );
     assert_span_exact(&rs_spans, &rs_lines, 3, NoiseKind::Comment, "// trailing");
     assert_span_exact(&rs_spans, &rs_lines, 4, NoiseKind::Comment, "/* block");
-    assert_span_exact(&rs_spans, &rs_lines, 5, NoiseKind::Comment, "       comment */");
+    assert_span_exact(
+        &rs_spans,
+        &rs_lines,
+        5,
+        NoiseKind::Comment,
+        "       comment */",
+    );
 
     // JS template string with interpolation must NOT mark `${compute(arg)}` as noise
     let js_line = "const out = `prefix ${compute(\"inner\")} suffix`; // tail";
@@ -217,9 +270,21 @@ fn extract_noise_spans_handles_comments_strings_templates_and_crlf() {
             .any(|s| s.line == 1 && s.start_byte < compute_end && compute_start < s.end_byte),
         "interpolation code `compute` was wrongly marked as noise: {js_spans:?}"
     );
-    assert_span_covers(&js_spans, NoiseKind::StringLiteral, js_line.find("prefix").expect("prefix"));
-    assert_span_covers(&js_spans, NoiseKind::StringLiteral, js_line.find("suffix").expect("suffix"));
-    assert_span_covers(&js_spans, NoiseKind::StringLiteral, js_line.find("inner").expect("inner"));
+    assert_span_covers(
+        &js_spans,
+        NoiseKind::StringLiteral,
+        js_line.find("prefix").expect("prefix"),
+    );
+    assert_span_covers(
+        &js_spans,
+        NoiseKind::StringLiteral,
+        js_line.find("suffix").expect("suffix"),
+    );
+    assert_span_covers(
+        &js_spans,
+        NoiseKind::StringLiteral,
+        js_line.find("inner").expect("inner"),
+    );
     assert_span_exact(&js_spans, &[js_line], 1, NoiseKind::Comment, "// tail");
 
     // Python f-string with interpolation must NOT mark `user.name` as noise
@@ -233,7 +298,11 @@ fn extract_noise_spans_handles_comments_strings_templates_and_crlf() {
             .any(|s| s.line == 1 && s.start_byte < expr_end && expr_start < s.end_byte),
         "f-string interpolation `user.name` was wrongly marked as noise: {py_spans:?}"
     );
-    assert_span_covers(&py_spans, NoiseKind::StringLiteral, py_line.find("hello").expect("hello"));
+    assert_span_covers(
+        &py_spans,
+        NoiseKind::StringLiteral,
+        py_line.find("hello").expect("hello"),
+    );
 }
 
 #[test]
@@ -286,7 +355,9 @@ mod inline_tests {
     assert_import(&rs_imps, "sub", "mod", Some(false), Some(4));
     assert_import(&rs_imps, "pub_sub", "mod", None, Some(5));
     assert!(
-        !rs_imps.iter().any(|m| m.specifier == "inline_tests" && m.kind == "mod"),
+        !rs_imps
+            .iter()
+            .any(|m| m.specifier == "inline_tests" && m.kind == "mod"),
         "inline `mod inline_tests {{ ... }}` must be excluded: {rs_imps:?}"
     );
     assert!(
@@ -339,18 +410,33 @@ from pkg import *
     assert_eq!(go_imps[2].line, 5);
 
     // C / C++ includes
-    let c_imps = analyzer.extract_imports(Path::new("main.c"), "#include \"local.h\"\n#include <stdio.h>\n");
+    let c_imps = analyzer.extract_imports(
+        Path::new("main.c"),
+        "#include \"local.h\"\n#include <stdio.h>\n",
+    );
     assert_eq!(c_imps.len(), 2);
-    assert_eq!((c_imps[0].specifier.as_str(), c_imps[0].kind.as_str()), ("local.h", "include"));
-    assert_eq!((c_imps[1].specifier.as_str(), c_imps[1].kind.as_str()), ("<stdio.h>", "include"));
+    assert_eq!(
+        (c_imps[0].specifier.as_str(), c_imps[0].kind.as_str()),
+        ("local.h", "include")
+    );
+    assert_eq!(
+        (c_imps[1].specifier.as_str(), c_imps[1].kind.as_str()),
+        ("<stdio.h>", "include")
+    );
 
     // Java, C#, PHP, Ruby
-    let java_imps = analyzer.extract_imports(Path::new("App.java"), "import java.util.List;\nimport java.io.*;\n");
+    let java_imps = analyzer.extract_imports(
+        Path::new("App.java"),
+        "import java.util.List;\nimport java.io.*;\n",
+    );
     assert_eq!(java_imps.len(), 2);
     assert_eq!(java_imps[0].specifier, "java.util.List");
     assert_eq!(java_imps[1].specifier, "java.io.*");
 
-    let cs_imps = analyzer.extract_imports(Path::new("Program.cs"), "using System.Text;\nusing IO = System.IO;\n");
+    let cs_imps = analyzer.extract_imports(
+        Path::new("Program.cs"),
+        "using System.Text;\nusing IO = System.IO;\n",
+    );
     assert_eq!(cs_imps.len(), 2);
     assert_eq!(cs_imps[0].specifier, "System.Text");
     assert_eq!(cs_imps[1].specifier, "System.IO");
@@ -363,10 +449,19 @@ from pkg import *
     assert_import(&php_imps, "App\\Models\\Post", "use", None, None);
     assert_import(&php_imps, "bootstrap.php", "require", None, None);
 
-    let rb_imps = analyzer.extract_imports(Path::new("app.rb"), "require 'json'\nrequire_relative './helper'\n");
+    let rb_imps = analyzer.extract_imports(
+        Path::new("app.rb"),
+        "require 'json'\nrequire_relative './helper'\n",
+    );
     assert_eq!(rb_imps.len(), 2);
-    assert_eq!((rb_imps[0].specifier.as_str(), rb_imps[0].kind.as_str()), ("json", "require"));
-    assert_eq!((rb_imps[1].specifier.as_str(), rb_imps[1].kind.as_str()), ("./helper", "require_relative"));
+    assert_eq!(
+        (rb_imps[0].specifier.as_str(), rb_imps[0].kind.as_str()),
+        ("json", "require")
+    );
+    assert_eq!(
+        (rb_imps[1].specifier.as_str(), rb_imps[1].kind.as_str()),
+        ("./helper", "require_relative")
+    );
 }
 
 #[test]
@@ -411,7 +506,13 @@ mod inline_tests {
 ";
     let imps = analyzer.extract_imports(Path::new("src/demo.rs"), rs_src);
 
-    assert_import(&imps, "agyrs_core::paths::already_used", "use", Some(false), Some(1));
+    assert_import(
+        &imps,
+        "agyrs_core::paths::already_used",
+        "use",
+        Some(false),
+        Some(1),
+    );
     assert!(
         !imps
             .iter()
@@ -419,10 +520,22 @@ mod inline_tests {
         "already `use`-imported path must not duplicate as kind=\"path\": {imps:?}"
     );
 
-    assert_import(&imps, "agyrs_core::AstAnalyzer", "path", Some(false), Some(3));
+    assert_import(
+        &imps,
+        "agyrs_core::AstAnalyzer",
+        "path",
+        Some(false),
+        Some(3),
+    );
     assert_import(&imps, "agyrs_core::Bar", "path", Some(false), Some(3));
     assert_import(&imps, "crate::types::Res", "path", Some(false), Some(3));
-    assert_import(&imps, "agyrs_core::paths::rel_posix_under", "path", Some(false), Some(5));
+    assert_import(
+        &imps,
+        "agyrs_core::paths::rel_posix_under",
+        "path",
+        Some(false),
+        Some(5),
+    );
     assert_eq!(
         imps.iter()
             .filter(|m| m.specifier == "agyrs_core::paths::rel_posix_under")
@@ -430,17 +543,53 @@ mod inline_tests {
         1,
         "repeated qualified path must deduplicate to first line: {imps:?}"
     );
-    assert_import(&imps, "crate::paths::resolve_path", "path", Some(false), Some(7));
-    assert_import(&imps, "super::sibling::helper", "path", Some(false), Some(8));
-    assert_import(&imps, "::agyrs_core::limits::DEFAULT_CAP", "path", Some(false), Some(9));
+    assert_import(
+        &imps,
+        "crate::paths::resolve_path",
+        "path",
+        Some(false),
+        Some(7),
+    );
+    assert_import(
+        &imps,
+        "super::sibling::helper",
+        "path",
+        Some(false),
+        Some(8),
+    );
+    assert_import(
+        &imps,
+        "::agyrs_core::limits::DEFAULT_CAP",
+        "path",
+        Some(false),
+        Some(9),
+    );
     assert_import(&imps, "serde_json::json", "path", Some(false), Some(10));
-    assert_import(&imps, "agyrs_core::traits::Runner", "path", Some(false), Some(11));
-    assert_import(&imps, "agyrs_core::boxed::Wrapper", "path", Some(false), Some(12));
+    assert_import(
+        &imps,
+        "agyrs_core::traits::Runner",
+        "path",
+        Some(false),
+        Some(11),
+    );
+    assert_import(
+        &imps,
+        "agyrs_core::boxed::Wrapper",
+        "path",
+        Some(false),
+        Some(12),
+    );
     assert_import(&imps, "crate::model::Item", "path", Some(false), Some(12));
 
     // Inline mod normalization
     assert_import(&imps, "self::helper::run", "path", Some(false), Some(31));
-    assert_import(&imps, "super::root_mod::ping", "path", Some(false), Some(32));
+    assert_import(
+        &imps,
+        "super::root_mod::ping",
+        "path",
+        Some(false),
+        Some(32),
+    );
     assert!(
         !imps.iter().any(|m| m.specifier.contains("local_only")),
         "inline mod `self::local_only` must be dropped: {imps:?}"
@@ -474,11 +623,17 @@ fn ast_analyzer_handles_utf8_bom_across_syntax_noise_imports_and_bundle() {
     // 1. Clean & broken syntax with leading UTF-8 BOM
     let rs_bom_ok = "\u{FEFF}use crate::cfg::Settings;\n// 顶部注释\npub fn ok() -> &'static str { \"hello\" }\n";
     let rs_clean = analyzer.check_syntax(Path::new("ok.rs"), rs_bom_ok);
-    assert!(rs_clean.supported && rs_clean.issues.is_empty(), "{rs_clean:?}");
+    assert!(
+        rs_clean.supported && rs_clean.issues.is_empty(),
+        "{rs_clean:?}"
+    );
 
     let json_bom_ok = "\u{FEFF}{\"ok\": true}\n";
     let json_clean = analyzer.check_syntax(Path::new("data.json"), json_bom_ok);
-    assert!(json_clean.supported && json_clean.issues.is_empty(), "{json_clean:?}");
+    assert!(
+        json_clean.supported && json_clean.issues.is_empty(),
+        "{json_clean:?}"
+    );
 
     let rs_bom_bad = "\u{FEFF}pub fn bad() {\n    let x = ;\n}\n";
     let rs_bad = analyzer.check_syntax(Path::new("bad.rs"), rs_bom_bad);
@@ -487,20 +642,41 @@ fn ast_analyzer_handles_utf8_bom_across_syntax_noise_imports_and_bundle() {
 
     // 2. extract_imports with leading UTF-8 BOM on line 1
     let rs_imps = analyzer.extract_imports(Path::new("ok.rs"), rs_bom_ok);
-    assert_import(&rs_imps, "crate::cfg::Settings", "use", Some(false), Some(1));
+    assert_import(
+        &rs_imps,
+        "crate::cfg::Settings",
+        "use",
+        Some(false),
+        Some(1),
+    );
 
     // 3. extract_noise_spans preserves exact 3-byte BOM offset on line 1 for caller slicing
     let ts_bom = "\u{FEFF}// lead comment\nlet s = \"你好\"; // tail\n";
     let ts_lines: Vec<&str> = ts_bom.split('\n').collect();
     let ts_spans = analyzer.extract_noise_spans(Path::new("bom.ts"), ts_bom);
-    assert_span_exact(&ts_spans, &ts_lines, 1, NoiseKind::Comment, "// lead comment");
-    assert_span_exact(&ts_spans, &ts_lines, 2, NoiseKind::StringLiteral, "\"你好\"");
+    assert_span_exact(
+        &ts_spans,
+        &ts_lines,
+        1,
+        NoiseKind::Comment,
+        "// lead comment",
+    );
+    assert_span_exact(
+        &ts_spans,
+        &ts_lines,
+        2,
+        NoiseKind::StringLiteral,
+        "\"你好\"",
+    );
     assert_span_exact(&ts_spans, &ts_lines, 2, NoiseKind::Comment, "// tail");
     let line1_comment = ts_spans
         .iter()
         .find(|s| s.line == 1 && s.kind == NoiseKind::Comment)
         .expect("line 1 comment span");
-    assert_eq!(line1_comment.start_byte, 3, "must offset past 3-byte UTF-8 BOM");
+    assert_eq!(
+        line1_comment.start_byte, 3,
+        "must offset past 3-byte UTF-8 BOM"
+    );
 
     // 4. analyze_bundle single-pass consistency with BOM
     let bundle_src = "\u{FEFF}import { foo } from './foo'; // imp comment\nexport function run() { return \"ok\"; }\n";
@@ -514,10 +690,27 @@ fn ast_analyzer_handles_utf8_bom_across_syntax_noise_imports_and_bundle() {
             imports: true,
         },
     );
-    assert!(bundle.symbols.iter().any(|s| s.kind == "function" && s.name == "run"));
+    assert!(
+        bundle
+            .symbols
+            .iter()
+            .any(|s| s.kind == "function" && s.name == "run")
+    );
     assert_import(&bundle.imports, "./foo", "import", Some(false), Some(1));
-    assert_span_exact(&bundle.noise_spans, &bundle_lines, 1, NoiseKind::Comment, "// imp comment");
-    assert_span_exact(&bundle.noise_spans, &bundle_lines, 2, NoiseKind::StringLiteral, "\"ok\"");
+    assert_span_exact(
+        &bundle.noise_spans,
+        &bundle_lines,
+        1,
+        NoiseKind::Comment,
+        "// imp comment",
+    );
+    assert_span_exact(
+        &bundle.noise_spans,
+        &bundle_lines,
+        2,
+        NoiseKind::StringLiteral,
+        "\"ok\"",
+    );
     assert_eq!(
         bundle.noise_spans,
         analyzer.extract_noise_spans(Path::new("bundle.ts"), bundle_src)
@@ -538,11 +731,18 @@ export const count: number = 1;
 </script>
 ";
     let vue_ok_rep = analyzer.check_syntax(Path::new("Ok.vue"), vue_ok);
-    assert!(vue_ok_rep.supported && vue_ok_rep.issues.is_empty(), "{vue_ok_rep:?}");
+    assert!(
+        vue_ok_rep.supported && vue_ok_rep.issues.is_empty(),
+        "{vue_ok_rep:?}"
+    );
 
-    let svelte_ok = "<script lang=\"ts\">\nlet count: number = 0;\n</script>\n<main>{count}</main>\n";
+    let svelte_ok =
+        "<script lang=\"ts\">\nlet count: number = 0;\n</script>\n<main>{count}</main>\n";
     let svelte_ok_rep = analyzer.check_syntax(Path::new("Ok.svelte"), svelte_ok);
-    assert!(svelte_ok_rep.supported && svelte_ok_rep.issues.is_empty(), "{svelte_ok_rep:?}");
+    assert!(
+        svelte_ok_rep.supported && svelte_ok_rep.issues.is_empty(),
+        "{svelte_ok_rep:?}"
+    );
 
     // 2. Broken Vue (plain + UTF-8 BOM) reports exact original SFC line number
     let vue_broken = "\
@@ -559,7 +759,10 @@ export function broken(a: number {
     for src in [vue_broken.to_string(), format!("\u{FEFF}{vue_broken}")] {
         let rep = analyzer.check_syntax(Path::new("Broken.vue"), &src);
         assert!(rep.supported && !rep.issues.is_empty(), "{rep:?}");
-        assert_eq!(rep.issues[0].line, 6, "expected shifted SFC line 6: {rep:?}");
+        assert_eq!(
+            rep.issues[0].line, 6,
+            "expected shifted SFC line 6: {rep:?}"
+        );
         assert!(rep.issues[0].snippet.contains("broken"), "{rep:?}");
     }
 
@@ -574,8 +777,14 @@ function inc(x: number {
 <main>{count}</main>
 ";
     let svelte_rep = analyzer.check_syntax(Path::new("Broken.svelte"), svelte_broken);
-    assert!(svelte_rep.supported && !svelte_rep.issues.is_empty(), "{svelte_rep:?}");
-    assert_eq!(svelte_rep.issues[0].line, 3, "expected shifted Svelte line 3: {svelte_rep:?}");
+    assert!(
+        svelte_rep.supported && !svelte_rep.issues.is_empty(),
+        "{svelte_rep:?}"
+    );
+    assert_eq!(
+        svelte_rep.issues[0].line, 3,
+        "expected shifted Svelte line 3: {svelte_rep:?}"
+    );
 
     // 4. Vue noise spans cover <template> HTML comments, <script> TS noise, and <style> CSS noise
     let vue_noise_src = "\
@@ -602,21 +811,61 @@ const msg = \"<!-- not html -->\";
             .all(|w| (w[0].line, w[0].start_byte) <= (w[1].line, w[1].start_byte)),
         "spans must be sorted: {vue_spans:?}"
     );
-    assert_span_exact(&vue_spans, &vue_lines, 2, NoiseKind::Comment, "<!-- tpl comment -->");
+    assert_span_exact(
+        &vue_spans,
+        &vue_lines,
+        2,
+        NoiseKind::Comment,
+        "<!-- tpl comment -->",
+    );
     assert!(
-        !vue_spans.iter().any(|s| s.line == 3 && s.kind == NoiseKind::Comment),
+        !vue_spans
+            .iter()
+            .any(|s| s.line == 3 && s.kind == NoiseKind::Comment),
         "attribute-quoted `<!--` must not be treated as HTML comment: {vue_spans:?}"
     );
     assert_span_exact(&vue_spans, &vue_lines, 4, NoiseKind::Comment, "<!-- multi");
-    assert_span_exact(&vue_spans, &vue_lines, 5, NoiseKind::Comment, "       tpl -->");
-    assert_span_exact(&vue_spans, &vue_lines, 8, NoiseKind::Comment, "// script comment");
-    assert_span_exact(&vue_spans, &vue_lines, 9, NoiseKind::StringLiteral, "\"<!-- not html -->\"");
+    assert_span_exact(
+        &vue_spans,
+        &vue_lines,
+        5,
+        NoiseKind::Comment,
+        "       tpl -->",
+    );
+    assert_span_exact(
+        &vue_spans,
+        &vue_lines,
+        8,
+        NoiseKind::Comment,
+        "// script comment",
+    );
+    assert_span_exact(
+        &vue_spans,
+        &vue_lines,
+        9,
+        NoiseKind::StringLiteral,
+        "\"<!-- not html -->\"",
+    );
     assert!(
-        !vue_spans.iter().any(|s| s.line == 9 && s.kind == NoiseKind::Comment),
+        !vue_spans
+            .iter()
+            .any(|s| s.line == 9 && s.kind == NoiseKind::Comment),
         "JS string containing `<!--` must stay StringLiteral, not Comment: {vue_spans:?}"
     );
-    assert_span_exact(&vue_spans, &vue_lines, 12, NoiseKind::Comment, "/* css comment */");
-    assert_span_exact(&vue_spans, &vue_lines, 13, NoiseKind::StringLiteral, "\"css string\"");
+    assert_span_exact(
+        &vue_spans,
+        &vue_lines,
+        12,
+        NoiseKind::Comment,
+        "/* css comment */",
+    );
+    assert_span_exact(
+        &vue_spans,
+        &vue_lines,
+        13,
+        NoiseKind::StringLiteral,
+        "\"css string\"",
+    );
 
     let vue_bundle = analyzer.analyze_bundle(
         Path::new("Noise.vue"),
@@ -644,8 +893,20 @@ main { content: 'styled'; }
 ";
     let svelte_lines: Vec<&str> = svelte_noise_src.split('\n').collect();
     let svelte_spans = analyzer.extract_noise_spans(Path::new("Noise.svelte"), svelte_noise_src);
-    assert_span_exact(&svelte_spans, &svelte_lines, 2, NoiseKind::Comment, "// svelte js comment");
-    assert_span_exact(&svelte_spans, &svelte_lines, 3, NoiseKind::StringLiteral, "\"hello\"");
+    assert_span_exact(
+        &svelte_spans,
+        &svelte_lines,
+        2,
+        NoiseKind::Comment,
+        "// svelte js comment",
+    );
+    assert_span_exact(
+        &svelte_spans,
+        &svelte_lines,
+        3,
+        NoiseKind::StringLiteral,
+        "\"hello\"",
+    );
     assert_span_exact(
         &svelte_spans,
         &svelte_lines,
@@ -653,6 +914,18 @@ main { content: 'styled'; }
         NoiseKind::Comment,
         "<!-- svelte top html comment -->",
     );
-    assert_span_exact(&svelte_spans, &svelte_lines, 8, NoiseKind::Comment, "/* svelte css comment */");
-    assert_span_exact(&svelte_spans, &svelte_lines, 9, NoiseKind::StringLiteral, "'styled'");
+    assert_span_exact(
+        &svelte_spans,
+        &svelte_lines,
+        8,
+        NoiseKind::Comment,
+        "/* svelte css comment */",
+    );
+    assert_span_exact(
+        &svelte_spans,
+        &svelte_lines,
+        9,
+        NoiseKind::StringLiteral,
+        "'styled'",
+    );
 }

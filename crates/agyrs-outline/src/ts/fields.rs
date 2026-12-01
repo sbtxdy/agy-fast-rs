@@ -255,11 +255,7 @@ pub(crate) fn extract_c_cpp_type_fields(node: Node<'_>, ctx: &TsCtx<'_>) -> Vec<
     out
 }
 
-pub(crate) fn extract_oo_type_fields(
-    node: Node<'_>,
-    ctx: &TsCtx<'_>,
-    kind: &str,
-) -> Vec<String> {
+pub(crate) fn extract_oo_type_fields(node: Node<'_>, ctx: &TsCtx<'_>, kind: &str) -> Vec<String> {
     let Some(body) = node.child_by_field_name("body") else {
         return Vec::new();
     };
@@ -285,7 +281,11 @@ pub(crate) fn extract_oo_type_fields(
                     _ => false,
                 };
                 if keep {
-                    let raw = node_text_clean(ch, ctx, &["attribute_list", "annotation", "marker_annotation"]);
+                    let raw = node_text_clean(
+                        ch,
+                        ctx,
+                        &["attribute_list", "annotation", "marker_annotation"],
+                    );
                     let head = raw.split('{').next().unwrap_or(&raw).trim();
                     push_trimmed(&mut out, head.to_string());
                 }

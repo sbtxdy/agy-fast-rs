@@ -106,10 +106,7 @@ async fn dep_graph_probes_upward_to_git_or_workspace_root_when_cwd_is_leaf_dir()
         "crates/core-lib/Cargo.toml",
         "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
     );
-    git_dir.write(
-        "crates/core-lib/src/lib.rs",
-        "pub mod util;\n",
-    );
+    git_dir.write("crates/core-lib/src/lib.rs", "pub mod util;\n");
     git_dir.write("crates/core-lib/src/util.rs", "pub fn val() -> i32 { 1 }\n");
     git_dir.write(
         "crates/app-bin/Cargo.toml",
@@ -278,7 +275,10 @@ async fn dep_graph_filters_rust_parent_child_structural_cycles_but_keeps_sibling
     assert!(!is_rust_direct_parent_child("src/index.ts", "src/child.ts"));
 
     let dir = TempDirGuard::new("dep-graph-u1-rust-parent-child");
-    dir.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
     dir.write(
         "src/lib.rs",
         "\
@@ -348,17 +348,21 @@ pub struct RootCfg;
     assert!(!out.is_error, "unexpected error: {}", out.text);
     // Structural 2-node parent-child pairs must be filtered out.
     assert!(
-        !out.text.contains("src/foo.rs -> src/foo/bar.rs -> src/foo.rs")
+        !out.text
+            .contains("src/foo.rs -> src/foo/bar.rs -> src/foo.rs")
             && !out
                 .text
                 .contains("src/sub/mod.rs -> src/sub/child.rs -> src/sub/mod.rs")
-            && !out.text.contains("src/lib.rs -> src/sub/mod.rs -> src/lib.rs"),
+            && !out
+                .text
+                .contains("src/lib.rs -> src/sub/mod.rs -> src/lib.rs"),
         "2-node Rust parent-child structural cycles must be filtered:\n{}",
         out.text
     );
     // Genuine sibling cycle and 3-node cycle must remain reported.
     assert!(
-        out.text.contains("src/sib_a.rs -> src/sib_b.rs -> src/sib_a.rs"),
+        out.text
+            .contains("src/sib_a.rs -> src/sib_b.rs -> src/sib_a.rs"),
         "genuine sibling cycle must still be reported:\n{}",
         out.text
     );
@@ -373,7 +377,10 @@ pub struct RootCfg;
 #[tokio::test]
 async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
     let dir = TempDirGuard::new("dep-graph-b16-cycle-scope");
-    dir.write("src/paths.ts", "export function norm(p: string): string { return p; }\n");
+    dir.write(
+        "src/paths.ts",
+        "export function norm(p: string): string { return p; }\n",
+    );
     dir.write(
         "src/a.ts",
         "import { norm } from './paths';\nimport { b } from './b';\nexport const a = norm('a') + b;\n",
@@ -416,7 +423,9 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
     .await;
     assert!(!rdeps_out.is_error, "unexpected error: {}", rdeps_out.text);
     assert!(
-        rdeps_out.text.contains("Downstream (rdeps) (2): src/a.ts, src/b.ts"),
+        rdeps_out
+            .text
+            .contains("Downstream (rdeps) (2): src/a.ts, src/b.ts"),
         "expected direct rdeps of paths.ts:\n{}",
         rdeps_out.text
     );
@@ -494,9 +503,16 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
         "src/entry.ts",
         "import { helper } from './util';\nexport const out = helper();\n",
     );
-    repo_b.write("src/util.ts", "export function helper(): number { return 7; }\n");
+    repo_b.write(
+        "src/util.ts",
+        "export function helper(): number { return 7; }\n",
+    );
 
-    let abs_a = repo_a.path().join("src/a.ts").to_string_lossy().into_owned();
+    let abs_a = repo_a
+        .path()
+        .join("src/a.ts")
+        .to_string_lossy()
+        .into_owned();
     let abs_b = repo_b
         .path()
         .join("src/entry.ts")
@@ -537,7 +553,11 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
         analyzer,
     )
     .await;
-    assert!(cross.is_error, "expected cross-repo error, got:\n{}", cross.text);
+    assert!(
+        cross.is_error,
+        "expected cross-repo error, got:\n{}",
+        cross.text
+    );
     assert!(
         cross.text.contains("outside workspace root")
             && cross

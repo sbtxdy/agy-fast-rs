@@ -49,7 +49,8 @@ fn register_spawned(reg: &JobRegistry, spec: SpawnSpec, runtime: Runtime) -> Arc
 #[cfg(windows)]
 #[tokio::test]
 async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
-    let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind foreign listener");
+    let foreign_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind foreign listener");
     let port = foreign_listener.local_addr().unwrap().port();
 
     let reg = JobRegistry::with_limits(RegistryLimits {
@@ -495,7 +496,10 @@ async fn first_done_abort_timeout_race_preserves_search_resume_and_allows_resume
             CancellationToken::new(),
         )
         .await;
-        assert_eq!(out.wait_reason, "timeout", "wait_ms={wait_ms} outcome={out:?}");
+        assert_eq!(
+            out.wait_reason, "timeout",
+            "wait_ms={wait_ms} outcome={out:?}"
+        );
         assert!(out.matched.is_none());
         let sr = out
             .search_resume

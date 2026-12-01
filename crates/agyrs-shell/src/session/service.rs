@@ -8,12 +8,13 @@ pub use crate::session::validate::{
 
 use crate::audit::AuditRecord;
 use crate::exec::{
-    Heartbeat, KillReason, LaunchRequest, ProcessHandle, drain_session_daemons_sync, drain_wsl_guards,
+    Heartbeat, KillReason, LaunchRequest, ProcessHandle, drain_session_daemons_sync,
+    drain_wsl_guards,
 };
 use crate::jobs::{
-    AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead, ReadJobRequest,
-    StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read, read_prepared_job, stop_job,
-    stop_jobs,
+    AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead,
+    ReadJobRequest, StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read,
+    read_prepared_job, stop_job, stop_jobs,
 };
 use crate::output::RawByteTap;
 use crate::session::admission::{
@@ -69,7 +70,11 @@ fn new_audit_id() -> String {
     format!("aud-{}", &hex[..16])
 }
 
-pub(super) fn base_exec_audit(admitted: &AdmittedLaunch, req: &ExecuteRequest, phase: &str) -> AuditRecord {
+pub(super) fn base_exec_audit(
+    admitted: &AdmittedLaunch,
+    req: &ExecuteRequest,
+    phase: &str,
+) -> AuditRecord {
     build_exec_audit(
         &admitted.audit_id,
         admitted.runtime,
@@ -374,8 +379,10 @@ impl ExecutionService {
         };
 
         if self.shutdown.is_cancelled() {
-            let out =
-                ExecOutcome::server_closed(&admitted.audit_id, "The server session ended before launch.");
+            let out = ExecOutcome::server_closed(
+                &admitted.audit_id,
+                "The server session ended before launch.",
+            );
             return (
                 self.record_post_admit_failure(&admitted, req, out, "session-closed"),
                 false,
@@ -384,7 +391,9 @@ impl ExecutionService {
         }
 
         let (mut result, clean_success, deferred) = if run_in_background {
-            let v = self.run_background(req, &admitted, ready_pattern, call).await;
+            let v = self
+                .run_background(req, &admitted, ready_pattern, call)
+                .await;
             (v, false, None)
         } else {
             self.run_foreground(req, &admitted, call, fg_opts).await
@@ -406,8 +415,8 @@ impl ExecutionService {
         let total = self.in_flight_count() + self.jobs.active_job_count(false);
         let running_bg = self.jobs.running_background();
         let limits = self.jobs.limits();
-        let full =
-            total >= limits.max_active_processes || (background && running_bg >= limits.max_background_jobs);
+        let full = total >= limits.max_active_processes
+            || (background && running_bg >= limits.max_background_jobs);
         if !full {
             return None;
         }

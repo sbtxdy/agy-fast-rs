@@ -17,7 +17,9 @@ pub use admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceDefault,
     WorkspaceError, WorkspaceFuture, WorkspaceProvider, admit_execution,
 };
-pub use batch::{BatchCommandItem, BatchRequest, PreparedBatchItem, prepare_batch_items, run_batch};
+pub use batch::{
+    BatchCommandItem, BatchRequest, PreparedBatchItem, prepare_batch_items, run_batch,
+};
 pub use foreground_result::{DeferredScreenLog, base_result_map};
 pub use outcomes::{
     BackgroundStartedOutcome, BatchFailureRow, BatchHandoffRow, BatchNotStartedRow, BatchOutcome,
@@ -25,6 +27,6 @@ pub use outcomes::{
 };
 pub use semaphore::{AcquireError, FifoPermit, FifoSemaphore};
 pub use service::{
-    ExecuteRequest, ExecutionService, ExecutionServiceConfig, JobStartReady, OneShotExecInput, ValidatedExec,
-    validate_execute_request,
+    ExecuteRequest, ExecutionService, ExecutionServiceConfig, JobStartReady, OneShotExecInput,
+    ValidatedExec, validate_execute_request,
 };

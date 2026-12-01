@@ -64,7 +64,11 @@ pub(crate) fn format_match_line_range(
     prefix: &str,
 ) -> String {
     let start_line = offset_to_line(line_starts, offset);
-    let end_offset = if byte_len > 0 { offset + byte_len - 1 } else { offset };
+    let end_offset = if byte_len > 0 {
+        offset + byte_len - 1
+    } else {
+        offset
+    };
     let end_line = offset_to_line(line_starts, end_offset);
     if start_line == end_line {
         format!("{prefix}{start_line}")
@@ -123,28 +127,33 @@ pub(crate) fn format_char_level_mismatch_diagnostic(
     let cand_lines: Vec<&str> = candidate_block.split('\n').collect();
     let common_count = target_lines.len().min(cand_lines.len());
 
-    let (target_line, cand_line, line_num) =
-        if let Some(idx) = (0..common_count).find(|&i| target_lines[i] != cand_lines[i]) {
-            (target_lines[idx], cand_lines[idx], candidate_start_line + idx)
-        } else if target_lines.len() != cand_lines.len() {
-            let t_extra = target_lines.get(common_count).copied().unwrap_or("");
-            let c_extra = cand_lines.get(common_count).copied().unwrap_or("");
-            if t_extra.is_empty() && c_extra.is_empty() {
-                let line_num = candidate_start_line + common_count;
-                return if target_lines.len() > cand_lines.len() {
-                    format!(
-                        "Diff L{line_num}: {{-\\n-}} (target has extra trailing newline / blank line)"
-                    )
-                } else {
-                    format!(
-                        "Diff L{line_num}: {{+\\n+}} (file has extra trailing newline / blank line)"
-                    )
-                };
-            }
-            (t_extra, c_extra, candidate_start_line + common_count)
-        } else {
-            return String::new();
-        };
+    let (target_line, cand_line, line_num) = if let Some(idx) =
+        (0..common_count).find(|&i| target_lines[i] != cand_lines[i])
+    {
+        (
+            target_lines[idx],
+            cand_lines[idx],
+            candidate_start_line + idx,
+        )
+    } else if target_lines.len() != cand_lines.len() {
+        let t_extra = target_lines.get(common_count).copied().unwrap_or("");
+        let c_extra = cand_lines.get(common_count).copied().unwrap_or("");
+        if t_extra.is_empty() && c_extra.is_empty() {
+            let line_num = candidate_start_line + common_count;
+            return if target_lines.len() > cand_lines.len() {
+                format!(
+                    "Diff L{line_num}: {{-\\n-}} (target has extra trailing newline / blank line)"
+                )
+            } else {
+                format!(
+                    "Diff L{line_num}: {{+\\n+}} (file has extra trailing newline / blank line)"
+                )
+            };
+        }
+        (t_extra, c_extra, candidate_start_line + common_count)
+    } else {
+        return String::new();
+    };
 
     let t_chars: Vec<char> = target_line.chars().collect();
     let c_chars: Vec<char> = cand_line.chars().collect();
@@ -163,14 +172,21 @@ pub(crate) fn format_char_level_mismatch_diagnostic(
         .count();
 
     let raw_prefix: String = t_chars[..prefix_len].iter().collect();
-    let removed: String = t_chars[prefix_len..t_chars.len() - suffix_len].iter().collect();
-    let added: String = c_chars[prefix_len..c_chars.len() - suffix_len].iter().collect();
+    let removed: String = t_chars[prefix_len..t_chars.len() - suffix_len]
+        .iter()
+        .collect();
+    let added: String = c_chars[prefix_len..c_chars.len() - suffix_len]
+        .iter()
+        .collect();
     let raw_suffix: String = t_chars[t_chars.len() - suffix_len..].iter().collect();
 
     let bounded_prefix = if raw_prefix.chars().count() <= MAX_CONTEXT_CHARS {
         raw_prefix
     } else {
-        format!("...{}", slice_safe_chars_tail(&raw_prefix, MAX_CONTEXT_CHARS))
+        format!(
+            "...{}",
+            slice_safe_chars_tail(&raw_prefix, MAX_CONTEXT_CHARS)
+        )
     };
     let bounded_suffix = if raw_suffix.chars().count() <= MAX_CONTEXT_CHARS {
         raw_suffix
@@ -517,13 +533,22 @@ fn score_lines_for_tokens(
         .iter()
         .take(8)
         .map(|t| {
-            let key = if case_insensitive { t.to_lowercase() } else { t.clone() };
+            let key = if case_insensitive {
+                t.to_lowercase()
+            } else {
+                t.clone()
+            };
             (key, t.chars().count())
         })
         .collect();
 
     let mut best: Option<(usize, usize)> = None;
-    for (idx, &raw_line) in file_lines.iter().enumerate().take(scan_end + 1).skip(scan_start) {
+    for (idx, &raw_line) in file_lines
+        .iter()
+        .enumerate()
+        .take(scan_end + 1)
+        .skip(scan_start)
+    {
         if raw_line.trim().is_empty() {
             continue;
         }
@@ -578,7 +603,7 @@ pub(crate) fn find_best_line_for_regex_pattern(
         attempts.push((&tokens, true));
         attempts.push((&subtokens, true));
     }
-    attempts
-        .into_iter()
-        .find_map(|(toks, ci)| score_lines_for_tokens(file_lines, toks, scan_start, clamped_end, ci))
+    attempts.into_iter().find_map(|(toks, ci)| {
+        score_lines_for_tokens(file_lines, toks, scan_start, clamped_end, ci)
+    })
 }

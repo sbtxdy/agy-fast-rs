@@ -206,14 +206,22 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
         params.no_op_count,
         params.dry_run,
     );
-    let total_phrase =
-        format_applied_counts(params.summary_lines.len(), params.no_op_count, params.dry_run, false);
+    let total_phrase = format_applied_counts(
+        params.summary_lines.len(),
+        params.no_op_count,
+        params.dry_run,
+        false,
+    );
     let minimal_applied =
         format!("Applied: {count_summary} (list omitted to preserve failure diagnostics).");
 
     let fixed_bytes = params.partial_header.len()
         + 4
-        + if verify_note.is_empty() { 0 } else { 2 + verify_note.len() };
+        + if verify_note.is_empty() {
+            0
+        } else {
+            2 + verify_note.len()
+        };
     let max_failed_bytes = params
         .max_bytes
         .saturating_sub(fixed_bytes + applied_full.len().min(minimal_applied.len()))
@@ -286,7 +294,10 @@ pub(crate) fn format_plan_summary_lines(plans: &[PlannedWrite]) -> Vec<String> {
                     } else {
                         format!("updated ({} match{plural})", p.hunk_count)
                     };
-                    format!("- {}: {action}{notes_suffix}, lines {delta_str}", p.rel_path)
+                    format!(
+                        "- {}: {action}{notes_suffix}, lines {delta_str}",
+                        p.rel_path
+                    )
                 }
             }
         })

@@ -141,7 +141,12 @@ impl ImportResolver {
                 .filter_map(|entry| {
                     let dir = match_go_module_dir(entry, &cleaned)?;
                     let enclosing = is_in_mod_dir(&entry.mod_dir, source_rel);
-                    Some((entry.module_prefix.len(), enclosing, entry.mod_dir.len(), dir))
+                    Some((
+                        entry.module_prefix.len(),
+                        enclosing,
+                        entry.mod_dir.len(),
+                        dir,
+                    ))
                 })
                 .collect();
             candidates.sort_by(|a, b| {

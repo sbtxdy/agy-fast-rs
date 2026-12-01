@@ -154,11 +154,17 @@ pub fn build_read_hint_with_compact_default(args: &ReadHintArgs, compact_default
     }
 
     if args.include_stdout {
-        let offset = args.stdout_clipped_line_start.or(args.stdout_offset).unwrap_or(0);
+        let offset = args
+            .stdout_clipped_line_start
+            .or(args.stdout_offset)
+            .unwrap_or(0);
         root.insert("offset_bytes".to_string(), json!(offset));
     }
     if args.include_stderr {
-        let offset = args.stderr_clipped_line_start.or(args.stderr_offset).unwrap_or(0);
+        let offset = args
+            .stderr_clipped_line_start
+            .or(args.stderr_offset)
+            .unwrap_or(0);
         root.insert("stderr_offset_bytes".to_string(), json!(offset));
     }
 
@@ -194,9 +200,15 @@ mod tests {
         plain.push(b"plain ascii text");
         plain.finish();
         assert_eq!(screen_page_bytes_for_channels(&[&plain], true, 0), 3072);
-        assert_eq!(screen_page_bytes_for_channels(&[&plain, &plain], true, 0), 1536);
+        assert_eq!(
+            screen_page_bytes_for_channels(&[&plain, &plain], true, 0),
+            1536
+        );
         assert_eq!(screen_page_bytes_for_channels(&[&plain], false, 0), 1536);
-        assert_eq!(screen_page_bytes_for_channels(&[&plain, &plain], false, 0), 768);
+        assert_eq!(
+            screen_page_bytes_for_channels(&[&plain, &plain], false, 0),
+            768
+        );
 
         let multiline = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
         multiline.push(b"line1\nline2");
@@ -206,7 +218,10 @@ mod tests {
             screen_page_bytes_for_channels(&[&multiline, &multiline], true, 0),
             1303
         );
-        assert_eq!(screen_page_bytes_for_channels(&[&multiline], true, 2096), 1697);
+        assert_eq!(
+            screen_page_bytes_for_channels(&[&multiline], true, 2096),
+            1697
+        );
         assert_eq!(
             screen_page_bytes_for_channels(&[&multiline, &multiline], false, 5000),
             1
@@ -247,9 +262,13 @@ mod tests {
         }
         dense_json.finish();
         let dense_page = screen_page_bytes_for_channels(&[&dense_json], true, 512);
-        assert!(dense_page > 1900 && dense_page < 2600, "dense_page={dense_page}");
+        assert!(
+            dense_page > 1900 && dense_page < 2600,
+            "dense_page={dense_page}"
+        );
         let raw_dense = dense_json.memory_head_range(0, dense_page);
-        let dense_serialized = serde_json::to_string(std::str::from_utf8(&raw_dense).unwrap()).unwrap();
+        let dense_serialized =
+            serde_json::to_string(std::str::from_utf8(&raw_dense).unwrap()).unwrap();
         assert!(dense_serialized.len() + 512 <= COMPACT_SCREEN_BYTES);
 
         // 4. >4096 B multi-line Chinese UTF-8 log whose 4096 B head slice bisects a 3-byte Hanzi.
@@ -282,7 +301,10 @@ mod tests {
         let plain = OutputChannel::new(crate::output::encoding::StreamEncoding::Auto, true);
         plain.push(b"plain ascii");
         plain.finish();
-        assert_eq!(screen_page_bytes_for_channels(&[&plain, &ctrl], true, 0), 237);
+        assert_eq!(
+            screen_page_bytes_for_channels(&[&plain, &ctrl], true, 0),
+            237
+        );
     }
 
     #[test]

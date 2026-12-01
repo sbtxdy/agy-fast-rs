@@ -214,15 +214,24 @@ mod tests {
             "100".to_string(),
             "200".to_string(),
         ];
-        assert_eq!(parse_helper_args(&with_sentinel), Some((1500, vec![100, 200])));
+        assert_eq!(
+            parse_helper_args(&with_sentinel),
+            Some((1500, vec![100, 200]))
+        );
     }
 
     #[test]
     fn rejects_invalid_helper_args() {
         assert_eq!(parse_helper_args(&[]), None);
-        assert_eq!(parse_helper_args(&["500".to_string(), "42".to_string()]), None);
         assert_eq!(
-            parse_helper_args(&[CONSOLE_BREAK_HELPER_ARG.to_string(), "not-a-number".to_string()]),
+            parse_helper_args(&["500".to_string(), "42".to_string()]),
+            None
+        );
+        assert_eq!(
+            parse_helper_args(&[
+                CONSOLE_BREAK_HELPER_ARG.to_string(),
+                "not-a-number".to_string()
+            ]),
             None
         );
         assert_eq!(

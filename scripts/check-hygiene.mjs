@@ -42,8 +42,8 @@ const BASELINE_EXEMPTIONS = {
     "crates/agyrs-mcp/src/cli/common.rs",
   ],
   prodUnwrap: [
-    "crates/agyrs-shell/src/env/child_env.rs:450",
-    "crates/agyrs-shell/src/exec/failure_hint/rules.rs:229",
+    "crates/agyrs-shell/src/env/child_env.rs:459",
+    "crates/agyrs-shell/src/exec/failure_hint/rules.rs:247",
   ],
   intraCrateCycles: [
     "agyrs-edits: plan -> render -> plan",

@@ -143,9 +143,9 @@ fn record_declared_symbols(
         }
         other => {
             let kind = match other {
-                "function_declaration" | "generator_function_declaration" | "function_signature" => {
-                    "function"
-                }
+                "function_declaration"
+                | "generator_function_declaration"
+                | "function_signature" => "function",
                 "class_declaration" | "abstract_class_declaration" => "class",
                 "interface_declaration" => "interface",
                 "type_alias_declaration" => "type",
@@ -195,7 +195,9 @@ fn record_deferred_exports(
             }
         }
         "expression_statement" if depth == 0 => {
-            let Some(expr) = node.named_child(0).filter(|n| n.kind() == "assignment_expression")
+            let Some(expr) = node
+                .named_child(0)
+                .filter(|n| n.kind() == "assignment_expression")
             else {
                 return;
             };
@@ -303,7 +305,11 @@ pub(super) fn emit_renamed_export_clause(
         if alias_name == local_name || alias_name == "default" {
             continue;
         }
-        let kind = scope.declared_kinds.get(&local_name).copied().unwrap_or("const");
+        let kind = scope
+            .declared_kinds
+            .get(&local_name)
+            .copied()
+            .unwrap_or("const");
         out.push(make_symbol(
             kind,
             alias_name,
@@ -359,7 +365,14 @@ pub(super) fn try_extract_cjs_export(
             "identifier" => {
                 let name = clean_name(ctx.text(rhs), 80);
                 if !name.is_empty() && !scope.declared_kinds.contains_key(&name) {
-                    out.push(make_symbol("default", name, stmt_span, true, None, Vec::new()));
+                    out.push(make_symbol(
+                        "default",
+                        name,
+                        stmt_span,
+                        true,
+                        None,
+                        Vec::new(),
+                    ));
                 }
             }
             "object" => {
@@ -369,18 +382,33 @@ pub(super) fn try_extract_cjs_export(
                         "shorthand_property_identifier" => {
                             let name = clean_name(ctx.text(ch), 80);
                             if !name.is_empty() && !scope.declared_kinds.contains_key(&name) {
-                                out.push(make_symbol("const", name, ctx.span(ch), true, None, Vec::new()));
+                                out.push(make_symbol(
+                                    "const",
+                                    name,
+                                    ctx.span(ch),
+                                    true,
+                                    None,
+                                    Vec::new(),
+                                ));
                             }
                         }
                         "method_definition" => {
                             if let Some(name) = ctx.field_text(ch, "name") {
-                                out.push(make_symbol("function", name, ctx.span(ch), true, None, Vec::new()));
+                                out.push(make_symbol(
+                                    "function",
+                                    name,
+                                    ctx.span(ch),
+                                    true,
+                                    None,
+                                    Vec::new(),
+                                ));
                             }
                         }
                         "pair" => {
-                            let (Some(key_node), Some(val_node)) =
-                                (ch.child_by_field_name("key"), ch.child_by_field_name("value"))
-                            else {
+                            let (Some(key_node), Some(val_node)) = (
+                                ch.child_by_field_name("key"),
+                                ch.child_by_field_name("value"),
+                            ) else {
                                 continue;
                             };
                             let Some(key_name) = js_property_key_name(key_node, ctx) else {
@@ -413,7 +441,14 @@ pub(super) fn try_extract_cjs_export(
                     .get(&rhs_name)
                     .copied()
                     .unwrap_or("const");
-                out.push(make_symbol(kind, prop_name, stmt_span, true, None, Vec::new()));
+                out.push(make_symbol(
+                    kind,
+                    prop_name,
+                    stmt_span,
+                    true,
+                    None,
+                    Vec::new(),
+                ));
             } else {
                 emit_cjs_exported_value(rhs, prop_name, stmt_span, depth, ctx, out);
             }

@@ -194,12 +194,17 @@ fn verify_and_connect_owned(
     job: Option<&crate::win32::CommandJob>,
 ) -> Option<PortOwnerInfo> {
     let addr = SocketAddr::new(ip, port);
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS)).ok()?;
+    let stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS)).ok()?;
     drop(stream);
     lookup_port_owner(host, port, pid, job).ok()
 }
 
-fn probe_dual_stack_once(port: u16, pid: u32, job: Option<&crate::win32::CommandJob>) -> DualProbeStep {
+fn probe_dual_stack_once(
+    port: u16,
+    pid: u32,
+    job: Option<&crate::win32::CommandJob>,
+) -> DualProbeStep {
     let Ok((v4, v6)) = probe_loopback_port_owners(port, pid, job) else {
         return DualProbeStep::TableUnavailable;
     };
@@ -250,7 +255,9 @@ async fn probe_single_host_fallback(
         let handle = Arc::clone(&job.handle);
         let pid = job.pid();
         let probe_res = tokio::task::spawn_blocking(move || {
-            let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS)).ok()?;
+            let stream =
+                TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS))
+                    .ok()?;
             drop(stream);
             lookup_port_owner(host, port, pid, handle.command_job()).ok()
         })
@@ -296,10 +303,11 @@ async fn probe_dual_stack(
 
         let handle = Arc::clone(&job.handle);
         let pid = job.pid();
-        let step =
-            tokio::task::spawn_blocking(move || probe_dual_stack_once(port, pid, handle.command_job()))
-                .await
-                .unwrap_or(DualProbeStep::TableUnavailable);
+        let step = tokio::task::spawn_blocking(move || {
+            probe_dual_stack_once(port, pid, handle.command_job())
+        })
+        .await
+        .unwrap_or(DualProbeStep::TableUnavailable);
 
         if job.handle.is_exited() || !job.is_running() {
             return ProbeResult::Exited;
@@ -318,12 +326,14 @@ async fn probe_dual_stack(
                 }
                 poll_step = 0;
                 let wait = Duration::from_millis(foreign_backoff_ms);
-                foreign_backoff_ms = (foreign_backoff_ms.saturating_mul(2)).min(FOREIGN_BACKOFF_MAX_MS);
+                foreign_backoff_ms =
+                    (foreign_backoff_ms.saturating_mul(2)).min(FOREIGN_BACKOFF_MAX_MS);
                 tokio::time::sleep(wait).await;
             }
             DualProbeStep::Unbound => {
                 foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
-                let wait_ms = TABLE_POLL_SCHEDULE_MS[poll_step.min(TABLE_POLL_SCHEDULE_MS.len() - 1)];
+                let wait_ms =
+                    TABLE_POLL_SCHEDULE_MS[poll_step.min(TABLE_POLL_SCHEDULE_MS.len() - 1)];
                 poll_step = poll_step.saturating_add(1);
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
@@ -401,7 +411,9 @@ async fn wait_for_port_only(
 mod buffered_abort_tests {
     use super::*;
     use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
-    use crate::jobs::registry::{AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits};
+    use crate::jobs::registry::{
+        AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits,
+    };
     use crate::output::StreamEncoding;
     use crate::win32::{SpawnSpec, spawn_process};
     use std::path::PathBuf;

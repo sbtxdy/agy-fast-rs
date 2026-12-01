@@ -73,7 +73,11 @@ fn extract_owner_type_name(qualified_name: &str, bare_name: &str) -> Option<Stri
     let owner_raw = qualified_name
         .trim()
         .strip_suffix(bare_name)
-        .and_then(|prefix| prefix.strip_suffix("::").or_else(|| prefix.strip_suffix('.')))?
+        .and_then(|prefix| {
+            prefix
+                .strip_suffix("::")
+                .or_else(|| prefix.strip_suffix('.'))
+        })?
         .trim();
     if owner_raw.is_empty() {
         return None;
@@ -222,13 +226,7 @@ pub(super) fn scan_secondary_ctor_callers(
                     let header =
                         join_header_until(input.lines, sym.start_line.max(1), sym.end_line, '{');
                     if js_header_extends_class(&header, class_name) {
-                        scan_span_for_regex(
-                            input,
-                            sym,
-                            &regexes.js_super,
-                            target_idx,
-                            &mut on_hit,
-                        );
+                        scan_span_for_regex(input, sym, &regexes.js_super, target_idx, &mut on_hit);
                     }
                 }
             }

@@ -5,13 +5,13 @@ use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
     MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, run_dep_graph, run_diff_impact,
 };
+use agyrs_core::args::{parse_maybe_json_array, parse_maybe_string_or_json_array};
 use agyrs_core::limits::{
     DEFAULT_ANALYZE_MIN_MAX_CHARS, DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS,
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MCP_CALL_BUDGET_SEC,
     MIN_VERIFY_MAX_CHARS, compute_default_max_chars, compute_max_verify_chars_upper,
     resolve_inline_max_bytes,
 };
-use agyrs_core::args::{parse_maybe_json_array, parse_maybe_string_or_json_array};
 use agyrs_core::paths::{normalize_abs_target, resolve_tool_cwd};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::{MAX_EDITS_PER_CALL, run_apply_edits_with_provider};
@@ -115,11 +115,21 @@ macro_rules! tool_dispatch {
     };
 }
 
-tool_dispatch!(dispatch_batch_search, |a, cwd, cfg, ast| run_batch_search(a, &cwd, cfg, ast));
-tool_dispatch!(dispatch_apply_edits, |a, cwd, cfg, ast| run_apply_edits_with_provider(a, &cwd, cfg, Some(ast)));
-tool_dispatch!(dispatch_quick_outline, |a, cwd, cfg, _ast| run_quick_outline(a, &cwd, cfg));
-tool_dispatch!(dispatch_diff_impact, |a, cwd, cfg, ast| run_diff_impact(a, &cwd, cfg, ast));
-tool_dispatch!(dispatch_dep_graph, |a, cwd, cfg, ast| run_dep_graph(a, &cwd, cfg, ast));
+tool_dispatch!(dispatch_batch_search, |a, cwd, cfg, ast| run_batch_search(
+    a, &cwd, cfg, ast
+));
+tool_dispatch!(dispatch_apply_edits, |a, cwd, cfg, ast| {
+    run_apply_edits_with_provider(a, &cwd, cfg, Some(ast))
+});
+tool_dispatch!(dispatch_quick_outline, |a, cwd, cfg, _ast| {
+    run_quick_outline(a, &cwd, cfg)
+});
+tool_dispatch!(dispatch_diff_impact, |a, cwd, cfg, ast| run_diff_impact(
+    a, &cwd, cfg, ast
+));
+tool_dispatch!(dispatch_dep_graph, |a, cwd, cfg, ast| run_dep_graph(
+    a, &cwd, cfg, ast
+));
 
 pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {

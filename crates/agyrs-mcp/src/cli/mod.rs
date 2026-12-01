@@ -24,8 +24,7 @@ use crate::tools::TOOL_SPECS;
 pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &["snapshot", "verify", "help"];
 
 pub fn is_cli_subcommand(arg: &str) -> bool {
-    EXTRA_CLI_SUBCOMMANDS.contains(&arg)
-        || TOOL_SPECS.iter().any(|spec| spec.cli_subcommand == arg)
+    EXTRA_CLI_SUBCOMMANDS.contains(&arg) || TOOL_SPECS.iter().any(|spec| spec.cli_subcommand == arg)
 }
 
 fn unwrap_outcome(res: Result<CliOutcome, CliOutcome>) -> CliOutcome {

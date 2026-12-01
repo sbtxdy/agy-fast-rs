@@ -27,10 +27,7 @@ impl FlatSymbol {
 }
 
 pub(crate) fn count_symbols(symbols: &[OutlineSymbol]) -> usize {
-    symbols
-        .iter()
-        .map(|s| 1 + count_symbols(&s.children))
-        .sum()
+    symbols.iter().map(|s| 1 + count_symbols(&s.children)).sum()
 }
 
 pub(crate) enum SymbolFilter {
@@ -541,7 +538,8 @@ fn rank_qualified_match(
         return MatchRank::ExactAncestorSubstrLeaf;
     }
 
-    let substr_anc = exact_anc || match_ancestor_chain(&expanded_ancs, anc_needles, seg_matches_substr);
+    let substr_anc =
+        exact_anc || match_ancestor_chain(&expanded_ancs, anc_needles, seg_matches_substr);
     if substr_anc && exact_leaf {
         return MatchRank::SubstrAncestorExactLeaf;
     }

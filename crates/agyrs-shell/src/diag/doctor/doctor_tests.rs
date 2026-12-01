@@ -122,9 +122,12 @@ fn formats_registry_path_warning_for_zero_small_and_overflow_lists() {
     assert!(one.contains("child processes append them automatically"));
     assert!(one.contains("restarting the host client"));
 
-    let three =
-        format_registry_path_warning(&[r"C:\A".to_string(), r"C:\B".to_string(), r"C:\C".to_string()])
-            .expect("three missing entries should produce a warning");
+    let three = format_registry_path_warning(&[
+        r"C:\A".to_string(),
+        r"C:\B".to_string(),
+        r"C:\C".to_string(),
+    ])
+    .expect("three missing entries should produce a warning");
     assert!(three.contains("3 Windows registry Path entries"));
     assert!(three.contains(r"C:\A, C:\B, C:\C"));
     assert!(!three.contains("(+"));
@@ -243,7 +246,8 @@ async fn diagnose_host_degrades_gracefully_without_git_bash() {
         run_independent_host_checks(&cwd_display, &cancel),
     );
     let probe = probe_res.expect("degraded bash probe should return empty outcome");
-    let independent = independent_res.expect("independent host checks should still run without bash");
+    let independent =
+        independent_res.expect("independent host checks should still run without bash");
     let post = finalize_post_probe_checks(
         &probe.native_tools,
         independent,
@@ -278,7 +282,12 @@ async fn diagnose_host_degrades_gracefully_without_git_bash() {
             .is_some_and(|j| j.ok),
         "Windows Job Object diagnostic must still complete without Git Bash"
     );
-    assert!(report.search_path.as_ref().is_some_and(|s| s.bash.is_none()));
+    assert!(
+        report
+            .search_path
+            .as_ref()
+            .is_some_and(|s| s.bash.is_none())
+    );
     assert!(!report.report.is_empty());
 
     // Compact mode must leave failed degraded report completely intact.

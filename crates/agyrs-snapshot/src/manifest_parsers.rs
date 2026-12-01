@@ -175,7 +175,8 @@ mod tests {
             "svc/pyproject.toml (demo-py; pytest, ruff)"
         );
 
-        let py_authors = "[project]\ndynamic = [\"name\"]\n\n[[project.authors]]\nname = \"Alice\"\n";
+        let py_authors =
+            "[project]\ndynamic = [\"name\"]\n\n[[project.authors]]\nname = \"Alice\"\n";
         assert_eq!(parse_pyproject_toml(py_authors, ""), "pyproject.toml");
 
         let pkg = r#"{"name":"web-app","scripts":{"dev":"vite","build":"tsc","test":"vitest"}}"#;

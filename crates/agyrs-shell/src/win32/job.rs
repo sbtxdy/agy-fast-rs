@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -135,8 +137,9 @@ impl CommandJob {
             let needed_bytes = header_bytes + capacity.max(1) * size_of::<usize>();
             let words = needed_bytes.div_ceil(size_of::<usize>());
             let mut buf = vec![0usize; words];
-            let byte_len = u32::try_from(buf.len() * size_of::<usize>())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "job PID buffer size overflow"))?;
+            let byte_len = u32::try_from(buf.len() * size_of::<usize>()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "job PID buffer size overflow")
+            })?;
 
             // SAFETY: `buf` is `usize`-aligned (satisfying `JOBOBJECT_BASIC_PROCESS_ID_LIST`) and
             // writable for `byte_len` bytes.

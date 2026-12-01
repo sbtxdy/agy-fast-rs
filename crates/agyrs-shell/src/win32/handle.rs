@@ -7,7 +7,9 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FALSE, FILETIME, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FALSE, FILETIME, GetLastError, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -89,7 +91,10 @@ pub fn os_str_to_wide_null(s: &OsStr) -> Vec<u16> {
 
 /// Decodes a UTF-16 slice into a `String`, stopping at the first NUL code unit if present.
 pub fn from_wide_slice(slice: &[u16]) -> String {
-    let end = slice.iter().position(|&unit| unit == 0).unwrap_or(slice.len());
+    let end = slice
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])
 }
 
@@ -154,7 +159,15 @@ pub(crate) fn process_creation_100ns(handle: &OwnedHandle) -> Option<u64> {
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     // SAFETY: `handle` is a valid process handle opened with query access and all output pointers are writable.
-    let ok = unsafe { GetProcessTimes(handle.as_raw(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.as_raw(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
     if ok == 0 {
         return None;
     }
@@ -195,14 +208,19 @@ mod tests {
             Some(1_700_000_000_000)
         );
         assert_eq!(ticks_100ns_to_unix_ms(0), None);
-        assert_eq!(ticks_100ns_to_unix_ms(WINDOWS_TO_UNIX_EPOCH_100NS - 1), None);
+        assert_eq!(
+            ticks_100ns_to_unix_ms(WINDOWS_TO_UNIX_EPOCH_100NS - 1),
+            None
+        );
     }
 
     #[test]
     fn rejects_interior_nul_strings() {
         assert!(ensure_no_interior_nul("clean", "field").is_ok());
         assert_eq!(
-            ensure_no_interior_nul("bad\0val", "field").unwrap_err().kind(),
+            ensure_no_interior_nul("bad\0val", "field")
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
     }

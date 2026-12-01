@@ -40,7 +40,11 @@ pub(crate) async fn run_apply_cli(
             "--show-diff" => show_diff = true,
             "--syntax-check" => {
                 let raw = take_value(args, &mut i, inline_val, "--syntax-check")?;
-                syntax_check = Some(parse_enum_flag(&raw, "--syntax-check", "off, warn, strict")?);
+                syntax_check = Some(parse_enum_flag(
+                    &raw,
+                    "--syntax-check",
+                    "off, warn, strict",
+                )?);
             }
             "--no-syntax-check" => syntax_check = Some(SyntaxCheckMode::Off),
             "--rollback-on-verify-fail" => rollback_on_verify_fail = true,
@@ -102,11 +106,10 @@ pub(crate) async fn run_apply_cli(
         .await?;
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
 
-    let mut request =
-        match parse_apply_edits_from_json(&Value::Object(payload), common.max_bytes) {
-            Ok(req) => req,
-            Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
-        };
+    let mut request = match parse_apply_edits_from_json(&Value::Object(payload), common.max_bytes) {
+        Ok(req) => req,
+        Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
+    };
 
     if dry_run {
         request.dry_run = true;

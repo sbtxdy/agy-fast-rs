@@ -57,7 +57,8 @@ fn exec_batch_item_options_compresses_descriptions_while_preserving_schema_shape
     let defs = tool_definitions();
     let batch = defs.iter().find(|t| t["name"] == "exec_batch").unwrap();
     let top_opts = &batch["inputSchema"]["properties"]["options"];
-    let item_opts = &batch["inputSchema"]["properties"]["commands"]["items"]["properties"]["options"];
+    let item_opts =
+        &batch["inputSchema"]["properties"]["commands"]["items"]["properties"]["options"];
 
     let top_props = top_opts["properties"].as_object().unwrap();
     let item_props = item_opts["properties"].as_object().unwrap();
@@ -78,11 +79,19 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
     assert!(parse_exec_args(json!({ "command": "true", "run_in_background": true })).is_err());
     assert!(parse_exec_args(json!({ "command": "true", "ready": { "text": "OK" } })).is_err());
     assert!(parse_job_start_args(json!({ "command": "true", "foreground_wait_ms": 0 })).is_err());
-    assert!(parse_job_start_args(json!({ "command": "true", "options": { "tail_lines": 1 } })).is_err());
+    assert!(
+        parse_job_start_args(json!({ "command": "true", "options": { "tail_lines": 1 } })).is_err()
+    );
     assert!(parse_log_read_args(json!({ "job_id": "a", "log_id": "b" })).is_err());
     assert!(parse_log_read_args(json!({ "job_id": "a", "wait_ms": 10 })).is_err());
-    assert!(parse_log_read_args(json!({ "job_id": "a", "options": { "output_encoding": "auto" } })).is_err());
-    assert!(parse_job_wait_args(json!({ "job_id": "a", "search_resume": { "offset_bytes": 0 } })).is_err());
+    assert!(
+        parse_log_read_args(json!({ "job_id": "a", "options": { "output_encoding": "auto" } }))
+            .is_err()
+    );
+    assert!(
+        parse_job_wait_args(json!({ "job_id": "a", "search_resume": { "offset_bytes": 0 } }))
+            .is_err()
+    );
     assert!(
         parse_job_wait_args(json!({
             "job_id": "a",
@@ -92,7 +101,10 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
         }))
         .is_err()
     );
-    assert!(parse_job_wait_args(json!({ "job_id": "a", "ready": { "text": "OK", "wait_ms": 5 } })).is_err());
+    assert!(
+        parse_job_wait_args(json!({ "job_id": "a", "ready": { "text": "OK", "wait_ms": 5 } }))
+            .is_err()
+    );
     assert!(parse_job_kill_args(json!({ "job_ids": ["j1", "j1"] }), |_| true).is_err());
     assert!(parse_doctor_args(json!({ "which_shell": "pwsh" })).is_err());
     assert!(
@@ -109,15 +121,20 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
 
     // Removed fields `compact_mode` and `request_id` are strictly rejected by deny_unknown_fields.
     assert!(
-        parse_exec_args(json!({ "command": "cargo test", "options": { "compact_mode": "verify" } })).is_err()
+        parse_exec_args(
+            json!({ "command": "cargo test", "options": { "compact_mode": "verify" } })
+        )
+        .is_err()
     );
     assert!(parse_exec_args(json!({ "command": "true", "request_id": "req-1" })).is_err());
     assert!(parse_job_start_args(json!({ "command": "true", "request_id": "req-1" })).is_err());
     assert!(
-        parse_log_read_args(json!({ "log_id": "log-1", "options": { "compact_mode": "verify" } })).is_err()
+        parse_log_read_args(json!({ "log_id": "log-1", "options": { "compact_mode": "verify" } }))
+            .is_err()
     );
     assert!(
-        parse_job_wait_args(json!({ "job_id": "job-1", "options": { "compact_mode": "json" } })).is_err()
+        parse_job_wait_args(json!({ "job_id": "job-1", "options": { "compact_mode": "json" } }))
+            .is_err()
     );
 }
 
@@ -262,7 +279,9 @@ fn fill_object_optional_nulls(
             }
             continue;
         }
-        if expand_nested_objects && prop_schema.get("type").and_then(Value::as_str) == Some("object") {
+        if expand_nested_objects
+            && prop_schema.get("type").and_then(Value::as_str) == Some("object")
+        {
             out.insert(
                 prop_name.clone(),
                 Value::Object(fill_object_optional_nulls(prop_schema, &Map::new(), true)),
@@ -323,7 +342,9 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
             // 1. Every optional top-level property explicitly set to JSON `null` must match omitting it.
             let top_nulls = fill_object_optional_nulls(schema, base, false);
             let parsed_top_nulls = parse_tool_canonical(name, Value::Object(top_nulls.clone()))
-                .unwrap_or_else(|e| panic!("{name} top-level optional nulls failed ({top_nulls:?}): {e}"));
+                .unwrap_or_else(|e| {
+                    panic!("{name} top-level optional nulls failed ({top_nulls:?}): {e}")
+                });
             assert_eq!(
                 parsed_top_nulls, baseline,
                 "{name}: explicit top-level nulls must match omitted optional fields"
@@ -335,8 +356,10 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
             let nested_baseline = parse_tool_canonical(name, Value::Object(nested_baseline_args))
                 .unwrap_or_else(|e| panic!("{name} empty nested objects baseline failed: {e}"));
             let nested_nulls = fill_object_optional_nulls(schema, base, true);
-            let parsed_nested_nulls = parse_tool_canonical(name, Value::Object(nested_nulls.clone()))
-                .unwrap_or_else(|e| panic!("{name} nested optional nulls failed ({nested_nulls:?}): {e}"));
+            let parsed_nested_nulls =
+                parse_tool_canonical(name, Value::Object(nested_nulls.clone())).unwrap_or_else(
+                    |e| panic!("{name} nested optional nulls failed ({nested_nulls:?}): {e}"),
+                );
             assert_eq!(
                 parsed_nested_nulls, nested_baseline,
                 "{name}: explicit nested optional nulls must match omitted nested fields"
@@ -353,7 +376,8 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
     }
 
     // CLI `exec --stdin-json` (`OneShotExecInput`) optional nulls match omitting them; unknown rejected.
-    let one_shot_omitted: OneShotExecInput = serde_json::from_value(json!({ "command": "echo ok" })).unwrap();
+    let one_shot_omitted: OneShotExecInput =
+        serde_json::from_value(json!({ "command": "echo ok" })).unwrap();
     let one_shot_nulls: OneShotExecInput = serde_json::from_value(json!({
         "command": "echo ok",
         "shell": null,

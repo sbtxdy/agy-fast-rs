@@ -11,15 +11,18 @@ use crate::mcp::responses::{
     tool_ok_json_with_pid_summary, tool_read_ok_json,
 };
 use crate::mcp::schemas::{
-    ParsedJobKill, parse_doctor_args, parse_exec_args, parse_exec_batch_args, parse_file_locks_args,
-    parse_job_kill_args, parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_log_read_args,
-    parse_port_listeners_args, parse_wsl_doctor_args, tool_definitions_for, tool_definitions_result_json_for,
+    ParsedJobKill, parse_doctor_args, parse_exec_args, parse_exec_batch_args,
+    parse_file_locks_args, parse_job_kill_args, parse_job_list_args, parse_job_start_args,
+    parse_job_wait_args, parse_log_read_args, parse_port_listeners_args, parse_wsl_doctor_args,
+    tool_definitions_for, tool_definitions_result_json_for,
 };
 use crate::mcp::workspace::{McpWorkspaceResolver, RootsFetcher};
 use crate::session::{
     BatchRequest, ExecuteRequest, ExecutionService, ExecutionServiceConfig, WorkspaceError,
 };
-use crate::shared::limits::{ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS};
+use crate::shared::limits::{
+    ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
+};
 use crate::shared::settings::use_compact;
 use crate::shared::tools::{ToolFilter, shell_guide_body};
 use crate::shared::win_path::{is_direct_wsl_cwd, is_self_contained_windows_cwd};
@@ -34,10 +37,8 @@ use tokio::sync::OnceCell;
 
 const PROMPT_NAME: &str = "agyrs-shell-guide";
 const PROMPT_TITLE: &str = "How to drive the Windows shell through agyrs-shell";
-const PROMPT_DESCRIPTION: &str =
-    "Call this prompt once to load the exact calling rules for exec, batches, background jobs, and paging.";
-const CWD_LOOKUP_TIMEOUT_HINT: &str =
-    "Working directory lookup timed out. Pass an absolute Windows drive path or check the mapped drive.";
+const PROMPT_DESCRIPTION: &str = "Call this prompt once to load the exact calling rules for exec, batches, background jobs, and paging.";
+const CWD_LOOKUP_TIMEOUT_HINT: &str = "Working directory lookup timed out. Pass an absolute Windows drive path or check the mapped drive.";
 
 enum ExecCall {
     Single(ExecuteRequest),
@@ -191,7 +192,9 @@ impl McpSession {
             }
             "doctor" => {
                 let (query, compact) = parse_doctor_args(arguments)?;
-                Ok(self.run_doctor(DoctorTarget::Host(query), compact, ctx).await)
+                Ok(self
+                    .run_doctor(DoctorTarget::Host(query), compact, ctx)
+                    .await)
             }
             "wsl_doctor" => {
                 let (cwd, compact) = parse_wsl_doctor_args(arguments)?;
@@ -203,23 +206,33 @@ impl McpSession {
                     .diagnostics
                     .diagnose_port_listeners(port, check_excluded, ctx.cancel)
                     .await;
-                let val = serde_json::to_value(&report).expect("diagnostic report serializes to JSON");
+                let val =
+                    serde_json::to_value(&report).expect("diagnostic report serializes to JSON");
                 Ok(tool_ok_json_with_pid_summary(val, compact, || {
                     (!report.port_listeners.listeners.is_empty()).then(|| {
-                        build_pid_summary(report.port_listeners.listeners.iter().map(|row| row.pid), None)
+                        build_pid_summary(
+                            report.port_listeners.listeners.iter().map(|row| row.pid),
+                            None,
+                        )
                     })
                 }))
             }
             "file_locks" => {
                 let (path, compact) = parse_file_locks_args(arguments)?;
-                let report = self.diagnostics.diagnose_file_locks(&path, ctx.cancel).await;
-                let val = serde_json::to_value(&report).expect("diagnostic report serializes to JSON");
+                let report = self
+                    .diagnostics
+                    .diagnose_file_locks(&path, ctx.cancel)
+                    .await;
+                let val =
+                    serde_json::to_value(&report).expect("diagnostic report serializes to JSON");
                 Ok(tool_ok_json_with_pid_summary(val, compact, || {
                     report
                         .owners
                         .as_ref()
                         .filter(|o| !o.is_empty())
-                        .map(|owners| build_pid_summary(owners.iter().map(|row| row.pid), report.total))
+                        .map(|owners| {
+                            build_pid_summary(owners.iter().map(|row| row.pid), report.total)
+                        })
                 }))
             }
             other => Ok(tool_not_found(other)),
@@ -274,7 +287,12 @@ impl McpSession {
         drop(hb);
         let omit_unselected =
             !req.wait_for_output && req.offset_bytes.is_none() && req.stderr_offset_bytes.is_none();
-        Ok(tool_read_ok_json(result, compact, omit_unselected, req.stream))
+        Ok(tool_read_ok_json(
+            result,
+            compact,
+            omit_unselected,
+            req.stream,
+        ))
     }
 
     async fn resolve_diagnostic_cwd(
@@ -314,7 +332,12 @@ impl McpSession {
         }
     }
 
-    async fn run_doctor(&self, target: DoctorTarget, compact: Option<bool>, ctx: RequestContext) -> Value {
+    async fn run_doctor(
+        &self,
+        target: DoctorTarget,
+        compact: Option<bool>,
+        ctx: RequestContext,
+    ) -> Value {
         let needs_base = match &target {
             DoctorTarget::Host(q) => !q.cwd.as_deref().is_some_and(is_self_contained_windows_cwd),
             DoctorTarget::Wsl(cwd) => !cwd.as_deref().is_some_and(is_direct_wsl_cwd),
@@ -329,14 +352,24 @@ impl McpSession {
                     .diagnostics
                     .diagnose_host(query, default_cwd, ctx.cancel)
                     .await;
-                format_doctor_report(&report, report.cwd_timed_out, report.hint.as_deref(), compact)
+                format_doctor_report(
+                    &report,
+                    report.cwd_timed_out,
+                    report.hint.as_deref(),
+                    compact,
+                )
             }
             DoctorTarget::Wsl(cwd) => {
                 let report = self
                     .diagnostics
                     .diagnose_wsl(cwd.as_deref(), default_cwd.as_deref(), ctx.cancel)
                     .await;
-                format_doctor_report(&report, report.cwd_timed_out, report.hint.as_deref(), compact)
+                format_doctor_report(
+                    &report,
+                    report.cwd_timed_out,
+                    report.hint.as_deref(),
+                    compact,
+                )
             }
         }
     }
@@ -429,7 +462,9 @@ fn default_roots_fetcher(peer: PeerHandle) -> RootsFetcher {
                 .map(|items| {
                     items
                         .iter()
-                        .filter_map(|item| item.get("uri").and_then(Value::as_str).map(str::to_string))
+                        .filter_map(|item| {
+                            item.get("uri").and_then(Value::as_str).map(str::to_string)
+                        })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();

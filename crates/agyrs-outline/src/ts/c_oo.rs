@@ -242,7 +242,14 @@ fn emit_c_cpp_type_spec(
     if depth < MAX_CONTAINER_DEPTH && matches!(node.kind(), "class_specifier" | "struct_specifier")
     {
         let member_default_pub = node.kind() == "struct_specifier";
-        collect_c_cpp_items(body, ctx, true, member_default_pub, depth + 1, &mut children);
+        collect_c_cpp_items(
+            body,
+            ctx,
+            true,
+            member_default_pub,
+            depth + 1,
+            &mut children,
+        );
     }
     let mut sym = make_symbol(kind, name, span, current_public, None, children);
     sym.decl_line = node.start_position().row + 1;
@@ -299,7 +306,13 @@ impl OoDialect {
             || (self == Self::CSharp && self.has_modifier(node, ctx, "internal"))
     }
 
-    fn member_exported(self, node: Node<'_>, ctx: &TsCtx<'_>, default_pub_in_iface: bool, vis: InterfaceVis) -> bool {
+    fn member_exported(
+        self,
+        node: Node<'_>,
+        ctx: &TsCtx<'_>,
+        default_pub_in_iface: bool,
+        vis: InterfaceVis,
+    ) -> bool {
         if default_pub_in_iface {
             vis.parent_exported && !self.is_non_public(node, ctx)
         } else {
@@ -342,11 +355,7 @@ pub(crate) fn extract_csharp_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<O
     extract_oo_from_root(OoDialect::CSharp, root, ctx)
 }
 
-fn extract_oo_from_root(
-    dialect: OoDialect,
-    root: Node<'_>,
-    ctx: &TsCtx<'_>,
-) -> Vec<OutlineSymbol> {
+fn extract_oo_from_root(dialect: OoDialect, root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
     let mut out = Vec::new();
     collect_oo_nodes(root, ctx, dialect, 0, InterfaceVis::ROOT, &mut out);
     out
@@ -374,7 +383,14 @@ fn collect_oo_nodes(
                             node.child_by_field_name("body")
                         };
                         if let Some(body) = body {
-                            collect_oo_nodes(body, ctx, dialect, depth + 1, InterfaceVis::ROOT, &mut children);
+                            collect_oo_nodes(
+                                body,
+                                ctx,
+                                dialect,
+                                depth + 1,
+                                InterfaceVis::ROOT,
+                                &mut children,
+                            );
                         }
                     }
                     out.push(make_symbol("namespace", name, span, true, None, children));
@@ -414,7 +430,14 @@ fn collect_oo_nodes(
                         let mut c = body.walk();
                         for ch in body.named_children(&mut c) {
                             if ch.kind() == "enum_body_declarations" {
-                                collect_oo_nodes(ch, ctx, dialect, depth + 1, child_vis, &mut children);
+                                collect_oo_nodes(
+                                    ch,
+                                    ctx,
+                                    dialect,
+                                    depth + 1,
+                                    child_vis,
+                                    &mut children,
+                                );
                             }
                         }
                     } else {
@@ -586,7 +609,14 @@ fn collect_ruby_nodes(
                         if arg.kind() == "method"
                             && let Some(name) = ctx.field_text(arg, "name")
                         {
-                            out.push(make_symbol("method", name, ctx.span(node), vis, None, Vec::new()));
+                            out.push(make_symbol(
+                                "method",
+                                name,
+                                ctx.span(node),
+                                vis,
+                                None,
+                                Vec::new(),
+                            ));
                         }
                     }
                 }
@@ -595,7 +625,10 @@ fn collect_ruby_nodes(
                 let (kind, name) = match node.kind() {
                     "module" => ("module", ctx.field_text(node, "name")),
                     "class" => ("class", ctx.field_text(node, "name")),
-                    _ => ("class", ctx.field_text(node, "value").map(|v| format!("<< {v}"))),
+                    _ => (
+                        "class",
+                        ctx.field_text(node, "value").map(|v| format!("<< {v}")),
+                    ),
                 };
                 if let Some(name) = name {
                     let mut children = Vec::new();
@@ -610,7 +643,14 @@ fn collect_ruby_nodes(
             "method" => {
                 if let Some(name) = ctx.field_text(node, "name") {
                     let kind = if in_scope { "method" } else { "function" };
-                    out.push(make_symbol(kind, name, span, current_public, None, Vec::new()));
+                    out.push(make_symbol(
+                        kind,
+                        name,
+                        span,
+                        current_public,
+                        None,
+                        Vec::new(),
+                    ));
                 }
             }
             "singleton_method" => {
@@ -619,7 +659,14 @@ fn collect_ruby_nodes(
                         Some(obj) => format!("{obj}.{name}"),
                         None => name,
                     };
-                    out.push(make_symbol("method", display, span, current_public, None, Vec::new()));
+                    out.push(make_symbol(
+                        "method",
+                        display,
+                        span,
+                        current_public,
+                        None,
+                        Vec::new(),
+                    ));
                 }
             }
             _ => {}

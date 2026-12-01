@@ -52,7 +52,9 @@ impl RegistryState {
     pub(super) fn running_job_count(&self, mode: Option<JobMode>) -> usize {
         self.jobs
             .values()
-            .filter(|job| job.is_running() && !job.kill_lost_control() && mode.is_none_or(|m| job.mode == m))
+            .filter(|job| {
+                job.is_running() && !job.kill_lost_control() && mode.is_none_or(|m| job.mode == m)
+            })
             .count()
     }
 
@@ -98,7 +100,9 @@ impl RegistryState {
                     if !job.has_retained_descendants() {
                         return false;
                     }
-                    if job.handle.command_job().is_some() && probe_windows_descendants(job) == Some(false) {
+                    if job.handle.command_job().is_some()
+                        && probe_windows_descendants(job) == Some(false)
+                    {
                         job.clear_retained_descendants();
                         return false;
                     }
@@ -316,7 +320,11 @@ fn status_from_snapshot(snapshot: &ExitSnapshot) -> JobStatus {
     }
 }
 
-pub(super) fn finalize_job_record(inner: &Arc<RegistryInner>, job: &Arc<JobRecord>, snapshot: ExitSnapshot) {
+pub(super) fn finalize_job_record(
+    inner: &Arc<RegistryInner>,
+    job: &Arc<JobRecord>,
+    snapshot: ExitSnapshot,
+) {
     let status = status_from_snapshot(&snapshot);
     let (error_code, hint) = if snapshot.kill_failed {
         (None, Some(EXITED_KILL_FAILED_HINT.to_string()))

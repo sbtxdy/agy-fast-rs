@@ -278,7 +278,11 @@ def run_job(job_id: int) -> str:
         OutlineRuntimeConfig::with_inline_max_bytes(cap),
     ));
     assert!(!budgeted.is_error, "unexpected error: {}", budgeted.text);
-    assert!(budgeted.text.len() <= cap, "exceeded byte budget: {} > {cap}", budgeted.text.len());
+    assert!(
+        budgeted.text.len() <= cap,
+        "exceeded byte budget: {} > {cap}",
+        budgeted.text.len()
+    );
     assert!(budgeted.text.chars().count() <= cap, "exceeded char budget");
     assert!(budgeted.text.contains("L1: pub fn handler_0()"));
     let footer_line = budgeted.text.lines().last().unwrap_or("");
@@ -405,7 +409,10 @@ fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
 #[test]
 fn quick_outline_rejects_invalid_slash_regex_and_falls_back_for_paths_and_bare_literals() {
     let ws = TempWorkspace::new("filter_regex");
-    ws.write("ops.md", "# operator[]\n# GET /api/users\n# GET /api/v1.0/users\n# other\n");
+    ws.write(
+        "ops.md",
+        "# operator[]\n# GET /api/users\n# GET /api/v1.0/users\n# other\n",
+    );
     let cfg = OutlineRuntimeConfig::default();
 
     let bad_syntax = block_on(run_quick_outline(
@@ -512,7 +519,11 @@ fn quick_outline_extracts_common_base_dir_for_deep_multi_file_paths() {
     assert!(multi.text.contains("## Outline: handlers/alpha.rs ("));
     assert!(multi.text.contains("## Outline: handlers/beta.rs ("));
     assert!(multi.text.contains("## Outline: services/gamma.rs ("));
-    assert!(!multi.text.contains("## Outline: packages/workspace-core/src/"));
+    assert!(
+        !multi
+            .text
+            .contains("## Outline: packages/workspace-core/src/")
+    );
 
     // Compare against the full-path equivalent built from single-file outlines.
     let mut full_path_sections = Vec::new();
@@ -587,11 +598,31 @@ fn quick_outline_reports_exact_line_counts_for_trailing_newlines_and_empty_files
         OutlineRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "unexpected error: {}", out.text);
-    assert!(out.text.contains("## Outline: lf_trailing.rs (2 lines)"), "{}", out.text);
-    assert!(out.text.contains("## Outline: no_trailing.rs (2 lines)"), "{}", out.text);
-    assert!(out.text.contains("## Outline: crlf_trailing.rs (2 lines)"), "{}", out.text);
-    assert!(out.text.contains("## Outline: trailing_blank.rs (2 lines)"), "{}", out.text);
-    assert!(out.text.contains("## Outline: empty.rs (0 lines)"), "{}", out.text);
+    assert!(
+        out.text.contains("## Outline: lf_trailing.rs (2 lines)"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("## Outline: no_trailing.rs (2 lines)"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("## Outline: crlf_trailing.rs (2 lines)"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("## Outline: trailing_blank.rs (2 lines)"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("## Outline: empty.rs (0 lines)"),
+        "{}",
+        out.text
+    );
 }
 
 #[test]
@@ -612,7 +643,10 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
         ));
     }
     ws.write("api.rs", &mixed_src);
-    ws.write("peer.rs", &mixed_src.replace("critical_public_entry", "secondary_public_entry"));
+    ws.write(
+        "peer.rs",
+        &mixed_src.replace("critical_public_entry", "secondary_public_entry"),
+    );
 
     // 1. Moderate cap: verbose doc+multiline signatures exceed cap, so progressive degradation
     //    compacts signatures and preserves ALL symbols across both files without omitting public APIs.
@@ -629,12 +663,16 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
     assert!(!degraded.is_error, "unexpected error: {}", degraded.text);
     assert!(degraded.text.len() <= mod_cap);
     assert!(
-        degraded.text.contains("pub fn critical_public_entry(input: &str, strict: bool)"),
+        degraded
+            .text
+            .contains("pub fn critical_public_entry(input: &str, strict: bool)"),
         "expected compact public signature preserved in:\n{}",
         degraded.text
     );
     assert!(
-        degraded.text.contains("pub fn secondary_public_entry(input: &str, strict: bool)"),
+        degraded
+            .text
+            .contains("pub fn secondary_public_entry(input: &str, strict: bool)"),
         "expected peer public signature preserved in:\n{}",
         degraded.text
     );
@@ -655,7 +693,11 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
         &ws.dir,
         OutlineRuntimeConfig::with_inline_max_bytes(tiny_cap),
     ));
-    assert!(!prioritized.is_error, "unexpected error: {}", prioritized.text);
+    assert!(
+        !prioritized.is_error,
+        "unexpected error: {}",
+        prioritized.text
+    );
     assert!(prioritized.text.len() <= tiny_cap);
     assert!(
         prioritized.text.contains("critical_public_entry"),
@@ -689,7 +731,11 @@ export function 计算总价(单价: number, 数量: number): number {
     ));
     assert!(!uncached.is_error, "unexpected error: {}", uncached.text);
     assert!(uncached.text.contains("计算总价"), "{}", uncached.text);
-    assert!(!uncached.text.contains('\u{FFFD}'), "garbled output:\n{}", uncached.text);
+    assert!(
+        !uncached.text.contains('\u{FFFD}'),
+        "garbled output:\n{}",
+        uncached.text
+    );
 
     // 2. Cached path via WorkspaceEngine::ast_cache(): both cold miss and warm hit stay clean
     static TEST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
@@ -723,7 +769,11 @@ export function 计算总价(单价: number, 数量: number): number {
     ));
     assert!(!second.is_error, "{}", second.text);
     assert!(second.text.contains("计算订单总金额"), "{}", second.text);
-    assert!(second.text.contains("计算总价(单价: number, 数量: number)"), "{}", second.text);
+    assert!(
+        second.text.contains("计算总价(单价: number, 数量: number)"),
+        "{}",
+        second.text
+    );
     assert!(!second.text.contains('\u{FFFD}'), "{}", second.text);
 
     // Explicit gb18030 still works cleanly
@@ -733,8 +783,16 @@ export function 计算总价(单价: number, 数量: number): number {
         cached_cfg,
     ));
     assert!(!explicit_gb.is_error, "{}", explicit_gb.text);
-    assert!(explicit_gb.text.contains("计算总价"), "{}", explicit_gb.text);
-    assert!(!explicit_gb.text.contains('\u{FFFD}'), "{}", explicit_gb.text);
+    assert!(
+        explicit_gb.text.contains("计算总价"),
+        "{}",
+        explicit_gb.text
+    );
+    assert!(
+        !explicit_gb.text.contains('\u{FFFD}'),
+        "{}",
+        explicit_gb.text
+    );
 
     engine.ast_cache().invalidate_path(&abs_path);
 }

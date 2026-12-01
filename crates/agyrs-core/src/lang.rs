@@ -260,10 +260,7 @@ mod tests {
         assert!(!is_code_file_for_callers(Path::new("README.md")));
         assert!(is_code_file_for_callers(Path::new("src/app.tsx")));
         assert!(is_code_file_for_callers(Path::new("Gemfile")));
-        assert_eq!(
-            FileLang::Vue.dep_family(),
-            Some(DepLangFamily::JsTs)
-        );
+        assert_eq!(FileLang::Vue.dep_family(), Some(DepLangFamily::JsTs));
         assert_eq!(
             resolve_file_type_globs(Some("rs")).expect("rs globs"),
             Some(vec!["*.rs".to_string()])

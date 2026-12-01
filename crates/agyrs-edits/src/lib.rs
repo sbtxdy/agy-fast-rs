@@ -30,9 +30,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use crate::parse::diagnostics::{
-    EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS,
-};
+pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,

@@ -150,7 +150,10 @@ mod tests {
             || Err("inner failure"),
         )
         .expect_err("inner error should propagate");
-        assert!(matches!(inner_err, NamedPipeLockError::Inner("inner failure")));
+        assert!(matches!(
+            inner_err,
+            NamedPipeLockError::Inner("inner failure")
+        ));
         assert_eq!(inner_err.to_string(), "inner failure");
 
         // Contention: zero deadline times out immediately; generous deadline waits and acquires.

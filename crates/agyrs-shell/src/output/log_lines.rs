@@ -6,10 +6,12 @@ use crate::output::channel::OutputChannel;
 use crate::output::encoding::{
     StreamEncoding, decode_bytes_with_fallback, legacy_fallback_encoding, starts_with_utf8_bom,
 };
-use crate::output::line_scan::{RawReader, newline_forward, rewind_to_line_start, strip_line_ending};
+use crate::output::line_scan::{
+    RawReader, newline_forward, rewind_to_line_start, strip_line_ending,
+};
 use crate::output::log_lines_fast::{
-    BlockPrefilter, DecodeSpec, DecodedLine, PrecedingRing, SCAN_CHUNK_BYTES, find_tail_lines_start,
-    next_char_index, no_overlong_lines, push_tail_context_lines,
+    BlockPrefilter, PrecedingRing, SCAN_CHUNK_BYTES, SelectionState, find_tail_lines_start,
+    no_overlong_lines, push_tail_context_lines,
 };
 pub use crate::output::log_lines_fast::{LineSelectParams, LineSelectResult, compile_log_pattern};
 use crate::output::window_read::ansi_state_at_with_fallback;
@@ -19,231 +21,6 @@ use encoding_rs::{Encoding, GB18030};
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::VecDeque;
-
-struct RetainedLine {
-    start: u64,
-    size: usize,
-    head_clipped: bool,
-}
-
-struct SelectionState<'a> {
-    params: &'a LineSelectParams,
-    encoding: StreamEncoding,
-    fallback: &'static Encoding,
-    wide: bool,
-    limit: usize,
-    from_end: bool,
-    context: usize,
-    max_matches: usize,
-    start: u64,
-    aligned_start: u64,
-    output: VecDeque<String>,
-    retained: VecDeque<RetainedLine>,
-    preceding: PrecedingRing,
-    match_starts: VecDeque<u64>,
-    bytes: usize,
-    match_count: usize,
-    trailing: usize,
-    last_end: Option<u64>,
-    clipped: bool,
-    resume_at: Option<u64>,
-    limited_match_start: Option<u64>,
-}
-
-impl<'a> SelectionState<'a> {
-    fn discard_first(&mut self) {
-        if let Some(first) = self.retained.pop_front() {
-            self.bytes = self.bytes.saturating_sub(first.size);
-        }
-        self.output.pop_front();
-        self.clipped = true;
-    }
-
-    fn should_stop_early(&self) -> bool {
-        !self.from_end
-            && (self.resume_at.is_some() || (self.limited_match_start.is_some() && self.trailing == 0))
-    }
-
-    fn decode_spec(&self) -> DecodeSpec {
-        DecodeSpec {
-            encoding: self.encoding,
-            fallback: self.fallback,
-            wide: self.wide,
-        }
-    }
-
-    fn materialize_pending(&self, idx: usize) -> DecodedLine {
-        let p = self.preceding.get(idx);
-        let mut line = DecodedLine::from_raw(
-            &p.raw,
-            p.start,
-            p.end,
-            self.decode_spec(),
-            p.strip_ansi_line,
-            p.ansi_before,
-        );
-        line.align_to_start(self.start);
-        line
-    }
-
-    fn append_line(&mut self, line: &DecodedLine) -> bool {
-        if self.last_end.is_some_and(|le| line.end <= le) {
-            return false;
-        }
-        let mut from = line.from;
-        let mut begin = line.begin;
-
-        if self.from_end {
-            self.last_end = Some(line.end);
-            let mut head_clipped = false;
-            if line.end.saturating_sub(begin) > self.limit as u64 {
-                let wanted = line.end - self.limit as u64;
-                from = line.index_at_byte(wanted);
-                let next = next_char_index(&line.raw_line, from);
-                if line.byte_at(from) < wanted && next < line.raw_line.len() {
-                    from = next;
-                }
-                begin = if from > 0 { line.byte_at(from) } else { line.start };
-                if begin > line.begin {
-                    self.clipped = true;
-                    head_clipped = true;
-                }
-            }
-            let size = line.end.saturating_sub(begin) as usize;
-            while !self.retained.is_empty() && self.bytes + size > self.limit {
-                self.discard_first();
-            }
-            let vis_from = line.visible.visible_at_source(from);
-            self.output.push_back(line.visible.text[vis_from..].to_string());
-            self.retained.push_back(RetainedLine {
-                start: line.start,
-                size,
-                head_clipped,
-            });
-            self.bytes += size;
-            return true;
-        }
-
-        if self.resume_at.is_some()
-            || (self.bytes > 0 && line.end.saturating_sub(begin) > (self.limit - self.bytes) as u64)
-        {
-            self.resume_at.get_or_insert(begin);
-            self.clipped = true;
-            return false;
-        }
-
-        self.last_end = Some(line.end);
-        let mut to = line.raw_line.len();
-        if line.end.saturating_sub(begin) > (self.limit - self.bytes) as u64 {
-            let target = begin + (self.limit - self.bytes) as u64;
-            to = next_char_index(&line.raw_line, from).max(line.index_at_byte(target));
-            if to < line.raw_line.len() {
-                self.resume_at.get_or_insert(line.byte_at(to));
-                self.clipped = true;
-            }
-        }
-        let vis_from = line.visible.visible_at_source(from);
-        let vis_to = line.visible.visible_at_source(to);
-        self.output
-            .push_back(line.visible.text[vis_from..vis_to].to_string());
-        self.bytes += line.byte_at(to).saturating_sub(begin) as usize;
-        true
-    }
-
-    fn flush_preceding(&mut self) {
-        for i in 0..self.preceding.len {
-            if self.last_end.is_some_and(|le| self.preceding.get(i).end <= le) {
-                continue;
-            }
-            let prev = self.materialize_pending(i);
-            self.append_line(&prev);
-        }
-    }
-
-    fn collect_raw(
-        &mut self,
-        raw_slice: &[u8],
-        l_start: u64,
-        l_end: u64,
-        matched: bool,
-        strip_ansi_line: bool,
-        ansi_before: AnsiState,
-    ) {
-        let crosses_start = l_start < self.start && l_end > self.start;
-        if !matched && self.trailing == 0 && !crosses_start {
-            if self.context > 0 {
-                self.preceding
-                    .push(raw_slice, l_start, l_end, ansi_before, strip_ansi_line);
-            }
-            return;
-        }
-
-        let mut line = DecodedLine::from_raw(
-            raw_slice,
-            l_start,
-            l_end,
-            self.decode_spec(),
-            strip_ansi_line,
-            ansi_before,
-        );
-        line.align_to_start(self.start);
-        if line.start <= self.start {
-            self.aligned_start = line.begin;
-        }
-
-        if matched {
-            if self.from_end {
-                self.match_count += 1;
-                if self.params.filter_regex.is_some() && self.max_matches < usize::MAX {
-                    let block_start = self.preceding.front().map_or(line.start, |p| p.start);
-                    self.match_starts.push_back(block_start);
-                    if self.match_starts.len() > self.max_matches {
-                        self.clipped = true;
-                        self.match_starts.pop_front();
-                        if let Some(&keep_from) = self.match_starts.front() {
-                            while self.retained.front().is_some_and(|r| r.start < keep_from) {
-                                self.discard_first();
-                            }
-                        }
-                    }
-                }
-                self.flush_preceding();
-                self.append_line(&line);
-                self.trailing = self.context;
-            } else if self.params.filter_regex.is_none() || self.match_count < self.max_matches {
-                self.flush_preceding();
-                if self.append_line(&line) {
-                    self.match_count += 1;
-                    self.trailing = self.context;
-                }
-            } else {
-                if self.limited_match_start.is_none() {
-                    let lim = if let Some(front) = self.preceding.front() {
-                        if front.start < self.start {
-                            self.materialize_pending(0).begin
-                        } else {
-                            front.start
-                        }
-                    } else {
-                        line.begin
-                    };
-                    self.limited_match_start = Some(lim);
-                }
-                self.clipped = true;
-                self.trailing = 0;
-                return;
-            }
-        } else if self.trailing > 0 {
-            self.append_line(&line);
-            self.trailing -= 1;
-        }
-
-        if self.context > 0 {
-            self.preceding
-                .push(raw_slice, l_start, l_end, ansi_before, strip_ansi_line);
-        }
-    }
-}
 
 struct LineScanCtx<'a> {
     channel: &'a OutputChannel,
@@ -258,7 +35,13 @@ struct LineScanCtx<'a> {
 }
 
 impl<'a> LineScanCtx<'a> {
-    fn emit_line(&mut self, raw_slice: &[u8], l_start: u64, l_end: u64, was_skipping: bool) -> bool {
+    fn emit_line(
+        &mut self,
+        raw_slice: &[u8],
+        l_start: u64,
+        l_end: u64,
+        was_skipping: bool,
+    ) -> bool {
         if was_skipping {
             self.long_lines_skipped += 1;
             return self.selection.should_stop_early();
@@ -316,7 +99,11 @@ impl<'a> LineScanCtx<'a> {
                 ansi_before = self.ansi_state;
                 strip_ansi_line = true;
                 if !self.ansi_state.is_normal() || has_ansi_introducer(decoded.as_ref()) {
-                    strip_ansi_into(decoded.as_ref(), &mut self.ansi_state, &mut self.ansi_scratch);
+                    strip_ansi_into(
+                        decoded.as_ref(),
+                        &mut self.ansi_state,
+                        &mut self.ansi_scratch,
+                    );
                     used_ansi_scratch = true;
                 }
                 self.ansi_offset = Some(l_end);
@@ -345,8 +132,14 @@ impl<'a> LineScanCtx<'a> {
             return false;
         }
 
-        self.selection
-            .collect_raw(raw_slice, l_start, l_end, matched, strip_ansi_line, ansi_before);
+        self.selection.collect_raw(
+            raw_slice,
+            l_start,
+            l_end,
+            matched,
+            strip_ansi_line,
+            ansi_before,
+        );
         self.selection.should_stop_early()
     }
 
@@ -360,8 +153,8 @@ impl<'a> LineScanCtx<'a> {
     ) -> Option<(usize, bool)> {
         let complete_len = complete.len();
         let block_end = block_base + complete_len as u64;
-        let ansi_free =
-            !self.selection.params.strip_ansi || self.first_ansi_offset.is_none_or(|off| block_end <= off);
+        let ansi_free = !self.selection.params.strip_ansi
+            || self.first_ansi_offset.is_none_or(|off| block_end <= off);
         if !ansi_free || !no_overlong_lines(complete) {
             return None;
         }
@@ -373,7 +166,8 @@ impl<'a> LineScanCtx<'a> {
                 let mut search_pos = 0usize;
                 let mut emitted_up_to = 0usize;
                 while let Some(m) = prefilter.find_at(block_str, search_pos) {
-                    let l_rel_start = memchr::memrchr(b'\n', &complete[..m.start()]).map_or(0, |i| i + 1);
+                    let l_rel_start =
+                        memchr::memrchr(b'\n', &complete[..m.start()]).map_or(0, |i| i + 1);
                     let l_rel_end = memchr::memchr(b'\n', &complete[m.start()..])
                         .map_or(complete_len, |r| m.start() + r + 1);
                     search_pos = l_rel_end;
@@ -486,7 +280,8 @@ pub fn select_log_lines_with_fallback(
         .tail_bytes
         .unwrap_or_else(configured_preview_bytes)
         .clamp(1, OUTPUT_CAP_BYTES);
-    let from_end = params.tail_lines.is_some() || (params.tail_bytes.is_some() && params.offset.is_none());
+    let from_end =
+        params.tail_lines.is_some() || (params.tail_bytes.is_some() && params.offset.is_none());
     let context = if params.filter_regex.is_some() {
         params.context_lines
     } else {
@@ -528,7 +323,10 @@ pub fn select_log_lines_with_fallback(
         (scan_start, scan_start, false)
     };
 
-    let block_prefilter = params.filter_regex.as_ref().and_then(BlockPrefilter::from_regex);
+    let block_prefilter = params
+        .filter_regex
+        .as_ref()
+        .and_then(BlockPrefilter::from_regex);
     let mut ctx = LineScanCtx {
         channel,
         selection: SelectionState {
@@ -595,7 +393,8 @@ pub fn select_log_lines_with_fallback(
             && ctx.selection.trailing == 0
             && !(line_start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(bytes))
             && let Some(last_nl) = memchr::memrchr(b'\n', bytes)
-            && let Some((consumed, stopped)) = ctx.try_scan_block_fast(&bytes[..last_nl + 1], cursor, re, pf)
+            && let Some((consumed, stopped)) =
+                ctx.try_scan_block_fast(&bytes[..last_nl + 1], cursor, re, pf)
         {
             pos = consumed;
             cursor += consumed as u64;

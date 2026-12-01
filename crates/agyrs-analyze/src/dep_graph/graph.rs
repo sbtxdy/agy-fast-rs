@@ -143,7 +143,11 @@ pub(super) fn build_dependency_graph(
     if opts.direction == DepDirection::Deps {
         let mut parsed: HashSet<String> = HashSet::new();
         let mut frontier: Vec<String> = focus_files.to_vec();
-        let max_hops = if opts.detect_cycles { usize::MAX } else { opts.depth };
+        let max_hops = if opts.detect_cycles {
+            usize::MAX
+        } else {
+            opts.depth
+        };
 
         for _ in 0..max_hops {
             if frontier.is_empty() {
@@ -470,7 +474,10 @@ fn shortest_cycle_from(
                 rev_path.push(seed);
                 rev_path.reverse();
                 if rev_path.len() == 2
-                    && is_rust_structural_parent_child_pair(&nodes[rev_path[0]], &nodes[rev_path[1]])
+                    && is_rust_structural_parent_child_pair(
+                        &nodes[rev_path[0]],
+                        &nodes[rev_path[1]],
+                    )
                 {
                     continue;
                 }

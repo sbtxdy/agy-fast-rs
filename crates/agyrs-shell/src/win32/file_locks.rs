@@ -6,7 +6,8 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::RestartManager::{
-    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources, RmStartSession,
+    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
+    RmStartSession,
 };
 
 use super::handle::{filetime_to_u64, os_str_to_wide_null, win32_error};
@@ -69,7 +70,9 @@ pub fn query_file_locks(path: &Path) -> io::Result<FileLocksInfo> {
     let wide_path = os_str_to_wide_null(path.as_os_str());
     let files = [wide_path.as_ptr()];
     // SAFETY: `session.0` is active and `files` contains 1 valid NUL-terminated UTF-16 path pointer.
-    let err = unsafe { RmRegisterResources(session.0, 1, files.as_ptr(), 0, ptr::null(), 0, ptr::null()) };
+    let err = unsafe {
+        RmRegisterResources(session.0, 1, files.as_ptr(), 0, ptr::null(), 0, ptr::null())
+    };
     if err != ERROR_SUCCESS {
         return Err(win32_error(err));
     }
@@ -147,7 +150,8 @@ mod tests {
         let dir_err = query_file_locks(&std::env::temp_dir()).unwrap_err();
         assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
 
-        let missing = std::env::temp_dir().join(format!("nonexistent-rm-{}.tmp", uuid::Uuid::new_v4()));
+        let missing =
+            std::env::temp_dir().join(format!("nonexistent-rm-{}.tmp", uuid::Uuid::new_v4()));
         let missing_err = query_file_locks(&missing).unwrap_err();
         assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
     }
@@ -157,7 +161,8 @@ mod tests {
         use std::fs::OpenOptions;
         use std::io::Write;
 
-        let path = std::env::temp_dir().join(format!("agyrs-shell-rm-test-{}.tmp", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("agyrs-shell-rm-test-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .create_new(true)
             .read(true)

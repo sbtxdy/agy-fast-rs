@@ -77,7 +77,10 @@ impl TestClient {
 
     async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
         let resp = self
-            .request("tools/call", json!({ "name": name, "arguments": arguments }))
+            .request(
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
             .await;
         assert!(
             resp.get("error").is_none(),
@@ -136,447 +139,476 @@ where
 
 #[tokio::test]
 async fn handshake_tools_list_prompts_and_protocol_errors() {
-    run_in_memory_session(McpSessionConfig::default(), |mut client, _session| async move {
-        // Supported version is echoed verbatim.
-        let init = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": { "name": "test", "version": "1" },
-                }),
-            )
-            .await;
-        assert_eq!(init["result"]["protocolVersion"], json!("2025-11-25"));
-        assert_eq!(
-            init["result"]["serverInfo"]["name"],
-            json!(crate::shared::PACKAGE_NAME)
-        );
-        assert_eq!(
-            init["result"]["serverInfo"]["version"],
-            json!(crate::shared::PACKAGE_VERSION)
-        );
-        assert_eq!(
-            init["result"]["capabilities"]["tools"]["listChanged"],
-            json!(false)
-        );
-        assert_eq!(
-            init["result"]["capabilities"]["prompts"]["listChanged"],
-            json!(false)
-        );
-        assert!(
-            init["result"]["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("Windows native shell")
-        );
-
-        // Unsupported version falls back to 2025-03-26; string request ID is echoed verbatim.
-        client
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": "init-fallback-str",
-                "method": "initialize",
-                "params": { "protocolVersion": "2099-01-01", "capabilities": {} }
-            }))
-            .await;
-        let fallback_init = client.wait_for_response(&json!("init-fallback-str")).await;
-        assert_eq!(fallback_init["id"], json!("init-fallback-str"));
-        assert_eq!(fallback_init["result"]["protocolVersion"], json!("2025-03-26"));
-
-        // notifications/initialized & ping.
-        client
-            .send_json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
-            .await;
-        let ping = client.request("ping", json!({})).await;
-        assert_eq!(ping["result"], json!({}));
-
-        // tools/list: 11 inline closed tools, 0 $ref, 0 outputSchema, 3 alwaysLoad.
-        let listed = client.request("tools/list", json!({})).await;
-        let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
-        let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        names.sort_unstable();
-        let mut expected = TOOL_NAMES.to_vec();
-        expected.sort_unstable();
-        assert_eq!(names, expected);
-
-        let mut eager: Vec<&str> = tools
-            .iter()
-            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == Value::Bool(true))
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        eager.sort_unstable();
-        assert_eq!(eager, vec!["exec", "exec_batch", "log_read"]);
-
-        for tool in tools {
-            let schema_text = serde_json::to_string(&tool["inputSchema"]).unwrap();
-            assert!(!schema_text.contains("\"$ref\""));
-            assert!(!schema_text.contains("\"$defs\""));
-            assert!(tool.get("outputSchema").is_none());
-            assert_eq!(tool["inputSchema"]["additionalProperties"], Value::Bool(false));
-        }
-
-        // prompts/list & prompts/get.
-        let plist = client.request("prompts/list", json!({})).await;
-        assert_eq!(
-            plist["result"]["prompts"][0]["name"],
-            json!("agyrs-shell-guide")
-        );
-        let pget = client
-            .request("prompts/get", json!({ "name": "agyrs-shell-guide" }))
-            .await;
-        let guide = pget["result"]["messages"][0]["content"]["text"].as_str().unwrap();
-        assert!(guide.starts_with("# agyrs-shell"));
-        for tool_name in TOOL_NAMES {
-            assert!(
-                guide.contains(&format!("`{tool_name}`")),
-                "guide missing {tool_name}"
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, _session| async move {
+            // Supported version is echoed verbatim.
+            let init = client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": { "name": "test", "version": "1" },
+                    }),
+                )
+                .await;
+            assert_eq!(init["result"]["protocolVersion"], json!("2025-11-25"));
+            assert_eq!(
+                init["result"]["serverInfo"]["name"],
+                json!(crate::shared::PACKAGE_NAME)
             );
-        }
+            assert_eq!(
+                init["result"]["serverInfo"]["version"],
+                json!(crate::shared::PACKAGE_VERSION)
+            );
+            assert_eq!(
+                init["result"]["capabilities"]["tools"]["listChanged"],
+                json!(false)
+            );
+            assert_eq!(
+                init["result"]["capabilities"]["prompts"]["listChanged"],
+                json!(false)
+            );
+            assert!(
+                init["result"]["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Windows native shell")
+            );
 
-        // Unknown prompt -> -32602.
-        let bad_prompt = client
-            .request("prompts/get", json!({ "name": "no-such-prompt" }))
-            .await;
-        assert_eq!(bad_prompt["error"]["code"], json!(-32602));
+            // Unsupported version falls back to 2025-03-26; string request ID is echoed verbatim.
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "init-fallback-str",
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2099-01-01", "capabilities": {} }
+                }))
+                .await;
+            let fallback_init = client.wait_for_response(&json!("init-fallback-str")).await;
+            assert_eq!(fallback_init["id"], json!("init-fallback-str"));
+            assert_eq!(
+                fallback_init["result"]["protocolVersion"],
+                json!("2025-03-26")
+            );
 
-        // Unknown method -> -32601.
-        let unknown = client.request("foo/bar", json!({})).await;
-        assert_eq!(unknown["error"]["code"], json!(-32601));
+            // notifications/initialized & ping.
+            client
+                .send_json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+                .await;
+            let ping = client.request("ping", json!({})).await;
+            assert_eq!(ping["result"], json!({}));
 
-        // Malformed top-level params -> -32602.
-        let bad_params = client
-            .request(
-                "tools/call",
-                json!({ "name": "exec", "arguments": "not-an-object" }),
-            )
-            .await;
-        assert_eq!(bad_params["error"]["code"], json!(-32602));
+            // tools/list: 11 inline closed tools, 0 $ref, 0 outputSchema, 3 alwaysLoad.
+            let listed = client.request("tools/list", json!({})).await;
+            let tools = listed["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 11);
+            let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+            names.sort_unstable();
+            let mut expected = TOOL_NAMES.to_vec();
+            expected.sort_unstable();
+            assert_eq!(names, expected);
 
-        // Parse error -> -32700.
-        client.send_raw("{broken json").await;
-        let parse_err = client.wait_for_response(&Value::Null).await;
-        assert_eq!(parse_err["error"]["code"], json!(-32700));
+            let mut eager: Vec<&str> = tools
+                .iter()
+                .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == Value::Bool(true))
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            eager.sort_unstable();
+            assert_eq!(eager, vec!["exec", "exec_batch", "log_read"]);
 
-        drop(client);
-    })
+            for tool in tools {
+                let schema_text = serde_json::to_string(&tool["inputSchema"]).unwrap();
+                assert!(!schema_text.contains("\"$ref\""));
+                assert!(!schema_text.contains("\"$defs\""));
+                assert!(tool.get("outputSchema").is_none());
+                assert_eq!(
+                    tool["inputSchema"]["additionalProperties"],
+                    Value::Bool(false)
+                );
+            }
+
+            // prompts/list & prompts/get.
+            let plist = client.request("prompts/list", json!({})).await;
+            assert_eq!(
+                plist["result"]["prompts"][0]["name"],
+                json!("agyrs-shell-guide")
+            );
+            let pget = client
+                .request("prompts/get", json!({ "name": "agyrs-shell-guide" }))
+                .await;
+            let guide = pget["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap();
+            assert!(guide.starts_with("# agyrs-shell"));
+            for tool_name in TOOL_NAMES {
+                assert!(
+                    guide.contains(&format!("`{tool_name}`")),
+                    "guide missing {tool_name}"
+                );
+            }
+
+            // Unknown prompt -> -32602.
+            let bad_prompt = client
+                .request("prompts/get", json!({ "name": "no-such-prompt" }))
+                .await;
+            assert_eq!(bad_prompt["error"]["code"], json!(-32602));
+
+            // Unknown method -> -32601.
+            let unknown = client.request("foo/bar", json!({})).await;
+            assert_eq!(unknown["error"]["code"], json!(-32601));
+
+            // Malformed top-level params -> -32602.
+            let bad_params = client
+                .request(
+                    "tools/call",
+                    json!({ "name": "exec", "arguments": "not-an-object" }),
+                )
+                .await;
+            assert_eq!(bad_params["error"]["code"], json!(-32602));
+
+            // Parse error -> -32700.
+            client.send_raw("{broken json").await;
+            let parse_err = client.wait_for_response(&Value::Null).await;
+            assert_eq!(parse_err["error"]["code"], json!(-32700));
+
+            drop(client);
+        },
+    )
     .await;
 }
 
 #[tokio::test]
 async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32602() {
-    run_in_memory_session(McpSessionConfig::default(), |mut client, _session| async move {
-        let _ = client
-            .request(
-                "initialize",
-                json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
-            )
-            .await;
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, _session| async move {
+            let _ = client
+                .request(
+                    "initialize",
+                    json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                )
+                .await;
 
-        let over_stdin = "中".repeat(349_526); // > 1 MiB UTF-8
-        let cases: Vec<(&str, Value, &str)> = vec![
-            (
-                "exec",
-                json!({ "command": "true", "unknown_flag": true }),
-                "unknown_flag",
-            ),
-            (
-                "exec",
-                json!({ "command": "true", "run_in_background": true }),
-                "run_in_background",
-            ),
-            ("exec", json!({ "command": "cat", "stdin": over_stdin }), "1 MiB"),
-            (
-                "exec",
-                json!({ "command": "true", "timeout_ms": 999 }),
-                "timeout_ms",
-            ),
-            (
-                "exec",
-                json!({ "command": "true", "timeout_ms": 3_600_001 }),
-                "timeout_ms",
-            ),
-            (
-                "exec",
-                json!({ "command": "true", "options": { "context_lines": 21 } }),
-                "context_lines",
-            ),
-            (
-                "job_start",
-                json!({ "command": "true", "foreground_wait_ms": 100 }),
-                "foreground_wait_ms",
-            ),
-            (
-                "job_start",
-                json!({ "command": "true", "options": { "tail_lines": 5 } }),
-                "tail_lines",
-            ),
-            (
-                "log_read",
-                json!({ "job_id": "j1", "options": { "output_encoding": "auto" } }),
-                "output_encoding",
-            ),
-            (
-                "job_wait",
-                json!({ "job_id": "j1", "ready": { "text": "ok", "wait_ms": 5 } }),
-                "wait_ms",
-            ),
-            (
-                "job_wait",
-                json!({ "job_id": "j1", "search_resume": { "offset_bytes": 0 } }),
-                "search_resume",
-            ),
-            ("doctor", json!({ "which": "   " }), "doctor.which"),
-            ("doctor", json!({ "which_shell": "pwsh" }), "which"),
-            (
-                "file_locks",
-                json!({ "path": "relative/file.txt" }),
-                "file_locks.path",
-            ),
-            (
-                "file_locks",
-                json!({ "path": "C:\\temp\\bad\nname.txt" }),
-                "file_locks.path",
-            ),
-            ("port_listeners", json!({ "port": 0 }), "port"),
-            ("unknown_tool", json!({}), "not found"),
-        ];
+            let over_stdin = "中".repeat(349_526); // > 1 MiB UTF-8
+            let cases: Vec<(&str, Value, &str)> = vec![
+                (
+                    "exec",
+                    json!({ "command": "true", "unknown_flag": true }),
+                    "unknown_flag",
+                ),
+                (
+                    "exec",
+                    json!({ "command": "true", "run_in_background": true }),
+                    "run_in_background",
+                ),
+                (
+                    "exec",
+                    json!({ "command": "cat", "stdin": over_stdin }),
+                    "1 MiB",
+                ),
+                (
+                    "exec",
+                    json!({ "command": "true", "timeout_ms": 999 }),
+                    "timeout_ms",
+                ),
+                (
+                    "exec",
+                    json!({ "command": "true", "timeout_ms": 3_600_001 }),
+                    "timeout_ms",
+                ),
+                (
+                    "exec",
+                    json!({ "command": "true", "options": { "context_lines": 21 } }),
+                    "context_lines",
+                ),
+                (
+                    "job_start",
+                    json!({ "command": "true", "foreground_wait_ms": 100 }),
+                    "foreground_wait_ms",
+                ),
+                (
+                    "job_start",
+                    json!({ "command": "true", "options": { "tail_lines": 5 } }),
+                    "tail_lines",
+                ),
+                (
+                    "log_read",
+                    json!({ "job_id": "j1", "options": { "output_encoding": "auto" } }),
+                    "output_encoding",
+                ),
+                (
+                    "job_wait",
+                    json!({ "job_id": "j1", "ready": { "text": "ok", "wait_ms": 5 } }),
+                    "wait_ms",
+                ),
+                (
+                    "job_wait",
+                    json!({ "job_id": "j1", "search_resume": { "offset_bytes": 0 } }),
+                    "search_resume",
+                ),
+                ("doctor", json!({ "which": "   " }), "doctor.which"),
+                ("doctor", json!({ "which_shell": "pwsh" }), "which"),
+                (
+                    "file_locks",
+                    json!({ "path": "relative/file.txt" }),
+                    "file_locks.path",
+                ),
+                (
+                    "file_locks",
+                    json!({ "path": "C:\\temp\\bad\nname.txt" }),
+                    "file_locks.path",
+                ),
+                ("port_listeners", json!({ "port": 0 }), "port"),
+                ("unknown_tool", json!({}), "not found"),
+            ];
 
-        for (tool, args, expected_substr) in cases {
-            let res = client.call_tool(tool, args).await;
-            assert_eq!(
-                res["isError"],
-                Value::Bool(true),
-                "{tool} should return isError: true"
-            );
-            assert!(
-                res.get("structuredContent").is_none(),
-                "{tool} invalid params must omit structuredContent"
-            );
-            let text = res["content"][0]["text"].as_str().unwrap();
-            assert!(text.contains("-32602"), "{tool} missing -32602: {text}");
-            assert!(
-                text.contains(expected_substr),
-                "{tool} error should mention {expected_substr}: {text}"
-            );
-        }
+            for (tool, args, expected_substr) in cases {
+                let res = client.call_tool(tool, args).await;
+                assert_eq!(
+                    res["isError"],
+                    Value::Bool(true),
+                    "{tool} should return isError: true"
+                );
+                assert!(
+                    res.get("structuredContent").is_none(),
+                    "{tool} invalid params must omit structuredContent"
+                );
+                let text = res["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains("-32602"), "{tool} missing -32602: {text}");
+                assert!(
+                    text.contains(expected_substr),
+                    "{tool} error should mention {expected_substr}: {text}"
+                );
+            }
 
-        // Merged stderr job must reject reading stderr via log_read.
-        let started = client
+            // Merged stderr job must reject reading stderr via log_read.
+            let started = client
             .call_tool_json(
                 "job_start",
                 json!({ "command": "printf merged_err >&2", "options": { "merge_stderr": true } }),
             )
             .await;
-        let job_id = started["job_id"].as_str().unwrap().to_string();
-        let bad_stream = client
-            .call_tool("log_read", json!({ "job_id": job_id, "stream": "stderr" }))
-            .await;
-        assert_eq!(bad_stream["isError"], Value::Bool(true));
-        assert!(
-            bad_stream["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("-32602")
-        );
-        let _ = client
-            .call_tool_json("job_kill", json!({ "job_id": job_id, "discard": true }))
-            .await;
+            let job_id = started["job_id"].as_str().unwrap().to_string();
+            let bad_stream = client
+                .call_tool("log_read", json!({ "job_id": job_id, "stream": "stderr" }))
+                .await;
+            assert_eq!(bad_stream["isError"], Value::Bool(true));
+            assert!(
+                bad_stream["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("-32602")
+            );
+            let _ = client
+                .call_tool_json("job_kill", json!({ "job_id": job_id, "discard": true }))
+                .await;
 
-        drop(client);
-    })
+            drop(client);
+        },
+    )
     .await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn end_to_end_exec_batch_jobs_status_doctor_and_port_listeners() {
-    run_in_memory_session(McpSessionConfig::default(), |mut client, _session| async move {
-        let _ = client
-            .request(
-                "initialize",
-                json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
-            )
-            .await;
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, _session| async move {
+            let _ = client
+                .request(
+                    "initialize",
+                    json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                )
+                .await;
 
-        // 1. exec.
-        let exec_res = client
-            .call_tool_json(
-                "exec",
-                json!({
-                    "command": "printf 'hello-mcp'",
-                    "compact": false,
-                }),
-            )
-            .await;
-        assert_eq!(exec_res["exit_code"], json!(0));
-        assert_eq!(exec_res["stdout"], json!("hello-mcp"));
+            // 1. exec.
+            let exec_res = client
+                .call_tool_json(
+                    "exec",
+                    json!({
+                        "command": "printf 'hello-mcp'",
+                        "compact": false,
+                    }),
+                )
+                .await;
+            assert_eq!(exec_res["exit_code"], json!(0));
+            assert_eq!(exec_res["stdout"], json!("hello-mcp"));
 
-        // 2. exec_batch.
-        let batch = client
-            .call_tool_json(
-                "exec_batch",
-                json!({
-                    "commands": [
-                        { "name": "first", "command": "printf one" },
-                        { "name": "second", "command": "printf two" },
-                    ],
-                }),
-            )
-            .await;
-        assert_eq!(batch["ok"], json!(true));
-        assert_eq!(batch["succeeded"], json!(2));
-        assert_eq!(batch["results"][0]["stdout"], json!("one"));
-        assert_eq!(batch["results"][1]["stdout"], json!("two"));
+            // 2. exec_batch.
+            let batch = client
+                .call_tool_json(
+                    "exec_batch",
+                    json!({
+                        "commands": [
+                            { "name": "first", "command": "printf one" },
+                            { "name": "second", "command": "printf two" },
+                        ],
+                    }),
+                )
+                .await;
+            assert_eq!(batch["ok"], json!(true));
+            assert_eq!(batch["succeeded"], json!(2));
+            assert_eq!(batch["results"][0]["stdout"], json!("one"));
+            assert_eq!(batch["results"][1]["stdout"], json!("two"));
 
-        // 3. job_start + log_read + job_wait + job_list + job_kill.
-        let bg = client
-            .call_tool_json(
-                "job_start",
-                json!({
-                    "command": "printf 'BOOT_READY\\n'; sleep 10",
-                    "ready": { "text": "BOOT_READY", "wait_ms": 10_000 },
-                }),
-            )
-            .await;
-        assert_eq!(bg["wait_reason"], json!("matched"));
-        let job_id = bg["job_id"].as_str().unwrap().to_string();
+            // 3. job_start + log_read + job_wait + job_list + job_kill.
+            let bg = client
+                .call_tool_json(
+                    "job_start",
+                    json!({
+                        "command": "printf 'BOOT_READY\\n'; sleep 10",
+                        "ready": { "text": "BOOT_READY", "wait_ms": 10_000 },
+                    }),
+                )
+                .await;
+            assert_eq!(bg["wait_reason"], json!("matched"));
+            let job_id = bg["job_id"].as_str().unwrap().to_string();
 
-        let snap = client
-            .call_tool_json("log_read", json!({ "job_id": job_id, "offset_bytes": 0 }))
-            .await;
-        assert!(snap["stdout"].as_str().unwrap().contains("BOOT_READY"));
+            let snap = client
+                .call_tool_json("log_read", json!({ "job_id": job_id, "offset_bytes": 0 }))
+                .await;
+            assert!(snap["stdout"].as_str().unwrap().contains("BOOT_READY"));
 
-        let list = client
-            .call_tool_json("job_list", json!({ "status": "running" }))
-            .await;
-        assert!(
-            list["jobs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|j| j["job_id"].as_str() == Some(job_id.as_str()))
-        );
+            let list = client
+                .call_tool_json("job_list", json!({ "status": "running" }))
+                .await;
+            assert!(
+                list["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|j| j["job_id"].as_str() == Some(job_id.as_str()))
+            );
 
-        let killed = client
-            .call_tool_json("job_kill", json!({ "job_id": job_id, "discard": true }))
-            .await;
-        assert_eq!(killed["discarded"], json!(true));
+            let killed = client
+                .call_tool_json("job_kill", json!({ "job_id": job_id, "discard": true }))
+                .await;
+            assert_eq!(killed["discarded"], json!(true));
 
-        // Short background job observed to completion via job_wait.
-        let quick = client
-            .call_tool_json("job_start", json!({ "command": "printf 'DONE_WAIT'" }))
-            .await;
-        let quick_id = quick["job_id"].as_str().unwrap().to_string();
-        let waited = client
-            .call_tool_json("job_wait", json!({ "job_id": quick_id, "wait_ms": 10_000 }))
-            .await;
-        assert_eq!(waited["exit_code"], json!(0));
-        assert_eq!(waited["stdout"], json!("DONE_WAIT"));
+            // Short background job observed to completion via job_wait.
+            let quick = client
+                .call_tool_json("job_start", json!({ "command": "printf 'DONE_WAIT'" }))
+                .await;
+            let quick_id = quick["job_id"].as_str().unwrap().to_string();
+            let waited = client
+                .call_tool_json("job_wait", json!({ "job_id": quick_id, "wait_ms": 10_000 }))
+                .await;
+            assert_eq!(waited["exit_code"], json!(0));
+            assert_eq!(waited["stdout"], json!("DONE_WAIT"));
 
-        // 4. doctor (compact) + port_listeners on a live local TCP listener.
-        let doc = client
-            .call_tool_json("doctor", json!({ "which": "git", "compact": true }))
-            .await;
-        assert_eq!(doc["ok"], json!(true));
-        assert!(doc["bash_version"].is_string());
-        assert!(doc["legacy_fallback_encoding"].is_string());
-        assert!(doc.get("search_path").is_none());
+            // 4. doctor (compact) + port_listeners on a live local TCP listener.
+            let doc = client
+                .call_tool_json("doctor", json!({ "which": "git", "compact": true }))
+                .await;
+            assert_eq!(doc["ok"], json!(true));
+            assert!(doc["bash_version"].is_string());
+            assert!(doc["legacy_fallback_encoding"].is_string());
+            assert!(doc.get("search_path").is_none());
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let pl = client
-            .call_tool_json("port_listeners", json!({ "port": port, "compact": true }))
-            .await;
-        assert_eq!(pl["ok"], json!(true));
-        assert_eq!(pl["port"], json!(port));
-        let listeners = pl["port_listeners"]["listeners"].as_array().unwrap();
-        assert!(
-            listeners
-                .iter()
-                .any(|row| row["pid"].as_u64() == Some(u64::from(std::process::id())))
-        );
-        drop(listener);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let pl = client
+                .call_tool_json("port_listeners", json!({ "port": port, "compact": true }))
+                .await;
+            assert_eq!(pl["ok"], json!(true));
+            assert_eq!(pl["port"], json!(port));
+            let listeners = pl["port_listeners"]["listeners"].as_array().unwrap();
+            assert!(
+                listeners
+                    .iter()
+                    .any(|row| row["pid"].as_u64() == Some(u64::from(std::process::id())))
+            );
+            drop(listener);
 
-        drop(client);
-    })
+            drop(client);
+        },
+    )
     .await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn notifications_cancelled_triggers_foreground_handoff() {
-    run_in_memory_session(McpSessionConfig::default(), |mut client, _session| async move {
-        let _ = client
-            .request(
-                "initialize",
-                json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
-            )
-            .await;
-
-        let marker = std::env::temp_dir().join(format!("gbm-cancel-marker-{}", uuid::Uuid::new_v4()));
-        let marker_posix = marker.to_string_lossy().replace('\\', "/");
-
-        // Launch a long exec request so we can observe handoff via job_list after cancel.
-        let exec_req_id = 77u64;
-        client
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": exec_req_id,
-                "method": "tools/call",
-                "params": {
-                    "name": "exec",
-                    "arguments": {
-                        "command": format!("printf started > '{marker_posix}'; sleep 15"),
-                    },
-                },
-            }))
-            .await;
-
-        // Wait until Bash actually started running the command.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !marker.exists() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(marker.exists(), "command should have started before cancellation");
-
-        // Cancel the in-flight JSON-RPC request.
-        client
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": { "requestId": exec_req_id, "reason": "client cancelled" },
-            }))
-            .await;
-
-        // Poll job_list until the handed-off running job_id is visible.
-        let mut handed_job_id: Option<String> = None;
-        for _ in 0..80 {
-            let list = client
-                .call_tool_json("job_list", json!({ "status": "running" }))
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, _session| async move {
+            let _ = client
+                .request(
+                    "initialize",
+                    json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                )
                 .await;
-            if let Some(jid) = list["jobs"]
-                .as_array()
-                .and_then(|jobs| jobs.first())
-                .and_then(|j| j["job_id"].as_str())
-            {
-                handed_job_id = Some(jid.to_string());
-                break;
+
+            let marker =
+                std::env::temp_dir().join(format!("gbm-cancel-marker-{}", uuid::Uuid::new_v4()));
+            let marker_posix = marker.to_string_lossy().replace('\\', "/");
+
+            // Launch a long exec request so we can observe handoff via job_list after cancel.
+            let exec_req_id = 77u64;
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": exec_req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "exec",
+                        "arguments": {
+                            "command": format!("printf started > '{marker_posix}'; sleep 15"),
+                        },
+                    },
+                }))
+                .await;
+
+            // Wait until Bash actually started running the command.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !marker.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let jid = handed_job_id.expect("cancelled in-flight exec must hand off to a running job_id");
+            assert!(
+                marker.exists(),
+                "command should have started before cancellation"
+            );
 
-        let killed = client
-            .call_tool_json("job_kill", json!({ "job_id": jid, "discard": true }))
-            .await;
-        assert_eq!(killed["discarded"], json!(true));
-        let _ = std::fs::remove_file(&marker);
+            // Cancel the in-flight JSON-RPC request.
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": exec_req_id, "reason": "client cancelled" },
+                }))
+                .await;
 
-        drop(client);
-    })
+            // Poll job_list until the handed-off running job_id is visible.
+            let mut handed_job_id: Option<String> = None;
+            for _ in 0..80 {
+                let list = client
+                    .call_tool_json("job_list", json!({ "status": "running" }))
+                    .await;
+                if let Some(jid) = list["jobs"]
+                    .as_array()
+                    .and_then(|jobs| jobs.first())
+                    .and_then(|j| j["job_id"].as_str())
+                {
+                    handed_job_id = Some(jid.to_string());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let jid =
+                handed_job_id.expect("cancelled in-flight exec must hand off to a running job_id");
+
+            let killed = client
+                .call_tool_json("job_kill", json!({ "job_id": jid, "discard": true }))
+                .await;
+            assert_eq!(killed["discarded"], json!(true));
+            let _ = std::fs::remove_file(&marker);
+
+            drop(client);
+        },
+    )
     .await;
 }
 
@@ -627,128 +659,135 @@ async fn reverse_roots_list_invalidation_and_progress_heartbeat() {
     let dir_a_str = dir_a.to_string_lossy().into_owned();
     let dir_b_str = dir_b.to_string_lossy().into_owned();
 
-    run_in_memory_session(McpSessionConfig::default(), |mut client, _session| async move {
-        // Advertise roots capability during initialize.
-        let _ = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": { "roots": { "listChanged": true } },
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, _session| async move {
+            // Advertise roots capability during initialize.
+            let _ = client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "roots": { "listChanged": true } },
+                    }),
+                )
+                .await;
+
+            // Call exec without cwd and with _meta.progressToken; handle server's reverse roots/list request!
+            let call1_id = 101u64;
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": call1_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "exec",
+                        "arguments": { "command": "cygpath -aw ." },
+                        "_meta": { "progressToken": "prog-token-1" },
+                    },
+                }))
+                .await;
+
+            let mut progress_events = Vec::new();
+            let mut roots_calls = 0usize;
+            let call1_resp = loop {
+                let frame = client.read_frame().await;
+                if frame.get("method").and_then(Value::as_str) == Some("roots/list") {
+                    roots_calls += 1;
+                    let server_req_id = frame["id"].clone();
+                    client
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": server_req_id,
+                            "result": { "roots": [{ "uri": uri_a }] },
+                        }))
+                        .await;
+                } else if frame.get("method").and_then(Value::as_str)
+                    == Some("notifications/progress")
+                {
+                    progress_events.push(frame);
+                } else if frame.get("id") == Some(&json!(call1_id)) {
+                    break frame;
+                }
+            };
+            assert_eq!(roots_calls, 1);
+            let body1: Value =
+                serde_json::from_str(call1_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(body1["exit_code"], json!(0));
+            assert!(
+                body1["stdout"]
+                    .as_str()
+                    .unwrap()
+                    .trim()
+                    .eq_ignore_ascii_case(&dir_a_str),
+                "expected dir_a, got {body1}"
+            );
+            assert!(
+                progress_events.iter().any(|ev| {
+                    ev["params"]["progressToken"] == json!("prog-token-1")
+                        && ev["params"]["progress"].as_u64().is_some_and(|n| n >= 1)
+                        && ev["params"]["message"]
+                            .as_str()
+                            .is_some_and(|m| m.starts_with("running"))
                 }),
-            )
-            .await;
+                "expected at least one running progress heartbeat: {progress_events:?}"
+            );
 
-        // Call exec without cwd and with _meta.progressToken; handle server's reverse roots/list request!
-        let call1_id = 101u64;
-        client
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": call1_id,
-                "method": "tools/call",
-                "params": {
-                    "name": "exec",
-                    "arguments": { "command": "cygpath -aw ." },
-                    "_meta": { "progressToken": "prog-token-1" },
-                },
-            }))
-            .await;
+            // Notify roots/list_changed -> next exec must re-query roots/list and use dir_b.
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/roots/list_changed",
+                }))
+                .await;
 
-        let mut progress_events = Vec::new();
-        let mut roots_calls = 0usize;
-        let call1_resp = loop {
-            let frame = client.read_frame().await;
-            if frame.get("method").and_then(Value::as_str) == Some("roots/list") {
-                roots_calls += 1;
-                let server_req_id = frame["id"].clone();
-                client
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": server_req_id,
-                        "result": { "roots": [{ "uri": uri_a }] },
-                    }))
-                    .await;
-            } else if frame.get("method").and_then(Value::as_str) == Some("notifications/progress") {
-                progress_events.push(frame);
-            } else if frame.get("id") == Some(&json!(call1_id)) {
-                break frame;
-            }
-        };
-        assert_eq!(roots_calls, 1);
-        let body1: Value =
-            serde_json::from_str(call1_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body1["exit_code"], json!(0));
-        assert!(
-            body1["stdout"]
-                .as_str()
-                .unwrap()
-                .trim()
-                .eq_ignore_ascii_case(&dir_a_str),
-            "expected dir_a, got {body1}"
-        );
-        assert!(
-            progress_events.iter().any(|ev| {
-                ev["params"]["progressToken"] == json!("prog-token-1")
-                    && ev["params"]["progress"].as_u64().is_some_and(|n| n >= 1)
-                    && ev["params"]["message"]
-                        .as_str()
-                        .is_some_and(|m| m.starts_with("running"))
-            }),
-            "expected at least one running progress heartbeat: {progress_events:?}"
-        );
+            let call2_id = 102u64;
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": call2_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "exec",
+                        "arguments": { "command": "cygpath -aw ." },
+                    },
+                }))
+                .await;
 
-        // Notify roots/list_changed -> next exec must re-query roots/list and use dir_b.
-        client
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/roots/list_changed",
-            }))
-            .await;
+            let call2_resp = loop {
+                let frame = client.read_frame().await;
+                if frame.get("method").and_then(Value::as_str) == Some("roots/list") {
+                    roots_calls += 1;
+                    let server_req_id = frame["id"].clone();
+                    client
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": server_req_id,
+                            "result": { "roots": [{ "uri": uri_b }] },
+                        }))
+                        .await;
+                } else if frame.get("id") == Some(&json!(call2_id)) {
+                    break frame;
+                }
+            };
+            assert_eq!(roots_calls, 2);
+            let body2: Value =
+                serde_json::from_str(call2_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(body2["exit_code"], json!(0));
+            assert!(
+                body2["stdout"]
+                    .as_str()
+                    .unwrap()
+                    .trim()
+                    .eq_ignore_ascii_case(&dir_b_str),
+                "expected dir_b after invalidation, got {body2}"
+            );
 
-        let call2_id = 102u64;
-        client
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": call2_id,
-                "method": "tools/call",
-                "params": {
-                    "name": "exec",
-                    "arguments": { "command": "cygpath -aw ." },
-                },
-            }))
-            .await;
-
-        let call2_resp = loop {
-            let frame = client.read_frame().await;
-            if frame.get("method").and_then(Value::as_str) == Some("roots/list") {
-                roots_calls += 1;
-                let server_req_id = frame["id"].clone();
-                client
-                    .send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": server_req_id,
-                        "result": { "roots": [{ "uri": uri_b }] },
-                    }))
-                    .await;
-            } else if frame.get("id") == Some(&json!(call2_id)) {
-                break frame;
-            }
-        };
-        assert_eq!(roots_calls, 2);
-        let body2: Value =
-            serde_json::from_str(call2_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body2["exit_code"], json!(0));
-        assert!(
-            body2["stdout"]
-                .as_str()
-                .unwrap()
-                .trim()
-                .eq_ignore_ascii_case(&dir_b_str),
-            "expected dir_b after invalidation, got {body2}"
-        );
-
-        drop(client);
-    })
+            drop(client);
+        },
+    )
     .await;
 
     let _ = std::fs::remove_dir_all(&dir_a);
@@ -763,7 +802,8 @@ async fn doctor_and_wsl_doctor_cwd_timeout_return_unified_tool_error_json() {
     );
     assert_eq!(err_payload["isError"], Value::Bool(true));
     assert!(err_payload.get("structuredContent").is_none());
-    let body: Value = serde_json::from_str(err_payload["content"][0]["text"].as_str().unwrap()).unwrap();
+    let body: Value =
+        serde_json::from_str(err_payload["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["ok"], Value::Bool(false));
     assert!(body["hint"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(body.get("error_code").is_none());

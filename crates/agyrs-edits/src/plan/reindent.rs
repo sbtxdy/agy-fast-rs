@@ -125,8 +125,7 @@ pub(crate) fn reindent_replacement(
         && file_base_indent.contains(' '))
         || (target_base_indent.contains('\t') && target_base_indent.contains(' '))
         || (!file_base_indent.is_empty() && file_base_indent.contains('\t') != file_uses_tabs)
-        || (!target_base_indent.is_empty()
-            && target_base_indent.contains('\t') != file_uses_tabs)
+        || (!target_base_indent.is_empty() && target_base_indent.contains('\t') != file_uses_tabs)
         || raw_lines.iter().any(|&line| {
             if line.trim().is_empty() {
                 return false;
@@ -148,17 +147,17 @@ pub(crate) fn reindent_replacement(
         let ws = get_leading_whitespace(line);
         !ws.is_empty() && !ws.contains('\t')
     });
-    let target_step = if target_base_indent.contains('\t') || (raw_uses_tabs && !raw_uses_space_only)
-    {
-        4
-    } else {
-        let fallback = if (2..=8).contains(&target_base_cols) {
-            target_base_cols
+    let target_step =
+        if target_base_indent.contains('\t') || (raw_uses_tabs && !raw_uses_space_only) {
+            4
         } else {
-            file_step
+            let fallback = if (2..=8).contains(&target_base_cols) {
+                target_base_cols
+            } else {
+                file_step
+            };
+            detect_space_indent_step(&raw_lines, target_base_cols, fallback)
         };
-        detect_space_indent_step(&raw_lines, target_base_cols, fallback)
-    };
     let needs_col_scaling =
         has_mixed_tabs_or_style_diff || (!file_uses_tabs && target_step != file_step);
 

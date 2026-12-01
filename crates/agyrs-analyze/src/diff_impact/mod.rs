@@ -88,15 +88,17 @@ async fn resolve_target_repo_root(
                 .as_deref()
                 .filter(|d| *d != validated_cwd)
                 .or_else(|| {
-                    has_external.then(|| {
-                        abs_targets.first().map(|t| {
-                            if t.is_dir() {
-                                t.as_path()
-                            } else {
-                                t.parent().unwrap_or(t.as_path())
-                            }
+                    has_external
+                        .then(|| {
+                            abs_targets.first().map(|t| {
+                                if t.is_dir() {
+                                    t.as_path()
+                                } else {
+                                    t.parent().unwrap_or(t.as_path())
+                                }
+                            })
                         })
-                    }).flatten()
+                        .flatten()
                 });
             if let Some(dir) = fallback_dir
                 && let Ok(root) = resolve_repo_root(dir, deadline).await
@@ -108,7 +110,11 @@ async fn resolve_target_repo_root(
     }
 }
 
-fn skipped_pair(diff: ParsedFileDiff, ast_supported: bool, skipped_reason: Option<String>) -> FileVersionPair {
+fn skipped_pair(
+    diff: ParsedFileDiff,
+    ast_supported: bool,
+    skipped_reason: Option<String>,
+) -> FileVersionPair {
     FileVersionPair {
         diff,
         old_text: None,
@@ -294,7 +300,9 @@ pub async fn run_diff_impact_request(
     // Verified diff_impact result cache (only when OS file watcher is live + Git HEAD/refs/index verified).
     let extra_refs: Vec<&str> = match base_spec.as_ref() {
         Some(BaseRefSpec::Single(r)) => vec![r.as_str()],
-        Some(BaseRefSpec::TwoDot { left, right, .. } | BaseRefSpec::ThreeDot { left, right, .. }) => {
+        Some(
+            BaseRefSpec::TwoDot { left, right, .. } | BaseRefSpec::ThreeDot { left, right, .. },
+        ) => {
             vec![left.as_str(), right.as_str()]
         }
         Some(BaseRefSpec::ThreeDotWorktree { left, .. }) => vec![left.as_str()],
@@ -498,38 +506,36 @@ pub async fn run_diff_impact_request(
     let mut seen_paths: HashSet<String> = HashSet::with_capacity(parsed_files.len());
     let mut ast_analyzed_count = 0usize;
 
-    let mut enqueue_fetch = |source: &ContentSource,
-                             rel_path: &str,
-                             oid_hex: Option<&str>|
-     -> FetchSlot {
-        if rel_path.is_empty() {
-            return FetchSlot::None;
-        }
-        match source {
-            ContentSource::Empty => FetchSlot::None,
-            ContentSource::Worktree => {
-                let idx = worktree_paths.len();
-                worktree_paths.push(rel_path.to_string());
-                FetchSlot::Worktree(idx)
+    let mut enqueue_fetch =
+        |source: &ContentSource, rel_path: &str, oid_hex: Option<&str>| -> FetchSlot {
+            if rel_path.is_empty() {
+                return FetchSlot::None;
             }
-            ContentSource::GitIndex => {
-                let idx = git_requests.len();
-                git_requests.push(BlobFetchRequest {
-                    spec: format!(":{rel_path}"),
-                    oid_hex: oid_hex.map(str::to_string),
-                });
-                FetchSlot::GitBlob(idx)
+            match source {
+                ContentSource::Empty => FetchSlot::None,
+                ContentSource::Worktree => {
+                    let idx = worktree_paths.len();
+                    worktree_paths.push(rel_path.to_string());
+                    FetchSlot::Worktree(idx)
+                }
+                ContentSource::GitIndex => {
+                    let idx = git_requests.len();
+                    git_requests.push(BlobFetchRequest {
+                        spec: format!(":{rel_path}"),
+                        oid_hex: oid_hex.map(str::to_string),
+                    });
+                    FetchSlot::GitBlob(idx)
+                }
+                ContentSource::GitRef(git_ref) => {
+                    let idx = git_requests.len();
+                    git_requests.push(BlobFetchRequest {
+                        spec: format!("{git_ref}:{rel_path}"),
+                        oid_hex: oid_hex.map(str::to_string),
+                    });
+                    FetchSlot::GitBlob(idx)
+                }
             }
-            ContentSource::GitRef(git_ref) => {
-                let idx = git_requests.len();
-                git_requests.push(BlobFetchRequest {
-                    spec: format!("{git_ref}:{rel_path}"),
-                    oid_hex: oid_hex.map(str::to_string),
-                });
-                FetchSlot::GitBlob(idx)
-            }
-        }
-    };
+        };
 
     for diff in parsed_files {
         if !diff.new_path.is_empty() {
@@ -607,9 +613,8 @@ pub async fn run_diff_impact_request(
     }
 
     let wt_root = repo_root.clone();
-    let wt_fut = tokio::task::spawn_blocking(move || {
-        batch_load_worktree_files(&wt_root, &worktree_paths)
-    });
+    let wt_fut =
+        tokio::task::spawn_blocking(move || batch_load_worktree_files(&wt_root, &worktree_paths));
     let git_fut = batch_load_git_blobs(&repo_root, git_requests, deadline);
     let (wt_join, mut git_results) = tokio::join!(wt_fut, git_fut);
     let mut wt_results = wt_join.unwrap_or_default();
@@ -714,30 +719,26 @@ pub async fn run_diff_impact_request(
             .map(|pair| analyze_file_symbols(pair, &repo_root, ast_analyzer.as_ref()))
             .collect();
 
-        let (
-            caller_reports,
-            caller_scan_truncated,
-            skipped_caller_symbols,
-            noise_skipped_symbols,
-        ) = if with_callers {
-            let collected = collect_caller_targets(&summaries);
-            let (reports, truncated) = scan_callers(
-                &repo_root,
-                &collected.targets,
-                max_callers_per_symbol,
-                ast_analyzer.as_ref(),
-                engine_for_callers,
-                deadline,
-            );
-            (
-                reports,
-                truncated,
-                collected.skipped_symbols,
-                collected.noise_skipped_symbols,
-            )
-        } else {
-            (Vec::new(), false, Vec::new(), Vec::new())
-        };
+        let (caller_reports, caller_scan_truncated, skipped_caller_symbols, noise_skipped_symbols) =
+            if with_callers {
+                let collected = collect_caller_targets(&summaries);
+                let (reports, truncated) = scan_callers(
+                    &repo_root,
+                    &collected.targets,
+                    max_callers_per_symbol,
+                    ast_analyzer.as_ref(),
+                    engine_for_callers,
+                    deadline,
+                );
+                (
+                    reports,
+                    truncated,
+                    collected.skipped_symbols,
+                    collected.noise_skipped_symbols,
+                )
+            } else {
+                (Vec::new(), false, Vec::new(), Vec::new())
+            };
 
         let rendered = format_diff_impact_output(&DiffImpactRenderInput {
             scope_label: &scope_label,
@@ -758,8 +759,7 @@ pub async fn run_diff_impact_request(
 
     match compute_result {
         Some((text, is_truncated)) => {
-            if !is_truncated
-                && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
+            if !is_truncated && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
             {
                 engine.put_diff_cache(key, text.clone());
             }

@@ -149,7 +149,9 @@ fn filters_multi_chunk_spilled_log_preserving_alignment_and_ansi() {
         } else if i == 11_999 {
             payload.push_str("NEEDLE-FINAL\x1b[0m\n");
         } else {
-            payload.push_str(&format!("noise-{i:05} abcdefghijklmnopqrstuvwxyz0123456789\n"));
+            payload.push_str(&format!(
+                "noise-{i:05} abcdefghijklmnopqrstuvwxyz0123456789\n"
+            ));
         }
     }
     ch.push(payload.as_bytes());
@@ -236,7 +238,10 @@ fn max_matches_with_context_never_leaks_over_quota_match_into_trailing_context()
         );
         assert_eq!(page1.text, expected_page1, "{name}: page1 text mismatch");
         assert_eq!(page1.match_count, 1, "{name}: page1 match_count mismatch");
-        assert!(page1.selection_truncated, "{name}: page1 must mark truncated");
+        assert!(
+            page1.selection_truncated,
+            "{name}: page1 must mark truncated"
+        );
         assert_eq!(
             page1.next_offset, expected_next as u64,
             "{name}: page1 next_offset mismatch"
@@ -258,7 +263,10 @@ fn max_matches_with_context_never_leaks_over_quota_match_into_trailing_context()
         );
         assert_eq!(page2.text, expected_page2, "{name}: page2 text mismatch");
         assert_eq!(page2.match_count, 1, "{name}: page2 match_count mismatch");
-        assert!(!page2.selection_truncated, "{name}: page2 must reach EOF cleanly");
+        assert!(
+            !page2.selection_truncated,
+            "{name}: page2 must reach EOF cleanly"
+        );
     }
 }
 
@@ -400,7 +408,10 @@ fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chu
         } else if i == 7_000 {
             ch.push(b"ctx-a\r\nctx-b\r\nANCHOR_END\r\nctx-c\r\n");
         } else {
-            ch.push(format!("normal filler line {i:06} with padding payload abcdefghijklmnop\n").as_bytes());
+            ch.push(
+                format!("normal filler line {i:06} with padding payload abcdefghijklmnop\n")
+                    .as_bytes(),
+            );
         }
     }
     ch.finish();
@@ -456,7 +467,11 @@ fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chu
 
     // 4. Combined inline flags disabling multiline (`(?i-m)^...`, `(?s-m)^...`, `(?-im)^...`)
     // must bypass BlockPrefilter so matches on later lines are never silently skipped.
-    for pat in ["(?i-m)^anchor_end$", "(?s-m)^ANCHOR_END$", "(?-im)^ANCHOR_END$"] {
+    for pat in [
+        "(?i-m)^anchor_end$",
+        "(?s-m)^ANCHOR_END$",
+        "(?-im)^ANCHOR_END$",
+    ] {
         let re = compile_log_pattern(pat, false).unwrap();
         assert!(
             crate::output::log_lines_fast::BlockPrefilter::from_regex(&re).is_none(),
@@ -469,7 +484,10 @@ fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chu
                 ..LineSelectParams::default()
             },
         );
-        assert_eq!(res.match_count, 1, "pattern {pat} must still match line 7000");
+        assert_eq!(
+            res.match_count, 1,
+            "pattern {pat} must still match line 7000"
+        );
         assert!(res.text.contains("ANCHOR_END"));
     }
 }

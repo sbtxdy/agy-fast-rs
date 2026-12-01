@@ -461,7 +461,15 @@ fn scan_sfc_top_tags(text: &str, include_svelte_landmarks: bool) -> Vec<SfcRawTa
         let is_svelte_landmark = include_svelte_landmarks
             && matches!(
                 tag_lower.as_str(),
-                "main" | "section" | "header" | "nav" | "article" | "aside" | "footer" | "form" | "dialog"
+                "main"
+                    | "section"
+                    | "header"
+                    | "nav"
+                    | "article"
+                    | "aside"
+                    | "footer"
+                    | "form"
+                    | "dialog"
             );
         if !is_sfc_section && !is_svelte_landmark {
             i = gt_pos + 1;
@@ -521,7 +529,10 @@ pub(crate) fn extract_sfc_sections(source: &str) -> SfcSections<'_> {
         }
         if tag.tag_lower == "script" {
             if !attr_has_word(tag.raw_attrs, "src") {
-                let line_offset = source[..inner_start].bytes().filter(|&b| b == b'\n').count();
+                let line_offset = source[..inner_start]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
                 scripts.push(SfcScriptBlock {
                     lang: detect_sfc_script_lang(tag.raw_attrs),
                     content,
@@ -603,7 +614,11 @@ pub(crate) fn extract_sfc_symbols(lines: &[&str], is_svelte: bool) -> Vec<Outlin
                 format_sfc_tag_label("template", tag.raw_attrs),
                 Vec::new(),
             ),
-            _ => ("tag".to_string(), format!("<{}>", tag.tag_lower), Vec::new()),
+            _ => (
+                "tag".to_string(),
+                format!("<{}>", tag.tag_lower),
+                Vec::new(),
+            ),
         };
 
         symbols.push(make_symbol(

@@ -215,7 +215,8 @@ fn read_auto_window_pages_mixed_utf8_and_gb18030_lines_without_mojibake() {
     ch.push(&gb_end);
     ch.finish();
 
-    let expected = "UTF8首行: 你好世界\n国标日志第二行内容\nUTF8第三行: 混合编码测试\n国标末尾中文结束";
+    let expected =
+        "UTF8首行: 你好世界\n国标日志第二行内容\nUTF8第三行: 混合编码测试\n国标末尾中文结束";
     for page_size in [1, 2, 3, 5, 7, 13, 64] {
         assert_eq!(
             page_all_with_fallback(&ch, page_size, GB18030),

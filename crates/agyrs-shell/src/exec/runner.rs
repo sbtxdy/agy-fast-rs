@@ -72,7 +72,8 @@ fn cleanup_failed_temp_script(temp_script: Option<PathBuf>) {
 }
 
 async fn spawn_failed(err: &std::io::Error, req: &LaunchRequest) -> LaunchError {
-    let desc = describe_spawn_failure(err, &req.cwd, &req.executable, req.runtime, req.one_shot).await;
+    let desc =
+        describe_spawn_failure(err, &req.cwd, &req.executable, req.runtime, req.one_shot).await;
     LaunchError {
         code: ErrorCode::SpawnFailed,
         message: desc.detail,
@@ -112,7 +113,13 @@ pub async fn launch(mut req: LaunchRequest) -> Result<Arc<ProcessHandle>, Launch
             session_close: req.session_close.clone(),
         };
         let wsl_res = tokio::task::spawn_blocking(move || {
-            spawn_wsl_process(&exe, &wsl_ctx_owned, &cmd_owned, stdin_owned.as_deref(), wsl_opts)
+            spawn_wsl_process(
+                &exe,
+                &wsl_ctx_owned,
+                &cmd_owned,
+                stdin_owned.as_deref(),
+                wsl_opts,
+            )
         })
         .await
         .map_err(|join_err| std::io::Error::other(format!("WSL spawn task panicked: {join_err}")))
@@ -139,9 +146,15 @@ pub async fn launch(mut req: LaunchRequest) -> Result<Arc<ProcessHandle>, Launch
         let stdin_owned = req.stdin.take();
         let spawn_res = tokio::task::spawn_blocking(move || {
             let prepared = match runtime {
-                Runtime::Bash => {
-                    prepare_bash_spawn(&exe, &cmd_owned, login, &cwd_owned, env, has_stdin, merge_stderr)
-                }
+                Runtime::Bash => prepare_bash_spawn(
+                    &exe,
+                    &cmd_owned,
+                    login,
+                    &cwd_owned,
+                    env,
+                    has_stdin,
+                    merge_stderr,
+                ),
                 Runtime::Pwsh => {
                     prepare_pwsh_spawn(&exe, &cmd_owned, &cwd_owned, env, has_stdin, merge_stderr)
                 }
@@ -151,7 +164,11 @@ pub async fn launch(mut req: LaunchRequest) -> Result<Arc<ProcessHandle>, Launch
                 Runtime::Wsl => unreachable!("handled above"),
             }?;
             match spawn_process(&prepared.spec) {
-                Ok(proc) => Ok((proc, stdin_owned.map(String::into_bytes), prepared.temp_script)),
+                Ok(proc) => Ok((
+                    proc,
+                    stdin_owned.map(String::into_bytes),
+                    prepared.temp_script,
+                )),
                 Err(err) => {
                     cleanup_failed_temp_script(prepared.temp_script);
                     Err(err)

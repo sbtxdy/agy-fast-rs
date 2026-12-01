@@ -54,7 +54,10 @@ fn enforces_non_interactive_overrides_defaults_and_omissions() {
     assert_eq!(built.get("AGYRS_SHELL_COMMAND_SCRIPT"), None);
     assert_eq!(built.get("AGYRS_SHELL_COMMAND_SOURCE"), None);
     assert_eq!(built.get("AGYRS_SHELL_COMPACT_DEFAULT"), None);
-    assert_eq!(built.get("AGYRS_SHELL_BASH"), Some(r"C:\Git\usr\bin\bash.exe"));
+    assert_eq!(
+        built.get("AGYRS_SHELL_BASH"),
+        Some(r"C:\Git\usr\bin\bash.exe")
+    );
 
     // Windows defaults filled
     assert_eq!(built.get("PATHEXT"), Some(DEFAULT_PATHEXT));
@@ -86,9 +89,19 @@ fn scrubs_credentials_only_when_enabled_and_honors_preserve_and_public_names() {
     assert_eq!(built.get("OPENAI_API_KEY"), None);
     assert_eq!(built.get("MY-API-KEY"), None);
     assert_eq!(built.get("SESSION_COOKIE"), None);
-    assert!(built.scrubbed_credentials.iter().any(|n| n == "OPENAI_API_KEY"));
+    assert!(
+        built
+            .scrubbed_credentials
+            .iter()
+            .any(|n| n == "OPENAI_API_KEY")
+    );
     assert!(built.scrubbed_credentials.iter().any(|n| n == "MY-API-KEY"));
-    assert!(built.scrubbed_credentials.iter().any(|n| n == "SESSION_COOKIE"));
+    assert!(
+        built
+            .scrubbed_credentials
+            .iter()
+            .any(|n| n == "SESSION_COOKIE")
+    );
 
     // Preserved and public config names survive
     assert_eq!(built.get("KEEP_TOKEN"), Some("kept-val"));
@@ -148,13 +161,21 @@ fn inserts_companion_dirs_before_system32_and_demotes_windowsapps_behind_real_py
     // Keeping WindowsApps order when opted in
     let mut host_keep = host.clone();
     host_keep.push(pair("AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER", "true"));
-    let kept = build_child_env_from(&host_keep, Some(&det), Some(Path::new(r"C:\Python312")), true);
+    let kept = build_child_env_from(
+        &host_keep,
+        Some(&det),
+        Some(Path::new(r"C:\Python312")),
+        true,
+    );
     let kept_parts: Vec<&str> = kept.get("PATH").unwrap().split(';').collect();
     let apps_pos = kept_parts
         .iter()
         .position(|d| is_windowsapps_dir(Path::new(d)))
         .unwrap();
-    let py_pos = kept_parts.iter().position(|d| *d == r"C:\Python312").unwrap();
+    let py_pos = kept_parts
+        .iter()
+        .position(|d| *d == r"C:\Python312")
+        .unwrap();
     assert!(apps_pos < py_pos);
 }
 
@@ -190,7 +211,10 @@ fn injects_utf8_home_for_non_ascii_userprofile_without_overwriting_explicit_home
     let built = build_child_env_from(&host, None, None, true);
     assert_eq!(built.get("HOME"), Some(non_ascii));
 
-    let host_explicit = vec![pair("USERPROFILE", non_ascii), pair("HOME", r"D:\custom-home")];
+    let host_explicit = vec![
+        pair("USERPROFILE", non_ascii),
+        pair("HOME", r"D:\custom-home"),
+    ];
     let kept = build_child_env_from(&host_explicit, None, None, true);
     assert_eq!(kept.get("HOME"), Some(r"D:\custom-home"));
 }
@@ -251,14 +275,16 @@ fn injects_utf8_lang_only_when_lang_and_lc_all_are_unset_or_empty() {
     assert_eq!(with_lc_all.get("LANG"), None);
     assert_eq!(with_lc_all.get("LC_ALL"), Some("C"));
 
-    let with_lower_lc_all = build_child_env_from(&[pair("lc_all", "en_US.UTF-8")], None, None, true);
+    let with_lower_lc_all =
+        build_child_env_from(&[pair("lc_all", "en_US.UTF-8")], None, None, true);
     assert_eq!(with_lower_lc_all.get("LANG"), None);
     assert_eq!(with_lower_lc_all.get("LC_ALL"), Some("en_US.UTF-8"));
 
     let with_empty_lang = build_child_env_from(&[pair("LANG", "")], None, None, true);
     assert_eq!(with_empty_lang.get("LANG"), Some("C.UTF-8"));
 
-    let with_both_empty = build_child_env_from(&[pair("LANG", ""), pair("LC_ALL", "")], None, None, true);
+    let with_both_empty =
+        build_child_env_from(&[pair("LANG", ""), pair("LC_ALL", "")], None, None, true);
     assert_eq!(with_both_empty.get("LANG"), Some("C.UTF-8"));
 
     let with_empty_lang_and_lc_all =
@@ -295,7 +321,11 @@ fn assert_exact_var(vars: &[(String, String)], key: &str, value: &str) {
         .filter(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    assert_eq!(matches, vec![(key, value)], "expected exact uppercase key {key}");
+    assert_eq!(
+        matches,
+        vec![(key, value)],
+        "expected exact uppercase key {key}"
+    );
 }
 
 #[test]
@@ -320,7 +350,8 @@ fn canonicalizes_case_sensitive_posix_keys_in_raw_vars() {
     assert_exact_var(&built.vars, "MSYSTEM", "CLANG64");
 
     // Blank/whitespace locale values trigger LANG=C.UTF-8 with exact uppercase keys.
-    let blank_locale = build_child_env_from(&[pair("Lang", "   "), pair("Lc_All", "")], None, None, true);
+    let blank_locale =
+        build_child_env_from(&[pair("Lang", "   "), pair("Lc_All", "")], None, None, true);
     assert_exact_var(&blank_locale.vars, "LANG", "C.UTF-8");
     assert_exact_var(&blank_locale.vars, "LC_ALL", "");
 
@@ -337,7 +368,8 @@ async fn real_git_bash_sees_canonical_uppercase_lang_lc_all_and_ci() {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
-    let Ok(det) = crate::env::detect_bash(false, Duration::from_secs(5), CancellationToken::new()).await
+    let Ok(det) =
+        crate::env::detect_bash(false, Duration::from_secs(5), CancellationToken::new()).await
     else {
         return;
     };
@@ -382,5 +414,8 @@ async fn real_git_bash_sees_canonical_uppercase_lang_lc_all_and_ci() {
     .expect("blocking bash probe task should not panic");
 
     assert_eq!(code, 0, "bash failed with output: {stdout:?}");
-    assert_eq!(stdout.trim(), "LANG=en_US.UTF-8|LC_ALL=C.UTF-8|CI=verify-test");
+    assert_eq!(
+        stdout.trim(),
+        "LANG=en_US.UTF-8|LC_ALL=C.UTF-8|CI=verify-test"
+    );
 }

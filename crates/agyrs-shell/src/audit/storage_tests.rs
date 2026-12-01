@@ -166,7 +166,10 @@ fn checks_audit_directory_writability_for_existing_missing_and_file_targets() {
     let check_missing = check_audit_directory_writable(&nested_missing);
     assert_eq!(check_missing.writable, None);
     assert_eq!(check_missing.parent_writable, Some(true));
-    assert_eq!(check_missing.checked_directory.as_deref(), Some(dir.as_path()));
+    assert_eq!(
+        check_missing.checked_directory.as_deref(),
+        Some(dir.as_path())
+    );
 
     let file_target = dir.join("not-a-dir");
     fs::write(&file_target, b"x").unwrap();
@@ -269,7 +272,9 @@ async fn spawn_audit_append_and_flush_audit_wait_for_cross_process_named_pipe_lo
         lock_acquired_at.elapsed()
     );
 
-    holder.join().expect("lock holder thread should finish cleanly");
+    holder
+        .join()
+        .expect("lock holder thread should finish cleanly");
 
     let lines: Vec<AuditRecord> = fs::read_to_string(&file)
         .expect("audit file must be written by the time flush_audit returns")
@@ -278,7 +283,10 @@ async fn spawn_audit_append_and_flush_audit_wait_for_cross_process_named_pipe_lo
         .collect();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].audit_id.as_deref(), Some("blocked-flush-1"));
-    assert_eq!(lines[0].command.as_deref(), Some("API_KEY=[REDACTED] echo ok"));
+    assert_eq!(
+        lines[0].command.as_deref(),
+        Some("API_KEY=[REDACTED] echo ok")
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

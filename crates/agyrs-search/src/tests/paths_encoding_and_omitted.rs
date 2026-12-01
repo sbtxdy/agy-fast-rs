@@ -63,12 +63,7 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
     let q5 = &out.text[q5_start..q6_start];
     let q6 = &out.text[q6_start..];
 
-    for (label, section) in [
-        ("content", q1),
-        ("files", q2),
-        ("count", q3),
-        ("glob", q5),
-    ] {
+    for (label, section) in [("content", q1), ("files", q2), ("count", q3), ("glob", q5)] {
         assert_eq!(
             section.matches("[Base: ").count(),
             1,
@@ -83,7 +78,10 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
 
     assert_eq!(q4.matches("[Base: ").count(), 1, "summary:\n{q4}");
     assert!(q4.contains(&expected_src_base), "summary:\n{q4}");
-    assert!(q4.contains("Total: 4 matches across 4 files"), "summary:\n{q4}");
+    assert!(
+        q4.contains("Total: 4 matches across 4 files"),
+        "summary:\n{q4}"
+    );
     assert!(q4.contains("ast/mod.rs (1)"), "summary:\n{q4}");
 
     assert_eq!(q6.matches("[Base: ").count(), 1, "deep-merge:\n{q6}");
@@ -220,7 +218,11 @@ async fn path_and_glob_match_both_cwd_and_search_root_bases_with_dir_pruning() {
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     let starts: Vec<usize> = (1..=10)
-        .map(|i| out.text.find(&format!("## Query {i} ")).expect("query start"))
+        .map(|i| {
+            out.text
+                .find(&format!("## Query {i} "))
+                .expect("query start")
+        })
         .collect();
     let section = |idx: usize| -> &str {
         let start = starts[idx];
@@ -255,8 +257,16 @@ async fn path_and_glob_match_both_cwd_and_search_root_bases_with_dir_pruning() {
         "dir pruning failed for !src/ignored/:\n{dir_sec}"
     );
 
-    assert!(section(7).contains("src/keep/app.ts"), "file-pos:\n{}", section(7));
-    assert!(section(8).contains("(no matches)"), "file-neg:\n{}", section(8));
+    assert!(
+        section(7).contains("src/keep/app.ts"),
+        "file-pos:\n{}",
+        section(7)
+    );
+    assert!(
+        section(8).contains("(no matches)"),
+        "file-neg:\n{}",
+        section(8)
+    );
     assert!(
         section(9).contains("(no matches)")
             && section(9).contains("targets paths outside path \"src\""),
@@ -271,7 +281,11 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
     ws.write_file("src/utf8.txt", "login UTF8_MARK 中文搜索\n");
     ws.write_bytes(
         "src/utf8_bom.txt",
-        &encode_text_buffer("login UTF8BOM_MARK 中文搜索\n", DetectedEncoding::Utf8, true),
+        &encode_text_buffer(
+            "login UTF8BOM_MARK 中文搜索\n",
+            DetectedEncoding::Utf8,
+            true,
+        ),
     );
     ws.write_bytes(
         "src/utf16le.txt",
@@ -291,7 +305,11 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
     );
     ws.write_bytes(
         "src/gbk.txt",
-        &encode_text_buffer("login GBK_MARK 中文搜索\n", DetectedEncoding::Gb18030, false),
+        &encode_text_buffer(
+            "login GBK_MARK 中文搜索\n",
+            DetectedEncoding::Gb18030,
+            false,
+        ),
     );
     ws.write_bytes("src/lossy.txt", b"login LOSSY_MARK \x80\xFF\n");
     ws.write_bytes("src/binary.bin", b"\x89PNG\r\n\x1a\n\x00\x00login\x00");
@@ -320,7 +338,11 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     let starts: Vec<usize> = (1..=6)
-        .map(|i| out.text.find(&format!("## Query {i} ")).expect("query start"))
+        .map(|i| {
+            out.text
+                .find(&format!("## Query {i} "))
+                .expect("query start")
+        })
         .collect();
     let section = |idx: usize| -> &str {
         let start = starts[idx];
@@ -336,7 +358,10 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
         "src/utf16be.txt",
         "src/gbk.txt",
     ] {
-        assert!(q_auto_cjk.contains(expected), "auto-cjk missing {expected}:\n{q_auto_cjk}");
+        assert!(
+            q_auto_cjk.contains(expected),
+            "auto-cjk missing {expected}:\n{q_auto_cjk}"
+        );
     }
     assert!(
         !q_auto_cjk.contains("[incomplete scan:") && !q_auto_cjk.contains("skipped"),
@@ -352,9 +377,15 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
         "src/gbk.txt",
         "src/lossy.txt",
     ] {
-        assert!(q_auto_ascii.contains(expected), "auto-ascii missing {expected}:\n{q_auto_ascii}");
+        assert!(
+            q_auto_ascii.contains(expected),
+            "auto-ascii missing {expected}:\n{q_auto_ascii}"
+        );
     }
-    assert!(!q_auto_ascii.contains("binary.bin"), "binary leaked:\n{q_auto_ascii}");
+    assert!(
+        !q_auto_ascii.contains("binary.bin"),
+        "binary leaked:\n{q_auto_ascii}"
+    );
     assert!(
         !q_auto_ascii.contains("[incomplete scan:"),
         "auto-ascii should not report incomplete scan:\n{q_auto_ascii}"
@@ -390,7 +421,10 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
     );
 
     let q_strict_utf8 = section(5);
-    assert!(q_strict_utf8.contains("src/utf8.txt"), "strict-utf8:\n{q_strict_utf8}");
+    assert!(
+        q_strict_utf8.contains("src/utf8.txt"),
+        "strict-utf8:\n{q_strict_utf8}"
+    );
     assert!(
         q_strict_utf8.contains("non-UTF-8"),
         "strict utf-8 should still report non-UTF-8 skip note:\n{q_strict_utf8}"
@@ -403,9 +437,18 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
 
     // Case A: omitted files escape [Base] -> explicitly label `(from cwd)`.
     let ws_escape = TempWorkspace::new("omitted-escape-base");
-    ws_escape.write_file("crates/agyrs-analyze/src/a1.rs", "const OM_HIT: usize = 1;\n");
-    ws_escape.write_file("crates/agyrs-analyze/src/a2.rs", "const OM_HIT: usize = 2;\n");
-    ws_escape.write_file("crates/agyrs-analyze/src/a3.rs", "const OM_HIT: usize = 3;\n");
+    ws_escape.write_file(
+        "crates/agyrs-analyze/src/a1.rs",
+        "const OM_HIT: usize = 1;\n",
+    );
+    ws_escape.write_file(
+        "crates/agyrs-analyze/src/a2.rs",
+        "const OM_HIT: usize = 2;\n",
+    );
+    ws_escape.write_file(
+        "crates/agyrs-analyze/src/a3.rs",
+        "const OM_HIT: usize = 3;\n",
+    );
     ws_escape.write_file("crates/agyrs-edits/src/e1.rs", "const OM_HIT: usize = 4;\n");
     ws_escape.write_file("crates/agyrs-edits/src/e2.rs", "const OM_HIT: usize = 5;\n");
     ws_escape.write_file("tests/integration.rs", "const OM_HIT: usize = 6;\n");
@@ -423,7 +466,9 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     .await;
     assert!(!out_escape.is_error, "{}", out_escape.text);
     assert!(
-        out_escape.text.contains("[Base: \"crates/agyrs-analyze/src\"]"),
+        out_escape
+            .text
+            .contains("[Base: \"crates/agyrs-analyze/src\"]"),
         "{}",
         out_escape.text
     );
@@ -437,12 +482,30 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
 
     // Case B: all omitted files remain under [Base] -> strip Base and label `(under Base)`.
     let ws_under = TempWorkspace::new("omitted-under-base");
-    ws_under.write_file("crates/agyrs-analyze/src/a_one/f1.rs", "const OM_HIT: usize = 1;\n");
-    ws_under.write_file("crates/agyrs-analyze/src/a_two/f2.rs", "const OM_HIT: usize = 2;\n");
-    ws_under.write_file("crates/agyrs-analyze/src/a_two/f3.rs", "const OM_HIT: usize = 3;\n");
-    ws_under.write_file("crates/agyrs-analyze/src/dep_graph/g1.rs", "const OM_HIT: usize = 4;\n");
-    ws_under.write_file("crates/agyrs-analyze/src/dep_graph/g2.rs", "const OM_HIT: usize = 5;\n");
-    ws_under.write_file("crates/agyrs-analyze/src/diff_impact/d1.rs", "const OM_HIT: usize = 6;\n");
+    ws_under.write_file(
+        "crates/agyrs-analyze/src/a_one/f1.rs",
+        "const OM_HIT: usize = 1;\n",
+    );
+    ws_under.write_file(
+        "crates/agyrs-analyze/src/a_two/f2.rs",
+        "const OM_HIT: usize = 2;\n",
+    );
+    ws_under.write_file(
+        "crates/agyrs-analyze/src/a_two/f3.rs",
+        "const OM_HIT: usize = 3;\n",
+    );
+    ws_under.write_file(
+        "crates/agyrs-analyze/src/dep_graph/g1.rs",
+        "const OM_HIT: usize = 4;\n",
+    );
+    ws_under.write_file(
+        "crates/agyrs-analyze/src/dep_graph/g2.rs",
+        "const OM_HIT: usize = 5;\n",
+    );
+    ws_under.write_file(
+        "crates/agyrs-analyze/src/diff_impact/d1.rs",
+        "const OM_HIT: usize = 6;\n",
+    );
 
     let out_under = run_batch_search(
         json!({
@@ -457,7 +520,9 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     .await;
     assert!(!out_under.is_error, "{}", out_under.text);
     assert!(
-        out_under.text.contains("[Base: \"crates/agyrs-analyze/src\"]"),
+        out_under
+            .text
+            .contains("[Base: \"crates/agyrs-analyze/src\"]"),
         "{}",
         out_under.text
     );
@@ -472,11 +537,26 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     // Case C: all omitted files fall into single top-level `crates/` -> adaptively drill down.
     let ws_drill = TempWorkspace::new("omitted-adaptive-drill");
     ws_drill.write_file("alpha.rs", "const DRILL_HIT: usize = 0;\n");
-    ws_drill.write_file("crates/agyrs-search/src/s1.rs", "const DRILL_HIT: usize = 1;\n");
-    ws_drill.write_file("crates/agyrs-search/src/s2.rs", "const DRILL_HIT: usize = 2;\n");
-    ws_drill.write_file("crates/agyrs-search/src/s3.rs", "const DRILL_HIT: usize = 3;\n");
-    ws_drill.write_file("crates/agyrs-outline/src/o1.rs", "const DRILL_HIT: usize = 4;\n");
-    ws_drill.write_file("crates/agyrs-outline/src/o2.rs", "const DRILL_HIT: usize = 5;\n");
+    ws_drill.write_file(
+        "crates/agyrs-search/src/s1.rs",
+        "const DRILL_HIT: usize = 1;\n",
+    );
+    ws_drill.write_file(
+        "crates/agyrs-search/src/s2.rs",
+        "const DRILL_HIT: usize = 2;\n",
+    );
+    ws_drill.write_file(
+        "crates/agyrs-search/src/s3.rs",
+        "const DRILL_HIT: usize = 3;\n",
+    );
+    ws_drill.write_file(
+        "crates/agyrs-outline/src/o1.rs",
+        "const DRILL_HIT: usize = 4;\n",
+    );
+    ws_drill.write_file(
+        "crates/agyrs-outline/src/o2.rs",
+        "const DRILL_HIT: usize = 5;\n",
+    );
 
     let out_drill = run_batch_search(
         json!({
@@ -502,8 +582,14 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     // Case D: single deep branch drills all the way to the leaf directory.
     let ws_leaf = TempWorkspace::new("omitted-leaf-drill");
     ws_leaf.write_file("alpha.rs", "const LEAF_HIT: usize = 0;\n");
-    ws_leaf.write_file("crates/agyrs-search/src/scan/a.rs", "const LEAF_HIT: usize = 1;\n");
-    ws_leaf.write_file("crates/agyrs-search/src/scan/b.rs", "const LEAF_HIT: usize = 2;\n");
+    ws_leaf.write_file(
+        "crates/agyrs-search/src/scan/a.rs",
+        "const LEAF_HIT: usize = 1;\n",
+    );
+    ws_leaf.write_file(
+        "crates/agyrs-search/src/scan/b.rs",
+        "const LEAF_HIT: usize = 2;\n",
+    );
 
     let out_leaf = run_batch_search(
         json!({
@@ -618,7 +704,8 @@ async fn content_mode_truncation_reports_total_files_and_omitted_dirs_for_max_re
         out_budget.text
     );
     assert!(
-        out_budget.text.contains("omitted dirs:") && out_budget.text.contains("crates/agyrs-search/"),
+        out_budget.text.contains("omitted dirs:")
+            && out_budget.text.contains("crates/agyrs-search/"),
         "budget-packed notice should include omitted dirs distribution:\n{}",
         out_budget.text
     );

@@ -10,11 +10,13 @@ use crate::session::outcomes::{
     BatchFailureRow, BatchHandoffRow, BatchNotStartedItem, BatchNotStartedRow, BatchOutcome,
     BatchSuccessLogRow,
 };
-use crate::session::service::{ExecuteRequest, ExecutionService, validate_execute_request_with_cache};
+use crate::session::service::{
+    ExecuteRequest, ExecutionService, validate_execute_request_with_cache,
+};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    FOREGROUND_MS, HEARTBEAT_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
-    QUEUE_FLOOR_MS,
+    FOREGROUND_MS, HEARTBEAT_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS,
+    MIN_TIMEOUT_MS, QUEUE_FLOOR_MS,
 };
 use crate::shared::present::exceeds_screen_budget;
 use crate::shared::preview::{clip_json_utf8_bytes, clip_utf16};
@@ -73,7 +75,10 @@ pub struct PreparedBatchItem {
     pub filter: Option<Regex>,
 }
 
-fn merge_exec_options(base: Option<&ExecOptions>, override_opts: Option<&ExecOptions>) -> ExecOptions {
+fn merge_exec_options(
+    base: Option<&ExecOptions>,
+    override_opts: Option<&ExecOptions>,
+) -> ExecOptions {
     let b = base.cloned().unwrap_or_default();
     let Some(o) = override_opts else {
         return b;
@@ -106,7 +111,9 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
     if let Some(c) = req.concurrency
         && (c == 0 || c > MAX_CONCURRENCY)
     {
-        return Err(format!("concurrency must be between 1 and {MAX_CONCURRENCY}."));
+        return Err(format!(
+            "concurrency must be between 1 and {MAX_CONCURRENCY}."
+        ));
     }
     if let Some(fms) = req.foreground_wait_ms
         && (fms <= QUEUE_FLOOR_MS || fms > FOREGROUND_MS)
@@ -197,7 +204,10 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         Some(code) => (Some(code.to_string()), None),
         None => (None, result.get("exit_code").cloned()),
     };
-    let log_id = result.get("log_id").and_then(Value::as_str).map(str::to_string);
+    let log_id = result
+        .get("log_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let mut diagnostic = None;
     for field in ["hint", "stderr_tail", "stderr", "stdout_tail", "stdout"] {
         let Some(raw) = result.get(field).and_then(Value::as_str) else {
@@ -319,7 +329,9 @@ async fn run_batch_worker(shared: Arc<BatchWorkerShared>) {
                 ErrorCode::ExecCancelled,
                 "This item was not dispatched. It can be retried individually.",
             ))
-        } else if shared.batch_deadline.saturating_duration_since(Instant::now())
+        } else if shared
+            .batch_deadline
+            .saturating_duration_since(Instant::now())
             <= Duration::from_millis(QUEUE_FLOOR_MS)
         {
             Some((
@@ -399,15 +411,23 @@ pub async fn run_batch(
     compact_screen_budget: Option<usize>,
 ) -> Value {
     let started = Instant::now();
-    let effective_budget_ms = req.foreground_wait_ms.unwrap_or(FOREGROUND_MS).min(FOREGROUND_MS);
+    let effective_budget_ms = req
+        .foreground_wait_ms
+        .unwrap_or(FOREGROUND_MS)
+        .min(FOREGROUND_MS);
     let batch_deadline = started + Duration::from_millis(effective_budget_ms);
-    let worker_count = req.concurrency.unwrap_or(MAX_CONCURRENCY).min(items.len()).max(1);
+    let worker_count = req
+        .concurrency
+        .unwrap_or(MAX_CONCURRENCY)
+        .min(items.len())
+        .max(1);
     let fail_fast = req.fail_fast.unwrap_or(false);
     let omit_passing_output = req.omit_passing_output.unwrap_or(false);
 
     let results_slot: Arc<Mutex<Vec<Option<BatchSlot>>>> =
         Arc::new(Mutex::new((0..items.len()).map(|_| None).collect()));
-    let deferred_logs: Arc<Mutex<HashMap<usize, DeferredScreenLog>>> = Arc::new(Mutex::new(HashMap::new()));
+    let deferred_logs: Arc<Mutex<HashMap<usize, DeferredScreenLog>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let shared = Arc::new(BatchWorkerShared {
         svc: Arc::clone(service),
         items: Arc::new(items.to_vec()),
@@ -476,7 +496,10 @@ pub async fn run_batch(
         } else if res.get("status").and_then(Value::as_str) == Some("not_started") {
             not_started.push(BatchNotStartedRow {
                 index: row_idx,
-                error_code: res.get("error_code").and_then(Value::as_str).map(str::to_string),
+                error_code: res
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             });
         } else if is_batch_failure(&res, clean_success) {
             failure_summary.push(summarize_failure_row(&res));
@@ -516,7 +539,8 @@ pub async fn run_batch(
         let Some(budget) = compact_screen_budget else {
             return outcome.into_value();
         };
-        let initial = serde_json::to_value(&outcome).expect("BatchOutcome serialization is infallible");
+        let initial =
+            serde_json::to_value(&outcome).expect("BatchOutcome serialization is infallible");
         if !exceeds_screen_budget(&initial, budget, false) {
             return initial;
         }
@@ -531,7 +555,11 @@ pub async fn run_batch(
             if !keep_omitted_passing_compact {
                 retainer.retain_into(service.jobs(), item);
             }
-            if let Some(log_id) = item.get("log_id").and_then(Value::as_str).map(str::to_string) {
+            if let Some(log_id) = item
+                .get("log_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
                 if let Some(fail_row) = outcome
                     .failure_summary
                     .iter_mut()
@@ -539,9 +567,10 @@ pub async fn run_batch(
                 {
                     fail_row.log_id = Some(log_id);
                 } else {
-                    outcome
-                        .success_log_summary
-                        .push(BatchSuccessLogRow { index: *idx, log_id });
+                    outcome.success_log_summary.push(BatchSuccessLogRow {
+                        index: *idx,
+                        log_id,
+                    });
                 }
             }
         }

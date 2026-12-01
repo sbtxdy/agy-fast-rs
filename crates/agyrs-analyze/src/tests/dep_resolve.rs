@@ -318,7 +318,10 @@ fn resolves_tsconfig_references_extends_and_dts_files() {
 #[test]
 fn resolves_rust_without_sibling_hijack_and_supports_2018_nested_submodules() {
     let dir = TempDirGuard::new("resolve-rust-2018");
-    dir.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
 
     let known: HashSet<String> = [
         "src/lib.rs",
@@ -492,10 +495,7 @@ async fn dep_graph_resolves_js_ts_monorepo_workspaces_and_pnpm_workspace() {
         "packages/shared/src/math.ts",
         "export function add(a: number, b: number): number { return a + b; }\n",
     );
-    npm_dir.write(
-        "apps/web/package.json",
-        r#"{ "name": "@org/web" }"#,
-    );
+    npm_dir.write("apps/web/package.json", r#"{ "name": "@org/web" }"#);
     npm_dir.write(
         "apps/web/src/main.ts",
         "\

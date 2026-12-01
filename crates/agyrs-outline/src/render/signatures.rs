@@ -349,7 +349,8 @@ fn extract_signature_lines(
                 if in_decorator {
                     state.scan_hash_line(line, false);
                     sig_lines.push(line.trim_end().to_string());
-                    if state.paren_depth == 0 && state.bracket_depth == 0 && state.brace_depth == 0 {
+                    if state.paren_depth == 0 && state.bracket_depth == 0 && state.brace_depth == 0
+                    {
                         in_decorator = false;
                     }
                     continue;

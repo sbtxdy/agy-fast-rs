@@ -307,7 +307,10 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
         let prod_lines = production_lines(&path, &rel_posix, &content, &mut violations);
 
         seen_prod_files.insert(rel_posix.clone());
-        let ceiling = ratchet.get(rel_posix.as_str()).copied().unwrap_or(MAX_PROD_LINES);
+        let ceiling = ratchet
+            .get(rel_posix.as_str())
+            .copied()
+            .unwrap_or(MAX_PROD_LINES);
         if prod_lines.len() > ceiling {
             violations.push(format!(
                 "{rel_posix}: {} production lines exceeds ceiling {ceiling}",
@@ -327,7 +330,10 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
                     || trimmed.contains("unsafe fn ")
                     || trimmed.contains("unsafe impl ")
                 {
-                    violations.push(format!("{rel_posix}:{} unsafe usage outside src/win32/", idx + 1));
+                    violations.push(format!(
+                        "{rel_posix}:{} unsafe usage outside src/win32/",
+                        idx + 1
+                    ));
                 }
             }
         }

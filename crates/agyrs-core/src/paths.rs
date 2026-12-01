@@ -216,10 +216,7 @@ pub fn normalize_msys_path(p: &str) -> Cow<'_, str> {
         return Cow::Borrowed(p);
     }
     let b = p.as_bytes();
-    if b.len() >= 2
-        && b[0] == b'/'
-        && b[1].is_ascii_alphabetic()
-        && (b.len() == 2 || b[2] == b'/')
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
     {
         let drive = (b[1] as char).to_ascii_uppercase();
         let rest = if b.len() > 3 { &p[3..] } else { "" };
@@ -525,9 +522,7 @@ pub fn detect_unsafe_fallback_cwd(
     plugin_root: Option<&Path>,
 ) -> Option<String> {
     let canon = canonicalize_best_effort(current_cwd);
-    if is_installed_plugin_path(&canon)
-        || plugin_root.is_some_and(|pr| is_same_dir(&canon, pr))
-    {
+    if is_installed_plugin_path(&canon) || plugin_root.is_some_and(|pr| is_same_dir(&canon, pr)) {
         return Some(format!(
             "the MCP server started inside the plugin directory ({})",
             canon.display()
@@ -573,11 +568,12 @@ pub fn normalize_abs_target(raw: Option<&Value>) -> Option<PathBuf> {
         return None;
     }
     let msys_norm = normalize_msys_path(s);
-    let expanded = if msys_norm == "~" || msys_norm.starts_with("~/") || msys_norm.starts_with("~\\") {
-        expand_tilde(&msys_norm).to_string_lossy().into_owned()
-    } else {
-        msys_norm.into_owned()
-    };
+    let expanded =
+        if msys_norm == "~" || msys_norm.starts_with("~/") || msys_norm.starts_with("~\\") {
+            expand_tilde(&msys_norm).to_string_lossy().into_owned()
+        } else {
+            msys_norm.into_owned()
+        };
     if is_windows_drive_relative_path(&expanded) || !is_full_abs_path(&expanded) {
         return None;
     }

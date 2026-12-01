@@ -14,7 +14,10 @@ pub fn is_network_path(path: &str) -> bool {
         return false;
     }
     // Check Win32 device / extended-length prefix: `\\?\` or `\\.\` (with `/` or `\`).
-    if (bytes[2] == b'?' || bytes[2] == b'.') && bytes.len() >= 4 && (bytes[3] == b'\\' || bytes[3] == b'/') {
+    if (bytes[2] == b'?' || bytes[2] == b'.')
+        && bytes.len() >= 4
+        && (bytes[3] == b'\\' || bytes[3] == b'/')
+    {
         let rest = &path[4..];
         let Some(after_unc) = rest.get(..3) else {
             return false;
@@ -67,7 +70,10 @@ pub fn parse_msys_drive_path(raw: &str) -> Option<(char, Option<&str>)> {
     }
     match bytes.get(1) {
         None => Some(((drive as char).to_ascii_uppercase(), None)),
-        Some(b'/') => Some(((drive as char).to_ascii_uppercase(), Some(&after_prefix[2..]))),
+        Some(b'/') => Some((
+            (drive as char).to_ascii_uppercase(),
+            Some(&after_prefix[2..]),
+        )),
         _ => None,
     }
 }
@@ -171,18 +177,30 @@ pub fn split_windows_root(slashed: &str) -> (String, &str, bool) {
         if has_drive_prefix(rest) {
             let has_sep = rest.as_bytes().get(2) == Some(&b'\\');
             let root_len = if has_sep { 7 } else { 6 };
-            return (slashed[..root_len].to_string(), &slashed[root_len..], has_sep);
+            return (
+                slashed[..root_len].to_string(),
+                &slashed[root_len..],
+                has_sep,
+            );
         }
         if let Some((dev, after)) = rest.split_once('\\')
             && !dev.is_empty()
         {
-            return (format!("{prefix}{dev}\\"), after.trim_start_matches('\\'), true);
+            return (
+                format!("{prefix}{dev}\\"),
+                after.trim_start_matches('\\'),
+                true,
+            );
         }
         return (prefix.to_string(), rest, true);
     }
     if has_drive_prefix(slashed) {
         let has_sep = slashed.as_bytes().get(2) == Some(&b'\\');
-        let root = if has_sep { &slashed[..3] } else { &slashed[..2] };
+        let root = if has_sep {
+            &slashed[..3]
+        } else {
+            &slashed[..2]
+        };
         let tail = &slashed[root.len()..];
         return (root.to_string(), tail, has_sep);
     }
@@ -194,7 +212,8 @@ pub fn split_windows_root(slashed: &str) -> (String, &str, bool) {
 
 pub fn is_transient_sharing_error(err: &std::io::Error) -> bool {
     // Windows ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33).
-    err.kind() == std::io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Retries a synchronous filesystem operation on transient Windows sharing/AV locks with
@@ -304,8 +323,20 @@ mod tests {
                 true,
                 r"\\?\C:\repo",
             ),
-            (r"\\?\C:\a\..\..\b", r"\\?\C:\", r"a\..\..\b", true, r"\\?\C:\b"),
-            (r"\\.\pipe\demo", r"\\.\pipe\", "demo", true, r"\\.\pipe\demo"),
+            (
+                r"\\?\C:\a\..\..\b",
+                r"\\?\C:\",
+                r"a\..\..\b",
+                true,
+                r"\\?\C:\b",
+            ),
+            (
+                r"\\.\pipe\demo",
+                r"\\.\pipe\",
+                "demo",
+                true,
+                r"\\.\pipe\demo",
+            ),
             (
                 r"\\.\pipe\a\..\..\b",
                 r"\\.\pipe\",
@@ -330,11 +361,17 @@ mod tests {
         ];
         for (input, exp_root, exp_tail, exp_rooted, exp_joined) in cases {
             let (root, tail, rooted) = split_windows_root(input);
-            assert_eq!((root.as_str(), tail, rooted), (exp_root, exp_tail, exp_rooted));
+            assert_eq!(
+                (root.as_str(), tail, rooted),
+                (exp_root, exp_tail, exp_rooted)
+            );
             let collapsed = collapse_windows_segments(tail, rooted);
             assert_eq!(format!("{root}{collapsed}"), exp_joined);
         }
-        assert_eq!(split_windows_root(r"\\.\C:"), (r"\\.\C:".to_string(), "", false));
+        assert_eq!(
+            split_windows_root(r"\\.\C:"),
+            (r"\\.\C:".to_string(), "", false)
+        );
     }
 
     #[test]
@@ -382,11 +419,17 @@ mod tests {
         assert!(is_self_contained_windows_cwd("//?/UNC/server/share"));
 
         assert!(!is_network_path(r"\\?\C:"));
-        assert_eq!(split_windows_root(r"\\?\C:"), (r"\\?\C:".to_string(), "", false));
+        assert_eq!(
+            split_windows_root(r"\\?\C:"),
+            (r"\\?\C:".to_string(), "", false)
+        );
 
         let slashed = "//?/C:/work/../repo".replace('/', "\\");
         let (root, tail, rooted) = split_windows_root(&slashed);
-        assert_eq!((root.as_str(), tail, rooted), (r"\\?\C:\", r"work\..\repo", true));
+        assert_eq!(
+            (root.as_str(), tail, rooted),
+            (r"\\?\C:\", r"work\..\repo", true)
+        );
         assert_eq!(
             format!("{root}{}", collapse_windows_segments(tail, rooted)),
             r"\\?\C:\repo"

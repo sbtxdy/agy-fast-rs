@@ -33,9 +33,16 @@ pub(crate) fn disambiguate_by_start_line_only(
         return None;
     }
 
-    let first_idx = match_start_lines.iter().position(|&line| line >= req_start)?;
+    let first_idx = match_start_lines
+        .iter()
+        .position(|&line| line >= req_start)?;
     let first_line = match_start_lines[first_idx];
-    if match_start_lines.iter().filter(|&&l| l == first_line).count() == 1 {
+    if match_start_lines
+        .iter()
+        .filter(|&&l| l == first_line)
+        .count()
+        == 1
+    {
         return Some((
             first_idx,
             format!("first match from L{req_start} at L{first_line}"),
@@ -170,19 +177,23 @@ fn strip_trailing_ws_text(text: &str) -> String {
 pub(crate) fn match_trailing_ws_fallback(
     ctx: &HunkMatchContext<'_>,
 ) -> Option<(Vec<MatchSpan>, Option<String>)> {
-    let tw_mapped = TrailingWsMap::from_text(&ctx.normalized_content[ctx.window_start..ctx.window_end]);
+    let tw_mapped =
+        TrailingWsMap::from_text(&ctx.normalized_content[ctx.window_start..ctx.window_end]);
     let tw_target = strip_trailing_ws_text(ctx.norm_target);
     if !tw_target.chars().any(|c| !c.is_whitespace()) {
         return None;
     }
 
-    let collect_all = ctx.hunk.replace_all
-        || (ctx.hunk.start_line.is_some() && ctx.hunk.end_line.is_none());
+    let collect_all =
+        ctx.hunk.replace_all || (ctx.hunk.start_line.is_some() && ctx.hunk.end_line.is_none());
     let mut tw_spans: Vec<(usize, usize)> = Vec::new();
     let mut tw_norm_hits: Vec<usize> = Vec::new();
     if !collect_all {
         let hit = tw_mapped.norm.find(&tw_target)?;
-        let step = tw_mapped.norm[hit..].chars().next().map_or(1, char::len_utf8);
+        let step = tw_mapped.norm[hit..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
         if tw_mapped.norm[hit + step..].contains(&tw_target) {
             return None;
         }
@@ -246,10 +257,8 @@ pub(crate) fn match_trailing_ws_fallback(
                 && tw_mapped.norm[overlap_start..]
                     .find(&tw_target)
                     .is_some_and(|rel| {
-                        let (orig_s, _) = tw_mapped.map_span(
-                            overlap_start + rel,
-                            overlap_start + rel + tw_target.len(),
-                        );
+                        let (orig_s, _) = tw_mapped
+                            .map_span(overlap_start + rel, overlap_start + rel + tw_target.len());
                         offset_to_line(ctx.line_starts, ctx.window_start + orig_s) == chosen_line
                     });
             if has_same_line_overlap {
@@ -343,8 +352,11 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
             continue;
         }
         let first_info = get_line_info(ctx.normalized_content, ctx.line_starts, i + 1);
-        let last_info =
-            get_line_info(ctx.normalized_content, ctx.line_starts, i + target_lines.len());
+        let last_info = get_line_info(
+            ctx.normalized_content,
+            ctx.line_starts,
+            i + target_lines.len(),
+        );
         let span_start = first_info.start;
         let span_end = if had_trailing_nl {
             last_info.full_end
@@ -355,7 +367,11 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
             i += 1;
             continue;
         }
-        let base_line = get_line_info(ctx.normalized_content, ctx.line_starts, i + base_line_idx + 1);
+        let base_line = get_line_info(
+            ctx.normalized_content,
+            ctx.line_starts,
+            i + base_line_idx + 1,
+        );
         matches.push(IndentationMatch {
             start: span_start,
             end: span_end,
@@ -364,7 +380,11 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
             target_base_indent,
             indent_diff,
         });
-        i += if ctx.hunk.replace_all { target_lines.len() } else { 1 };
+        i += if ctx.hunk.replace_all {
+            target_lines.len()
+        } else {
+            1
+        };
     }
 
     let mut extra_note = None;
@@ -383,7 +403,8 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
         let spans = matches
             .into_iter()
             .map(|m| {
-                let file_style = detect_file_indent_step(ctx.normalized_content, m.file_base_indent);
+                let file_style =
+                    detect_file_indent_step(ctx.normalized_content, m.file_base_indent);
                 let replacement = reindent_replacement(
                     ctx.norm_replacement,
                     m.target_base_indent,

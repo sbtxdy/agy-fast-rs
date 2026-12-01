@@ -5,7 +5,8 @@ mod host_checks;
 mod parse;
 
 pub(super) use host_checks::{
-    PostProbeChecks, check_post_probe_cwd_error, finalize_post_probe_checks, run_independent_host_checks,
+    PostProbeChecks, check_post_probe_cwd_error, finalize_post_probe_checks,
+    run_independent_host_checks,
 };
 
 use super::doctor::{
@@ -13,11 +14,14 @@ use super::doctor::{
 };
 use super::system_checks::host_error_hint;
 use crate::env::{
-    BashCandidate, BashDetection, DetectError, PythonAliasStatus, append_path_entries, build_child_env,
-    collect_process_path_entries, detect_bash, detect_python, direct_git_bash, has_windowsapps_on_path,
-    inspect_windowsapps_python_alias, is_git_bin_bash_wrapper, is_windowsapps_dir, is_wsl_bash_path,
+    BashCandidate, BashDetection, DetectError, PythonAliasStatus, append_path_entries,
+    build_child_env, collect_process_path_entries, detect_bash, detect_python, direct_git_bash,
+    has_windowsapps_on_path, inspect_windowsapps_python_alias, is_git_bin_bash_wrapper,
+    is_windowsapps_dir, is_wsl_bash_path,
 };
-use crate::exec::{ExecOptions, ExitSnapshot, KillReason, LaunchError, LaunchRequest, Runtime, launch};
+use crate::exec::{
+    ExecOptions, ExitSnapshot, KillReason, LaunchError, LaunchRequest, Runtime, launch,
+};
 use crate::output::{StreamEncoding, decode_bytes, read_window};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{DEFAULT_PROBE_TIMEOUT_MS, OUTPUT_CAP_BYTES};
@@ -249,21 +253,22 @@ pub(super) async fn prepare_child_env(
     let host_path_env = collect_process_path_entries().join(";");
     let mut effective_path_env = host_path_env.clone();
     append_path_entries(&mut effective_path_env, missing_registry_paths);
-    let real_python_path = if !is_windowsapps_order_kept() && has_windowsapps_on_path(&effective_path_env) {
-        match detect_python(false, PYTHON_ORDER_PROBE_TIMEOUT, cancel.clone()).await {
-            Ok(p) => Some(p),
-            Err(DetectError::Cancelled) => {
-                return Err(Box::new(DoctorReport::cancelled(
-                    cwd_display.to_string(),
-                    Vec::new(),
-                    "Bash diagnosis cancelled.",
-                )));
+    let real_python_path =
+        if !is_windowsapps_order_kept() && has_windowsapps_on_path(&effective_path_env) {
+            match detect_python(false, PYTHON_ORDER_PROBE_TIMEOUT, cancel.clone()).await {
+                Ok(p) => Some(p),
+                Err(DetectError::Cancelled) => {
+                    return Err(Box::new(DoctorReport::cancelled(
+                        cwd_display.to_string(),
+                        Vec::new(),
+                        "Bash diagnosis cancelled.",
+                    )));
+                }
+                Err(_) => None,
             }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let built_env = build_child_env(
         detect.detection(),
@@ -494,11 +499,20 @@ pub(super) async fn run_bash_probe(
             (Some(git_exe), Some(env_slice)) => {
                 let (b, g) = tokio::join!(
                     run_probe_process(launch_req, probe_timeout, cancel),
-                    run_parallel_git_checks(git_exe, req.cwd_path, env_slice, probe_timeout, cancel),
+                    run_parallel_git_checks(
+                        git_exe,
+                        req.cwd_path,
+                        env_slice,
+                        probe_timeout,
+                        cancel
+                    ),
                 );
                 (b, Some(g))
             }
-            _ => (run_probe_process(launch_req, probe_timeout, cancel).await, None),
+            _ => (
+                run_probe_process(launch_req, probe_timeout, cancel).await,
+                None,
+            ),
         };
 
         match bash_res {
@@ -574,7 +588,8 @@ pub(super) async fn run_bash_probe(
                                 out.probe_remaining_stdout.push_str(&ver);
                             }
                             if let Some(lp) = g.longpaths {
-                                out.git_config.insert("core.longpaths".to_string(), Some(lp));
+                                out.git_config
+                                    .insert("core.longpaths".to_string(), Some(lp));
                             }
                             if let Some(ac) = g.autocrlf {
                                 out.git_config.insert("core.autocrlf".to_string(), Some(ac));

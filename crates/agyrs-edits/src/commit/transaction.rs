@@ -169,12 +169,29 @@ fn restore_casing_on_windows(original_path: &Path) -> io::Result<()> {
 
 #[derive(Debug)]
 enum CommittedStep {
-    DirCreated { path: PathBuf },
-    Deleted { plan_idx: usize, backup_path: Option<PathBuf> },
-    CaseRenamed { plan_idx: usize, backup_path: Option<PathBuf> },
-    RenameVacated { plan_idx: usize, backup_path: Option<PathBuf> },
-    RenameWritten { plan_idx: usize, backup_path: Option<PathBuf> },
-    Written { plan_idx: usize, backup_path: Option<PathBuf> },
+    DirCreated {
+        path: PathBuf,
+    },
+    Deleted {
+        plan_idx: usize,
+        backup_path: Option<PathBuf>,
+    },
+    CaseRenamed {
+        plan_idx: usize,
+        backup_path: Option<PathBuf>,
+    },
+    RenameVacated {
+        plan_idx: usize,
+        backup_path: Option<PathBuf>,
+    },
+    RenameWritten {
+        plan_idx: usize,
+        backup_path: Option<PathBuf>,
+    },
+    Written {
+        plan_idx: usize,
+        backup_path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug)]
@@ -227,7 +244,8 @@ impl CommittedStep {
 }
 
 fn try_restore_backup(backup_path: Option<&Path>, dest: &Path) -> bool {
-    backup_path.is_some_and(|bak| fs::symlink_metadata(bak).is_ok() && fs::rename(bak, dest).is_ok())
+    backup_path
+        .is_some_and(|bak| fs::symlink_metadata(bak).is_ok() && fs::rename(bak, dest).is_ok())
 }
 
 struct RollbackTarget<'a> {
@@ -242,8 +260,8 @@ struct RollbackTarget<'a> {
 }
 
 fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
-    let nothing_to_restore = t.vacated_in_batch
-        || (t.orig_symlink.is_none() && (!t.existed || t.orig_bytes.is_none()));
+    let nothing_to_restore =
+        t.vacated_in_batch || (t.orig_symlink.is_none() && (!t.existed || t.orig_bytes.is_none()));
     if t.backup_path.is_none() && nothing_to_restore {
         remove_file_ignore_not_found(t.dest)?;
         return Ok(());
@@ -255,7 +273,9 @@ fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
     if !t.vacated_in_batch {
         if let Some(sym) = t.orig_symlink {
             create_file_symlink(sym, t.restore_dest)?;
-        } else if t.existed && let Some(bytes) = t.orig_bytes {
+        } else if t.existed
+            && let Some(bytes) = t.orig_bytes
+        {
             restore_regular_file_bytes(t.restore_dest, bytes, t.orig_meta)?;
             restore_casing_on_windows(t.restore_dest)?;
         }
@@ -269,8 +289,14 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
             let _ = fs::remove_dir(path);
             Ok(())
         }
-        CommittedStep::Deleted { plan_idx, backup_path }
-        | CommittedStep::RenameVacated { plan_idx, backup_path } => {
+        CommittedStep::Deleted {
+            plan_idx,
+            backup_path,
+        }
+        | CommittedStep::RenameVacated {
+            plan_idx,
+            backup_path,
+        } => {
             let plan = &plans[*plan_idx];
             let target = &plan.write_target_path;
             let _ = remove_file_ignore_not_found(target);
@@ -285,7 +311,10 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
             }
             Ok(())
         }
-        CommittedStep::CaseRenamed { plan_idx, backup_path } => {
+        CommittedStep::CaseRenamed {
+            plan_idx,
+            backup_path,
+        } => {
             let plan = &plans[*plan_idx];
             let src = &plan.write_target_path;
             let dest = plan.rename_target_path.as_deref().unwrap_or(src);
@@ -342,9 +371,15 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
             }
             Ok(())
         }
-        CommittedStep::RenameWritten { plan_idx, backup_path } => {
+        CommittedStep::RenameWritten {
+            plan_idx,
+            backup_path,
+        } => {
             let p = &plans[*plan_idx];
-            let dest = p.rename_target_path.as_deref().unwrap_or(&p.write_target_path);
+            let dest = p
+                .rename_target_path
+                .as_deref()
+                .unwrap_or(&p.write_target_path);
             rollback_written_target(RollbackTarget {
                 dest,
                 restore_dest: p.dest_original_path.as_deref().unwrap_or(dest),
@@ -356,7 +391,10 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                 orig_meta: p.dest_original_meta.as_ref(),
             })
         }
-        CommittedStep::Written { plan_idx, backup_path } => {
+        CommittedStep::Written {
+            plan_idx,
+            backup_path,
+        } => {
             let p = &plans[*plan_idx];
             rollback_written_target(RollbackTarget {
                 dest: &p.write_target_path,
@@ -461,7 +499,12 @@ fn write_atomic_with_backup(
         }
         if let Err(err) = fs::rename(&tmp, target) {
             let _ = remove_file_ignore_not_found(&tmp);
-            undo_rename_or_record(&bak, restore_target, label, &mut tx.inline_rollback_failures);
+            undo_rename_or_record(
+                &bak,
+                restore_target,
+                label,
+                &mut tx.inline_rollback_failures,
+            );
             return Err(err);
         }
         return Ok(Some(bak));
@@ -574,19 +617,19 @@ fn commit_parallel_writes(
 
     type SwapOutcome = Result<Option<PathBuf>, (io::Error, Vec<RollbackFailure>)>;
     let swap_results: Vec<(usize, SwapOutcome)> = staged_paths
-            .par_iter()
-            .map(|(idx, tmp)| {
-                let plan = &plans[*idx];
-                let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
-                let res = swap_staged_temp_into_target(
-                    &plan.write_target_path,
-                    &plan.rel_path,
-                    tmp,
-                    target_occupied,
-                );
-                (*idx, res)
-            })
-            .collect();
+        .par_iter()
+        .map(|(idx, tmp)| {
+            let plan = &plans[*idx];
+            let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
+            let res = swap_staged_temp_into_target(
+                &plan.write_target_path,
+                &plan.rel_path,
+                tmp,
+                target_occupied,
+            );
+            (*idx, res)
+        })
+        .collect();
 
     let mut first_err: Option<io::Error> = None;
     for (idx, res) in swap_results {
@@ -670,7 +713,12 @@ where
                     &mut tx,
                 ) {
                     let _ = remove_file_ignore_not_found(dest);
-                    undo_rename_or_record(&hop, src, &plan.rel_path, &mut tx.inline_rollback_failures);
+                    undo_rename_or_record(
+                        &hop,
+                        src,
+                        &plan.rel_path,
+                        &mut tx.inline_rollback_failures,
+                    );
                     return Err(err);
                 }
                 backups_to_clean.push(hop.clone());
@@ -680,7 +728,12 @@ where
                 });
             } else {
                 if let Err(err) = fs::rename(&hop, dest) {
-                    undo_rename_or_record(&hop, src, &plan.rel_path, &mut tx.inline_rollback_failures);
+                    undo_rename_or_record(
+                        &hop,
+                        src,
+                        &plan.rel_path,
+                        &mut tx.inline_rollback_failures,
+                    );
                     return Err(err);
                 }
                 tx.committed.push(CommittedStep::CaseRenamed {
@@ -702,7 +755,10 @@ where
 
         for &idx in &move_renames {
             let plan = &plans[idx];
-            let dest = plan.rename_target_path.as_deref().unwrap_or(&plan.write_target_path);
+            let dest = plan
+                .rename_target_path
+                .as_deref()
+                .unwrap_or(&plan.write_target_path);
             before_step(dest)?;
             let dest_occupied = plan.dest_existed && !plan.dest_was_vacated_in_batch;
             let dest_label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);

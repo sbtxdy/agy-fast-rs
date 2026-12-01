@@ -263,7 +263,9 @@ fn build_regex_not_found_error(
 
     if multiline_hit_line.is_none()
         && ctx.has_range
-        && let Some(m) = compiled.find_iter(ctx.normalized_content).find(|m| !m.is_empty())
+        && let Some(m) = compiled
+            .find_iter(ctx.normalized_content)
+            .find(|m| !m.is_empty())
     {
         let hit_label = format_match_line_range(ctx.line_starts, m.start(), m.len(), "L");
         hint_section.push_str(&format!(
@@ -286,9 +288,17 @@ fn build_regex_not_found_error(
             let (scan_start, scan_end, fallback) = if !ctx.has_range {
                 (0, line_count - 1, None)
             } else if eff_start > line_count {
-                (0, line_count - 1, Some((line_count.saturating_sub(5).max(1), line_count)))
+                (
+                    0,
+                    line_count - 1,
+                    Some((line_count.saturating_sub(5).max(1), line_count)),
+                )
             } else {
-                (eff_start - 1, clamped_end - 1, Some((eff_start, clamped_end)))
+                (
+                    eff_start - 1,
+                    clamped_end - 1,
+                    Some((eff_start, clamped_end)),
+                )
             };
             find_best_line_for_regex_pattern(
                 &file_lines,

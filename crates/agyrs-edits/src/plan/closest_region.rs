@@ -32,7 +32,10 @@ fn render_clipped_snippet_lines(lines: &[&str], from: usize, to: usize) -> (Vec<
         let raw = lines.get(ln - 1).copied().unwrap_or("");
         let (rendered, had_tab) = visualize_leading_tabs(raw);
         has_leading_tab |= had_tab;
-        snippet.push(format!("    {ln}: {}", clip_chars_with_ellipsis(&rendered, 160)));
+        snippet.push(format!(
+            "    {ln}: {}",
+            clip_chars_with_ellipsis(&rendered, 160)
+        ));
     }
     (snippet, has_leading_tab)
 }
@@ -47,7 +50,11 @@ pub(crate) fn format_nearby_lines(
         return String::new();
     }
     let lines = split_content_lines(text);
-    let from = start_line.or(end_line).unwrap_or(1).saturating_sub(2).max(1);
+    let from = start_line
+        .or(end_line)
+        .unwrap_or(1)
+        .saturating_sub(2)
+        .max(1);
     let raw_to = end_line
         .or(start_line)
         .unwrap_or(1)
@@ -85,7 +92,10 @@ fn extract_line_tokens(trimmed_line: &str) -> Vec<String> {
     let re = TOKEN_RE.get_or_init(|| {
         Regex::new(r"[A-Za-z0-9_$]{3,}|[\u{4e00}-\u{9fff}]{2,}").expect("valid regex")
     });
-    let tokens: Vec<String> = re.find_iter(trimmed_line).map(|m| m.as_str().to_string()).collect();
+    let tokens: Vec<String> = re
+        .find_iter(trimmed_line)
+        .map(|m| m.as_str().to_string())
+        .collect();
     if !tokens.is_empty() {
         return tokens;
     }
@@ -98,7 +108,9 @@ fn extract_line_tokens(trimmed_line: &str) -> Vec<String> {
 
 fn is_substantive_substring_candidate(line: &str) -> bool {
     line.chars().count() >= 4
-        && line.chars().any(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        && line
+            .chars()
+            .any(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 fn has_sufficient_token_overlap(line: &str, target_tokens: &HashSet<String>) -> Option<usize> {
@@ -146,7 +158,9 @@ fn select_hunk_anchors<'a>(
         .map(|idx| HunkAnchor {
             text: norm_target_lines[idx],
             idx,
-            tokens: extract_line_tokens(norm_target_lines[idx]).into_iter().collect(),
+            tokens: extract_line_tokens(norm_target_lines[idx])
+                .into_iter()
+                .collect(),
         })
         .collect();
     (anchors, anchor_indices)
@@ -383,8 +397,13 @@ pub(crate) fn find_closest_region_inline_diff(
     range_start_line: Option<usize>,
     range_end_line: Option<usize>,
 ) -> String {
-    find_closest_region_match(normalized_content, norm_target, range_start_line, range_end_line)
-        .map_or_else(String::new, |m| m.inline_diff)
+    find_closest_region_match(
+        normalized_content,
+        norm_target,
+        range_start_line,
+        range_end_line,
+    )
+    .map_or_else(String::new, |m| m.inline_diff)
 }
 
 pub(crate) fn find_closest_region_snippet(
@@ -393,9 +412,12 @@ pub(crate) fn find_closest_region_snippet(
     range_start_line: Option<usize>,
     range_end_line: Option<usize>,
 ) -> String {
-    let Some(m) =
-        find_closest_region_match(normalized_content, norm_target, range_start_line, range_end_line)
-    else {
+    let Some(m) = find_closest_region_match(
+        normalized_content,
+        norm_target,
+        range_start_line,
+        range_end_line,
+    ) else {
         return String::new();
     };
     let span = m.target_line_count.clamp(4, 8);

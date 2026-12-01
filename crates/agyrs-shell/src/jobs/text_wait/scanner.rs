@@ -3,10 +3,10 @@
 
 use super::{LiteralFinder, TextMatch};
 use crate::output::{
-    AnsiMode, AnsiState, OutputChannel, RawReader, StreamEncoding, VisibleText, ansi_state_at_with_fallback,
-    bytes_through_text_with_fallback, decode_bytes_with_fallback, index_at_byte, newline_forward,
-    read_window, rewind_to_line_start, starts_with_utf8_bom, starts_with_utf16_bom, strip_line_ending,
-    visible_line_with_byte_map,
+    AnsiMode, AnsiState, OutputChannel, RawReader, StreamEncoding, VisibleText,
+    ansi_state_at_with_fallback, bytes_through_text_with_fallback, decode_bytes_with_fallback,
+    index_at_byte, newline_forward, read_window, rewind_to_line_start, starts_with_utf8_bom,
+    starts_with_utf16_bom, strip_line_ending, visible_line_with_byte_map,
 };
 use crate::shared::limits::{MAX_PATTERN_LENGTH, MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use encoding_rs::Encoding;
@@ -88,7 +88,12 @@ impl<'a> RegexLineState<'a> {
                 self.initialized = true;
             } else if self.start <= readable {
                 let (ls, cur, skip) = rewind_to_line_start(&mut reader, self.start, wide);
-                (self.line_start, self.cursor, self.skipping, self.initialized) = (ls, cur, skip, true);
+                (
+                    self.line_start,
+                    self.cursor,
+                    self.skipping,
+                    self.initialized,
+                ) = (ls, cur, skip, true);
             } else {
                 return (None, false);
             }
@@ -105,7 +110,9 @@ impl<'a> RegexLineState<'a> {
                 .map_or(reader.readable(), |cap| cap.min(reader.readable()));
             at_end = self.channel.is_finished() && readable == reader.readable();
             if !raw_chunk.is_empty() {
-                let mut len = raw_chunk.len().min(readable.saturating_sub(self.cursor) as usize);
+                let mut len = raw_chunk
+                    .len()
+                    .min(readable.saturating_sub(self.cursor) as usize);
                 if wide && !(at_end && self.cursor + len as u64 == readable) {
                     len -= len % 2;
                 }
@@ -132,7 +139,8 @@ impl<'a> RegexLineState<'a> {
             }
         }
 
-        if at_end && self.cursor == align_readable(readable, wide, at_end) && self.line_raw_len > 0 {
+        if at_end && self.cursor == align_readable(readable, wide, at_end) && self.line_raw_len > 0
+        {
             let truncated_eof = readable < self.channel.total_bytes();
             if let Some(hit) = self.flush_sealed_line(truncated_eof, re, cfg) {
                 return (Some(hit), false);
@@ -151,7 +159,12 @@ impl<'a> RegexLineState<'a> {
         (None, backlog)
     }
 
-    fn flush_sealed_line(&mut self, truncated_tail: bool, re: &Regex, cfg: PageCfg) -> Option<TextMatch> {
+    fn flush_sealed_line(
+        &mut self,
+        truncated_tail: bool,
+        re: &Regex,
+        cfg: PageCfg,
+    ) -> Option<TextMatch> {
         let raw_taken = std::mem::take(&mut self.line_buf);
         let (l_start, l_end, was_skipping) = (self.line_start, self.cursor, self.skipping);
         (self.line_start, self.line_raw_len, self.skipping) = (l_end, 0, false);
@@ -226,7 +239,8 @@ impl<'a> RegexLineState<'a> {
         }
         let first = utf16_tail_start(&text[..start], CONTEXT_UTF16_UNITS);
         let after_ctx_end = end + utf16_head_end(&text[end..], CONTEXT_UTF16_UNITS);
-        let last = after_ctx_end.min(first + utf16_head_end(&text[first..], 3 * MAX_PATTERN_LENGTH));
+        let last =
+            after_ctx_end.min(first + utf16_head_end(&text[first..], 3 * MAX_PATTERN_LENGTH));
         let match_end = start + utf16_head_end(&text[start..end], MAX_PATTERN_LENGTH);
         let next_offset = if start == end {
             l_end
@@ -343,7 +357,11 @@ impl<'a> LiteralStreamState<'a> {
         m
     }
 
-    pub(super) fn drain_buffered(&mut self, finder: &LiteralFinder, cfg: PageCfg) -> Option<TextMatch> {
+    pub(super) fn drain_buffered(
+        &mut self,
+        finder: &LiteralFinder,
+        cfg: PageCfg,
+    ) -> Option<TextMatch> {
         let cap = cfg.limit.unwrap_or_else(|| channel_readable(self.channel));
         let capped = cfg.with_limit(cap);
         loop {
@@ -364,11 +382,15 @@ impl<'a> LiteralStreamState<'a> {
         let ch = self.channel;
         let (readable, at_end) = readable_capped(ch, cfg.limit);
 
-        if self.pending.is_some() && (ch.spill_error().is_some() || (at_end && self.offset >= readable)) {
+        if self.pending.is_some()
+            && (ch.spill_error().is_some() || (at_end && self.offset >= readable))
+        {
             let trunc = ch.spill_error().is_some() || self.offset < ch.total_bytes();
             return (Some(self.take_pending(trunc)), false);
         }
-        if self.offset >= readable || (self.stalled_at == Some(readable) && self.stalled_at_end == at_end) {
+        if self.offset >= readable
+            || (self.stalled_at == Some(readable) && self.stalled_at_end == at_end)
+        {
             return (None, false);
         }
 
@@ -388,7 +410,10 @@ impl<'a> LiteralStreamState<'a> {
         let raw_len = page.next_offset.saturating_sub(page.offset) as usize;
         let Some(raw_bytes) = read_raw_exact(ch, page.offset, raw_len) else {
             (self.stalled_at, self.stalled_at_end) = (Some(readable), at_end);
-            return (self.pending.is_some().then(|| self.take_pending(true)), false);
+            return (
+                self.pending.is_some().then(|| self.take_pending(true)),
+                false,
+            );
         };
 
         if cfg.strip_ansi && self.ansi_offset != Some(page.offset) {
@@ -399,7 +424,8 @@ impl<'a> LiteralStreamState<'a> {
             self.clipped_start = Some(!offset_starts_line(ch, page.offset));
         }
 
-        let found = self.match_in_page((page.offset, &page.text, &raw_bytes), finder, line_end, cfg);
+        let found =
+            self.match_in_page((page.offset, &page.text, &raw_bytes), finder, line_end, cfg);
         self.ansi_offset = Some(self.offset);
         if found.is_some() {
             return (found, false);
@@ -445,22 +471,26 @@ impl<'a> LiteralStreamState<'a> {
             combined.push_str(&view.text);
             let search_from = utf16_tail_start(&self.suffix, self.longest_utf16.saturating_sub(1));
             let Some((at, after)) = finder.find(&combined, search_from) else {
-                let keep_start = utf16_tail_start(&combined, CONTEXT_UTF16_UNITS + self.longest_utf16);
+                let keep_start =
+                    utf16_tail_start(&combined, CONTEXT_UTF16_UNITS + self.longest_utf16);
                 if keep_start > 0 {
                     self.clipped_start = Some(!combined[..keep_start].ends_with('\n'));
                 }
                 self.suffix = combined[keep_start..].to_string();
                 return None;
             };
-            let next_offset = byte_at(view.source_end_for_visible(after.saturating_sub(suffix_len)));
+            let next_offset =
+                byte_at(view.source_end_for_visible(after.saturating_sub(suffix_len)));
             let line_start = combined[..at].rfind('\n').map_or(0, |p| p + 1);
-            let start = line_start + utf16_tail_start(&combined[line_start..at], CONTEXT_UTF16_UNITS);
+            let start =
+                line_start + utf16_tail_start(&combined[line_start..at], CONTEXT_UTF16_UNITS);
             let mut matched = TextMatch {
                 stream: self.stream,
                 next_offset,
                 text: combined[at..after].to_string(),
                 line: combined[start..after].to_string(),
-                line_truncated: start > line_start || (line_start == 0 && self.clipped_start == Some(true)),
+                line_truncated: start > line_start
+                    || (line_start == 0 && self.clipped_start == Some(true)),
             };
             if matched.text.ends_with('\n') {
                 matched.line = strip_line_ending(&matched.line).to_string();
@@ -586,7 +616,10 @@ fn append_literal_line(candidate: &mut PendingLiteral, text: &str) -> bool {
         candidate.clipped_end = true;
         candidate.matched.line_truncated = true;
     }
-    if nl.is_some() && raw_seg.is_empty() && !candidate.clipped_end && candidate.matched.line.ends_with('\r')
+    if nl.is_some()
+        && raw_seg.is_empty()
+        && !candidate.clipped_end
+        && candidate.matched.line.ends_with('\r')
     {
         candidate.matched.line.pop();
     }

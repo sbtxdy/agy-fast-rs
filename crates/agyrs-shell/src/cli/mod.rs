@@ -158,7 +158,10 @@ pub async fn run_cli(args: Vec<String>) -> CliAction {
     let parsed = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
-            if matches!(err.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
                 print!("{err}");
                 return CliAction::Exit(0);
             }
@@ -188,7 +191,10 @@ pub async fn run_cli(args: Vec<String>) -> CliAction {
     }
 
     let outcome: Result<i32, String> = match command {
-        CliCommand::Exec { stdin_json, log_dir } => run_exec(stdin_json, log_dir).await,
+        CliCommand::Exec {
+            stdin_json,
+            log_dir,
+        } => run_exec(stdin_json, log_dir).await,
         CliCommand::Doctor(doctor_args) => run_doctor(doctor_args).await,
         CliCommand::WslDoctor(wsl_args) => run_wsl_doctor(wsl_args).await,
         CliCommand::PortListeners(port_args) => run_port_listeners(port_args).await,

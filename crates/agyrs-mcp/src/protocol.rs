@@ -458,11 +458,19 @@ mod tests {
             )
             .await
             .expect("fallback response");
-        assert_eq!(fallback["result"]["protocolVersion"], DEFAULT_PROTOCOL_VERSION);
+        assert_eq!(
+            fallback["result"]["protocolVersion"],
+            DEFAULT_PROTOCOL_VERSION
+        );
 
         let dir = std::env::temp_dir().join(format!("agyrs-mcp-proto-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let uri = format!("file:///{}", dir.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let uri = format!(
+            "file:///{}",
+            dir.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
 
         // Simulate two pending roots requests (seq 1 and seq 2) to verify ordering and empty-roots clearing.
         {
@@ -485,7 +493,10 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert_eq!(server.default_workspace_root().await.as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            server.default_workspace_root().await.as_deref(),
+            Some(dir.as_path())
+        );
 
         // Stale seq 1 arriving late with empty roots must NOT overwrite newer seq 2.
         assert!(
@@ -501,7 +512,10 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert_eq!(server.default_workspace_root().await.as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            server.default_workspace_root().await.as_deref(),
+            Some(dir.as_path())
+        );
 
         // Newer seq 3 returning empty `roots: []` MUST clear stale `default_root`.
         {
@@ -626,7 +640,10 @@ mod tests {
             )
             .await
             .expect("tools/list response");
-        assert_eq!(listed["result"]["tools"].as_array().expect("tools").len(), 2);
+        assert_eq!(
+            listed["result"]["tools"].as_array().expect("tools").len(),
+            2
+        );
 
         let fast = server
             .handle_message(
@@ -674,7 +691,10 @@ mod tests {
             .iter()
             .find(|f| f["id"] == json!(22))
             .expect("list response");
-        assert_eq!(f_list["result"]["tools"].as_array().expect("tools").len(), 2);
+        assert_eq!(
+            f_list["result"]["tools"].as_array().expect("tools").len(),
+            2
+        );
         let f_fast = frames
             .iter()
             .find(|f| f["id"] == json!(23))

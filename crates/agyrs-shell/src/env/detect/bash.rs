@@ -2,8 +2,9 @@
 
 use super::{
     BashCandidate, BashDetection, DetectError, EnvSnapshot, MSYS_SUBDIRS, NETWORK_PROBE_CAP,
-    PathLookupFilter, ProbeResult, RuntimeCache, RuntimeKind, clean_configured_path, lookup_path_async,
-    parent_dir_key, probe_candidates_ordered, probe_path, probe_paths_concurrent, resolve_absolute,
+    PathLookupFilter, ProbeResult, RuntimeCache, RuntimeKind, clean_configured_path,
+    lookup_path_async, parent_dir_key, probe_candidates_ordered, probe_path,
+    probe_paths_concurrent, resolve_absolute,
 };
 use crate::env::path_stat::is_network_path;
 use regex::Regex;
@@ -22,8 +23,9 @@ static WSL_BASH_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static WSL bash regex")
 });
 
-static GIT_BIN_BASH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)[\\/]git[\\/]bin[\\/]bash\.exe$").expect("valid static git bin regex"));
+static GIT_BIN_BASH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[\\/]git[\\/]bin[\\/]bash\.exe$").expect("valid static git bin regex")
+});
 
 static BASH_CACHE: RuntimeCache<BashDetection> = RuntimeCache::new();
 
@@ -144,12 +146,15 @@ async fn probe_companion_dirs(
     }
     let results = probe_paths_concurrent(&probe_list, budget, cancel).await?;
     let mut companion_incomplete = results.iter().any(|r| matches!(r, ProbeResult::Unchecked));
-    let is_git_install = matches!(results.first(), Some(ProbeResult::Present(info)) if info.is_file);
+    let is_git_install =
+        matches!(results.first(), Some(ProbeResult::Present(info)) if info.is_file);
     let mut sub_dirs: Vec<PathBuf> = probe_list
         .into_iter()
         .skip(1)
         .zip(results.into_iter().skip(1))
-        .filter_map(|(dir, res)| matches!(res, ProbeResult::Present(info) if info.is_dir).then_some(dir))
+        .filter_map(|(dir, res)| {
+            matches!(res, ProbeResult::Present(info) if info.is_dir).then_some(dir)
+        })
         .collect();
 
     // Git for Windows v2.56+ ships `ucrt64\bin` alongside a compatibility-only `mingw64\bin` shim;
@@ -279,7 +284,9 @@ impl<'a> BashScanState<'a> {
     async fn probe_candidates(&mut self, paths: Vec<PathBuf>) -> Result<(), DetectError> {
         let items: Vec<(String, PathBuf)> = paths
             .into_iter()
-            .filter(|p| !is_wsl_bash_path(p) && self.seen.insert(p.to_string_lossy().to_ascii_lowercase()))
+            .filter(|p| {
+                !is_wsl_bash_path(p) && self.seen.insert(p.to_string_lossy().to_ascii_lowercase())
+            })
             .map(|p| (p.to_string_lossy().into_owned(), resolve_absolute(&p)))
             .collect();
         let resolved: Vec<PathBuf> = items.iter().map(|(_, p)| p.clone()).collect();
@@ -429,7 +436,11 @@ pub(super) async fn detect_bash_with_cache(
                 .await?;
         }
         if !state.is_done() {
-            state.record("PATH (bash)".to_string(), found_path, bash_lookup.incomplete);
+            state.record(
+                "PATH (bash)".to_string(),
+                found_path,
+                bash_lookup.incomplete,
+            );
         } else {
             state.incomplete |= bash_lookup.incomplete;
         }

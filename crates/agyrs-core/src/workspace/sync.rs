@@ -221,7 +221,12 @@ impl RepoHandle {
                     .iter()
                     .map(|&idx| {
                         let f = &new_files[idx];
-                        (idx, f.abs_path.clone(), f.rel_posix.clone(), f.fingerprint.len)
+                        (
+                            idx,
+                            f.abs_path.clone(),
+                            f.rel_posix.clone(),
+                            f.fingerprint.len,
+                        )
                     })
                     .collect();
                 let loaded: Vec<(usize, LoadedFileContent)> = if load_targets.is_empty() {
@@ -617,8 +622,10 @@ impl RepoHandle {
                         state.files[idx].fingerprint = new_fp;
                         state.files[idx].decode_kind = loaded.decode_kind;
                         if let Some(text) = loaded.text {
-                            let file_tri_est =
-                                loaded.trigrams.as_ref().map_or(0, |v| v.len().saturating_mul(12));
+                            let file_tri_est = loaded
+                                .trigrams
+                                .as_ref()
+                                .map_or(0, |v| v.len().saturating_mul(12));
                             if state
                                 .content_bytes
                                 .saturating_add(text.len())
@@ -696,7 +703,11 @@ struct LoadedFileContent {
     trigrams: Option<Vec<u32>>,
 }
 
-fn read_and_decode_for_index(abs_path: &Path, rel_posix: &str, size_hint: u64) -> LoadedFileContent {
+fn read_and_decode_for_index(
+    abs_path: &Path,
+    rel_posix: &str,
+    size_hint: u64,
+) -> LoadedFileContent {
     if size_hint > MAX_INDEXED_FILE_BYTES {
         return LoadedFileContent {
             decode_kind: IndexedDecodeKind::TooLarge,

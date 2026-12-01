@@ -127,7 +127,9 @@ fn estimate_pack_object_count(objects_dir: &Path) -> Option<u64> {
         if std::io::Read::read_exact(&mut f, &mut header).is_err() {
             return None;
         }
-        if &header[..4] != b"\xfftOc" || u32::from_be_bytes([header[4], header[5], header[6], header[7]]) != 2 {
+        if &header[..4] != b"\xfftOc"
+            || u32::from_be_bytes([header[4], header[5], header[6], header[7]]) != 2
+        {
             return None;
         }
         let count = u32::from_be_bytes([header[1028], header[1029], header[1030], header[1031]]);

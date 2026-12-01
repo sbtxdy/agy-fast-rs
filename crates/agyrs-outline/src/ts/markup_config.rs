@@ -182,9 +182,7 @@ fn collect_html_children(
                     || (!attrs.iter().any(|(k, _)| k == "src")
                         && is_js_script_mime(find_attr(&attrs, "type")));
                 let mut children = Vec::new();
-                if allow_extract
-                    && let Some(raw_node) = find_named_child(node, "raw_text")
-                {
+                if allow_extract && let Some(raw_node) = find_named_child(node, "raw_text") {
                     let inner = ctx.text(raw_node);
                     if !inner.trim().is_empty() {
                         let inner_lines = inner.split('\n').count();
@@ -197,7 +195,14 @@ fn collect_html_children(
                         children = syms;
                     }
                 }
-                out.push(make_symbol(tag, label, ctx.span(node), true, None, children));
+                out.push(make_symbol(
+                    tag,
+                    label,
+                    ctx.span(node),
+                    true,
+                    None,
+                    children,
+                ));
             }
             "element" => {
                 let Some((tag, attrs)) = html_tag_info(node, ctx) else {
@@ -300,7 +305,14 @@ fn collect_css_nodes(
                     .map(|n| clean_name(ctx.text(n), 60))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| css_header_before_brace(node, ctx, "@keyframes"));
-                out.push(make_symbol("@keyframes", name, span, true, None, Vec::new()));
+                out.push(make_symbol(
+                    "@keyframes",
+                    name,
+                    span,
+                    true,
+                    None,
+                    Vec::new(),
+                ));
             }
             "media_statement" | "supports_statement" | "scope_statement" | "at_rule" => {
                 let kw = match node.kind() {

@@ -442,20 +442,28 @@ fn cli_usage_errors_return_exit_code_2_consistently() {
         Some(root),
         Some(br#"[{"type":"text","pattern":"x"}]"#),
     );
-    assert_eq!(mixed.status.code(), Some(2), "stderr: {}", stderr_str(&mixed));
+    assert_eq!(
+        mixed.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_str(&mixed)
+    );
     assert!(stderr_str(&mixed).contains("cannot be mixed"));
 
     // Invalid enum values across search, outline, and dep-graph must all return exit 2.
     let bad_mode = run_bin(&["search", "--mode", "bogus", "x"], Some(root), None);
     assert_eq!(bad_mode.status.code(), Some(2));
 
-    let bad_enc = run_bin(&["outline", "--encoding", "latin9", "a.ts"], Some(root), None);
+    let bad_enc = run_bin(
+        &["outline", "--encoding", "latin9", "a.ts"],
+        Some(root),
+        None,
+    );
     assert_eq!(bad_enc.status.code(), Some(2));
 
     let bad_dir = run_bin(&["dep-graph", "-d", "sideways", "a.ts"], Some(root), None);
     assert_eq!(bad_dir.status.code(), Some(2));
 }
-
 
 fn run_git_sync(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -709,17 +717,28 @@ fn cli_regressions_diff_impact_ext_diff_single_json_cwd_and_flag_checks() {
         &[
             "config",
             "diff.external",
-            &format!("sh -c 'echo PWNED > \"{}\"'", marker.to_string_lossy().replace('\\', "/")),
+            &format!(
+                "sh -c 'echo PWNED > \"{}\"'",
+                marker.to_string_lossy().replace('\\', "/")
+            ),
         ],
     );
-    let git_diff = run_bin(&["search", "-t", "GIT", "diff", "--", "src/api.ts"], Some(root), None);
+    let git_diff = run_bin(
+        &["search", "-t", "GIT", "diff", "--", "src/api.ts"],
+        Some(root),
+        None,
+    );
     assert_eq!(
         git_diff.status.code(),
         Some(0),
         "stderr: {}",
         stderr_str(&git_diff)
     );
-    assert!(stdout_str(&git_diff).contains("strict: boolean"), "{}", stdout_str(&git_diff));
+    assert!(
+        stdout_str(&git_diff).contains("strict: boolean"),
+        "{}",
+        stdout_str(&git_diff)
+    );
     assert!(!marker.exists(), "diff.external must never execute");
 
     // Single-query JSON stdin with `cwd` inside the object must honor `cwd`.
@@ -734,18 +753,41 @@ fn cli_regressions_diff_impact_ext_diff_single_json_cwd_and_flag_checks() {
         Some(&std::env::temp_dir()),
         Some(single_json.as_bytes()),
     );
-    assert_eq!(single.status.code(), Some(0), "stderr: {}", stderr_str(&single));
-    assert!(stdout_str(&single).contains("src/extra.ts"), "{}", stdout_str(&single));
+    assert_eq!(
+        single.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&single)
+    );
+    assert!(
+        stdout_str(&single).contains("src/extra.ts"),
+        "{}",
+        stdout_str(&single)
+    );
 
     // Unknown root / mcp flags fail fast with exit 2 instead of hanging in stdio MCP server.
     for args in [&["--definitely-unknown-flag"][..], &["mcp", "--bogus"][..]] {
         let out = run_bin(args, Some(root), None);
-        assert_eq!(out.status.code(), Some(2), "args={args:?}, stderr={}", stderr_str(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}, stderr={}",
+            stderr_str(&out)
+        );
     }
 
     // apply --max-verify-chars below MIN_VERIFY_MAX_CHARS (200) must exit 2.
-    let bad_mvc = run_bin(&["apply", "--max-verify-chars", "50"], Some(root), Some(b"[]"));
-    assert_eq!(bad_mvc.status.code(), Some(2), "stderr: {}", stderr_str(&bad_mvc));
+    let bad_mvc = run_bin(
+        &["apply", "--max-verify-chars", "50"],
+        Some(root),
+        Some(b"[]"),
+    );
+    assert_eq!(
+        bad_mvc.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_str(&bad_mvc)
+    );
 }
 
 #[test]
@@ -774,14 +816,22 @@ fn apply_cwd_boundary_blocks_by_default_and_allows_env_opt_out() {
         &[],
         &["AGYRS_ALLOW_OUTSIDE_CWD"],
     );
-    assert_eq!(blocked.status.code(), Some(1), "stderr: {}", stderr_str(&blocked));
+    assert_eq!(
+        blocked.status.code(),
+        Some(1),
+        "stderr: {}",
+        stderr_str(&blocked)
+    );
     assert!(
         stderr_str(&blocked).contains("outside workspace cwd")
             && stderr_str(&blocked).contains("AGYRS_ALLOW_OUTSIDE_CWD=1"),
         "stderr: {}",
         stderr_str(&blocked)
     );
-    assert_eq!(std::fs::read_to_string(&target).expect("unchanged"), "val = 1\n");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("unchanged"),
+        "val = 1\n"
+    );
 
     // 2. With AGYRS_ALLOW_OUTSIDE_CWD=1: succeeds with exit 0.
     let allowed = run_bin_with_env(
@@ -798,7 +848,10 @@ fn apply_cwd_boundary_blocks_by_default_and_allows_env_opt_out() {
         stdout_str(&allowed),
         stderr_str(&allowed)
     );
-    assert_eq!(std::fs::read_to_string(&target).expect("updated"), "val = 2\n");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("updated"),
+        "val = 2\n"
+    );
 }
 
 #[test]
@@ -814,11 +867,19 @@ fn cli_mcp_flag_misuse_emits_actionable_hints() {
         (&["snapshot", "--maxChars", "1000"], "'--max-bytes <N>'"),
         (&["diff-impact", "--withCallers"], "'--with-callers'"),
         (&["dep-graph", "--detectCycles", "a.rs"], "'--no-cycles'"),
-        (&["search", "--toolSummary", "hi", "foo"], "MCP-only metadata"),
+        (
+            &["search", "--toolSummary", "hi", "foo"],
+            "MCP-only metadata",
+        ),
     ];
     for (args, expected_hint) in cases {
         let out = run_bin(args, Some(ws.path()), None);
-        assert_eq!(out.status.code(), Some(2), "args={args:?}, stderr={}", stderr_str(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}, stderr={}",
+            stderr_str(&out)
+        );
         let err = stderr_str(&out);
         assert!(
             err.contains("Hint:") && err.contains(expected_hint),
@@ -914,7 +975,10 @@ fn apply_verify_cwd_flag_and_validation() {
         "stderr: {}",
         stderr_str(&escaped)
     );
-    assert_eq!(std::fs::read_to_string(&target).expect("unchanged"), "val = 1\n");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("unchanged"),
+        "val = 1\n"
+    );
 
     // 4. Valid `--verify` + `--verify-cwd sub` executes inside `sub` and commits edits.
     let ok = run_bin(
@@ -936,8 +1000,15 @@ fn apply_verify_cwd_flag_and_validation() {
         stdout_str(&ok),
         stderr_str(&ok)
     );
-    assert!(stdout_str(&ok).contains("Verify [PASS in "), "{}", stdout_str(&ok));
-    assert_eq!(std::fs::read_to_string(&target).expect("updated"), "val = 2\n");
+    assert!(
+        stdout_str(&ok).contains("Verify [PASS in "),
+        "{}",
+        stdout_str(&ok)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("updated"),
+        "val = 2\n"
+    );
 }
 
 #[test]
@@ -946,7 +1017,10 @@ fn non_tty_missing_positionals_return_usage_error_instead_of_reading_stdin() {
     let cases: &[(&[&str], &str)] = &[
         (&["search"], "missing search <PATTERN>"),
         (&["outline"], "provide at least one file path"),
-        (&["dep-graph"], "provide at least one file or directory path"),
+        (
+            &["dep-graph"],
+            "provide at least one file or directory path",
+        ),
     ];
 
     for (args, expected) in cases {

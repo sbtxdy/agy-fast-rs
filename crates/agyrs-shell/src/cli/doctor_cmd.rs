@@ -198,7 +198,8 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
         && (args.which.is_none() || (which_shell == Some(WhichShell::Pwsh) && args.port.is_some()))
     {
         return Err(
-            "Use --which-shell bash|pwsh with --which PROGRAM. Use a pwsh lookup by itself.".to_string(),
+            "Use --which-shell bash|pwsh with --which PROGRAM. Use a pwsh lookup by itself."
+                .to_string(),
         );
     }
     if args.check_excluded && args.port.is_none() {
@@ -220,7 +221,9 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
 
     if args.check_wsl {
         if args.which.is_some() || args.port.is_some() {
-            return Err("Use doctor --check-wsl by itself with optional --cwd and --json.".to_string());
+            return Err(
+                "Use doctor --check-wsl by itself with optional --cwd and --json.".to_string(),
+            );
         }
         return Ok(emit_diag_output(
             run_wsl_doctor_core(args.cwd.as_deref(), args.json, cancel).await,
@@ -312,7 +315,10 @@ mod tests {
     #[test]
     fn validates_port_numbers_and_rejects_invalid_combinations() {
         assert_eq!(parse_port_str("80", "doctor --port").unwrap(), 80);
-        assert_eq!(parse_port_str("65535", "port-listeners <PORT>").unwrap(), 65535);
+        assert_eq!(
+            parse_port_str("65535", "port-listeners <PORT>").unwrap(),
+            65535
+        );
         assert!(
             parse_port_str("0", "port-listeners <PORT>")
                 .unwrap_err()
@@ -397,7 +403,10 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(text_code, 0, "text_out={text_out}");
-            assert!(text_out.contains(&format!("pid={my_pid}")), "text_out={text_out}");
+            assert!(
+                text_out.contains(&format!("pid={my_pid}")),
+                "text_out={text_out}"
+            );
             drop(listener);
 
             // Live file-lock check through `file-locks` core (JSON + text).

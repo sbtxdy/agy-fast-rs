@@ -27,7 +27,10 @@ fn normalizes_windows_cwd_variants() {
 
     // `/tmp` and `/tmp/...`
     let expected_tmp = lexical_clean_windows(&std::env::temp_dir().to_string_lossy());
-    assert_eq!(normalize_windows_cwd("/tmp", Some(base)).unwrap(), expected_tmp);
+    assert_eq!(
+        normalize_windows_cwd("/tmp", Some(base)).unwrap(),
+        expected_tmp
+    );
     assert_eq!(
         normalize_windows_cwd("/tmp/demo/sub", Some(base)).unwrap(),
         join_relative(&std::env::temp_dir(), "demo/sub")
@@ -117,9 +120,10 @@ async fn checks_windows_cwd_existence_file_and_cancellation() {
         .unwrap_err();
     assert_eq!(file_err.error_code(), ErrorCode::InvalidCwd);
 
-    let missing_err = check_windows_cwd(&dir.join("missing"), Duration::from_secs(2), cancel.clone())
-        .await
-        .unwrap_err();
+    let missing_err =
+        check_windows_cwd(&dir.join("missing"), Duration::from_secs(2), cancel.clone())
+            .await
+            .unwrap_err();
     assert_eq!(missing_err.error_code(), ErrorCode::InvalidCwd);
 
     let pre_cancelled = CancellationToken::new();
@@ -134,7 +138,10 @@ async fn checks_windows_cwd_existence_file_and_cancellation() {
 
 #[test]
 fn normalizes_non_ascii_msys_and_root_relative_paths_without_utf8_panic() {
-    assert_eq!(parse_msys_drive_path("/d/项目名"), Some(('D', Some("项目名"))));
+    assert_eq!(
+        parse_msys_drive_path("/d/项目名"),
+        Some(('D', Some("项目名")))
+    );
     assert_eq!(
         parse_msys_drive_path("/c/中文目录/测试"),
         Some(('C', Some("中文目录/测试")))

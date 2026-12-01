@@ -129,7 +129,10 @@ fn build_audit_filter(args: &AuditQueryArgs) -> Result<AuditFilter, String> {
 
 fn format_short_ts(ts: &str) -> String {
     let without_frac = ts.split('.').next().unwrap_or(ts);
-    without_frac.replace('T', " ").trim_end_matches('Z').to_string()
+    without_frac
+        .replace('T', " ")
+        .trim_end_matches('Z')
+        .to_string()
 }
 
 fn format_summary_line(rec: &AuditRecord) -> String {
@@ -169,7 +172,9 @@ fn format_summary_line(rec: &AuditRecord) -> String {
 
 fn format_trace_lines(id: &str, rows: &[AuditRecord]) -> String {
     let mut lines = vec![format!("audit_id={id}")];
-    if let Some(cmd_row) = rows.iter().find(|r| r.command.is_some() && !r.record_truncated)
+    if let Some(cmd_row) = rows
+        .iter()
+        .find(|r| r.command.is_some() && !r.record_truncated)
         && let Some(ref cmd) = cmd_row.command
     {
         lines.push(format!("command={cmd}"));
@@ -224,7 +229,11 @@ pub fn run_audit_query_at(path: &Path, args: &AuditQueryArgs) -> Result<AuditCli
         && rows.is_empty()
     {
         let msg = format!("No retained audit events for ID {id}.");
-        let stderr = if args.json { super::error_json(&msg) } else { msg };
+        let stderr = if args.json {
+            super::error_json(&msg)
+        } else {
+            msg
+        };
         return Ok(AuditCliOutput {
             stdout: String::new(),
             stderr,
@@ -293,7 +302,8 @@ pub fn run_audit_clean_at(dir: Option<&Path>, force: bool, as_json: bool) -> Aud
             "cap_bytes": report.cap_bytes,
             "errors": report.errors,
         });
-        let mut stdout = serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false}"#.to_string());
+        let mut stdout =
+            serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false}"#.to_string());
         stdout.push('\n');
         return AuditCliOutput {
             stdout,

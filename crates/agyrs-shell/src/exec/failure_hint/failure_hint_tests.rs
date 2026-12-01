@@ -38,9 +38,14 @@ fn skips_tap_subtest_and_ok_lines_when_diagnosing() {
     let ctx = base_ctx("node --test", tap_only);
     assert_eq!(diagnose_failure_hint(&ctx), None);
 
-    let tap_with_real_err = "# Subtest: lock test\nok 1 - setup\nError: EBUSY: resource busy or locked\n";
+    let tap_with_real_err =
+        "# Subtest: lock test\nok 1 - setup\nError: EBUSY: resource busy or locked\n";
     let ctx_real = base_ctx("node --test", tap_with_real_err);
-    assert!(diagnose_failure_hint(&ctx_real).unwrap().contains("file_locks"));
+    assert!(
+        diagnose_failure_hint(&ctx_real)
+            .unwrap()
+            .contains("file_locks")
+    );
 }
 
 #[test]
@@ -82,14 +87,22 @@ fn extracts_tcp_udp_and_named_pipe_10048_conflicts() {
         "node srv.js",
         "Error: listen EADDRINUSE: address already in use 127.0.0.1:8080",
     );
-    assert!(diagnose_failure_hint(&ipv4).unwrap().contains("(port 8080)"));
+    assert!(
+        diagnose_failure_hint(&ipv4)
+            .unwrap()
+            .contains("(port 8080)")
+    );
 
     // IPv6 dual-stack :::3000
     let ipv6 = base_ctx(
         "node srv.js",
         "Error: listen EADDRINUSE: address already in use :::3000",
     );
-    assert!(diagnose_failure_hint(&ipv6).unwrap().contains("(port 3000)"));
+    assert!(
+        diagnose_failure_hint(&ipv6)
+            .unwrap()
+            .contains("(port 3000)")
+    );
 
     // Bracketed IPv6 [::1]:9090 and Chinese WinError 10048
     let zh = base_ctx(
@@ -227,7 +240,8 @@ fn diagnoses_windows_dll_init_and_msys_shared_section_crashes() {
         one_shot: false,
         known_python_dir: None,
     };
-    let shm_hint = diagnose_failure_hint(&shm_conflict).expect("MSYS shared section error must match");
+    let shm_hint =
+        diagnose_failure_hint(&shm_conflict).expect("MSYS shared section error must match");
     assert!(shm_hint.contains("MSYS"));
     assert!(shm_hint.contains("do not switch shells"));
 
@@ -255,10 +269,16 @@ fn diagnoses_windows_dll_init_and_msys_shared_section_crashes() {
 #[test]
 fn detects_only_long_standalone_sleep_commands() {
     assert!(is_long_standalone_sleep("sleep 20", Runtime::Bash));
-    assert!(is_long_standalone_sleep("  /usr/bin/sleep 30s ", Runtime::Bash));
+    assert!(is_long_standalone_sleep(
+        "  /usr/bin/sleep 30s ",
+        Runtime::Bash
+    ));
     assert!(is_long_standalone_sleep("sleep.exe 1m", Runtime::Bash));
     assert!(is_long_standalone_sleep("sleep 0.5m", Runtime::Wsl));
-    assert!(is_long_standalone_sleep("Start-Sleep -Seconds 25", Runtime::Pwsh));
+    assert!(is_long_standalone_sleep(
+        "Start-Sleep -Seconds 25",
+        Runtime::Pwsh
+    ));
     assert!(is_long_standalone_sleep(
         "start-sleep -Milliseconds 20000",
         Runtime::Pwsh
@@ -266,10 +286,16 @@ fn detects_only_long_standalone_sleep_commands() {
     assert!(is_long_standalone_sleep("Start-Sleep 20", Runtime::Pwsh));
 
     assert!(!is_long_standalone_sleep("sleep 19", Runtime::Bash));
-    assert!(!is_long_standalone_sleep("sleep 30 && echo done", Runtime::Bash));
+    assert!(!is_long_standalone_sleep(
+        "sleep 30 && echo done",
+        Runtime::Bash
+    ));
     assert!(!is_long_standalone_sleep("sleep 30; ls", Runtime::Bash));
     assert!(!is_long_standalone_sleep("sleep $DELAY", Runtime::Bash));
-    assert!(!is_long_standalone_sleep("sleep 30\necho next", Runtime::Bash));
+    assert!(!is_long_standalone_sleep(
+        "sleep 30\necho next",
+        Runtime::Bash
+    ));
     assert!(!is_long_standalone_sleep(
         "Start-Sleep -Seconds 10",
         Runtime::Pwsh

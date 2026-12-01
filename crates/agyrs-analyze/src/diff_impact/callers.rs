@@ -255,7 +255,6 @@ fn line_calls_symbol(line: &str, symbol: &str) -> bool {
     false
 }
 
-
 fn is_python_class_def_at(line: &str, match_start: usize) -> bool {
     let Some(before_kw) = line[..match_start].trim_end().strip_suffix("class") else {
         return false;
@@ -659,5 +658,8 @@ pub(crate) fn scan_callers(
         })
         .collect();
 
-    (reports, walked_truncated || deadline_hit.load(Ordering::Relaxed))
+    (
+        reports,
+        walked_truncated || deadline_hit.load(Ordering::Relaxed),
+    )
 }
