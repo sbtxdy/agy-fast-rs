@@ -9,6 +9,8 @@
 
 A high-performance, single-binary Rust **dual-shell (MCP server + CLI)** workspace accelerator for AI coding agents. Zero external `rg`, LSP, or runtime dependencies — one native `agy-fast` binary powers persistent MCP stdio tools, standalone CLI subcommands, `SessionStart` hooks, and companion Agent Skills.
 
+> **Origin**: Started as a ground-up Rust rewrite of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (Node.js, MIT License), and further evolved through multiple iterations into an 8-crate native engine with a live RAM workspace index, 18 compiled Tree-sitter grammars, transactional multi-file CAS edits with auto-rollback, `diff_impact`, `dep_graph`, and a full dual-shell CLI.
+
 ## Why `agy-fast`?
 
 AI coding agents burn most of their latency and token budget on serial shell calls, oversized raw file dumps, noisy build logs, and fragile line-by-line patches. `agy-fast` collapses those multi-turn loops into bounded, AST-aware native operations:
@@ -183,6 +185,10 @@ cargo test --workspace
 cargo build --release
 node tests/run-blackbox-stress.mjs --json
 ```
+
+## Acknowledgments
+
+This project started as a Rust rewrite of [**INK-Q/agy-fast**](https://github.com/INK-Q/agy-fast) (MIT License) and grew through multiple rounds of architectural and feature iterations. Special thanks to [INK-Q](https://github.com/INK-Q) for pioneering the Antigravity MCP accelerator design, batched tool primitives (`batch_search`, `apply_edits`, `quick_outline`, `SessionStart` snapshot), inline byte-budget discipline, and visual identity.
 
 ## License
 

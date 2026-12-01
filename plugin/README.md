@@ -16,3 +16,7 @@ Run the platform installer from the repository root to compile `agy-fast`, rende
   ```
 
 Existing `mcp_config.json` and `hooks.json` files are preserved on upgrades unless you pass `-ForceTemplates` (PowerShell) or `--force-templates` (Bash).
+
+## Attribution
+
+`agy-fast-rs` originated as a Rust rewrite and multi-round evolution of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (MIT License).

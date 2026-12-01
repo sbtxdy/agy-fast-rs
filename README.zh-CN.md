@@ -9,6 +9,8 @@
 
 面向 AI 编程代理的高性能、单二进制 Rust **一核双壳（MCP 服务 + CLI）** 工作区加速器。零外部 `rg` / LSP / 运行时依赖——编译为单一原生二进制 `agy-fast`，同时驱动常驻 MCP 工具、独立 CLI 子命令、`SessionStart` 钩子与配套 Agent Skills。
 
+> **项目起源**：本项目最初基于开源插件 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）使用 Rust 从零重构，并在此基础上经历了多轮深度演进与功能扩展（常驻内存实时索引引擎、内置 18 语言 Tree-sitter 解析、多文件原子 CAS 事务与校验失败自动回滚、`diff_impact`、`dep_graph`、噪声压缩校验及完整双壳 CLI 等）。
+
 ## 核心亮点
 
 - **常驻 MCP 实时工作区引擎**：OS 实时文件监听（`notify`）+ 16 分片并行 Trigram 倒排索引 + 256 MiB LRU 内容缓存 + 64 MiB `FileAstCache` + 编辑提交/回滚同步写穿标脏。
@@ -146,6 +148,10 @@ cargo test --workspace                                  # 全量单元与集成�
 cargo build --release                                   # 编译 release 单一二进制
 node tests/run-blackbox-stress.mjs --json               # 自包含 S1–S11 端到端黑盒回归与压测
 ```
+
+## 致谢与起源
+
+本项目最初基于 [**INK-Q/agy-fast**](https://github.com/INK-Q/agy-fast)（MIT 协议）使用 Rust 重构，并经过多轮架构重构与功能迭代演进而来。衷心感谢 [INK-Q](https://github.com/INK-Q) 在原版项目中开创的 Antigravity MCP 加速思路、核心批量工具设计（`batch_search`、`apply_edits`、`quick_outline`、`SessionStart` 快照）、严格的上下文预算理念与品牌视觉设计。
 
 ## 开源协议
 
