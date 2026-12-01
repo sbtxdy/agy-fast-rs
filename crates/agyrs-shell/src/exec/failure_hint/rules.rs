@@ -244,7 +244,11 @@ pub(super) fn match_port_conflict_hint(detail: &str, one_shot: bool) -> Option<S
         return None;
     }
 
-    let single_port = (ports.len() == 1).then(|| *ports.iter().next().unwrap());
+    let single_port = if ports.len() == 1 {
+        ports.iter().next().copied()
+    } else {
+        None
+    };
     let port_suffix = single_port.map_or_else(String::new, |p| format!(" (port {p})"));
     let lookup = if one_shot {
         let lookup_port = single_port.map_or_else(|| "PORT".to_string(), |p| p.to_string());

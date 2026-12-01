@@ -456,14 +456,15 @@ fn rebuild_path(
             .position(|d| normalize_path_dir_key(d) == py_key)
         {
             let after_py = final_dirs.split_off(py_idx + 1);
-            let py_entry = final_dirs.pop().unwrap();
-            let (demoted, mut kept): (Vec<_>, Vec<_>) = final_dirs
-                .into_iter()
-                .partition(|d| is_windowsapps_dir(Path::new(d)));
-            kept.push(py_entry);
-            kept.extend(demoted);
-            kept.extend(after_py);
-            final_dirs = kept;
+            if let Some(py_entry) = final_dirs.pop() {
+                let (demoted, mut kept): (Vec<_>, Vec<_>) = final_dirs
+                    .into_iter()
+                    .partition(|d| is_windowsapps_dir(Path::new(d)));
+                kept.push(py_entry);
+                kept.extend(demoted);
+                kept.extend(after_py);
+                final_dirs = kept;
+            }
         }
     }
 
