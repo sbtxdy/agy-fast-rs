@@ -2,6 +2,7 @@ use super::{TempDirGuard, run_git_sync};
 use crate::{AnalyzeRuntimeConfig, run_dep_graph};
 use agy_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -303,5 +304,373 @@ name = \"custom_core\"
             .contains("Upstream (deps) (1): crates/my-pkg/src/lib.rs"),
         "expected [lib] name = \"custom_core\" to resolve to crates/my-pkg/src/lib.rs:\n{}",
         out.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_discovers_subpackage_tsconfigs_with_config_dir_without_root_references() {
+    let dir = TempDirGuard::new("dep-graph-subpkg-tsconfig-configdir");
+    // Root tsconfig has NO `references` at all, plus a shared base config using `${configDir}`.
+    dir.write(
+        "tsconfig.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"]
+    }
+  }
+}"#,
+    );
+    dir.write(
+        "tsconfig.base.json",
+        r#"{
+  "compilerOptions": {
+    "paths": {
+      "@shared/*": ["${configDir}/shared/*"]
+    }
+  }
+}"#,
+    );
+    dir.write(
+        "packages/a/tsconfig.json",
+        r#"{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["${configDir}/src/*"]
+    }
+  }
+}"#,
+    );
+    dir.write(
+        "packages/b/tsconfig.json",
+        r#"{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["${configDir}/src/*"]
+    }
+  }
+}"#,
+    );
+    dir.write(
+        "apps/web/jsconfig.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": "${configDir}/src",
+    "paths": {
+      "~/*": ["${configDir}/src/*"]
+    }
+  }
+}"#,
+    );
+    dir.write("src/root_only.ts", "export const rootOnly = 0;\n");
+    dir.write("packages/a/src/helper.ts", "export const aHelper = 1;\n");
+    dir.write("packages/a/src/only_a.ts", "export const onlyA = 2;\n");
+    dir.write("packages/a/shared/cfg.ts", "export const aCfg = 'a';\n");
+    dir.write(
+        "packages/a/src/index.ts",
+        "\
+import { aHelper } from '@/helper';
+import { aCfg } from '@shared/cfg';
+import { rootOnly } from '@/root_only';
+import { onlyB } from '@/only_b';
+export const a = [aHelper, aCfg, rootOnly, onlyB];
+",
+    );
+    dir.write("packages/b/src/helper.ts", "export const bHelper = 3;\n");
+    dir.write("packages/b/src/only_b.ts", "export const onlyB = 4;\n");
+    dir.write("packages/b/shared/cfg.ts", "export const bCfg = 'b';\n");
+    dir.write(
+        "packages/b/src/index.ts",
+        "\
+import { bHelper } from '@/helper';
+import { bCfg } from '@shared/cfg';
+import { onlyA } from '@/only_a';
+export const b = [bHelper, bCfg, onlyA];
+",
+    );
+    dir.write("apps/web/src/lib.js", "export const libVal = 10;\n");
+    dir.write(
+        "apps/web/src/components/btn.js",
+        "export const btn = 20;\n",
+    );
+    dir.write(
+        "apps/web/src/app.js",
+        "\
+import { libVal } from '~/lib';
+import { btn } from 'components/btn';
+export const total = libVal + btn;
+",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    let out_a = run_dep_graph(
+        json!({
+            "paths": ["packages/a/src/index.ts"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!out_a.is_error, "unexpected error: {}", out_a.text);
+    for expected in [
+        "packages/a/src/helper.ts",
+        "packages/a/shared/cfg.ts",
+        "src/root_only.ts",
+        "External (1): @/only_b",
+    ] {
+        assert!(
+            out_a.text.contains(expected),
+            "missing {expected:?} in package A deps:\n{}",
+            out_a.text
+        );
+    }
+    assert!(
+        !out_a.text.contains("packages/b/"),
+        "package B paths must never leak into package A:\n{}",
+        out_a.text
+    );
+
+    let out_b = run_dep_graph(
+        json!({
+            "paths": ["packages/b/src/index.ts"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!out_b.is_error, "unexpected error: {}", out_b.text);
+    for expected in [
+        "packages/b/src/helper.ts",
+        "packages/b/shared/cfg.ts",
+        "External (1): @/only_a",
+    ] {
+        assert!(
+            out_b.text.contains(expected),
+            "missing {expected:?} in package B deps:\n{}",
+            out_b.text
+        );
+    }
+    assert!(
+        !out_b.text.contains("packages/a/"),
+        "package A paths must never leak into package B:\n{}",
+        out_b.text
+    );
+
+    let out_web = run_dep_graph(
+        json!({
+            "paths": ["apps/web/src/app.js"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!out_web.is_error, "unexpected error: {}", out_web.text);
+    assert!(
+        out_web.text.contains("apps/web/src/lib.js")
+            && out_web.text.contains("apps/web/src/components/btn.js"),
+        "expected subpackage jsconfig.json with ${{configDir}} paths & baseUrl to resolve:\n{}",
+        out_web.text
+    );
+
+    // Also verify monorepo with NO root tsconfig.json at all still discovers subpackage tsconfigs.
+    let no_root = TempDirGuard::new("dep-graph-subpkg-no-root-tsconfig");
+    no_root.write(
+        "packages/alpha/tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "@/*": ["${configDir}/src/*"] } } }"#,
+    );
+    no_root.write("packages/alpha/src/util.ts", "export const u = 1;\n");
+    no_root.write(
+        "packages/alpha/src/main.ts",
+        "import { u } from '@/util';\nexport const m = u;\n",
+    );
+    let out_no_root = run_dep_graph(
+        json!({ "paths": ["packages/alpha/src/main.ts"], "direction": "deps" }),
+        no_root.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!out_no_root.is_error, "unexpected error: {}", out_no_root.text);
+    assert!(
+        out_no_root
+            .text
+            .contains("Upstream (deps) (1): packages/alpha/src/util.ts"),
+        "expected subpackage tsconfig discovery even without root tsconfig.json:\n{}",
+        out_no_root.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspace_root() {
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. pnpm workspace inside a git repo, invoked from `packages/app` subpackage cwd.
+    let pnpm_repo = TempDirGuard::new("dep-graph-subpkg-cwd-pnpm");
+    run_git_sync(pnpm_repo.path(), &["init"]);
+    pnpm_repo.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    pnpm_repo.write(
+        "packages/shared/package.json",
+        r#"{ "name": "@acme/shared", "source": "./src/index.ts" }"#,
+    );
+    pnpm_repo.write(
+        "packages/shared/src/index.ts",
+        "export const SHARED_TOKEN = 'ok';\n",
+    );
+    pnpm_repo.write(
+        "packages/app/package.json",
+        r#"{ "name": "@acme/app" }"#,
+    );
+    pnpm_repo.write(
+        "packages/app/src/index.ts",
+        "import { SHARED_TOKEN } from '@acme/shared';\nexport const app = SHARED_TOKEN;\n",
+    );
+
+    let pnpm_out = run_dep_graph(
+        json!({
+            "paths": ["src/index.ts"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        &pnpm_repo.path().join("packages/app"),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!pnpm_out.is_error, "unexpected error: {}", pnpm_out.text);
+    assert!(
+        pnpm_out
+            .text
+            .contains("Upstream (deps) (1): packages/shared/src/index.ts"),
+        "expected packages/app cwd to promote to enclosing pnpm-workspace.yaml root:\n{}",
+        pnpm_out.text
+    );
+    assert!(
+        pnpm_out.text.contains("External (0): (none)"),
+        "@acme/shared must resolve locally rather than as external:\n{}",
+        pnpm_out.text
+    );
+
+    // 2. npm/yarn `package.json` workspaces (non-git dir), invoked from `packages/app` subpackage cwd.
+    let npm_ws = TempDirGuard::new("dep-graph-subpkg-cwd-npm-ws");
+    npm_ws.write(
+        "package.json",
+        r#"{ "name": "acme-mono", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    npm_ws.write(
+        "packages/shared/package.json",
+        r#"{ "name": "@acme/shared", "main": "./dist/index.js" }"#,
+    );
+    npm_ws.write(
+        "packages/shared/src/index.ts",
+        "export const SHARED_VAL = 99;\n",
+    );
+    npm_ws.write(
+        "packages/app/package.json",
+        r#"{ "name": "@acme/app" }"#,
+    );
+    npm_ws.write(
+        "packages/app/src/index.ts",
+        "import { SHARED_VAL } from '@acme/shared';\nexport const out = SHARED_VAL;\n",
+    );
+
+    let npm_out = run_dep_graph(
+        json!({
+            "paths": ["src/index.ts"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        &npm_ws.path().join("packages/app"),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!npm_out.is_error, "unexpected error: {}", npm_out.text);
+    assert!(
+        npm_out
+            .text
+            .contains("Upstream (deps) (1): packages/shared/src/index.ts"),
+        "expected packages/app cwd to promote to enclosing package.json workspaces root:\n{}",
+        npm_out.text
+    );
+    assert!(
+        npm_out.text.contains("External (0): (none)"),
+        "@acme/shared must resolve locally in npm workspaces:\n{}",
+        npm_out.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
+    let dir = TempDirGuard::new("dep-graph-checked-paths");
+    dir.write("src/a.ts", "export const a = 1;\n");
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    if cfg!(windows) {
+        for bad in ["C:foo", r"\foo", "/foo/bar"] {
+            let bad_path = run_dep_graph(
+                json!({ "paths": [bad], "direction": "deps" }),
+                dir.path(),
+                AnalyzeRuntimeConfig::default(),
+                analyzer.clone(),
+            )
+            .await;
+            assert!(
+                bad_path.is_error && bad_path.text.contains("Windows drive-relative path"),
+                "expected drive-relative rejection for dep_graph path {bad:?}, got: {}",
+                bad_path.text
+            );
+
+            let bad_cwd = run_dep_graph(
+                json!({ "paths": ["src/a.ts"], "direction": "deps" }),
+                Path::new(bad),
+                AnalyzeRuntimeConfig::default(),
+                analyzer.clone(),
+            )
+            .await;
+            assert!(
+                bad_cwd.is_error && bad_cwd.text.contains("Windows drive-relative path"),
+                "expected drive-relative rejection for dep_graph cwd {bad:?}, got: {}",
+                bad_cwd.text
+            );
+        }
+    }
+
+    let ctrl_path = run_dep_graph(
+        json!({ "paths": ["src/a\0b.ts"], "direction": "deps" }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(
+        ctrl_path.is_error && ctrl_path.text.contains("control characters"),
+        "expected control-char rejection for dep_graph path, got: {}",
+        ctrl_path.text
+    );
+
+    let ctrl_cwd = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "deps" }),
+        Path::new("bad\ncwd"),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        ctrl_cwd.is_error && ctrl_cwd.text.contains("control characters"),
+        "expected control-char rejection for dep_graph cwd, got: {}",
+        ctrl_cwd.text
     );
 }

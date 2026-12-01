@@ -15,7 +15,7 @@ use super::{
 };
 use crate::common::read_bounded_text;
 use agy_core::encoding::normalize_crlf_cow;
-use agy_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_path};
+use agy_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agy_core::workspace::{FileFingerprint, RepoHandle, WorkspaceEngine};
 use agy_core::{AstAnalyzer, AstBundleRequest, ToolOutput};
 use parking_lot::Mutex;
@@ -236,7 +236,10 @@ pub(super) fn try_execute_dep_graph_cached(
     let mut focus_truncated = false;
 
     for raw in &opts.raw_paths {
-        let abs = resolve_path(raw, &opts.input_cwd);
+        let abs = match resolve_checked_path(raw, &opts.input_cwd) {
+            Ok(p) => p,
+            Err(err) => return Some(ToolOutput::err(err)),
+        };
         let meta = match std::fs::metadata(&abs) {
             Ok(m) => m,
             Err(_) => {
@@ -401,6 +404,7 @@ pub(super) fn try_execute_dep_graph_cached(
                 let cache = cache_ext.inner.lock();
                 if state.catalog_generation != snap_catalog_gen
                     || state.manifest_generation != snap_manifest_gen
+                    || state.content_generation != snap_content_gen
                     || cache.catalog_generation != snap_catalog_gen
                     || cache.manifest_generation != snap_manifest_gen
                 {
@@ -461,6 +465,8 @@ pub(super) fn try_execute_dep_graph_cached(
                 let mut cache = cache_ext.inner.lock();
                 if cache.catalog_generation != snap_catalog_gen
                     || cache.manifest_generation != snap_manifest_gen
+                    || cache.synced_content_generation > snap_content_gen
+                    || cache.rendered_generation > snap_content_gen
                 {
                     return None;
                 }

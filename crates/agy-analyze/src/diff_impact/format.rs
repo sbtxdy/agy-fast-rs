@@ -15,7 +15,7 @@ pub(super) fn format_no_diff_output(untracked_files: &[String]) -> String {
     if !untracked_files.is_empty() {
         let _ = write!(
             msg,
-            "\nUntracked files ({}): {} (stage or commit them to include in diff_impact)",
+            "\nUntracked files ({}): {} (non-AST, oversized, or over-cap; not eligible for AST symbol diff)",
             untracked_files.len(),
             format_preview_list(untracked_files, 5)
         );

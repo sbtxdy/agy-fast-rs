@@ -5,6 +5,7 @@ use crate::{AnalyzeRuntimeConfig, run_diff_impact};
 use agy_core::lang::FileLang;
 use agy_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -511,5 +512,110 @@ export class Holder {
         out.text.contains("~ class Holder [body]"),
         "old-side deletion outside child methods must keep container [body]:\n{}",
         out.text
+    );
+}
+
+#[tokio::test]
+async fn diff_impact_reports_accurate_hint_for_non_ast_untracked_files_only() {
+    let dir = TempDirGuard::new("diff-impact-non-ast-untracked");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write("src/lib.rs", "pub fn keep() -> i32 { 1 }\n");
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "initial"]);
+
+    dir.write("notes.txt", "release checklist\n");
+
+    let out = run_diff_impact(
+        json!({ "withCallers": false }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("No git diff changes detected."),
+        "expected no-diff header:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(
+            "Untracked files (1): notes.txt (non-AST, oversized, or over-cap; not eligible for AST symbol diff)"
+        ),
+        "expected accurate non-AST untracked hint:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("stage or commit"),
+        "outdated `stage or commit` advice must not appear:\n{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
+    let dir = TempDirGuard::new("diff-impact-checked-paths");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write("src/lib.rs", "pub fn keep() -> i32 { 1 }\n");
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "initial"]);
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    if cfg!(windows) {
+        for bad in ["C:foo", r"\foo", "/foo/bar"] {
+            let bad_path = run_diff_impact(
+                json!({ "paths": [bad], "withCallers": false }),
+                dir.path(),
+                AnalyzeRuntimeConfig::default(),
+                analyzer.clone(),
+            )
+            .await;
+            assert!(
+                bad_path.is_error && bad_path.text.contains("Windows drive-relative path"),
+                "expected drive-relative rejection for diff_impact path {bad:?}, got: {}",
+                bad_path.text
+            );
+
+            let bad_cwd = run_diff_impact(
+                json!({ "withCallers": false }),
+                Path::new(bad),
+                AnalyzeRuntimeConfig::default(),
+                analyzer.clone(),
+            )
+            .await;
+            assert!(
+                bad_cwd.is_error && bad_cwd.text.contains("Windows drive-relative path"),
+                "expected drive-relative rejection for diff_impact cwd {bad:?}, got: {}",
+                bad_cwd.text
+            );
+        }
+    }
+
+    let ctrl_path = run_diff_impact(
+        json!({ "paths": ["src/a\0b.rs"], "withCallers": false }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(
+        ctrl_path.is_error && ctrl_path.text.contains("control characters"),
+        "expected control-char rejection for diff_impact path, got: {}",
+        ctrl_path.text
+    );
+
+    let ctrl_cwd = run_diff_impact(
+        json!({ "withCallers": false }),
+        Path::new("bad\ncwd"),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        ctrl_cwd.is_error && ctrl_cwd.text.contains("control characters"),
+        "expected control-char rejection for diff_impact cwd, got: {}",
+        ctrl_cwd.text
     );
 }

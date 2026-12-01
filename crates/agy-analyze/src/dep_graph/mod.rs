@@ -5,7 +5,9 @@ mod format;
 pub(crate) mod graph;
 pub(crate) mod resolve;
 
-use crate::common::{read_bounded_text, validate_request_paths, walk_repo_files};
+use crate::common::{
+    read_bounded_text, validate_checked_cwd, validate_request_paths, walk_repo_files,
+};
 use agy_core::args::{
     PathListOptions, parse_optional_bool, parse_optional_usize, parse_path_list,
     with_validation_example,
@@ -14,8 +16,7 @@ use agy_core::lang::{detect_file_lang, is_lockfile_path};
 use agy_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agy_core::paths::{
     canonicalize_best_effort, find_git_root, get_home_dir, infer_common_existing_dir,
-    is_filesystem_root, is_full_abs_path, is_same_dir, rel_posix_under, resolve_path,
-    validate_existing_dir,
+    is_filesystem_root, is_full_abs_path, is_same_dir, rel_posix_under, resolve_checked_path,
 };
 use agy_core::rayon_bridge::spawn_rayon;
 use agy_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -42,6 +43,7 @@ pub(super) const MAX_SCAN_FILES: usize = 10_000;
 const MAX_KNOWN_FILES: usize = 20_000;
 const MAX_ROOT_PROBE_BYTES: u64 = 512 * 1024;
 const MAX_ROOT_PROBE_STEPS: usize = 16;
+const MAX_JS_WORKSPACE_PROBE_STEPS: usize = 8;
 const FALLBACK_ADVICE: &str =
     "fall back to `batch_search` regex import queries on the target files.";
 
@@ -133,8 +135,7 @@ fn has_package_json_workspaces(dir: &Path) -> bool {
     read_bounded_text(&dir.join("package.json"), MAX_ROOT_PROBE_BYTES).is_some_and(|content| {
         serde_json::from_str::<Value>(&content)
             .ok()
-            .and_then(|v| v.get("workspaces").cloned())
-            .is_some_and(|w| w.is_array() || w.is_object())
+            .is_some_and(|v| matches!(v.get("workspaces"), Some(Value::Array(_) | Value::Object(_))))
     })
 }
 
@@ -215,6 +216,40 @@ fn find_enclosing_cargo_workspace(
     None
 }
 
+fn find_enclosing_js_workspace(
+    canon_pkg: &Path,
+    is_allowed_dir: &impl Fn(&Path) -> bool,
+    all_targets_under: &impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let git_boundary = find_git_root(canon_pkg).map(|g| canonicalize_best_effort(&g));
+    let max_steps = if git_boundary.is_some() {
+        MAX_ROOT_PROBE_STEPS
+    } else {
+        MAX_JS_WORKSPACE_PROBE_STEPS
+    };
+    let mut cur = canon_pkg.parent();
+    let mut steps = 0usize;
+    while let Some(dir) = cur {
+        if steps >= max_steps || !is_allowed_dir(dir) {
+            break;
+        }
+        steps += 1;
+        if (dir.join("pnpm-workspace.yaml").is_file() || has_package_json_workspaces(dir))
+            && all_targets_under(dir)
+        {
+            return Some(dir.to_path_buf());
+        }
+        if git_boundary
+            .as_ref()
+            .is_some_and(|boundary| is_same_dir(dir, boundary))
+        {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 /// Probes upward from `start_cwd` to locate the enclosing repository/workspace root when
 /// `base_cwd` was narrowed to a leaf source directory (e.g. omitted `cwd` with absolute `paths`).
 pub(crate) fn detect_dep_graph_root(start_cwd: &Path, resolved_targets: &[PathBuf]) -> PathBuf {
@@ -250,6 +285,14 @@ pub(crate) fn detect_dep_graph_root(start_cwd: &Path, resolved_targets: &[PathBu
         if canon_start.join("Cargo.toml").is_file()
             && let Some(ws_root) =
                 find_enclosing_cargo_workspace(&canon_start, &is_allowed_dir, &all_targets_under)
+        {
+            return ws_root;
+        }
+        if (canon_start.join("package.json").is_file()
+            || canon_start.join("tsconfig.json").is_file()
+            || canon_start.join("jsconfig.json").is_file())
+            && let Some(ws_root) =
+                find_enclosing_js_workspace(&canon_start, &is_allowed_dir, &all_targets_under)
         {
             return ws_root;
         }
@@ -373,7 +416,10 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
     let mut focus_truncated = false;
 
     for raw in &opts.raw_paths {
-        let abs = resolve_path(raw, &opts.input_cwd);
+        let abs = match resolve_checked_path(raw, &opts.input_cwd) {
+            Ok(p) => p,
+            Err(err) => return ToolOutput::err(err),
+        };
         let meta = match std::fs::metadata(&abs) {
             Ok(m) => m,
             Err(_) => {
@@ -579,14 +625,18 @@ pub async fn run_dep_graph_request(
         .map(|v| v.clamp(min_chars, max_bytes))
         .unwrap_or(default_chars);
 
-    let validated_cwd = match validate_existing_dir(base_cwd, "cwd") {
-        Ok(dir) => canonicalize_best_effort(&dir),
-        Err(err) => return ToolOutput::err(err),
+    let validated_cwd = match validate_checked_cwd(base_cwd) {
+        Ok(dir) => dir,
+        Err(err) => return err,
     };
-    let resolved_targets: Vec<PathBuf> = raw_paths
-        .iter()
-        .map(|raw| canonicalize_best_effort(&resolve_path(raw, &validated_cwd)))
-        .collect();
+    let mut resolved_targets: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
+    for raw in &raw_paths {
+        let resolved = match resolve_checked_path(raw, &validated_cwd) {
+            Ok(p) => p,
+            Err(err) => return ToolOutput::err(err),
+        };
+        resolved_targets.push(canonicalize_best_effort(&resolved));
+    }
     let all_abs_paths = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
     let probe_start = if all_abs_paths
         && resolved_targets

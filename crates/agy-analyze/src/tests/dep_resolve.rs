@@ -705,3 +705,123 @@ members = [
         ResolvedImport::Local(Vec::new())
     );
 }
+
+#[tokio::test]
+async fn dep_graph_resolves_subdirectory_and_multi_module_go_mod() {
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. Polyglot repository with `backend/go.mod` and NO root `go.mod`.
+    let poly = TempDirGuard::new("dep-graph-polyglot-go-mod");
+    poly.write("frontend/src/app.ts", "export const ok = true;\n");
+    poly.write(
+        "backend/go.mod",
+        "module example.com/polyglot/backend\n\ngo 1.22\n",
+    );
+    poly.write(
+        "backend/internal/auth/auth.go",
+        "package auth\n\nfunc Check() bool { return true }\n",
+    );
+    poly.write(
+        "backend/cmd/server/main.go",
+        "\
+package main
+
+import \"example.com/polyglot/backend/internal/auth\"
+
+func main() {
+	_ = auth.Check()
+}
+",
+    );
+
+    let poly_out = run_dep_graph(
+        json!({
+            "paths": ["backend/cmd/server/main.go"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        poly.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!poly_out.is_error, "unexpected error: {}", poly_out.text);
+    assert!(
+        poly_out
+            .text
+            .contains("Upstream (deps) (1): backend/internal/auth/auth.go"),
+        "expected backend/go.mod internal import to resolve:\n{}",
+        poly_out.text
+    );
+    assert!(
+        poly_out.text.contains("External (0): (none)"),
+        "backend/go.mod import must not fall back to External:\n{}",
+        poly_out.text
+    );
+
+    // 2. Multi-module Go repository combining root `go.mod` + nested sibling `services/*/go.mod`.
+    let multi = TempDirGuard::new("dep-graph-multi-go-mod");
+    multi.write("go.mod", "module example.com/acme\n\ngo 1.22\n");
+    multi.write(
+        "pkg/shared/shared.go",
+        "package shared\n\nfunc Tag() string { return \"ok\" }\n",
+    );
+    multi.write(
+        "services/auth/go.mod",
+        "module example.com/acme/auth\n\ngo 1.22\n",
+    );
+    multi.write(
+        "services/auth/token/token.go",
+        "package token\n\nfunc Issue() string { return \"tok\" }\n",
+    );
+    multi.write(
+        "services/billing/go.mod",
+        "module example.com/acme/billing\n\ngo 1.22\n",
+    );
+    multi.write(
+        "services/billing/internal/calc/calc.go",
+        "package calc\n\nfunc Sum() int { return 1 }\n",
+    );
+    multi.write(
+        "services/billing/cmd/main.go",
+        "\
+package main
+
+import (
+	\"fmt\"
+	\"example.com/acme/auth/token\"
+	\"example.com/acme/billing/internal/calc\"
+	\"example.com/acme/pkg/shared\"
+)
+
+func main() {
+	fmt.Println(token.Issue(), calc.Sum(), shared.Tag())
+}
+",
+    );
+
+    let multi_out = run_dep_graph(
+        json!({
+            "paths": ["services/billing/cmd/main.go"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        multi.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!multi_out.is_error, "unexpected error: {}", multi_out.text);
+    for expected in [
+        "pkg/shared/shared.go",
+        "services/auth/token/token.go",
+        "services/billing/internal/calc/calc.go",
+        "External (1): fmt",
+    ] {
+        assert!(
+            multi_out.text.contains(expected),
+            "missing {expected:?} in multi-module Go dep_graph:\n{}",
+            multi_out.text
+        );
+    }
+}

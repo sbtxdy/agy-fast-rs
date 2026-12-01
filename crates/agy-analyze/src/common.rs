@@ -6,6 +6,7 @@ use agy_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_boun
 use agy_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, is_windows_drive_relative_path,
     is_windows_reserved_device_path, join_posix, parent_posix, rel_posix_under,
+    resolve_checked_path, validate_existing_dir,
 };
 use ignore::{WalkBuilder, WalkState};
 use std::path::{Path, PathBuf};
@@ -272,6 +273,25 @@ where
         result.truncated = true;
     }
     result
+}
+
+/// Validates `base_cwd` via `resolve_checked_path` (blocking Windows drive-relative paths and
+/// embedded control characters) and verifies it points to an existing directory.
+pub(crate) fn validate_checked_cwd(base_cwd: &Path) -> Result<PathBuf, ToolOutput> {
+    let resolved = if let Some(raw) = base_cwd.to_str() {
+        let anchor = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let path = resolve_checked_path(raw, &anchor).map_err(ToolOutput::err)?;
+        if path.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            path
+        }
+    } else {
+        base_cwd.to_path_buf()
+    };
+    validate_existing_dir(&resolved, "cwd")
+        .map(|dir| canonicalize_best_effort(&dir))
+        .map_err(ToolOutput::err)
 }
 
 /// Validates request `paths` shared by `dep_graph` and `diff_impact`.

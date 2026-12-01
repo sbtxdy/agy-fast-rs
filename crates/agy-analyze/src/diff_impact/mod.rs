@@ -9,7 +9,7 @@ mod odb;
 pub(crate) mod signature;
 pub(crate) mod symbols;
 
-use crate::common::validate_request_paths;
+use crate::common::{validate_checked_cwd, validate_request_paths};
 use agy_core::args::{
     PathListOptions, parse_optional_bool, parse_optional_usize, parse_path_list,
     with_validation_example,
@@ -19,7 +19,7 @@ use agy_core::lang::is_lockfile_path;
 use agy_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agy_core::paths::{
     canonicalize_best_effort, infer_common_existing_dir, is_full_abs_path, rel_posix_under,
-    resolve_path, validate_existing_dir,
+    resolve_checked_path,
 };
 use agy_core::rayon_bridge::spawn_rayon;
 use agy_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -58,10 +58,12 @@ async fn resolve_target_repo_root(
 ) -> Result<PathBuf, String> {
     let all_abs = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
     let abs_targets: Vec<PathBuf> = if all_abs {
-        raw_paths
-            .iter()
-            .map(|raw| canonicalize_best_effort(&resolve_path(raw, validated_cwd)))
-            .collect()
+        let mut targets = Vec::with_capacity(raw_paths.len());
+        for raw in raw_paths {
+            let resolved = resolve_checked_path(raw, validated_cwd)?;
+            targets.push(canonicalize_best_effort(&resolved));
+        }
+        targets
     } else {
         Vec::new()
     };
@@ -260,9 +262,9 @@ pub async fn run_diff_impact_request(
         .map(|v| v.clamp(min_chars, max_bytes))
         .unwrap_or(default_chars);
 
-    let validated_cwd = match validate_existing_dir(base_cwd, "cwd") {
-        Ok(dir) => canonicalize_best_effort(&dir),
-        Err(err) => return ToolOutput::err(err),
+    let validated_cwd = match validate_checked_cwd(base_cwd) {
+        Ok(dir) => dir,
+        Err(err) => return err,
     };
 
     let budget_secs = config.call_timeout_secs.clamp(5, 300);
@@ -275,7 +277,11 @@ pub async fn run_diff_impact_request(
 
     let mut repo_paths: Vec<String> = Vec::with_capacity(raw_paths.len());
     for raw in &raw_paths {
-        let abs = canonicalize_best_effort(&resolve_path(raw, &validated_cwd));
+        let resolved = match resolve_checked_path(raw, &validated_cwd) {
+            Ok(p) => p,
+            Err(err) => return ToolOutput::err(err),
+        };
+        let abs = canonicalize_best_effort(&resolved);
         let Some(rel) = rel_posix_under(&repo_root, &abs) else {
             return ToolOutput::err(format!(
                 "Error: path '{raw}' is outside the git repository root ({}). Pass 'cwd' pointing to the target repository root.",

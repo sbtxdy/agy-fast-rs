@@ -9,7 +9,7 @@ mod rust;
 
 use agy_core::ImportedModule;
 use agy_core::lang::{DepLangFamily, FileLang, detect_file_lang};
-use go::{index_go_files, load_go_module};
+use go::{GoModuleEntry, index_go_files, load_go_modules};
 use js_ts::{TsConfigPaths, load_tsconfig_paths};
 use js_workspace::{JsWorkspacePackage, discover_js_workspaces};
 use rust::{RustWorkspaceInfo, discover_rust_workspace};
@@ -34,7 +34,7 @@ pub(crate) struct ImportResolver {
     ts_config: Option<TsConfigPaths>,
     js_workspaces: HashMap<String, JsWorkspacePackage>,
     rust_workspace: RustWorkspaceInfo,
-    go_module: Option<String>,
+    go_modules: Vec<GoModuleEntry>,
 }
 
 impl ImportResolver {
@@ -47,10 +47,10 @@ impl ImportResolver {
         }
 
         let dir_go_files = index_go_files(&known_files);
-        let ts_config = load_tsconfig_paths(root);
+        let ts_config = load_tsconfig_paths(root, &known_files);
         let js_workspaces = discover_js_workspaces(root);
         let rust_workspace = discover_rust_workspace(root, &known_files);
-        let go_module = load_go_module(root);
+        let go_modules = load_go_modules(root, &known_files);
 
         Self {
             known_files,
@@ -59,7 +59,7 @@ impl ImportResolver {
             ts_config,
             js_workspaces,
             rust_workspace,
-            go_module,
+            go_modules,
         }
     }
 
