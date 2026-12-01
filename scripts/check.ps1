@@ -20,7 +20,7 @@ function Invoke-Step {
     Write-Host "==> $Label" -ForegroundColor Cyan
     & $Action
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "Step failed ($Label) with exit code $LASTEXITCODE"
+        [Console]::Error.WriteLine("ERROR: Step failed ($Label) with exit code $LASTEXITCODE")
         exit $LASTEXITCODE
     }
     $sw.Stop()
@@ -55,7 +55,7 @@ try {
         }
         "l1" {
             if (-not $Crate) {
-                Write-Error "Usage: pwsh -File scripts/check.ps1 l1 <crate-name> (e.g. agyrs-search)"
+                [Console]::Error.WriteLine("Usage: pwsh -File scripts/check.ps1 l1 <crate-name> (e.g. agyrs-search)")
                 exit 2
             }
             Invoke-Step "L1 cargo check -p $Crate" { cargo check -p $Crate }
@@ -63,7 +63,7 @@ try {
         }
         "l2" {
             if (-not $Crate) {
-                Write-Error "Usage: pwsh -File scripts/check.ps1 l2 <crate-name> (e.g. agyrs-search)"
+                [Console]::Error.WriteLine("Usage: pwsh -File scripts/check.ps1 l2 <crate-name> (e.g. agyrs-search)")
                 exit 2
             }
             Invoke-Step "L2 clippy ($Crate)" { cargo clippy -p $Crate --all-targets -- -D warnings }

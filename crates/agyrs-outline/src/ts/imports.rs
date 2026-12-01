@@ -6,11 +6,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use tree_sitter::Node;
 
-use super::analysis::{
-    MAX_AST_ANALYSIS_BYTES, WalkControl, has_interpolation_child, walk_tree_preorder,
-};
 use super::extract::{parse_tree_for_lang, strip_quotes};
 use super::js_exports::unwrap_js_parens;
+use super::noise::has_interpolation_child;
+use super::walk::{MAX_AST_ANALYSIS_BYTES, WalkControl, walk_tree_preorder};
 use crate::sfc::extract_sfc_script_blocks;
 
 pub(crate) fn collect_imports_from_root(
@@ -120,7 +119,7 @@ fn static_string_specifier(node: Node<'_>, src: &[u8], lang: FileLang) -> Option
 
 // ---------- TS / TSX / JS ----------
 
-pub(super) fn collect_ts_js_imports(
+pub(crate) fn collect_ts_js_imports(
     root: Node<'_>,
     src: &[u8],
     lang: FileLang,

@@ -9,7 +9,7 @@
 
 ## 对外入口（`src/lib.rs`）
 - 执行入口：`run_batch_search`、`run_batch_search_request`、`SearchRuntimeConfig`。
-- 请求契约：`BatchSearchRequest`、`SearchQueryInput`、`SearchType`、`OutputMode`、`parse_batch_search_from_json` 等。
+- 请求契约：`BatchSearchRequest`、`SearchQuery`、`SearchQueryType`、`OutputMode`、`EnclosingRole`、`GlobKind`、`SortBy`、`EXAMPLE_BATCH_SEARCH`。
 
 ## 依赖关系
 - Workspace 内部依赖：`agyrs-core`（dev-dependencies 含 `agyrs-outline` 供集成单测验证）。

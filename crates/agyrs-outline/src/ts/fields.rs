@@ -3,9 +3,9 @@
 use agyrs_core::lex::collapse_compact_ws;
 use tree_sitter::Node;
 
-use super::analysis::{WalkControl, walk_tree_preorder};
 use super::c_oo::c_contains_func_declarator;
 use super::extract::TsCtx;
+use super::walk::{WalkControl, walk_tree_preorder};
 
 const MAX_COLLECTED_FIELDS: usize = 256;
 

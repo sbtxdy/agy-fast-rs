@@ -6,11 +6,11 @@ use agyrs_core::{SyntaxCheckReport, SyntaxIssue};
 use std::path::Path;
 use tree_sitter::Node;
 
-use super::analysis::{
+use super::extract::parse_tree_for_lang;
+use super::walk::{
     LineByteSpan, MAX_AST_ANALYSIS_BYTES, WalkControl, build_line_index, strip_utf8_bom,
     walk_tree_preorder,
 };
-use super::extract::parse_tree_for_lang;
 use crate::sfc::extract_sfc_script_blocks;
 
 const MAX_SYNTAX_ISSUES: usize = 20;

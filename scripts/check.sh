@@ -55,6 +55,10 @@ case "$LEVEL" in
     ;;
   l3)
     WITH_E2E="false"
+    if [[ $# -gt 1 || ( $# -eq 1 && "${1:-}" != "--e2e" ) ]]; then
+      echo "Usage: bash scripts/check.sh l3 [--e2e]" >&2
+      exit 2
+    fi
     [[ "${1:-}" == "--e2e" ]] && WITH_E2E="true"
     node scripts/check-hygiene.mjs
     cargo fmt --all -- --check

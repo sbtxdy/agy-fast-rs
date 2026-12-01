@@ -1,6 +1,5 @@
 //! Tree-sitter grammar extractors, AST analysis, and static import scanning.
 
-pub(crate) mod analysis;
 pub(crate) mod c_oo;
 pub(crate) mod extract;
 pub(crate) mod fields;
@@ -10,3 +9,4 @@ mod js_exports;
 pub(crate) mod markup_config;
 pub(crate) mod noise;
 pub(crate) mod syntax;
+pub(crate) mod walk;

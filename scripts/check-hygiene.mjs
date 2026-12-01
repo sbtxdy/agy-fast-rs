@@ -61,6 +61,15 @@ function readUtf8(filePath) {
   return fs.readFileSync(filePath, "utf8");
 }
 
+function splitFileLines(text) {
+  if (!text) return [];
+  return text.replace(/\r?\n$/, "").split(/\r?\n/);
+}
+
+function countLines(text) {
+  return splitFileLines(text).length;
+}
+
 function walkFiles(dir, predicate = () => true) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
@@ -115,13 +124,207 @@ function isTestOnlyRs(filePath, srcDir) {
   );
 }
 
-function splitProdLines(lines) {
-  for (let i = 0; i < lines.length; i++) {
-    if (/^\s*#\[cfg\(test\)\]/.test(lines[i])) {
-      return lines.slice(0, i);
+/**
+ * Strips Rust comments, strings, raw strings, and char literals while preserving
+ * exact line breaks so line numbers remain 1:1 with the source file.
+ */
+function stripRustCommentsAndStrings(src) {
+  const out = [];
+  const n = src.length;
+  let i = 0;
+
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : "";
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+
+    // Nested block comment
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === "/" && i + 1 < n && src[i + 1] === "*") {
+          depth++;
+          out.push(" ", " ");
+          i += 2;
+        } else if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") {
+          depth--;
+          out.push(" ", " ");
+          i += 2;
+        } else {
+          out.push(src[i] === "\n" ? "\n" : " ");
+          i++;
+        }
+      }
+      continue;
+    }
+
+    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    const isRawPrefix =
+      (ch === "r" ||
+        ((ch === "b" || ch === "c") && next === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]));
+    if (isRawPrefix) {
+      let j = ch === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (j < n && src[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (j < n && src[j] === '"') {
+        const prefixLen = j + 1 - i;
+        for (let k = 0; k < prefixLen; k++) out.push(" ");
+        i = j + 1;
+        while (i < n) {
+          if (src[i] === '"') {
+            let matched = 0;
+            while (matched < hashes && i + 1 + matched < n && src[i + 1 + matched] === "#") {
+              matched++;
+            }
+            if (matched === hashes) {
+              for (let k = 0; k < 1 + hashes; k++) out.push(" ");
+              i += 1 + hashes;
+              break;
+            }
+          }
+          out.push(src[i] === "\n" ? "\n" : " ");
+          i++;
+        }
+        continue;
+      }
+    }
+
+    // Normal or byte/c string literal
+    if (ch === '"') {
+      out.push(" ");
+      i++;
+      while (i < n) {
+        if (src[i] === "\\") {
+          out.push(" ");
+          i++;
+          if (i < n) {
+            out.push(src[i] === "\n" ? "\n" : " ");
+            i++;
+          }
+          continue;
+        }
+        if (src[i] === '"') {
+          out.push(" ");
+          i++;
+          break;
+        }
+        out.push(src[i] === "\n" ? "\n" : " ");
+        i++;
+      }
+      continue;
+    }
+
+    // Char literal ('a', '\n', '\u{...}') — avoid swallowing lifetimes ('a, 'static)
+    if (ch === "'") {
+      if (next === "\\") {
+        out.push(" ", " ");
+        i += 2;
+        while (i < n && src[i] !== "\n") {
+          const c = src[i];
+          out.push(" ");
+          i++;
+          if (c === "'") break;
+        }
+        continue;
+      }
+      if (i + 2 < n && src[i + 2] === "'" && next !== "\n") {
+        out.push(" ", " ", " ");
+        i += 3;
+        continue;
+      }
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return out.join("");
+}
+
+/**
+ * Extracts only production lines from a Rust source file, skipping every
+ * `#[cfg(test)]`-annotated item (whether a top-level `use`, helper `fn`, or
+ * trailing `mod tests { ... }`) without truncating production code that follows.
+ */
+function extractProdEntries(rawText) {
+  const rawLines = splitFileLines(rawText);
+  const codeLines = splitFileLines(stripRustCommentsAndStrings(rawText));
+  const entries = [];
+
+  let skipping = false;
+  let seenBrace = false;
+  let braceDepth = 0;
+  let pendingAttrBracketDepth = 0;
+
+  function scanItemText(segment) {
+    let idx = 0;
+    while (idx < segment.length && skipping) {
+      const ch = segment[idx];
+      if (!seenBrace && pendingAttrBracketDepth === 0 && ch === "#" && segment[idx + 1] === "[") {
+        pendingAttrBracketDepth = 1;
+        idx += 2;
+        continue;
+      }
+      if (pendingAttrBracketDepth > 0) {
+        if (ch === "[") pendingAttrBracketDepth++;
+        else if (ch === "]") pendingAttrBracketDepth--;
+        idx++;
+        continue;
+      }
+      if (ch === "{") {
+        seenBrace = true;
+        braceDepth++;
+      } else if (ch === "}") {
+        if (braceDepth > 0) braceDepth--;
+        if (seenBrace && braceDepth === 0) {
+          skipping = false;
+          seenBrace = false;
+        }
+      } else if (!seenBrace && ch === ";") {
+        skipping = false;
+      }
+      idx++;
     }
   }
-  return lines;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
+    const codeLine = codeLines[i] ?? "";
+
+    if (!skipping) {
+      const m = codeLine.match(/^\s*#\[cfg\(\s*test\s*\)\](.*)$/);
+      if (m) {
+        skipping = true;
+        seenBrace = false;
+        braceDepth = 0;
+        pendingAttrBracketDepth = 0;
+        if (m[1].trim().length > 0) {
+          scanItemText(m[1]);
+        }
+        continue;
+      }
+      entries.push({ lineNo: i + 1, rawLine, codeLine });
+    } else {
+      scanItemText(codeLine);
+    }
+  }
+
+  return entries;
 }
 
 // ---------------------------------------------------------------------------
@@ -130,10 +333,14 @@ function splitProdLines(lines) {
 function checkDocsAndManifests(members) {
   const agentsPath = path.join(ROOT, "AGENTS.md");
   if (!fs.existsSync(agentsPath)) {
-    addError("CONSTITUTION", "AGENTS.md missing", "Create root AGENTS.md (<= 150 lines) with navigation table and core rules.");
+    addError(
+      "CONSTITUTION",
+      "AGENTS.md missing",
+      "Create root AGENTS.md (<= 150 lines) with navigation table and core rules."
+    );
   } else {
     const text = readUtf8(agentsPath);
-    const lineCount = text.split(/\r?\n/).length;
+    const lineCount = countLines(text);
     const byteSize = Buffer.byteLength(text, "utf8");
     if (lineCount > MAX_AGENTS_LINES) {
       addError(
@@ -194,7 +401,7 @@ function checkDocsAndManifests(members) {
         `Create ${member}/README.md (<= ${MAX_CRATE_README_LINES} lines) describing scope, public entrypoints, dependencies, and L1/L2 commands.`
       );
     } else {
-      const lineCount = readUtf8(readmePath).split(/\r?\n/).length;
+      const lineCount = countLines(readUtf8(readmePath));
       if (lineCount > MAX_CRATE_README_LINES) {
         addError(
           "CRATE_README_LINES",
@@ -237,7 +444,7 @@ function checkMarkdownLinksAndSpecs(members) {
     }
   }
 
-  // Build crate function index for spec anchor checks.
+  // Build crate function index for spec anchor checks (including generic functions).
   const crateFns = new Map();
   const allFns = new Set();
   for (const member of members) {
@@ -245,7 +452,7 @@ function checkMarkdownLinksAndSpecs(members) {
     const fnSet = new Set();
     for (const rs of walkFiles(path.join(ROOT, member), (_, n) => n.endsWith(".rs"))) {
       const txt = readUtf8(rs);
-      for (const m of txt.matchAll(/\bfn\s+([a-zA-Z0-9_]+)\s*\(/g)) {
+      for (const m of txt.matchAll(/\bfn\s+([a-zA-Z0-9_]+)\s*(?:<|\()/g)) {
         fnSet.add(m[1]);
         allFns.add(m[1]);
       }
@@ -355,64 +562,66 @@ function checkCratesAndRustHygiene(members) {
         );
       }
 
-      const rawLines = readUtf8(rs).split(/\r?\n/);
-      const prodLines = splitProdLines(rawLines);
+      const rawText = readUtf8(rs);
+      const prodEntries = extractProdEntries(rawText);
 
-      if (prodLines.length > MAX_PROD_LINES) {
+      if (prodEntries.length > MAX_PROD_LINES) {
         addError(
           "FILE_TOO_LONG",
-          `${rel} has ${prodLines.length} production lines (limit ${MAX_PROD_LINES})`,
+          `${rel} has ${prodEntries.length} production lines (limit ${MAX_PROD_LINES})`,
           "Split this file along clear sub-usecases into cohesive sibling modules (target 400-600 lines)."
         );
       }
 
-      for (let i = 0; i < prodLines.length; i++) {
-        const lineNo = i + 1;
-        const trimmed = prodLines[i].trim();
-        if (trimmed.startsWith("//")) continue;
+      for (const { lineNo, rawLine, codeLine } of prodEntries) {
+        const trimmedCode = codeLine.trim();
+        if (!trimmedCode) continue;
 
-        if (/\bpub\s+use\s+[^;]*::\*/.test(trimmed)) {
+        if (/\bpub\s+use\s+[^;]*::\*/.test(trimmedCode)) {
           addError(
             "GLOB_REEXPORT",
-            `${rel}:${lineNo}: ${trimmed}`,
+            `${rel}:${lineNo}: ${rawLine.trim()}`,
             "Replace `pub use ...::*` with explicit named re-exports."
           );
         } else {
-          const gm = trimmed.match(/\buse\s+([^;]+::\*)/);
+          const gm = trimmedCode.match(/\buse\s+([^;]+::\*)/);
           if (gm && !ALLOWED_PRELUDE_GLOBS.has(gm[1].trim())) {
             addError(
               "GLOB_IMPORT",
-              `${rel}:${lineNo}: ${trimmed}`,
+              `${rel}:${lineNo}: ${rawLine.trim()}`,
               "Replace wildcard import with explicit named imports (only rayon::prelude::* is allowed)."
             );
           }
         }
 
-        if (/#!?\[allow\(\s*clippy::/.test(trimmed)) {
-          addError(
-            "CLIPPY_ALLOW",
-            `${rel}:${lineNo}: ${trimmed}`,
-            "Remove #[allow(clippy::...)] and fix the underlying clippy finding cleanly."
-          );
-        }
-
-        if (/\.unwrap\(\)/.test(trimmed)) {
+        if (/\.unwrap\(\)/.test(trimmedCode)) {
           const key = `${rel}:${lineNo}`;
           if (BASELINE_EXEMPTIONS.prodUnwrap.includes(key)) {
             matchedExemptions.prodUnwrap.add(key);
           } else {
             addError(
               "PROD_UNWRAP",
-              `${key}: ${trimmed}`,
+              `${key}: ${rawLine.trim()}`,
               "Avoid bare .unwrap() in production paths; handle None/Err via if-let, match, ?, or a documented invariant."
             );
           }
         }
       }
 
+      // Multi-line / multi-argument #[allow(..., clippy::...)] check on stripped production code
+      const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
+      for (const am of prodCodeJoined.matchAll(/#!?\[allow\([^)]*\bclippy::[a-zA-Z0-9_]+/g)) {
+        const entryIdx = prodCodeJoined.slice(0, am.index).split("\n").length - 1;
+        const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: am[0] };
+        addError(
+          "CLIPPY_ALLOW",
+          `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
+          "Remove #[allow(clippy::...)] and fix the underlying clippy finding cleanly."
+        );
+      }
+
       // Check serde(deny_unknown_fields) combined with serde(flatten) on the same struct
-      const prodText = prodLines.join("\n");
-      for (const sm of prodText.matchAll(
+      for (const sm of prodCodeJoined.matchAll(
         /#\[serde\([^\]]*deny_unknown_fields[^\]]*\)\][\s\S]{0,300}?struct\s+([A-Za-z0-9_]+)\s*\{([\s\S]*?)\n\}/g
       )) {
         if (/#\[serde\([^\]]*flatten[^\]]*\)\]/.test(sm[2])) {
@@ -431,6 +640,110 @@ function checkCratesAndRustHygiene(members) {
       checkIntraCrateModuleCycles(crateName, srcDir);
     }
   }
+}
+
+function splitTopLevelCommas(body) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts;
+}
+
+function extractCrateTargets(prodCodeText) {
+  const targets = new Set();
+
+  // Direct crate::<module> references (use statements and qualified paths)
+  for (const m of prodCodeText.matchAll(/\bcrate::([a-zA-Z0-9_]+)/g)) {
+    targets.add(m[1]);
+  }
+
+  // Grouped imports: use crate::{a::b, c, d::{e, f}};
+  for (const m of prodCodeText.matchAll(/\buse\s+crate::\{([\s\S]*?)\}\s*;/g)) {
+    for (const part of splitTopLevelCommas(m[1])) {
+      const seg = part.trim().match(/^([a-zA-Z0-9_]+)/);
+      if (seg && seg[1] !== "self") {
+        targets.add(seg[1]);
+      }
+    }
+  }
+
+  return targets;
+}
+
+function tarjanScc(nodes, adj) {
+  let index = 0;
+  const indices = new Map();
+  const lowlink = new Map();
+  const onStack = new Set();
+  const stack = [];
+  const sccs = [];
+
+  function strongConnect(v) {
+    indices.set(v, index);
+    lowlink.set(v, index);
+    index++;
+    stack.push(v);
+    onStack.add(v);
+
+    for (const w of [...adj.get(v)].sort()) {
+      if (!indices.has(w)) {
+        strongConnect(w);
+        lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w)));
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v), indices.get(w)));
+      }
+    }
+
+    if (lowlink.get(v) === indices.get(v)) {
+      const comp = [];
+      while (true) {
+        const w = stack.pop();
+        onStack.delete(w);
+        comp.push(w);
+        if (w === v) break;
+      }
+      sccs.push(comp.sort());
+    }
+  }
+
+  for (const v of nodes) {
+    if (!indices.has(v)) {
+      strongConnect(v);
+    }
+  }
+  return sccs;
+}
+
+function findShortestCycleInScc(scc, adj) {
+  const members = new Set(scc);
+  const start = scc[0];
+  const queue = [[start, [start]]];
+  const visited = new Set([start]);
+
+  while (queue.length > 0) {
+    const [node, pathNodes] = queue.shift();
+    for (const next of [...adj.get(node)].sort()) {
+      if (!members.has(next)) continue;
+      if (next === start) {
+        return [...pathNodes, start];
+      }
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push([next, [...pathNodes, next]]);
+      }
+    }
+  }
+  return [...scc, start];
 }
 
 function checkIntraCrateModuleCycles(crateName, srcDir) {
@@ -452,46 +765,29 @@ function checkIntraCrateModuleCycles(crateName, srcDir) {
   const adj = new Map([...mods].map((m) => [m, new Set()]));
   for (const m of mods) {
     const dirPath = path.join(srcDir, m);
-    const files = fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()
-      ? walkFiles(dirPath, (_, n) => n.endsWith(".rs"))
-      : [path.join(srcDir, `${m}.rs`)];
+    const files =
+      fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()
+        ? walkFiles(dirPath, (_, n) => n.endsWith(".rs"))
+        : [path.join(srcDir, `${m}.rs`)];
     for (const f of files) {
       if (!fs.existsSync(f) || isTestOnlyRs(f, srcDir)) continue;
-      const prod = splitProdLines(readUtf8(f).split(/\r?\n/));
-      for (const line of prod) {
-        if (line.trim().startsWith("//")) continue;
-        for (const match of line.matchAll(/\bcrate::([a-zA-Z0-9_]+)/g)) {
-          const target = match[1];
-          if (mods.has(target) && target !== m) {
-            adj.get(m).add(target);
-          }
+      const prodEntries = extractProdEntries(readUtf8(f));
+      const prodCode = prodEntries.map((e) => e.codeLine).join("\n");
+      for (const target of extractCrateTargets(prodCode)) {
+        if (mods.has(target) && target !== m) {
+          adj.get(m).add(target);
         }
       }
     }
   }
 
-  // Detect unique canonical cycles (rotate each cycle so lexicographically smallest node is first)
-  const canonicalCycles = new Set();
   const sortedMods = [...mods].sort();
-  for (const start of sortedMods) {
-    const stack = [[start, [start]]];
-    const visited = new Set();
-    while (stack.length > 0) {
-      const [node, trail] = stack.pop();
-      for (const next of [...adj.get(node)].sort()) {
-        if (next === start) {
-          const minIdx = trail.reduce((best, cur, i) => (cur < trail[best] ? i : best), 0);
-          const rotated = [...trail.slice(minIdx), ...trail.slice(0, minIdx), trail[minIdx]];
-          canonicalCycles.add(`${crateName}: ${rotated.join(" -> ")}`);
-        } else if (!trail.includes(next) && !visited.has(`${node}->${next}`)) {
-          visited.add(`${node}->${next}`);
-          stack.push([next, [...trail, next]]);
-        }
-      }
-    }
-  }
+  const sccs = tarjanScc(sortedMods, adj).filter((comp) => comp.length >= 2);
+  const canonicalCycles = sccs
+    .map((comp) => `${crateName}: ${findShortestCycleInScc(comp, adj).join(" -> ")}`)
+    .sort();
 
-  for (const cyc of [...canonicalCycles].sort()) {
+  for (const cyc of canonicalCycles) {
     if (BASELINE_EXEMPTIONS.intraCrateCycles.includes(cyc)) {
       matchedExemptions.intraCrateCycles.add(cyc);
     } else {
@@ -533,7 +829,10 @@ if (errors.length > 0) {
   process.exit(1);
 }
 
-const activeExemptions = Object.values(BASELINE_EXEMPTIONS).reduce((sum, arr) => sum + arr.length, 0);
+const activeExemptions = Object.values(BASELINE_EXEMPTIONS).reduce(
+  (sum, arr) => sum + arr.length,
+  0
+);
 console.log(
   `agyrs hygiene check PASSED (crates=${members.length}, active_baseline_exemptions=${activeExemptions}).`
 );

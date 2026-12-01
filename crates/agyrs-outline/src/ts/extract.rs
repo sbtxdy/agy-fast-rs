@@ -6,11 +6,11 @@ use agyrs_core::lang::FileLang;
 use std::cell::RefCell;
 use tree_sitter::{Node, Parser, Tree};
 
-use super::analysis::tree_sitter_language;
 use super::fields::{
     extract_go_type_fields, extract_python_class_fields, extract_rust_enum_variants,
     extract_rust_struct_fields,
 };
+use super::walk::tree_sitter_language;
 use super::{c_oo, js};
 
 const TS_PARSER_SLOTS: usize = 18;

@@ -5,11 +5,11 @@ use agyrs_core::{NoiseKind, NoiseSpan};
 use std::path::Path;
 use tree_sitter::Node;
 
-use super::analysis::{
+use super::extract::parse_tree_for_lang;
+use super::walk::{
     LineByteSpan, MAX_AST_ANALYSIS_BYTES, WalkControl, build_line_index, strip_utf8_bom,
     walk_tree_preorder,
 };
-use super::extract::parse_tree_for_lang;
 use crate::sfc::{SfcSections, extract_sfc_sections};
 
 fn is_comment_node(node: Node<'_>) -> bool {
