@@ -359,8 +359,9 @@ pub(crate) fn prepare_request_batch(
             let resolved = resolve_path(raw_cwd, &norm_base);
             if !allow_outside_cwd {
                 let canon_verify = canonicalize_target_path(&resolved);
-                let lexical_ok = is_path_within_dir(&resolved, &norm_base);
                 let canon_ok = is_path_within_dir(&canon_verify, &canon_base);
+                let lexical_ok =
+                    crate::commit::fs_ops::is_lexical_boundary_ok(&resolved, &norm_base, canon_ok);
                 if !lexical_ok || !canon_ok {
                     let via_symlink = if lexical_ok && !canon_ok {
                         " (resolved target escapes cwd via symlink)"

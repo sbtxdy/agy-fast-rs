@@ -92,9 +92,13 @@ fn check_outside_cwd_boundary(
     rel_path: &str,
     verb: &str,
 ) -> Result<(), String> {
-    let lexical_ok = is_path_within_dir(abs_path, boundary.norm);
     let chosen_ok = is_path_within_dir(chosen, boundary.canon);
     let extra_ok = extra_target_to_check.is_none_or(|other| is_path_within_dir(other, boundary.canon));
+    let lexical_ok = crate::commit::fs_ops::is_lexical_boundary_ok(
+        abs_path,
+        boundary.norm,
+        chosen_ok && extra_ok,
+    );
     if lexical_ok && chosen_ok && extra_ok {
         return Ok(());
     }

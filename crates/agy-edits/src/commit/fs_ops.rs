@@ -36,6 +36,26 @@ pub(crate) fn is_path_within_dir(target: &Path, root: &Path) -> bool {
     rel_posix_under(&norm_root, &norm_target).is_some()
 }
 
+/// Returns true if `target` is lexically within `root`, or on Windows when `canon_ok` holds
+/// and either path contains an 8.3 short-path segment (e.g. `RUNNER~1` vs `runneradmin`).
+pub(crate) fn is_lexical_boundary_ok(target: &Path, root: &Path, canon_ok: bool) -> bool {
+    if is_path_within_dir(target, root) {
+        return true;
+    }
+    #[cfg(windows)]
+    if canon_ok && (has_windows_short_segment(target) || has_windows_short_segment(root)) {
+        return true;
+    }
+    let _ = canon_ok;
+    false
+}
+
+#[cfg(windows)]
+fn has_windows_short_segment(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy().contains('~'))
+}
+
 /// Returns true if any path segment targets Git internal metadata (`.git`),
 /// without blocking `.gitignore`, `.github`, `.gitattributes`, `.gitmodules`, `.gitkeep`, etc.
 pub(crate) fn is_git_internal_path(file_path: &Path) -> bool {
