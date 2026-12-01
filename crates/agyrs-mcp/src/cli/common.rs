@@ -1,0 +1,619 @@
+//! Shared flag parsing, cwd resolution, bounded JSON input, and shell quoting helpers.
+
+use agyrs_core::ToolOutput;
+use agyrs_core::ToolRuntimeConfig;
+use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
+use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, MIN_INLINE_MAX_BYTES, resolve_inline_max_bytes};
+use agyrs_core::paths::{resolve_checked_path, resolve_path, validate_existing_dir};
+use serde_json::{Map, Value};
+use std::fmt::Display;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::str::FromStr;
+use tokio::io::AsyncReadExt;
+
+pub(crate) const CLI_JSON_STDIN_CAP: usize = 16 * 1024 * 1024;
+pub(crate) const CLI_MAX_BYTES_CEILING: usize = 1_024 * 1_024;
+
+/// Exit codes: `0` = success, `1` = tool/business failure, `2` = CLI usage/input error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CliOutcome {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            exit_code: 0,
+            stdout: text.into(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn tool_err(text: impl Into<String>) -> Self {
+        Self {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: text.into(),
+        }
+    }
+
+    pub fn usage_err(text: impl Into<String>) -> Self {
+        Self {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: text.into(),
+        }
+    }
+
+    pub(crate) fn from_tool_output(out: ToolOutput) -> Self {
+        if out.is_error {
+            Self::tool_err(out.text)
+        } else {
+            Self::ok(out.text)
+        }
+    }
+}
+
+/// Common CLI options shared across JSON-capable tool subcommands.
+pub(crate) struct CommonCliFlags {
+    pub cwd: Option<String>,
+    pub max_chars: Option<usize>,
+    pub max_bytes: usize,
+    pub timeout_secs: u64,
+    pub json_file: Option<String>,
+    pub json_stdin: bool,
+}
+
+impl CommonCliFlags {
+    pub(crate) fn new() -> Self {
+        Self {
+            cwd: None,
+            max_chars: None,
+            max_bytes: resolve_inline_max_bytes(None),
+            timeout_secs: MCP_CALL_BUDGET_SEC,
+            json_file: None,
+            json_stdin: false,
+        }
+    }
+
+    pub(crate) fn runtime_config(&self) -> ToolRuntimeConfig {
+        ToolRuntimeConfig {
+            inline_max_bytes: self.max_bytes,
+            call_timeout_secs: self.timeout_secs,
+            workspace_engine: None,
+        }
+    }
+
+    pub(crate) fn try_parse_flag(
+        &mut self,
+        flag: &str,
+        inline_val: Option<&str>,
+        args: &[String],
+        idx: &mut usize,
+        allow_max_chars: bool,
+        allow_timeout: bool,
+    ) -> Result<bool, CliOutcome> {
+        match flag {
+            "--cwd" => {
+                self.cwd = Some(take_value(args, idx, inline_val, "--cwd")?);
+                Ok(true)
+            }
+            "--max-chars" if allow_max_chars => {
+                let raw = take_value(args, idx, inline_val, "--max-chars")?;
+                self.max_chars = Some(parse_int_flag(
+                    &raw,
+                    "--max-chars",
+                    1,
+                    CLI_MAX_BYTES_CEILING,
+                )?);
+                Ok(true)
+            }
+            "--max-bytes" => {
+                let raw = take_value(args, idx, inline_val, "--max-bytes")?;
+                self.max_bytes = parse_int_flag(
+                    &raw,
+                    "--max-bytes",
+                    MIN_INLINE_MAX_BYTES,
+                    CLI_MAX_BYTES_CEILING,
+                )?;
+                Ok(true)
+            }
+            "--timeout" if allow_timeout => {
+                let raw = take_value(args, idx, inline_val, "--timeout")?;
+                self.timeout_secs = parse_int_flag(&raw, "--timeout", 1, 600)?;
+                Ok(true)
+            }
+            "--json-file" => {
+                self.json_file = Some(take_value(args, idx, inline_val, "--json-file")?);
+                Ok(true)
+            }
+            "--json-stdin" => {
+                self.json_stdin = true;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn wants_json(&self, has_positionals: bool, stdin_override: Option<&str>) -> bool {
+        self.json_file.is_some()
+            || self.json_stdin
+            || (!has_positionals && stdin_override.is_some())
+    }
+
+    pub(crate) async fn load_json_object(
+        &self,
+        stdin_override: Option<&str>,
+        subcmd: &str,
+        array_wrap_key: Option<&str>,
+        single_obj_wrap: Option<(&str, &str)>,
+        type_err_msg: &str,
+    ) -> Result<(Map<String, Value>, Option<String>), CliOutcome> {
+        let val = load_json_payload(
+            self.json_file.as_deref(),
+            self.json_stdin,
+            stdin_override,
+            subcmd,
+        )
+        .await?;
+        let map = match val {
+            Value::Object(mut map) => {
+                if let Some((wrap_key, marker_key)) = single_obj_wrap
+                    && !map.contains_key(wrap_key)
+                    && map.contains_key(marker_key)
+                {
+                    let mut wrapped = Map::new();
+                    if let Some(cwd_val) = map.remove("cwd") {
+                        wrapped.insert("cwd".to_string(), cwd_val);
+                    }
+                    if let Some(mc_val) = map.remove("maxChars") {
+                        wrapped.insert("maxChars".to_string(), mc_val);
+                    }
+                    wrapped.insert(wrap_key.to_string(), Value::Array(vec![Value::Object(map)]));
+                    wrapped
+                } else {
+                    map
+                }
+            }
+            Value::Array(arr) if array_wrap_key.is_some() => {
+                let mut map = Map::new();
+                map.insert(
+                    array_wrap_key.unwrap_or_default().to_string(),
+                    Value::Array(arr),
+                );
+                map
+            }
+            _ => return Err(CliOutcome::usage_err(type_err_msg)),
+        };
+        let json_cwd = map.get("cwd").and_then(Value::as_str).map(str::to_string);
+        Ok((map, json_cwd))
+    }
+}
+
+pub(crate) fn unknown_option_error(subcmd: &str, flag: &str) -> CliOutcome {
+    let hint = mcp_camel_flag_hint(subcmd, flag);
+    let msg = match hint {
+        Some(h) => format!(
+            "Error: unknown option '{flag}' for `{subcmd}`. {h} Run `agyrs {subcmd} --help`."
+        ),
+        None => format!(
+            "Error: unknown option '{flag}' for `{subcmd}`. Run `agyrs {subcmd} --help`."
+        ),
+    };
+    CliOutcome::usage_err(msg)
+}
+
+fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
+    match flag {
+        "--maxChars" if matches!(subcmd, "search" | "outline" | "diff-impact" | "dep-graph") => {
+            Some("Hint: MCP field 'maxChars' maps to CLI flag '--max-chars'.")
+        }
+        "--maxChars" if subcmd == "apply" => {
+            Some("Hint: `apply` uses '--max-verify-chars <N>' or '--max-bytes <N>'.")
+        }
+        "--maxChars" if subcmd == "snapshot" => {
+            Some("Hint: `snapshot` uses '--max-bytes <N>'.")
+        }
+        "--maxBytes" => Some("Hint: use '--max-bytes'."),
+        "--toolSummary" => Some("Hint: 'toolSummary' is MCP-only metadata; omit it in CLI."),
+        "--queries" if subcmd == "search" => {
+            Some("Hint: pass batch queries JSON via --json-stdin or --json-file <FILE>.")
+        }
+        "--edits" if subcmd == "apply" => {
+            Some("Hint: pass edits JSON via --json-stdin or --json-file <FILE>.")
+        }
+        "--paths" if matches!(subcmd, "outline" | "diff-impact" | "dep-graph") => {
+            Some("Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.")
+        }
+        "--outputMode" if subcmd == "search" => Some("Hint: use '-m' / '--mode'."),
+        "--fileType" if subcmd == "search" => Some("Hint: use '--file-type'."),
+        "--sortBy" if subcmd == "search" => Some("Hint: use '--sort'."),
+        "--caseSensitive" if subcmd == "search" => {
+            Some("Hint: use '--case-sensitive' (-s) or '--ignore-case' (-i).")
+        }
+        "--contextLines" if subcmd == "search" => Some("Hint: use '-C' / '--context'."),
+        "--maxResults" if subcmd == "search" => Some("Hint: use '--max-results'."),
+        "--maxLineChars" if subcmd == "search" => Some("Hint: use '--max-line-chars'."),
+        "--maxDepth" if subcmd == "search" => Some("Hint: use '--max-depth'."),
+        "--includeIgnored" if subcmd == "search" => Some("Hint: use '--include-ignored'."),
+        "--withStats" if subcmd == "search" => Some("Hint: use '--with-stats'."),
+        "--wordBoundary" if subcmd == "search" => Some("Hint: use '-w' / '--word'."),
+        "--enclosingRole" if subcmd == "search" => Some("Hint: use '--role'."),
+        "--excludeComments" if subcmd == "search" => {
+            Some("Hint: use '--no-comments' (or '--code-only').")
+        }
+        "--excludeStrings" if subcmd == "search" => {
+            Some("Hint: use '--no-strings' (or '--code-only').")
+        }
+        "--exportedOnly" if subcmd == "outline" => Some("Hint: use '-e' / '--exported'."),
+        "--includeBody" if subcmd == "outline" => {
+            Some("Hint: use '--include-body' (or '--body').")
+        }
+        "--dryRun" if subcmd == "apply" => Some("Hint: use '--dry-run'."),
+        "--bestEffort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
+        "--showDiff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
+        "--syntaxCheck" if subcmd == "apply" => {
+            Some("Hint: use '--syntax-check <off|warn|strict>'.")
+        }
+        "--rollbackOnVerifyFail" if subcmd == "apply" => {
+            Some("Hint: use '--rollback-on-verify-fail'.")
+        }
+        "--verifyCwd" if subcmd == "apply" => Some("Hint: use '--verify-cwd <DIR>'."),
+        "--verifyTimeoutSec" if subcmd == "apply" => {
+            Some("Hint: use '--verify-timeout <SEC>'.")
+        }
+        "--maxVerifyChars" if subcmd == "apply" => {
+            Some("Hint: use '--max-verify-chars <N>'.")
+        }
+        "--withCallers" if subcmd == "diff-impact" => {
+            Some("Hint: use '--with-callers' or '--no-callers'.")
+        }
+        "--maxCallersPerSymbol" if subcmd == "diff-impact" => {
+            Some("Hint: use '--max-callers <N>'.")
+        }
+        "--detectCycles" if subcmd == "dep-graph" => {
+            Some("Hint: use '--cycles' or '--no-cycles'.")
+        }
+        "--includeExternal" if subcmd == "dep-graph" => Some("Hint: use '--external'."),
+        "--gitTimeoutMs" if subcmd == "snapshot" => {
+            Some("Hint: use '--git-timeout-ms <MS>'.")
+        }
+        _ => None,
+    }
+}
+
+pub fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    if let Some((k, v)) = arg.split_once('=')
+        && k.starts_with('-')
+    {
+        return (k, Some(v));
+    }
+    (arg, None)
+}
+
+pub(crate) fn take_value(
+    args: &[String],
+    idx: &mut usize,
+    inline_val: Option<&str>,
+    flag_name: &str,
+) -> Result<String, CliOutcome> {
+    if let Some(v) = inline_val {
+        return Ok(v.to_string());
+    }
+    *idx += 1;
+    args.get(*idx).cloned().ok_or_else(|| {
+        CliOutcome::usage_err(format!("Error: option '{flag_name}' requires a value."))
+    })
+}
+
+pub(crate) fn parse_int_flag<T>(
+    raw: &str,
+    flag_name: &str,
+    min: T,
+    max: T,
+) -> Result<T, CliOutcome>
+where
+    T: FromStr + Ord + Display,
+{
+    let parsed = raw.trim().parse::<T>().map_err(|_| {
+        CliOutcome::usage_err(format!(
+            "Error: option '{flag_name}' expects an integer (got {raw:?})."
+        ))
+    })?;
+    if parsed < min || parsed > max {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: option '{flag_name}' must be in range {min}..={max} (got {parsed})."
+        )));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn parse_enum_flag<T: FromStr>(
+    raw: &str,
+    label: &str,
+    supported: &str,
+) -> Result<T, CliOutcome> {
+    raw.parse::<T>().map_err(|_| {
+        CliOutcome::usage_err(format!(
+            "Error: invalid {label} '{raw}' (supported: {supported})."
+        ))
+    })
+}
+
+pub(crate) fn parse_encoding_flag(raw: &str) -> Result<(RequestedEncoding, String), CliOutcome> {
+    let normalized = normalize_requested_encoding(raw).ok_or_else(|| {
+        CliOutcome::usage_err(format!(
+            "Error: unsupported encoding '{raw}' (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)."
+        ))
+    })?;
+    Ok((normalized, raw.trim().to_ascii_lowercase()))
+}
+
+pub(crate) fn resolve_cli_cwd(
+    flag_cwd: Option<&str>,
+    json_cwd: Option<&str>,
+) -> Result<PathBuf, CliOutcome> {
+    let proc_cwd = std::env::current_dir().map_err(|e| {
+        CliOutcome::usage_err(format!("Error: failed to read current directory: {e}"))
+    })?;
+    let chosen = flag_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| json_cwd.map(str::trim).filter(|s| !s.is_empty()));
+
+    let target = match chosen {
+        None => proc_cwd,
+        Some(raw) => resolve_checked_path(raw, &proc_cwd).map_err(|err| {
+            CliOutcome::usage_err(err.replacen("Error: path ", "Error: --cwd ", 1))
+        })?,
+    };
+
+    validate_existing_dir(&target, "cwd").map_err(CliOutcome::usage_err)
+}
+
+async fn read_bounded_stdin() -> Result<String, CliOutcome> {
+    let mut stdin = tokio::io::stdin();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stdin.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > CLI_JSON_STDIN_CAP {
+                    return Err(CliOutcome::usage_err(format!(
+                        "Error: stdin JSON payload exceeds {} MiB limit.",
+                        CLI_JSON_STDIN_CAP / (1024 * 1024)
+                    )));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => {
+                return Err(CliOutcome::usage_err(format!(
+                    "Error: failed to read stdin: {e}"
+                )));
+            }
+        }
+    }
+    String::from_utf8(buf).map_err(|e| {
+        CliOutcome::usage_err(format!("Error: stdin JSON payload is not valid UTF-8: {e}"))
+    })
+}
+
+pub(crate) async fn load_json_payload(
+    json_file: Option<&str>,
+    use_stdin: bool,
+    stdin_override: Option<&str>,
+    subcmd: &str,
+) -> Result<Value, CliOutcome> {
+    if json_file.is_some() && use_stdin {
+        return Err(CliOutcome::usage_err(
+            "Error: specify either --json-file or --json-stdin, not both.",
+        ));
+    }
+
+    let raw = if let Some(path_str) = json_file {
+        let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let abs = resolve_path(path_str, &proc_cwd);
+        let bytes = tokio::fs::read(&abs).await.map_err(|e| {
+            CliOutcome::usage_err(format!(
+                "Error: failed to read --json-file '{}': {e}",
+                abs.display()
+            ))
+        })?;
+        if bytes.len() > CLI_JSON_STDIN_CAP {
+            return Err(CliOutcome::usage_err(format!(
+                "Error: --json-file exceeds {} MiB limit.",
+                CLI_JSON_STDIN_CAP / (1024 * 1024)
+            )));
+        }
+        String::from_utf8(bytes).map_err(|e| {
+            CliOutcome::usage_err(format!("Error: --json-file is not valid UTF-8: {e}"))
+        })?
+    } else if let Some(mocked) = stdin_override {
+        mocked.to_string()
+    } else {
+        if !use_stdin && std::io::stdin().is_terminal() {
+            return Err(CliOutcome::usage_err(format!(
+                "Error: '{subcmd}' expects input via --json-file <FILE> or piped stdin (--json-stdin). Run `agyrs {subcmd} --help` for usage."
+            )));
+        }
+        read_bounded_stdin().await?
+    };
+
+    // Strip optional UTF-8 BOM (common in Windows PowerShell redirected files/pipes).
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: empty JSON input for '{subcmd}'."
+        )));
+    }
+    serde_json::from_str::<Value>(trimmed).map_err(|e| {
+        CliOutcome::usage_err(format!("Error: invalid JSON input for '{subcmd}': {e}"))
+    })
+}
+
+fn is_shell_safe_token(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
+        })
+}
+
+pub(crate) fn join_shell_tokens(parts: &[String]) -> String {
+    if parts.len() == 1 {
+        return parts[0].clone();
+    }
+    parts
+        .iter()
+        .map(|arg| {
+            if is_shell_safe_token(arg) {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Joins CLI tokens for `search -t git` using double quotes compatible with
+/// `agyrs_core::git::tokenize_args` (which supports `\"` and `\\` inside `"..."` and
+/// treats `'` literally inside double quotes, unlike POSIX `'\''`).
+pub(crate) fn join_git_tokens(parts: &[String]) -> String {
+    if parts.len() == 1 {
+        return parts[0].clone();
+    }
+    parts
+        .iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"'))
+            {
+                let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{join_git_tokens, join_shell_tokens};
+    use agyrs_core::git::tokenize_args;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn join_shell_tokens_quotes_shell_metacharacters_and_preserves_single_command() {
+        assert_eq!(
+            join_shell_tokens(&vec_s(&["echo hi && exit 1"])),
+            "echo hi && exit 1"
+        );
+        assert_eq!(
+            join_shell_tokens(&vec_s(&[
+                "cargo",
+                "test",
+                "--workspace",
+                "src/lib.rs:10",
+                "a+b=c,d@e%f",
+            ])),
+            "cargo test --workspace src/lib.rs:10 a+b=c,d@e%f"
+        );
+        assert_eq!(
+            join_shell_tokens(&vec_s(&["node", "-e", "console.log(1)"])),
+            "node -e 'console.log(1)'"
+        );
+        assert_eq!(
+            join_shell_tokens(&vec_s(&["node", "-e", "console.log('hi')"])),
+            "node -e 'console.log('\\''hi'\\'')'"
+        );
+        assert_eq!(
+            join_shell_tokens(&vec_s(&[
+                "echo",
+                "",
+                "a;b",
+                "a&b",
+                "a|b",
+                "a<b>c",
+                "$HOME",
+                "`id`",
+                "*.rs",
+                "a?b",
+                "[a]",
+                "{a}",
+                "~root",
+                "#tag",
+                "!bang",
+                "\"q\"",
+                "C:\\dir",
+                "two words",
+            ])),
+            "echo '' 'a;b' 'a&b' 'a|b' 'a<b>c' '$HOME' '`id`' '*.rs' 'a?b' '[a]' '{a}' '~root' '#tag' '!bang' '\"q\"' 'C:\\dir' 'two words'"
+        );
+    }
+
+    #[test]
+    fn join_git_tokens_round_trips_quotes_and_escapes_via_tokenize_args() {
+        assert_eq!(
+            join_git_tokens(&vec_s(&["log -n 5 --oneline"])),
+            "log -n 5 --oneline"
+        );
+
+        let apostrophe = vec_s(&["log", "--oneline", "--grep=don't"]);
+        let joined = join_git_tokens(&apostrophe);
+        assert_eq!(joined, "log --oneline \"--grep=don't\"");
+        assert_eq!(
+            tokenize_args(&joined).expect("tokenize apostrophe"),
+            apostrophe
+        );
+
+        let complex = vec_s(&["log", "--grep", "a \"quoted\" \\ path's end\\", "-n", "5"]);
+        let joined_complex = join_git_tokens(&complex);
+        assert_eq!(
+            tokenize_args(&joined_complex).expect("tokenize complex"),
+            complex
+        );
+
+        let with_empty = vec_s(&["status", ""]);
+        let joined_empty = join_git_tokens(&with_empty);
+        assert_eq!(joined_empty, "status \"\"");
+        assert_eq!(
+            tokenize_args(&joined_empty).expect("tokenize empty"),
+            vec_s(&["status"])
+        );
+    }
+
+    #[tokio::test]
+    async fn single_object_wrap_hoists_top_level_cwd_and_max_chars() {
+        let common = super::CommonCliFlags::new();
+        let (map, json_cwd) = common
+            .load_json_object(
+                Some(r#"{"type":"text","pattern":"foo","cwd":"D:/demo","maxChars":4000}"#),
+                "search",
+                Some("queries"),
+                Some(("queries", "pattern")),
+                "err",
+            )
+            .await
+            .expect("load_json_object");
+        assert_eq!(json_cwd.as_deref(), Some("D:/demo"));
+        assert_eq!(map.get("cwd").and_then(|v| v.as_str()), Some("D:/demo"));
+        assert_eq!(map.get("maxChars").and_then(|v| v.as_u64()), Some(4000));
+        let q0 = map["queries"].as_array().expect("queries")[0]
+            .as_object()
+            .expect("query obj");
+        assert!(!q0.contains_key("cwd"));
+        assert!(!q0.contains_key("maxChars"));
+    }
+}

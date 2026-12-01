@@ -1,0 +1,29 @@
+[package]
+name = "agyrs-mcp"
+description = "Single-binary dual-shell (MCP server + CLI) Rust workspace accelerator for AI coding agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "agyrs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+agyrs-analyze.workspace = true
+agyrs-core.workspace = true
+agyrs-edits.workspace = true
+agyrs-outline.workspace = true
+agyrs-search.workspace = true
+agyrs-snapshot.workspace = true
+agyrs-verify.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

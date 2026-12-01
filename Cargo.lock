@@ -3,11 +3,11 @@
 version = 4
 
 [[package]]
-name = "agy-analyze"
+name = "agyrs-analyze"
 version = "0.4.1"
 dependencies = [
- "agy-core",
- "agy-outline",
+ "agyrs-core",
+ "agyrs-outline",
  "gix-hash",
  "gix-object",
  "gix-odb",
@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "agy-core"
+name = "agyrs-core"
 version = "0.4.1"
 dependencies = [
  "encoding_rs",
@@ -37,12 +37,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "agy-edits"
+name = "agyrs-edits"
 version = "0.4.1"
 dependencies = [
- "agy-core",
- "agy-outline",
- "agy-verify",
+ "agyrs-core",
+ "agyrs-outline",
+ "agyrs-verify",
  "rayon",
  "regex",
  "serde_json",
@@ -51,25 +51,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "agy-mcp"
+name = "agyrs-mcp"
 version = "0.4.1"
 dependencies = [
- "agy-analyze",
- "agy-core",
- "agy-edits",
- "agy-outline",
- "agy-search",
- "agy-snapshot",
- "agy-verify",
+ "agyrs-analyze",
+ "agyrs-core",
+ "agyrs-edits",
+ "agyrs-outline",
+ "agyrs-search",
+ "agyrs-snapshot",
+ "agyrs-verify",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "agy-outline"
+name = "agyrs-outline"
 version = "0.4.1"
 dependencies = [
- "agy-core",
+ "agyrs-core",
  "rayon",
  "regex",
  "serde_json",
@@ -94,11 +94,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "agy-search"
+name = "agyrs-search"
 version = "0.4.1"
 dependencies = [
- "agy-core",
- "agy-outline",
+ "agyrs-core",
+ "agyrs-outline",
  "globset",
  "grep-matcher",
  "grep-regex",
@@ -111,10 +111,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "agy-snapshot"
+name = "agyrs-snapshot"
 version = "0.4.1"
 dependencies = [
- "agy-core",
+ "agyrs-core",
  "gix-hash",
  "gix-object",
  "gix-odb",
@@ -124,10 +124,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "agy-verify"
+name = "agyrs-verify"
 version = "0.4.1"
 dependencies = [
- "agy-core",
+ "agyrs-core",
  "regex",
  "tokio",
 ]

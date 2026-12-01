@@ -1,0 +1,198 @@
+//! Core data structures and SSOT constants for `agyrs-edits`.
+
+use std::fs::Permissions;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::SystemTime;
+
+pub const MAX_EDITS_PER_CALL: usize = 50;
+pub const EXAMPLE_APPLY_EDITS: &str = r#"{"cwd":"C:\\path\\to\\repo","edits":[{"path":"src/index.ts","hunks":[{"target":"old","replacement":"new"}]}]}"#;
+
+pub(crate) const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertMode {
+    Before,
+    After,
+}
+
+impl InsertMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EditHunk {
+    pub target: String,
+    pub replacement: String,
+    pub end_target: Option<String>,
+    pub insert: Option<InsertMode>,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub replace_all: bool,
+    pub ignore_indentation: bool,
+    pub regex: bool,
+    pub regex_flags: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifySpec {
+    pub command: String,
+    pub cwd: Option<String>,
+    pub timeout_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyntaxCheckMode {
+    Off,
+    #[default]
+    Warn,
+    Strict,
+}
+
+impl FromStr for SyntaxCheckMode {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "warn" => Ok(Self::Warn),
+            "strict" => Ok(Self::Strict),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FileEditInput {
+    pub path: String,
+    pub hunks: Vec<EditHunk>,
+    pub create: Option<String>,
+    pub overwrite: bool,
+    pub delete: bool,
+    pub rename_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApplyEditsRequest {
+    pub edits: Vec<FileEditInput>,
+    pub dry_run: bool,
+    pub best_effort: bool,
+    pub show_diff: bool,
+    pub syntax_check: SyntaxCheckMode,
+    pub rollback_on_verify_fail: bool,
+    pub verify: Option<VerifySpec>,
+    pub verify_timeout_sec: Option<u64>,
+    pub max_verify_chars: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedBatch {
+    pub(crate) dry_run: bool,
+    pub(crate) best_effort: bool,
+    pub(crate) show_diff: bool,
+    pub(crate) syntax_check: SyntaxCheckMode,
+    pub(crate) rollback_on_verify_fail: bool,
+    pub(crate) verify: Option<VerifySpec>,
+    pub(crate) verify_timeout_sec: u64,
+    pub(crate) max_verify_chars: usize,
+    pub(crate) all_entries: Vec<MergedEditEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MergedEditEntry {
+    pub(crate) abs_path: PathBuf,
+    pub(crate) write_target_path: PathBuf,
+    pub(crate) rel_path: String,
+    pub(crate) create: Option<String>,
+    pub(crate) overwrite: bool,
+    pub(crate) delete: bool,
+    pub(crate) rename_to_abs: Option<PathBuf>,
+    pub(crate) rename_target_path: Option<PathBuf>,
+    pub(crate) rename_rel_path: Option<String>,
+    pub(crate) hunks: Vec<EditHunk>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MatchSpan {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) replacement: String,
+    pub(crate) hunk_index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CasMetadata {
+    pub(crate) len: u64,
+    pub(crate) modified: Option<SystemTime>,
+    pub(crate) permissions: Option<Permissions>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanKind {
+    Write,
+    Delete,
+    Rename,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedWrite {
+    pub(crate) kind: PlanKind,
+    pub(crate) write_target_path: PathBuf,
+    pub(crate) rel_path: String,
+    pub(crate) rename_target_path: Option<PathBuf>,
+    pub(crate) rename_rel_path: Option<String>,
+    pub(crate) is_case_only_rename: bool,
+    pub(crate) existed: bool,
+    pub(crate) original_bytes: Option<Vec<u8>>,
+    pub(crate) original_meta: Option<CasMetadata>,
+    pub(crate) original_symlink_target: Option<PathBuf>,
+    pub(crate) dest_existed: bool,
+    pub(crate) dest_was_vacated_in_batch: bool,
+    pub(crate) dest_original_path: Option<PathBuf>,
+    pub(crate) dest_original_bytes: Option<Vec<u8>>,
+    pub(crate) dest_original_meta: Option<CasMetadata>,
+    pub(crate) dest_original_symlink_target: Option<PathBuf>,
+    pub(crate) new_bytes: Vec<u8>,
+    pub(crate) hunk_count: usize,
+    pub(crate) line_delta: isize,
+    pub(crate) created: bool,
+    pub(crate) is_no_op: bool,
+    pub(crate) match_notes: Vec<String>,
+    pub(crate) diff_old_text: Option<String>,
+    pub(crate) diff_new_text: Option<String>,
+}
+
+impl PlannedWrite {
+    pub(crate) fn new(kind: PlanKind, write_target_path: PathBuf, rel_path: String) -> Self {
+        Self {
+            kind,
+            write_target_path,
+            rel_path,
+            rename_target_path: None,
+            rename_rel_path: None,
+            is_case_only_rename: false,
+            existed: true,
+            original_bytes: None,
+            original_meta: None,
+            original_symlink_target: None,
+            dest_existed: false,
+            dest_was_vacated_in_batch: false,
+            dest_original_path: None,
+            dest_original_bytes: None,
+            dest_original_meta: None,
+            dest_original_symlink_target: None,
+            new_bytes: Vec::new(),
+            hunk_count: 0,
+            line_delta: 0,
+            created: false,
+            is_no_op: false,
+            match_notes: Vec::new(),
+            diff_old_text: None,
+            diff_new_text: None,
+        }
+    }
+}

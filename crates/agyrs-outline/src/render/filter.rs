@@ -1,0 +1,560 @@
+//! Tree-aware symbol filtering, ancestor preservation, and `Parent.member` / regex matching.
+
+use agyrs_core::OutlineSymbol;
+use regex::{Regex, RegexBuilder};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlatSymbol {
+    pub kind: String,
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub decl_line: usize,
+    pub depth: usize,
+    pub exported: bool,
+    pub has_exported_descendant: bool,
+    pub detail: Option<String>,
+    pub fields: Vec<String>,
+    /// True when this symbol directly matched active filters; false when kept only as
+    /// structural ancestor context for a matched descendant.
+    pub is_match: bool,
+}
+
+impl FlatSymbol {
+    pub(crate) fn is_public_api(&self) -> bool {
+        self.exported || self.has_exported_descendant
+    }
+}
+
+pub(crate) fn count_symbols(symbols: &[OutlineSymbol]) -> usize {
+    symbols
+        .iter()
+        .map(|s| 1 + count_symbols(&s.children))
+        .sum()
+}
+
+pub(crate) enum SymbolFilter {
+    Regex(Regex),
+    Substring(String),
+    AnySubstring(Vec<String>),
+    QualifiedPath {
+        raw_lower: String,
+        segments: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchRank {
+    None = 0,
+    SubstrBoth = 1,
+    SubstrAncestorExactLeaf = 2,
+    ExactAncestorSubstrLeaf = 3,
+    ExactBoth = 4,
+}
+
+impl SymbolFilter {
+    pub(crate) fn compile(raw: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+
+        if trimmed.starts_with('/') {
+            if let Some((pattern, flags)) = parse_slash_regex(trimmed) {
+                return build_regex_with_flags(pattern, flags).map(|re| Some(Self::Regex(re)));
+            }
+            return Ok(Some(Self::Substring(trimmed.to_lowercase())));
+        }
+
+        if let Some(segments) = parse_qualified_path(trimmed) {
+            return Ok(Some(Self::QualifiedPath {
+                raw_lower: trimmed.to_lowercase(),
+                segments,
+            }));
+        }
+
+        if let Some(terms) = parse_bare_alternation(trimmed) {
+            return Ok(Some(Self::AnySubstring(terms)));
+        }
+
+        Ok(Some(Self::Substring(trimmed.to_lowercase())))
+    }
+
+    fn rank(&self, ancestors: &[&str], sym: &OutlineSymbol) -> MatchRank {
+        match self {
+            Self::Regex(re) => {
+                let combined = format!("{} {}", sym.kind, sym.name);
+                if re.is_match(&sym.name)
+                    || re.is_match(&combined)
+                    || sym.detail.as_deref().is_some_and(|d| re.is_match(d))
+                {
+                    MatchRank::ExactBoth
+                } else {
+                    MatchRank::None
+                }
+            }
+            Self::Substring(needle) => {
+                let combined = format!("{} {}", sym.kind, sym.name);
+                if sym.name.to_lowercase().contains(needle)
+                    || combined.to_lowercase().contains(needle)
+                    || sym
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(needle))
+                {
+                    MatchRank::ExactBoth
+                } else {
+                    MatchRank::None
+                }
+            }
+            Self::AnySubstring(needles) => {
+                let name_lower = sym.name.to_lowercase();
+                let combined_lower = format!("{} {}", sym.kind, sym.name).to_lowercase();
+                let detail_lower = sym.detail.as_deref().map(str::to_lowercase);
+                if needles.iter().any(|needle| {
+                    name_lower.contains(needle)
+                        || combined_lower.contains(needle)
+                        || detail_lower.as_deref().is_some_and(|d| d.contains(needle))
+                }) {
+                    MatchRank::ExactBoth
+                } else {
+                    MatchRank::None
+                }
+            }
+            Self::QualifiedPath {
+                raw_lower,
+                segments,
+            } => rank_qualified_match(ancestors, sym, raw_lower, segments),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FilterSpec<'a> {
+    exported_only: bool,
+    filter: Option<&'a SymbolFilter>,
+    min_rank: MatchRank,
+}
+
+pub(crate) fn filter_and_flatten_symbols(
+    symbols: &[OutlineSymbol],
+    exported_only: bool,
+    filter: Option<&SymbolFilter>,
+) -> Vec<FlatSymbol> {
+    let min_rank = match filter {
+        Some(f @ SymbolFilter::QualifiedPath { .. }) => {
+            let mut ancestors = Vec::new();
+            let best = max_match_rank(symbols, exported_only, f, &mut ancestors);
+            if best == MatchRank::None {
+                return Vec::new();
+            }
+            best
+        }
+        Some(_) => MatchRank::SubstrBoth,
+        None => MatchRank::None,
+    };
+
+    let spec = FilterSpec {
+        exported_only,
+        filter,
+        min_rank,
+    };
+    let mut out = Vec::with_capacity(symbols.len());
+    let mut ancestors = Vec::new();
+    filter_flatten_into(symbols, 0, spec, &mut ancestors, &mut out);
+    out
+}
+
+fn max_match_rank<'a>(
+    symbols: &'a [OutlineSymbol],
+    exported_only: bool,
+    filter: &SymbolFilter,
+    ancestors: &mut Vec<&'a str>,
+) -> MatchRank {
+    let mut best = MatchRank::None;
+    for sym in symbols {
+        if !exported_only || sym.exported {
+            let r = filter.rank(ancestors, sym);
+            if r > best {
+                best = r;
+            }
+        }
+        if !sym.children.is_empty() {
+            ancestors.push(&sym.name);
+            let child_best = max_match_rank(&sym.children, exported_only, filter, ancestors);
+            ancestors.pop();
+            if child_best > best {
+                best = child_best;
+            }
+        }
+    }
+    best
+}
+
+fn filter_flatten_into<'a>(
+    symbols: &'a [OutlineSymbol],
+    depth: usize,
+    spec: FilterSpec<'_>,
+    ancestors: &mut Vec<&'a str>,
+    out: &mut Vec<FlatSymbol>,
+) -> (bool, bool) {
+    let mut any_kept = false;
+    let mut any_exported = false;
+
+    for sym in symbols {
+        let passes_export = !spec.exported_only || sym.exported;
+        let passes_filter = match spec.filter {
+            Some(f) => f.rank(ancestors, sym) >= spec.min_rank,
+            None => true,
+        };
+        let self_match = passes_export && passes_filter;
+
+        let insert_idx = out.len();
+        out.push(FlatSymbol {
+            kind: sym.kind.clone(),
+            name: sym.name.clone(),
+            start_line: sym.start_line,
+            end_line: sym.end_line.max(sym.start_line),
+            decl_line: sym.decl_line_or_start(),
+            depth,
+            exported: sym.exported,
+            has_exported_descendant: false,
+            detail: sym.detail.clone(),
+            fields: sym.fields.clone(),
+            is_match: self_match,
+        });
+
+        let (child_kept, child_exported) = if sym.children.is_empty() {
+            (false, false)
+        } else {
+            ancestors.push(&sym.name);
+            let res = filter_flatten_into(&sym.children, depth + 1, spec, ancestors, out);
+            ancestors.pop();
+            res
+        };
+
+        if self_match || child_kept {
+            out[insert_idx].has_exported_descendant = child_exported;
+            any_kept = true;
+            if sym.exported || child_exported {
+                any_exported = true;
+            }
+        } else {
+            out.truncate(insert_idx);
+        }
+    }
+
+    (any_kept, any_exported)
+}
+
+fn has_unescaped_slash(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn parse_slash_regex(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix('/')?;
+    let last_slash = rest.rfind('/')?;
+    if last_slash == 0 {
+        return None;
+    }
+    let pattern = &rest[..last_slash];
+    if has_unescaped_slash(pattern) {
+        return None;
+    }
+    let flags = &rest[last_slash + 1..];
+    let mut seen_mask = 0u8;
+    for b in flags.bytes() {
+        let bit = match b {
+            b'i' => 1,
+            b'm' => 2,
+            b's' => 4,
+            b'u' => 8,
+            b'x' => 16,
+            _ => return None,
+        };
+        if seen_mask & bit != 0 {
+            return None;
+        }
+        seen_mask |= bit;
+    }
+    if !flags.is_empty() && flags != "i" && !has_non_dot_regex_metachar(pattern) {
+        return None;
+    }
+    Some((pattern, flags))
+}
+
+fn build_regex_with_flags(pattern: &str, flags: &str) -> Result<Regex, String> {
+    let mut case_insensitive = flags.is_empty();
+    let mut multi_line = false;
+    let mut dot_matches_new_line = false;
+    let mut ignore_whitespace = false;
+
+    for ch in flags.chars() {
+        match ch {
+            'i' => case_insensitive = true,
+            'm' => multi_line = true,
+            's' => dot_matches_new_line = true,
+            'x' => ignore_whitespace = true,
+            'u' => {}
+            _ => {
+                return Err(format!(
+                    "invalid regex flag '{ch}' in filter '/{pattern}/{flags}' (supported flags: i, m, s, u, x)"
+                ));
+            }
+        }
+    }
+
+    RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .multi_line(multi_line)
+        .dot_matches_new_line(dot_matches_new_line)
+        .ignore_whitespace(ignore_whitespace)
+        .build()
+        .map_err(|e| format!("invalid regex in filter '/{pattern}/{flags}': {e}"))
+}
+
+fn has_non_dot_regex_metachar(s: &str) -> bool {
+    s.bytes().any(|b| {
+        matches!(
+            b,
+            b'|' | b'^'
+                | b'$'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'\\'
+        )
+    })
+}
+
+fn parse_bare_alternation(raw: &str) -> Option<Vec<String>> {
+    if !raw.contains('|') {
+        return None;
+    }
+    if raw.bytes().any(|b| {
+        matches!(
+            b,
+            b'^' | b'$'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'\\'
+                | b'.'
+                | b'#'
+                | b'<'
+                | b'>'
+                | b' '
+                | b'\t'
+        )
+    }) || raw.contains("->")
+    {
+        return None;
+    }
+    let parts: Vec<String> = raw.split('|').map(str::to_lowercase).collect();
+    (parts.len() >= 2 && parts.iter().all(|p| !p.is_empty())).then_some(parts)
+}
+
+fn split_qualified_delim(raw: &str, reject_empty: bool) -> Option<Vec<&str>> {
+    let bytes = raw.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let step = if bytes[i] == b'.' {
+            1
+        } else if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
+            2
+        } else {
+            i += 1;
+            continue;
+        };
+        let seg = raw[start..i].trim();
+        if seg.is_empty() {
+            if reject_empty {
+                return None;
+            }
+        } else {
+            parts.push(seg);
+        }
+        i += step;
+        start = i;
+    }
+    let tail = raw[start..].trim();
+    if tail.is_empty() {
+        if reject_empty {
+            return None;
+        }
+    } else {
+        parts.push(tail);
+    }
+    Some(parts)
+}
+
+fn parse_qualified_path(raw: &str) -> Option<Vec<String>> {
+    if raw.starts_with('/') || has_non_dot_regex_metachar(raw) {
+        return None;
+    }
+    if !raw.contains("::") && !raw.contains('.') {
+        return None;
+    }
+    let parts = split_qualified_delim(raw, true)?;
+    (parts.len() >= 2).then(|| parts.into_iter().map(str::to_lowercase).collect())
+}
+
+fn split_symbol_path_parts(name: &str) -> Vec<&str> {
+    if name.starts_with('(')
+        && let Some((recv, method)) = name.rsplit_once(')')
+    {
+        let recv_head = recv.trim_start_matches('(');
+        let recv_no_gen = recv_head.split('[').next().unwrap_or(recv_head);
+        let recv_ty = recv_no_gen
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("")
+            .trim_start_matches(['*', '&'])
+            .trim();
+        let method_name = method.trim();
+        if !recv_ty.is_empty() && !method_name.is_empty() {
+            return vec![recv_ty, method_name];
+        }
+    }
+    if name.contains(" for ") || (!name.contains("::") && !name.contains('.')) {
+        return vec![name];
+    }
+    let parts = split_qualified_delim(name, false).unwrap_or_default();
+    if parts.is_empty() { vec![name] } else { parts }
+}
+
+fn strip_generic_and_last_path_seg(lower: &str) -> &str {
+    let no_gen = lower.split('<').next().unwrap_or(lower).trim();
+    no_gen
+        .rsplit("::")
+        .next()
+        .unwrap_or(no_gen)
+        .rsplit('.')
+        .next()
+        .unwrap_or(no_gen)
+        .trim()
+}
+
+fn seg_matches_exact(candidate: &str, needle_lower: &str) -> bool {
+    let lower = candidate.to_lowercase();
+    if lower == needle_lower {
+        return true;
+    }
+    let base = lower.split('<').next().unwrap_or(&lower).trim();
+    if base == needle_lower {
+        return true;
+    }
+    if let Some((tr, ty)) = lower.split_once(" for ") {
+        let tr_base = strip_generic_and_last_path_seg(tr);
+        let ty_base = strip_generic_and_last_path_seg(ty);
+        if tr_base == needle_lower || ty_base == needle_lower {
+            return true;
+        }
+    }
+    false
+}
+
+fn seg_matches_substr(candidate: &str, needle_lower: &str) -> bool {
+    candidate.to_lowercase().contains(needle_lower)
+}
+
+fn match_ancestor_chain(
+    ancestors: &[&str],
+    needles: &[String],
+    matcher: impl Fn(&str, &str) -> bool,
+) -> bool {
+    if needles.is_empty() || ancestors.len() < needles.len() {
+        return false;
+    }
+    let mut idx = 0usize;
+    for &anc in ancestors {
+        if matcher(anc, &needles[idx]) {
+            idx += 1;
+            if idx == needles.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rank_qualified_match(
+    ancestors: &[&str],
+    sym: &OutlineSymbol,
+    raw_lower: &str,
+    segments: &[String],
+) -> MatchRank {
+    let mut expanded_ancs: Vec<&str> = Vec::with_capacity(ancestors.len() + 2);
+    for &anc in ancestors {
+        expanded_ancs.extend(split_symbol_path_parts(anc));
+    }
+    let sym_parts = split_symbol_path_parts(&sym.name);
+    let leaf = if sym_parts.len() > 1 {
+        expanded_ancs.extend_from_slice(&sym_parts[..sym_parts.len() - 1]);
+        sym_parts[sym_parts.len() - 1]
+    } else {
+        sym.name.as_str()
+    };
+
+    let anc_needles = &segments[..segments.len() - 1];
+    let leaf_needle = &segments[segments.len() - 1];
+
+    let exact_anc = match_ancestor_chain(&expanded_ancs, anc_needles, seg_matches_exact);
+    let exact_leaf = seg_matches_exact(leaf, leaf_needle);
+    if exact_anc && exact_leaf {
+        return MatchRank::ExactBoth;
+    }
+
+    let substr_leaf = exact_leaf || seg_matches_substr(leaf, leaf_needle);
+    if exact_anc && substr_leaf {
+        return MatchRank::ExactAncestorSubstrLeaf;
+    }
+
+    let substr_anc = exact_anc || match_ancestor_chain(&expanded_ancs, anc_needles, seg_matches_substr);
+    if substr_anc && exact_leaf {
+        return MatchRank::SubstrAncestorExactLeaf;
+    }
+    if substr_anc && substr_leaf {
+        return MatchRank::SubstrBoth;
+    }
+
+    if sym
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.to_lowercase().contains(raw_lower))
+    {
+        return MatchRank::SubstrBoth;
+    }
+    MatchRank::None
+}

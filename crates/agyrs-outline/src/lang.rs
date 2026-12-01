@@ -1,0 +1,173 @@
+//! Outline path support check, line normalization, and symbol extraction dispatch.
+
+use agyrs_core::OutlineSymbol;
+use agyrs_core::lang::{FileLang, detect_file_lang};
+use std::path::Path;
+
+use crate::{lightweight, ts};
+
+pub(crate) fn is_supported_outline_path(path: &Path) -> bool {
+    detect_file_lang(path).is_some()
+}
+
+pub(crate) fn normalize_lines<'a>(lines: &'a [&'a str]) -> Vec<&'a str> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(idx, &line)| {
+            let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+            if idx == 0 {
+                trimmed_cr.strip_prefix('\u{FEFF}').unwrap_or(trimmed_cr)
+            } else {
+                trimmed_cr
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn count_source_lines(source: &str) -> usize {
+    if source.is_empty() {
+        return 0;
+    }
+    let newlines = source.as_bytes().iter().filter(|&&b| b == b'\n').count();
+    if source.ends_with('\n') {
+        newlines.max(1)
+    } else {
+        newlines + 1
+    }
+}
+
+pub(crate) fn split_normalized_lines(source: &str) -> Vec<&str> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = source
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    if source.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+fn dispatch_lightweight_symbols(lang: FileLang, lines: &[&str]) -> Vec<OutlineSymbol> {
+    match lang {
+        FileLang::Markdown => lightweight::markup::extract_markdown_symbols(lines),
+        FileLang::Vue => lightweight::markup::extract_sfc_symbols(lines, false),
+        FileLang::Svelte => lightweight::markup::extract_sfc_symbols(lines, true),
+        FileLang::Sql => lightweight::data::extract_sql_symbols(lines),
+        FileLang::Diff => lightweight::data::extract_diff_symbols(lines),
+        FileLang::Csv => lightweight::data::extract_delimited_symbols(lines, "csv", ','),
+        FileLang::Tsv => lightweight::data::extract_delimited_symbols(lines, "tsv", '\t'),
+        FileLang::Makefile => lightweight::data::extract_makefile_symbols(lines),
+        FileLang::Dockerfile => lightweight::data::extract_dockerfile_symbols(lines),
+        FileLang::GdScript => lightweight::code::extract_gdscript_symbols(lines),
+        FileLang::Kotlin => lightweight::code::extract_kotlin_swift_symbols(lines, true),
+        FileLang::Swift => lightweight::code::extract_kotlin_swift_symbols(lines, false),
+        _ => Vec::new(),
+    }
+}
+
+fn dispatch_ts_symbols(lang: FileLang, clean: &str, total_lines: usize) -> Option<Vec<OutlineSymbol>> {
+    match lang {
+        FileLang::TypeScript
+        | FileLang::Tsx
+        | FileLang::JavaScript
+        | FileLang::Rust
+        | FileLang::Python
+        | FileLang::Go
+        | FileLang::C
+        | FileLang::Cpp
+        | FileLang::Java
+        | FileLang::CSharp
+        | FileLang::Php
+        | FileLang::Ruby => Some(ts::extract::extract_code_symbols(lang, clean, total_lines)),
+        FileLang::Html
+        | FileLang::Css
+        | FileLang::Json
+        | FileLang::Toml
+        | FileLang::Yaml
+        | FileLang::Bash => Some(ts::markup_config::extract_markup_config_symbols(
+            lang,
+            clean,
+            total_lines,
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_outline_symbols_with_lines(
+    path: &Path,
+    source: &str,
+    lines: &[&str],
+) -> Vec<OutlineSymbol> {
+    if source.is_empty() && lines.is_empty() {
+        return Vec::new();
+    }
+    let Some(lang) = detect_file_lang(path) else {
+        return Vec::new();
+    };
+    let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let total_lines = count_source_lines(clean);
+    if let Some(syms) = dispatch_ts_symbols(lang, clean, total_lines) {
+        return syms;
+    }
+    let normalized = normalize_lines(lines);
+    dispatch_lightweight_symbols(lang, &normalized)
+}
+
+pub(crate) fn extract_outline_symbols_from_str(path: &Path, source: &str) -> Vec<OutlineSymbol> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let Some(lang) = detect_file_lang(path) else {
+        return Vec::new();
+    };
+    let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let total_lines = count_source_lines(clean);
+    if let Some(syms) = dispatch_ts_symbols(lang, clean, total_lines) {
+        return syms;
+    }
+    let lines = split_normalized_lines(clean);
+    dispatch_lightweight_symbols(lang, &lines)
+}
+
+pub(crate) fn extract_outline_symbols(path: &Path, raw_lines: &[&str]) -> Vec<OutlineSymbol> {
+    if raw_lines.is_empty() {
+        return Vec::new();
+    }
+    let Some(lang) = detect_file_lang(path) else {
+        return Vec::new();
+    };
+    let lines = normalize_lines(raw_lines);
+    let total_lines = lines.len();
+
+    match lang {
+        FileLang::TypeScript
+        | FileLang::Tsx
+        | FileLang::JavaScript
+        | FileLang::Rust
+        | FileLang::Python
+        | FileLang::Go
+        | FileLang::C
+        | FileLang::Cpp
+        | FileLang::Java
+        | FileLang::CSharp
+        | FileLang::Php
+        | FileLang::Ruby => {
+            let source = lines.join("\n");
+            ts::extract::extract_code_symbols(lang, &source, total_lines)
+        }
+        FileLang::Html
+        | FileLang::Css
+        | FileLang::Json
+        | FileLang::Toml
+        | FileLang::Yaml
+        | FileLang::Bash => {
+            let source = lines.join("\n");
+            ts::markup_config::extract_markup_config_symbols(lang, &source, total_lines)
+        }
+        _ => dispatch_lightweight_symbols(lang, &lines),
+    }
+}

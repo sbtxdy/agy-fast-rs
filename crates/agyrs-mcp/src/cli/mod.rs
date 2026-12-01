@@ -1,0 +1,69 @@
+//! Thin zero-dependency CLI shell over `agyrs` core crates.
+//!
+//! Subcommands reuse the exact same async core entrypoints as MCP (`run_batch_search_request`,
+//! `run_quick_outline_request`, `run_apply_edits_request`, `run_diff_impact_request`,
+//! `run_dep_graph_request`, `run_standalone_verify`, `build_workspace_snapshot`)
+//! while adapting `cwd`, stdout/stderr separation, exit codes, and optional JSON stdin/file input
+//! for terminal, script, and Skills+CLI usage.
+
+mod apply;
+mod common;
+mod dep_graph;
+mod diff_impact;
+mod help;
+mod outline;
+mod search;
+mod snapshot;
+mod verify;
+
+pub use common::{CliOutcome, split_flag};
+pub use help::{root_help_text, subcommand_help_text};
+
+use crate::tools::TOOL_SPECS;
+
+pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &["snapshot", "verify", "help"];
+
+pub fn is_cli_subcommand(arg: &str) -> bool {
+    EXTRA_CLI_SUBCOMMANDS.contains(&arg)
+        || TOOL_SPECS.iter().any(|spec| spec.cli_subcommand == arg)
+}
+
+fn unwrap_outcome(res: Result<CliOutcome, CliOutcome>) -> CliOutcome {
+    match res {
+        Ok(o) | Err(o) => o,
+    }
+}
+
+pub async fn run_cli_subcommand(
+    subcmd: &str,
+    args: &[String],
+    stdin_override: Option<&str>,
+) -> CliOutcome {
+    match subcmd {
+        "help" => {
+            if let Some(target) = args.first() {
+                match subcommand_help_text(target) {
+                    Some(text) => CliOutcome::ok(text),
+                    None => CliOutcome::usage_err(format!(
+                        "Error: unknown subcommand '{target}'.\n\n{}",
+                        root_help_text()
+                    )),
+                }
+            } else {
+                CliOutcome::ok(root_help_text())
+            }
+        }
+        "snapshot" => unwrap_outcome(snapshot::run_snapshot_cli(args).await),
+        "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
+        "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),
+        "apply" => unwrap_outcome(apply::run_apply_cli(args, stdin_override).await),
+        "verify" => unwrap_outcome(verify::run_verify_cli(args).await),
+        "diff-impact" => {
+            unwrap_outcome(diff_impact::run_diff_impact_cli(args, stdin_override).await)
+        }
+        "dep-graph" => unwrap_outcome(dep_graph::run_dep_graph_cli(args, stdin_override).await),
+        other => CliOutcome::usage_err(format!(
+            "Error: unknown subcommand '{other}'. Run `agyrs --help` for usage."
+        )),
+    }
+}

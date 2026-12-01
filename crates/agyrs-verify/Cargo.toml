@@ -1,0 +1,17 @@
+[package]
+name = "agyrs-verify"
+description = "Noise-compacted command runner and failure-log extractor shared by agyrs CLI and inline apply_edits verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agyrs-core.workspace = true
+regex.workspace = true
+tokio.workspace = true

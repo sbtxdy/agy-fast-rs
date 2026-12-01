@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/agy-core",
-  "crates/agy-verify",
-  "crates/agy-search",
-  "crates/agy-outline",
-  "crates/agy-edits",
-  "crates/agy-snapshot",
-  "crates/agy-analyze",
-  "crates/agy-mcp",
+  "crates/agyrs-core",
+  "crates/agyrs-verify",
+  "crates/agyrs-search",
+  "crates/agyrs-outline",
+  "crates/agyrs-edits",
+  "crates/agyrs-snapshot",
+  "crates/agyrs-analyze",
+  "crates/agyrs-mcp",
 ]
 
 [workspace.package]
@@ -16,7 +16,7 @@ version = "0.4.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
-repository = "https://github.com/sbtxdy/agy-fast-rs"
+repository = "https://github.com/sbtxdy/agyrs"
 readme = "README.md"
 keywords = ["mcp", "cli", "ripgrep", "tree-sitter", "code-search"]
 categories = ["command-line-utilities", "development-tools"]
@@ -28,13 +28,13 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-agy-core = { path = "crates/agy-core" }
-agy-verify = { path = "crates/agy-verify" }
-agy-search = { path = "crates/agy-search" }
-agy-outline = { path = "crates/agy-outline" }
-agy-edits = { path = "crates/agy-edits" }
-agy-snapshot = { path = "crates/agy-snapshot" }
-agy-analyze = { path = "crates/agy-analyze" }
+agyrs-core = { path = "crates/agyrs-core" }
+agyrs-verify = { path = "crates/agyrs-verify" }
+agyrs-search = { path = "crates/agyrs-search" }
+agyrs-outline = { path = "crates/agyrs-outline" }
+agyrs-edits = { path = "crates/agyrs-edits" }
+agyrs-snapshot = { path = "crates/agyrs-snapshot" }
+agyrs-analyze = { path = "crates/agyrs-analyze" }
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "io-std", "io-util", "process", "time", "sync", "macros", "fs"] }
 rayon = "1.12"

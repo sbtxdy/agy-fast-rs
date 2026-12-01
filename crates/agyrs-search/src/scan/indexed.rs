@@ -1,0 +1,828 @@
+//! Trigram-pruned in-memory `text`, `regex`, and `glob` search backed by `WorkspaceEngine`.
+//!
+//! Strictly conservative: any query using options outside the default workspace snapshot
+//! (`includeIgnored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
+//! repos, or repos exceeding the 256 MiB engine cap) returns `None` and transparently falls
+//! back to the Phase 2 parallel disk scanner with zero behavioral change.
+
+use super::discover::{TargetFile, map_walked_display_path};
+use super::engine::{
+    FileScanOutcome, QueryAccumulator, SCAN_BATCH_SIZE, ScanContext, scan_decoded_content,
+    with_pooled_searcher,
+};
+use super::glob::{GlobFinalizeParams, finalize_glob_walk_output};
+use super::glob_filter::{
+    ParsedGlobFilter, build_glob_path_mismatch_hint, parse_glob_filter, parse_glob_filter_for_kind,
+    resolve_unignored_dirs, should_skip_lockfile,
+};
+use super::matcher::{FileTypeMatcher, compile_matcher};
+use super::walk::{WalkResult, explicit_path_penetrates_ignored};
+use crate::ast::ast_filter::{AstBatchFilter, AstCaches, AstPostprocessStats};
+use crate::parse::types::{
+    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, EnclosingRole, GlobKind, OutputMode, QueryBudget,
+    SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult, abs_posix_display,
+    relative_prefix,
+};
+use agyrs_core::AstAnalyzer;
+use agyrs_core::encoding::RequestedEncoding;
+use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, canonicalize_best_effort, rel_posix_under};
+use agyrs_core::workspace::{
+    FileFingerprint, IndexedDecodeKind, RepoHandle, RepoState, TrigramQueryResult,
+    WorkspaceEngine, cmp_dfs_posix,
+};
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const INDEXED_PROBE_MAX_FILES: usize = 2_000;
+const INDEXED_PROBE_TIMEOUT_MS: u64 = 400;
+
+/// Computes the repo-relative POSIX prefix of `search_root` inside `repo_root` (`""` if identical).
+/// Returns `None` if `search_root` lies outside `repo_root` or traverses any hidden (`.foo`) or
+/// `DEFAULT_IGNORE_DIRS` segment excluded from `WorkspaceEngine`'s catalog.
+pub(crate) fn eligible_repo_sub_prefix(repo_root: &Path, search_root: &Path) -> Option<String> {
+    let canon_search = canonicalize_best_effort(search_root);
+    let sub_prefix = rel_posix_under(repo_root, &canon_search)?;
+    let clean = sub_prefix.trim_matches('/');
+    if clean
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| seg.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&seg))
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+/// Checks whether a directory query can be served from `WorkspaceEngine` without changing semantics,
+/// returning the validated repo-relative POSIX prefix (`""` for repo root) when eligible.
+fn can_use_repo_index(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    repo_root: &Path,
+    filters: &[Option<&ParsedGlobFilter>],
+) -> Option<String> {
+    if query.include_ignored {
+        return None;
+    }
+    if filters.iter().any(|f| f.is_some_and(|gf| gf.targets_hidden)) {
+        return None;
+    }
+    if !resolve_unignored_dirs(false, filters).is_empty() {
+        return None;
+    }
+    if query.path.is_some() && explicit_path_penetrates_ignored(search_root, base_cwd) {
+        return None;
+    }
+    eligible_repo_sub_prefix(repo_root, search_root)
+}
+
+/// Checks whether a non-empty `sub_prefix` is tracked in `state.dirs` (sorted by `cmp_dfs_posix`).
+/// Subdirectories omitted from `state.dirs` (e.g. ignored by root `.gitignore`) fall back to disk.
+fn is_indexed_subdir_tracked(state: &RepoState, sub_prefix: &str) -> bool {
+    sub_prefix.is_empty()
+        || state
+            .dirs
+            .binary_search_by(|d| cmp_dfs_posix(&d.rel_posix, sub_prefix))
+            .is_ok()
+}
+
+/// Strips `sub_prefix` from a repo-relative POSIX path, returning `None` if outside `search_root`.
+#[inline]
+fn strip_sub_prefix<'a>(rel_posix: &'a str, sub_prefix: &str) -> Option<&'a str> {
+    if sub_prefix.is_empty() {
+        Some(rel_posix)
+    } else {
+        rel_posix
+            .strip_prefix(sub_prefix)
+            .and_then(|rest| rest.strip_prefix('/'))
+    }
+}
+
+#[inline]
+fn within_max_depth(rel_from_search: &str, max_depth: Option<usize>) -> bool {
+    let Some(max_d) = max_depth else {
+        return true;
+    };
+    let trimmed = rel_from_search.trim_end_matches('/');
+    let depth = trimmed.bytes().filter(|&b| b == b'/').count() + 1;
+    depth <= max_d
+}
+
+/// Attempts to execute a directory `type: "glob"` query entirely from the live in-memory catalog.
+pub(crate) fn try_run_indexed_glob(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    budget: &QueryBudget,
+    engine: &WorkspaceEngine,
+    pre_synced_repo: Option<&Arc<RepoHandle>>,
+) -> Option<Result<String, String>> {
+    let trimmed_pattern = query.pattern.trim();
+    let pattern = if trimmed_pattern.is_empty() {
+        "**/*"
+    } else {
+        trimmed_pattern
+    };
+    let type_matcher = match FileTypeMatcher::build(query.file_type.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return Some(Err(e)),
+    };
+    let pattern_filter =
+        match parse_glob_filter_for_kind(Some(pattern), query.case_sensitive, query.kind) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Some(Err(format!("Invalid glob pattern '{pattern}'"))),
+            Err(e) => return Some(Err(e)),
+        };
+    let extra_glob_filter =
+        match parse_glob_filter_for_kind(query.glob.as_deref(), query.case_sensitive, query.kind) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+
+    let tracked_root = match pre_synced_repo {
+        Some(r) => r.root().to_path_buf(),
+        None => engine.resolve_tracked_root(search_root),
+    };
+    let sub_prefix = can_use_repo_index(
+        query,
+        search_root,
+        base_cwd,
+        &tracked_root,
+        &[Some(&pattern_filter), extra_glob_filter.as_ref()],
+    )?;
+
+    let repo = match pre_synced_repo {
+        Some(r) => Arc::clone(r),
+        None => {
+            let r = engine.get_or_create_repo(search_root);
+            r.sync_if_needed(false);
+            r
+        }
+    };
+
+    let sub_prefix = if repo.root() == tracked_root.as_path() {
+        sub_prefix
+    } else {
+        eligible_repo_sub_prefix(repo.root(), search_root)?
+    };
+    let state = repo.read_state();
+    if !state.initialized
+        || state.has_symlinks
+        || state.catalog_truncated
+        || !is_indexed_subdir_tracked(&state, &sub_prefix)
+    {
+        return None;
+    }
+
+    let rel_prefix = relative_prefix(base_cwd, search_root).filter(|p| !p.is_empty());
+    let scan_limit = (query.max_results + 1).max(2_000);
+
+    let matches_entry = |rel_from_search: &str, is_dir: bool| -> bool {
+        if !within_max_depth(rel_from_search, query.max_depth) {
+            return false;
+        }
+        let display_rel = rel_prefix
+            .as_deref()
+            .map(|prefix| format!("{prefix}/{rel_from_search}"));
+        (is_dir || type_matcher.matches(rel_from_search))
+            && pattern_filter.matches_paths(rel_from_search, display_rel.as_deref(), is_dir)
+            && extra_glob_filter
+                .as_ref()
+                .is_none_or(|extra| extra.matches_paths(rel_from_search, display_rel.as_deref(), is_dir))
+    };
+
+    let mut matched: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let include_files = matches!(query.kind, GlobKind::File | GlobKind::All);
+    let include_dirs = matches!(query.kind, GlobKind::Directory | GlobKind::All);
+    let mut fi = if include_files { 0 } else { state.files.len() };
+    let mut di = if include_dirs { 0 } else { state.dirs.len() };
+
+    // Two-pointer DFS merge keeps directories interleaved with files (matching `WalkBuilder`)
+    // so `kind: "all"` never skips alphabetically earlier directories when files reach `scan_limit`.
+    while fi < state.files.len() || di < state.dirs.len() {
+        let take_dir = match (state.files.get(fi), state.dirs.get(di)) {
+            (Some(f), Some(d)) => {
+                cmp_dfs_posix(&d.rel_posix, &f.rel_posix) != std::cmp::Ordering::Greater
+            }
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => break,
+        };
+        if take_dir {
+            let d = &state.dirs[di];
+            di += 1;
+            let Some(rel_sub) = strip_sub_prefix(&d.rel_posix, &sub_prefix) else {
+                continue;
+            };
+            if matches_entry(rel_sub, true) {
+                if matched.len() >= scan_limit {
+                    truncated = true;
+                    break;
+                }
+                matched.push(format!("{rel_sub}/"));
+            }
+        } else {
+            let f = &state.files[fi];
+            fi += 1;
+            let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
+                continue;
+            };
+            if matches_entry(rel_sub, false) {
+                if matched.len() >= scan_limit {
+                    truncated = true;
+                    break;
+                }
+                matched.push(rel_sub.to_string());
+            }
+        }
+    }
+
+    drop(state);
+
+    let walked = WalkResult {
+        files: matched,
+        truncated,
+        timed_out: false,
+        dirs_truncated: false,
+        skipped_errors: 0,
+        skipped_samples: Vec::new(),
+    };
+
+    Some(Ok(finalize_glob_walk_output(
+        &walked,
+        &GlobFinalizeParams {
+            query,
+            pattern,
+            pattern_filter: &pattern_filter,
+            extra_glob_filter: extra_glob_filter.as_ref(),
+            search_root,
+            base_cwd,
+            rel_prefix: rel_prefix.as_deref(),
+            budget,
+        },
+    )))
+}
+
+struct CandidateTarget {
+    repo_idx: usize,
+    decode_kind: IndexedDecodeKind,
+    fingerprint: FileFingerprint,
+    text: Option<Arc<str>>,
+    target: TargetFile,
+}
+
+pub(crate) struct IndexedTextSearchParams<'a> {
+    pub(crate) query: &'a SearchQuery,
+    pub(crate) search_root: &'a Path,
+    pub(crate) base_cwd: &'a Path,
+    pub(crate) budget: &'a QueryBudget,
+    pub(crate) ast_analyzer: &'a dyn AstAnalyzer,
+    pub(crate) ast_caches: &'a AstCaches,
+    pub(crate) engine: &'a WorkspaceEngine,
+    pub(crate) pre_synced_repo: Option<&'a Arc<RepoHandle>>,
+}
+
+/// Attempts to execute a directory `text` / `regex` query from the live trigram-indexed RAM store.
+pub(crate) fn try_run_indexed_text_or_regex(
+    p: &IndexedTextSearchParams<'_>,
+) -> Option<Result<(TextSearchResult, AstPostprocessStats), String>> {
+    let IndexedTextSearchParams {
+        query,
+        search_root,
+        base_cwd,
+        budget,
+        ast_analyzer,
+        ast_caches,
+        engine,
+        pre_synced_repo,
+    } = *p;
+    if !matches!(
+        query.encoding,
+        RequestedEncoding::Auto | RequestedEncoding::Utf8
+    ) {
+        return None;
+    }
+
+    let type_matcher = match FileTypeMatcher::build(query.file_type.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return Some(Err(e)),
+    };
+    let glob_filter = match parse_glob_filter(query.glob.as_deref(), false) {
+        Ok(f) => f,
+        Err(e) => return Some(Err(e)),
+    };
+
+    let tracked_root = match pre_synced_repo {
+        Some(r) => r.root().to_path_buf(),
+        None => engine.resolve_tracked_root(search_root),
+    };
+    let sub_prefix = can_use_repo_index(
+        query,
+        search_root,
+        base_cwd,
+        &tracked_root,
+        &[glob_filter.as_ref()],
+    )?;
+
+    let compiled = match compile_matcher(query) {
+        Ok(c) => c,
+        Err(e) => return Some(Err(e)),
+    };
+
+    let repo = match pre_synced_repo {
+        Some(r) => Arc::clone(r),
+        None => {
+            let r = engine.get_or_create_repo(search_root);
+            r.sync_if_needed(true);
+            r
+        }
+    };
+
+    let sub_prefix = if repo.root() == tracked_root.as_path() {
+        sub_prefix
+    } else {
+        eligible_repo_sub_prefix(repo.root(), search_root)?
+    };
+    let state = repo.read_state();
+    if !state.initialized
+        || state.has_symlinks
+        || state.catalog_truncated
+        || !state.content_loaded
+        || state.content_partial
+        || !is_indexed_subdir_tracked(&state, &sub_prefix)
+    {
+        return None;
+    }
+    let trigrams = state.trigrams.as_ref()?;
+
+    let rel_prefix = relative_prefix(base_cwd, search_root);
+    let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
+    let rel_prefix_non_empty = rel_prefix.as_deref().filter(|p| !p.is_empty());
+
+    let matches_path_filters = |rel_sub: &str| -> bool {
+        if should_skip_lockfile(query, rel_sub) {
+            return false;
+        }
+        if !within_max_depth(rel_sub, query.max_depth) {
+            return false;
+        }
+        if !type_matcher.matches(rel_sub) {
+            return false;
+        }
+        let display_rel = rel_prefix_non_empty.map(|prefix| format!("{prefix}/{rel_sub}"));
+        glob_filter
+            .as_ref()
+            .is_none_or(|gf| gf.matches_paths(rel_sub, display_rel.as_deref(), false))
+    };
+
+    // Prune candidate file indices using the sound 3-byte trigram inverted index.
+    let tri_res = match query.query_type {
+        SearchQueryType::Text => trigrams.query_literal(&query.pattern, query.case_sensitive),
+        SearchQueryType::Regex => trigrams.query_regex(&query.pattern, query.case_sensitive),
+        _ => return None,
+    };
+
+    let mut candidate_indices: Vec<usize> = match tri_res {
+        TrigramQueryResult::All => (0..state.files.len()).collect(),
+        TrigramQueryResult::Candidates(ids) => {
+            let mut idxs: Vec<usize> = ids
+                .into_iter()
+                .filter_map(|id| state.id_to_idx.get(&id).copied())
+                .collect();
+            // Include any non-standard files (oversized/unreadable, or non-UTF8 under strict UTF-8)
+            // so SkipTracker diagnostics remain 100% identical to full disk scans.
+            let strict_utf8 = query.encoding == RequestedEncoding::Utf8;
+            let mut extra_set: Option<HashSet<usize>> = None;
+            for (idx, f) in state.files.iter().enumerate() {
+                let needs_skip_check = matches!(
+                    f.decode_kind,
+                    IndexedDecodeKind::TooLarge | IndexedDecodeKind::Unreadable
+                ) || f.fingerprint.len > DIR_SEARCH_MAX_FILE_BYTES as u64
+                    || (strict_utf8 && f.decode_kind == IndexedDecodeKind::NonUtf8Auto);
+                if needs_skip_check {
+                    let set = extra_set.get_or_insert_with(|| idxs.iter().copied().collect());
+                    if set.insert(idx) {
+                        idxs.push(idx);
+                    }
+                }
+            }
+            idxs.sort_unstable();
+            idxs
+        }
+    };
+
+    let mut targets: Vec<CandidateTarget> = Vec::with_capacity(candidate_indices.len());
+    for idx in candidate_indices.drain(..) {
+        let f = &state.files[idx];
+        let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
+            continue;
+        };
+        if !matches_path_filters(rel_sub) {
+            continue;
+        }
+        let (display, abs) = map_walked_display_path(search_root, rel_prefix.as_deref(), rel_sub);
+        targets.push(CandidateTarget {
+            repo_idx: idx,
+            decode_kind: f.decode_kind,
+            fingerprint: f.fingerprint,
+            text: f.text.clone(),
+            target: TargetFile { rel: display, abs },
+        });
+    }
+
+    if targets.is_empty() {
+        let empty_hint = if query.glob.is_some() {
+            // Check whether any file in the repo under search_root exists before concluding glob mismatch.
+            let any_file = state
+                .files
+                .iter()
+                .any(|f| strip_sub_prefix(&f.rel_posix, &sub_prefix).is_some());
+            if any_file {
+                build_glob_path_mismatch_hint(
+                    base_cwd,
+                    search_root,
+                    rel_prefix_non_empty,
+                    query.glob.as_deref(),
+                    glob_filter.as_ref(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(state);
+        return Some(Ok((
+            TextSearchResult {
+                external_base,
+                empty_hint,
+                ..TextSearchResult::default()
+            },
+            AstPostprocessStats::default(),
+        )));
+    }
+
+    // Release the write-preferring `RwLockReadGuard` BEFORE any sorting or `rayon::par_iter()`
+    // so work-stealing on the global Rayon pool can never deadlock with a waiting writer.
+    drop(state);
+
+    if targets.len() > 1 {
+        if query.sort_by == SortBy::Mtime {
+            targets.sort_by(|a, b| {
+                b.fingerprint
+                    .mtime_ns
+                    .cmp(&a.fingerprint.mtime_ns)
+                    .then_with(|| a.target.rel.cmp(&b.target.rel))
+            });
+        } else {
+            // Match `discover.rs` / `fused.rs` lexicographical `rel.cmp` ordering for `sortBy: "path"`.
+            targets.sort_by(|a, b| a.target.rel.cmp(&b.target.rel));
+        }
+    }
+
+    let has_ast_filters = query.has_ast_filters();
+    let summary_like = query.output_mode.is_summary_like();
+    let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
+    let collect_lines = !summary_like || has_ast_filters || needs_count_enclosing;
+    let post_per_file_cap = if summary_like {
+        usize::MAX
+    } else {
+        DIR_PER_FILE_CAP
+    };
+    let scan_per_file_cap = if has_ast_filters {
+        usize::MAX
+    } else {
+        post_per_file_cap
+    };
+    let raw_multiline_limit = if summary_like || has_ast_filters {
+        usize::MAX
+    } else {
+        query.max_results.saturating_add(1)
+    };
+    let run_enclosing = query.enclosing || query.enclosing_role != EnclosingRole::All;
+    let ast_filter = has_ast_filters.then(|| AstBatchFilter::new(query, ast_analyzer, ast_caches));
+
+    let ctx = ScanContext {
+        query,
+        compiled: &compiled,
+        max_file_bytes: DIR_SEARCH_MAX_FILE_BYTES,
+        per_file_cap: scan_per_file_cap,
+        raw_multiline_limit,
+        collect_lines,
+        keep_summary_lines: needs_count_enclosing,
+        probe_files_only: false,
+        ast_analyzer,
+        ast_caches,
+        ast_filter: ast_filter.as_ref(),
+        budget,
+    };
+
+    let scan_one = |cand: &CandidateTarget, scan_ctx: &ScanContext<'_>| -> FileScanOutcome {
+        if Instant::now() >= scan_ctx.budget.deadline {
+            return FileScanOutcome::TimedOut;
+        }
+        match cand.decode_kind {
+            IndexedDecodeKind::TooLarge => FileScanOutcome::Oversized(cand.target.rel.clone()),
+            _ if cand.fingerprint.len > scan_ctx.max_file_bytes as u64 => {
+                FileScanOutcome::Oversized(cand.target.rel.clone())
+            }
+            IndexedDecodeKind::Binary => FileScanOutcome::NoMatch,
+            IndexedDecodeKind::Unreadable | IndexedDecodeKind::Unloaded => {
+                FileScanOutcome::Unreadable(cand.target.rel.clone())
+            }
+            IndexedDecodeKind::NonUtf8Auto if query.encoding == RequestedEncoding::Utf8 => {
+                FileScanOutcome::EncodingSkip(cand.target.rel.clone())
+            }
+            IndexedDecodeKind::Utf8
+            | IndexedDecodeKind::Utf16Bom
+            | IndexedDecodeKind::NonUtf8Auto => {
+                let Some(ref text) = cand.text else {
+                    return FileScanOutcome::NoMatch;
+                };
+                if scan_ctx.ast_filter.is_some() || query.enclosing {
+                    scan_ctx.ast_caches.seed_fingerprint(
+                        &cand.target.abs,
+                        query.encoding,
+                        cand.fingerprint,
+                    );
+                    scan_ctx.ast_caches.seed_source_arc(
+                        &cand.target.abs,
+                        query.encoding,
+                        Arc::clone(text),
+                    );
+                }
+                with_pooled_searcher(query.context_lines, query.output_mode, |searcher| {
+                    scan_decoded_content(&cand.target, text, scan_ctx, searcher)
+                })
+            }
+        }
+    };
+
+    let mut acc = QueryAccumulator::new(
+        query,
+        false,
+        post_per_file_cap,
+        run_enclosing,
+        SkipTracker::new(query.encoding_label.as_deref()),
+    );
+    acc.next_unscanned_offset = targets.len();
+
+    // When AST filters are active, align chunk boundaries with the full-repo `SCAN_BATCH_SIZE`
+    // bucket (`repo_idx / 64`) so `maxResults` truncation & omitted-file counts match `engine.rs`
+    // byte-for-byte without parsing hundreds of extra files past the match cap.
+    if has_ast_filters && query.sort_by != SortBy::Mtime {
+        let mut cursor = 0usize;
+        while cursor < targets.len() {
+            if acc.truncated {
+                acc.next_unscanned_offset = cursor;
+                break;
+            }
+            if budget.is_expired() {
+                acc.next_unscanned_offset = cursor;
+                acc.scan_timed_out = true;
+                acc.truncated = true;
+                break;
+            }
+            let bucket = targets[cursor].repo_idx / SCAN_BATCH_SIZE;
+            let mut end = cursor + 1;
+            while end < targets.len() && targets[end].repo_idx / SCAN_BATCH_SIZE == bucket {
+                end += 1;
+            }
+            let chunk = &targets[cursor..end];
+            let outcomes: Vec<FileScanOutcome> = if chunk.len() >= 4 {
+                chunk.par_iter().map(|c| scan_one(c, &ctx)).collect()
+            } else {
+                chunk.iter().map(|c| scan_one(c, &ctx)).collect()
+            };
+            for outcome in outcomes {
+                if acc.fold_outcome(outcome, end) {
+                    break;
+                }
+            }
+            cursor = end;
+        }
+    } else {
+        let use_parallel = targets.len() >= 16;
+        let mut chunk_start = 0usize;
+        let chunk_size = if use_parallel {
+            SCAN_BATCH_SIZE
+        } else {
+            targets.len().max(1)
+        };
+
+        while chunk_start < targets.len() {
+            if acc.truncated {
+                acc.next_unscanned_offset = chunk_start;
+                break;
+            }
+            if budget.is_expired() {
+                acc.next_unscanned_offset = chunk_start;
+                acc.scan_timed_out = true;
+                acc.truncated = true;
+                break;
+            }
+            let chunk_end = (chunk_start + chunk_size).min(targets.len());
+            let chunk = &targets[chunk_start..chunk_end];
+
+            let outcomes: Vec<FileScanOutcome> = if use_parallel {
+                chunk.par_iter().map(|c| scan_one(c, &ctx)).collect()
+            } else {
+                chunk.iter().map(|c| scan_one(c, &ctx)).collect()
+            };
+
+            let mut broke_on_timeout = false;
+            for outcome in outcomes {
+                if acc.fold_outcome(outcome, chunk_end) {
+                    broke_on_timeout = true;
+                    break;
+                }
+            }
+            chunk_start = chunk_end;
+
+            if broke_on_timeout {
+                break;
+            }
+        }
+    }
+
+    // Match `engine.rs:483-499` exactly: skip omitted-file probe when `has_ast_filters` is active
+    // (avoiding Tree-sitter parsing on omitted files), otherwise probe remaining candidates in RAM.
+    if !acc.summary_like && acc.truncated && !acc.scan_timed_out {
+        let remaining = targets.get(acc.next_unscanned_offset..).unwrap_or(&[]);
+        if !remaining.is_empty() {
+            if acc.has_ast_filters {
+                acc.probe_incomplete = true;
+            } else {
+                let probe_end = remaining.len().min(INDEXED_PROBE_MAX_FILES);
+                if probe_end < remaining.len() {
+                    acc.probe_incomplete = true;
+                }
+                let probe_deadline = budget
+                    .deadline
+                    .min(Instant::now() + Duration::from_millis(INDEXED_PROBE_TIMEOUT_MS));
+                let mut probe_budget = *budget;
+                probe_budget.deadline = probe_deadline;
+                let probe_ctx = ScanContext {
+                    probe_files_only: true,
+                    collect_lines: false,
+                    keep_summary_lines: false,
+                    budget: &probe_budget,
+                    ..ctx
+                };
+                let probe_slice = &remaining[..probe_end];
+                let probe_outcomes: Vec<FileScanOutcome> = if probe_slice.len() >= 16 {
+                    probe_slice
+                        .par_iter()
+                        .map(|c| scan_one(c, &probe_ctx))
+                        .collect()
+                } else {
+                    probe_slice
+                        .iter()
+                        .map(|c| scan_one(c, &probe_ctx))
+                        .collect()
+                };
+                for outcome in probe_outcomes {
+                    acc.fold_probe_outcome(outcome);
+                }
+            }
+        }
+    }
+
+    Some(Ok(acc.finish(
+        targets.len(),
+        false,
+        false,
+        external_base,
+        None,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::types::{SearchQuery, SearchQueryType};
+    use agyrs_core::OutlineSymbol;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct NoopAstAnalyzer;
+    impl AstAnalyzer for NoopAstAnalyzer {
+        fn is_supported_path(&self, _path: &Path) -> bool {
+            false
+        }
+        fn extract_symbols(&self, _path: &Path, _lines: &[&str]) -> Vec<OutlineSymbol> {
+            Vec::new()
+        }
+    }
+
+    fn make_temp_search_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-indexed-parity-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn base_text_query(pattern: &str) -> SearchQuery {
+        SearchQuery::new(SearchQueryType::Text, pattern)
+    }
+
+    #[test]
+    fn indexed_search_matches_disk_on_glob_case_utf16_path_sort_and_glob_all() {
+        let root = make_temp_search_dir("parity");
+        fs::create_dir_all(root.join("foo")).unwrap();
+        fs::create_dir_all(root.join("aaa_dir")).unwrap();
+        fs::write(root.join("foo-bar.rs"), "needle_order_token();\n").unwrap();
+        fs::write(root.join("foo/bar.rs"), "needle_order_token();\n").unwrap();
+
+        // UTF-16 LE BOM file containing `utf16_needle_token`.
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for cu in "utf16_needle_token\n".encode_utf16() {
+            utf16.extend_from_slice(&cu.to_le_bytes());
+        }
+        fs::write(root.join("wide.txt"), &utf16).unwrap();
+
+        let engine = WorkspaceEngine::new_default();
+        let analyzer = NoopAstAnalyzer;
+        let caches = AstCaches::default();
+        let budget = QueryBudget::from_timeout_secs(10);
+
+        // 1) Uppercase glob `*.RS` must match lowercase `.rs` files even when `case_sensitive: true`.
+        let mut q_glob = base_text_query("needle_order_token");
+        q_glob.glob = Some("*.RS".to_string());
+        let (res_glob, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+            query: &q_glob,
+            search_root: &root,
+            base_cwd: &root,
+            budget: &budget,
+            ast_analyzer: &analyzer,
+            ast_caches: &caches,
+            engine: &engine,
+            pre_synced_repo: None,
+        })
+        .expect("indexed hit")
+        .expect("ok");
+        let files: Vec<&str> = res_glob.files.iter().map(|f| f.file.as_str()).collect();
+        // 4) `sortBy: "path"` must put `foo-bar.rs` BEFORE `foo/bar.rs` (`rel.cmp` order).
+        assert_eq!(files, vec!["foo-bar.rs", "foo/bar.rs"]);
+
+        // 2) UTF-16 BOM file must still match under `encoding: "utf8"` (matching `decode.rs`).
+        let mut q_utf16 = base_text_query("utf16_needle_token");
+        q_utf16.encoding = RequestedEncoding::Utf8;
+        let (res_utf16, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+            query: &q_utf16,
+            search_root: &root,
+            base_cwd: &root,
+            budget: &budget,
+            ast_analyzer: &analyzer,
+            ast_caches: &caches,
+            engine: &engine,
+            pre_synced_repo: None,
+        })
+        .expect("indexed hit")
+        .expect("ok");
+        assert_eq!(res_utf16.files.len(), 1);
+        assert_eq!(res_utf16.files[0].file, "wide.txt");
+
+        // 3) `kind: "all"` glob includes alphabetically early directory `aaa_dir/`.
+        let mut q_all = base_text_query("**/*");
+        q_all.query_type = SearchQueryType::Glob;
+        q_all.kind = GlobKind::All;
+        let glob_out = try_run_indexed_glob(&q_all, &root, &root, &budget, &engine, None)
+            .expect("indexed glob hit")
+            .expect("ok");
+        assert!(glob_out.contains("aaa_dir/"), "got: {glob_out}");
+
+        // Concurrent indexed queries on global Rayon pool never deadlock with write lock.
+        let repo = engine.get_or_create_repo(&root);
+        (0..16).into_par_iter().for_each(|i| {
+            if i % 5 == 0 {
+                let _w = repo.read_state();
+            } else {
+                let res = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+                    query: &q_glob,
+                    search_root: &root,
+                    base_cwd: &root,
+                    budget: &budget,
+                    ast_analyzer: &analyzer,
+                    ast_caches: &caches,
+                    engine: &engine,
+                    pre_synced_repo: Some(&repo),
+                });
+                assert!(res.is_some());
+            }
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

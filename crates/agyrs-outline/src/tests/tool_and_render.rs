@@ -1,0 +1,740 @@
+//! Unit tests for `quick_outline` tool validation, typed requests, rich modes, and budget packing.
+
+use super::{TempWorkspace, block_on};
+use crate::{
+    MAX_OUTLINES, OutlineRenderMode, OutlineRuntimeConfig, QuickOutlineRequest,
+    parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
+};
+use agyrs_core::encoding::{DetectedEncoding, RequestedEncoding, encode_text_buffer};
+use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+use serde_json::json;
+use std::sync::OnceLock;
+
+#[test]
+fn quick_outline_tool_handles_filter_exported_only_utf16_and_validation() {
+    let ws = TempWorkspace::new("features");
+    ws.write(
+        "mod.ts",
+        "export function publicAlpha() {}\nfunction secretBeta() {}\nexport class ApiService {\n  public fetchData() {}\n  private internalStep() {}\n}\n",
+    );
+    let utf16_src = "export function greet中文() {\n  return '🚀';\n}\n";
+    let utf16_bytes = encode_text_buffer(utf16_src, DetectedEncoding::Utf16Le, true);
+    ws.write_bytes("utf16.ts", &utf16_bytes);
+    ws.write("unknown.xyz", "some content\n");
+
+    let cfg = OutlineRuntimeConfig::default();
+
+    // exportedOnly + filter
+    let res = block_on(run_quick_outline(
+        json!({
+            "paths": ["mod.ts"],
+            "exportedOnly": true,
+            "filter": "/alpha|fetch/i"
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!res.is_error, "unexpected error: {}", res.text);
+    assert!(res.text.contains("publicAlpha"));
+    assert!(res.text.contains("fetchData"));
+    assert!(!res.text.contains("secretBeta"));
+    assert!(!res.text.contains("internalStep"));
+
+    // UTF-16LE BOM auto-detection + unsupported file type
+    let res2 = block_on(run_quick_outline(
+        json!({ "files": ["utf16.ts", "unknown.xyz"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!res2.is_error);
+    assert!(res2.text.contains("greet中文"));
+    assert!(res2.text.contains("unsupported file type '.xyz'"));
+
+    // Corrupted literal detection
+    let corrupted = block_on(run_quick_outline(json!({ "paths": true }), &ws.dir, cfg));
+    assert!(corrupted.is_error);
+    assert!(corrupted.text.contains("serialization corruption"));
+
+    // Next.js bracketed single path string
+    ws.write(
+        "[id]/page.tsx",
+        "export function Page() { return <div/>; }\n",
+    );
+    let bracket = block_on(run_quick_outline(
+        json!({ "paths": "[id]/page.tsx" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!bracket.is_error, "unexpected error: {}", bracket.text);
+    assert!(bracket.text.contains("Page"));
+}
+
+#[test]
+fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
+    let ws = TempWorkspace::new("budget40");
+    let mut paths = Vec::new();
+    for file_idx in 0..40 {
+        let mut content = String::new();
+        for fn_idx in 0..25 {
+            content.push_str(&format!(
+                "export function fn_{file_idx}_{fn_idx}_测试() {{\n  return '🚀{fn_idx}';\n}}\n"
+            ));
+        }
+        let name = format!("f_{file_idx:02}.ts");
+        ws.write(&name, &content);
+        paths.push(name);
+    }
+
+    let max_bytes = 9_800usize;
+    let res = block_on(run_quick_outline(
+        json!({ "paths": paths }),
+        &ws.dir,
+        OutlineRuntimeConfig::with_inline_max_bytes(max_bytes),
+    ));
+    assert!(!res.is_error);
+    assert!(
+        res.text.len() <= max_bytes,
+        "output exceeded byte cap: {} > {max_bytes}",
+        res.text.len()
+    );
+    assert!(res.text.contains("outlining >20 files"));
+    assert!(res.text.contains("## Outline: f_00.ts"));
+    assert!(res.text.contains("## Outline: f_39.ts"));
+
+    // Tight byte budget with heavy CJK + 4-byte emoji headers/symbols
+    ws.write(
+        "emoji_测试🚀.md",
+        &(0..100)
+            .map(|i| format!("# 处理任务_{i}_🚀🎉\n正文内容\n"))
+            .collect::<String>(),
+    );
+    let tight_cap = 1_200usize;
+    let tight = block_on(run_quick_outline(
+        json!({ "paths": ["emoji_测试🚀.md"], "maxChars": tight_cap }),
+        &ws.dir,
+        OutlineRuntimeConfig::with_inline_max_bytes(tight_cap),
+    ));
+    assert!(!tight.is_error);
+    assert!(
+        tight.text.len() <= tight_cap,
+        "tight emoji output exceeded byte cap: {} > {tight_cap}",
+        tight.text.len()
+    );
+    assert!(
+        tight.text.contains("... (+"),
+        "expected omission footer in:\n{}",
+        tight.text
+    );
+    assert!(tight.text.contains("处理任务_0_🚀🎉"));
+}
+
+#[test]
+fn quick_outline_supports_signatures_and_include_body_with_merging_and_budget() {
+    let ws = TempWorkspace::new("rich_modes");
+    ws.write(
+        "service.rs",
+        "\
+/// Parses incoming request payloads.
+/// Validates version headers.
+#[inline]
+pub fn parse_req<'a>(
+    input: &'a str,
+    strict: bool,
+) -> Option<&'a str> {
+    let secret_internal_var = input.trim();
+    if strict && secret_internal_var.is_empty() {
+        return None;
+    }
+    Some(secret_internal_var)
+}
+
+pub struct Engine {
+    pub workers: usize,
+}
+
+impl Engine {
+    /// Starts background workers.
+    pub fn start(&self) -> usize {
+        let hidden_start_body = self.workers + 1;
+        hidden_start_body
+    }
+    pub fn stop(&self) {
+        let hidden_stop_body = 0;
+        let _ = hidden_stop_body;
+    }
+}
+",
+    );
+    ws.write(
+        "worker.py",
+        "\
+# Handles job execution.
+def run_job(job_id: int) -> str:
+    \"\"\"Execute a job and return status.\"\"\"
+    secret_py_body = f'done:{job_id}'
+    return secret_py_body
+",
+    );
+
+    let cfg = OutlineRuntimeConfig::default();
+
+    // 1. Default mode regression check (signatures=false, includeBody=false)
+    let standard = block_on(run_quick_outline(
+        json!({ "paths": ["service.rs"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!standard.is_error, "unexpected error: {}", standard.text);
+    assert!(standard.text.contains("[fn] parse_req"));
+    assert!(!standard.text.contains("/// Parses incoming"));
+    assert!(!standard.text.contains("secret_internal_var"));
+
+    // 2. signatures: true includes doc comments + multiline signature (incl. Rust lifetimes)
+    //    and Python docstring, WITHOUT leaking implementation bodies
+    let sigs = block_on(run_quick_outline(
+        json!({ "paths": ["service.rs", "worker.py"], "signatures": true }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!sigs.is_error, "unexpected error: {}", sigs.text);
+    assert!(sigs.text.contains("/// Parses incoming request payloads."));
+    assert!(sigs.text.contains("/// Validates version headers."));
+    assert!(sigs.text.contains("pub fn parse_req<'a>("));
+    assert!(sigs.text.contains(") -> Option<&'a str>"));
+    assert!(sigs.text.contains("/// Starts background workers."));
+    assert!(sigs.text.contains("pub fn start(&self) -> usize"));
+    assert!(sigs.text.contains("# Handles job execution."));
+    assert!(sigs.text.contains("def run_job(job_id: int) -> str:"));
+    assert!(sigs.text.contains("Execute a job and return status."));
+    assert!(!sigs.text.contains("secret_internal_var"));
+    assert!(!sigs.text.contains("hidden_start_body"));
+    assert!(!sigs.text.contains("hidden_stop_body"));
+    assert!(!sigs.text.contains("secret_py_body"));
+
+    // 3. includeBody: true + filter extracts exact body lines; parent/child overlap is merged
+    //    without duplicating lines; includeBody takes precedence when signatures is also true
+    let body_filtered = block_on(run_quick_outline(
+        json!({
+            "paths": ["service.rs"],
+            "filter": "Engine|start|stop",
+            "signatures": true,
+            "includeBody": true
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        !body_filtered.is_error,
+        "unexpected error: {}",
+        body_filtered.text
+    );
+    assert!(
+        body_filtered
+            .text
+            .starts_with("[note: includeBody takes precedence over signatures]\n"),
+        "expected precedence notice when both signatures and includeBody are true:\n{}",
+        body_filtered.text
+    );
+    assert!(
+        body_filtered
+            .text
+            .contains("L21:     pub fn start(&self) -> usize {")
+    );
+    assert!(body_filtered.text.contains("hidden_start_body"));
+    assert!(body_filtered.text.contains("hidden_stop_body"));
+    assert!(!body_filtered.text.contains("secret_internal_var"));
+    assert_eq!(
+        body_filtered.text.matches("hidden_start_body").count(),
+        2,
+        "overlapping parent/child symbols duplicated body lines:\n{}",
+        body_filtered.text
+    );
+    assert_eq!(
+        body_filtered
+            .text
+            .matches("L21:     pub fn start(&self) -> usize {")
+            .count(),
+        1,
+        "L21 was duplicated:\n{}",
+        body_filtered.text
+    );
+
+    // 4. includeBody strictly enforces maxChars & inline_max_bytes and emits unexpanded hints
+    let mut big_src = String::new();
+    for i in 0..12 {
+        big_src.push_str(&format!(
+            "pub fn handler_{i}() -> usize {{\n    let msg = \"处理任务_{i}_🚀\";\n    msg.len() + {i}\n}}\n\n"
+        ));
+    }
+    ws.write("many.rs", &big_src);
+    let cap = 650usize;
+    let budgeted = block_on(run_quick_outline(
+        json!({
+            "paths": ["many.rs"],
+            "includeBody": true,
+            "maxChars": cap
+        }),
+        &ws.dir,
+        OutlineRuntimeConfig::with_inline_max_bytes(cap),
+    ));
+    assert!(!budgeted.is_error, "unexpected error: {}", budgeted.text);
+    assert!(budgeted.text.len() <= cap, "exceeded byte budget: {} > {cap}", budgeted.text.len());
+    assert!(budgeted.text.chars().count() <= cap, "exceeded char budget");
+    assert!(budgeted.text.contains("L1: pub fn handler_0()"));
+    let footer_line = budgeted.text.lines().last().unwrap_or("");
+    assert!(
+        footer_line.contains("read_file")
+            && footer_line.contains("handler_")
+            && footer_line.contains("(L"),
+        "expected unexpanded symbol hint in footer:\n{}",
+        budgeted.text
+    );
+}
+
+#[test]
+fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
+    let ws = TempWorkspace::new("typed_req");
+    ws.write(
+        "api.rs",
+        "/// Greets a user.\npub fn greet(name: &str) -> String {\n    format!(\"hi {name}\")\n}\nfn hidden() {}\n",
+    );
+    let cfg = OutlineRuntimeConfig::default();
+
+    let sig_out = block_on(run_quick_outline_request(
+        QuickOutlineRequest {
+            paths: vec!["api.rs".to_string()],
+            filter: Some("greet".to_string()),
+            exported_only: true,
+            mode: OutlineRenderMode::Signatures,
+            encoding: RequestedEncoding::Auto,
+            max_chars: Some(4_000),
+        },
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!sig_out.is_error, "unexpected error: {}", sig_out.text);
+    assert!(sig_out.text.contains("/// Greets a user."));
+    assert!(sig_out.text.contains("pub fn greet(name: &str) -> String"));
+    assert!(!sig_out.text.contains("hidden"));
+
+    let empty_out = block_on(run_quick_outline_request(
+        QuickOutlineRequest {
+            paths: Vec::new(),
+            filter: None,
+            exported_only: false,
+            mode: OutlineRenderMode::default(),
+            encoding: RequestedEncoding::Auto,
+            max_chars: None,
+        },
+        &ws.dir,
+        cfg,
+    ));
+    assert!(empty_out.is_error && empty_out.text.contains("'paths'"));
+
+    let too_many = block_on(run_quick_outline_request(
+        QuickOutlineRequest {
+            paths: (0..=MAX_OUTLINES).map(|i| format!("f{i}.rs")).collect(),
+            filter: None,
+            exported_only: false,
+            mode: OutlineRenderMode::Standard,
+            encoding: RequestedEncoding::Auto,
+            max_chars: None,
+        },
+        &ws.dir,
+        cfg,
+    ));
+    assert!(too_many.is_error && too_many.text.contains("max 40"));
+}
+
+#[test]
+fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
+    let parsed = parse_quick_outline_from_json(&json!({
+        "outlines": [" src/a.rs "],
+        "signatures": true,
+        "includeBody": true,
+        "exportedOnly": "true",
+        "filter": "  foo  ",
+        "maxChars": 2048
+    }))
+    .expect("valid request");
+    assert_eq!(parsed.paths, vec!["src/a.rs"]);
+    assert_eq!(parsed.mode, OutlineRenderMode::IncludeBody);
+    assert!(parsed.exported_only);
+    assert_eq!(parsed.filter.as_deref(), Some("foo"));
+    assert_eq!(parsed.max_chars, Some(2048));
+
+    let enc_err =
+        parse_quick_outline_from_json(&json!({ "paths": ["a.rs"], "encoding": "latin1" }))
+            .unwrap_err();
+    assert!(enc_err.is_error && enc_err.text.contains("unsupported encoding"));
+
+    let ws = TempWorkspace::new("unsafe_paths");
+    let cfg = OutlineRuntimeConfig::default();
+
+    let ctrl_err = block_on(run_quick_outline(
+        json!({ "paths": ["bad\npath.rs"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(ctrl_err.is_error && ctrl_err.text.contains("control characters"));
+
+    if cfg!(windows) {
+        let drive_err = block_on(run_quick_outline(
+            json!({ "paths": ["C:rel.rs"] }),
+            &ws.dir,
+            cfg,
+        ));
+        assert!(drive_err.is_error && drive_err.text.contains("drive-relative"));
+
+        let dev_err = block_on(run_quick_outline_request(
+            QuickOutlineRequest {
+                paths: vec!["CON".to_string()],
+                filter: None,
+                exported_only: false,
+                mode: OutlineRenderMode::Standard,
+                encoding: RequestedEncoding::Auto,
+                max_chars: None,
+            },
+            &ws.dir,
+            cfg,
+        ));
+        assert!(dev_err.is_error && dev_err.text.contains("reserved device"));
+    }
+}
+
+#[test]
+fn quick_outline_rejects_invalid_slash_regex_and_falls_back_for_paths_and_bare_literals() {
+    let ws = TempWorkspace::new("filter_regex");
+    ws.write("ops.md", "# operator[]\n# GET /api/users\n# GET /api/v1.0/users\n# other\n");
+    let cfg = OutlineRuntimeConfig::default();
+
+    let bad_syntax = block_on(run_quick_outline(
+        json!({ "paths": ["ops.md"], "filter": "/foo(/" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        bad_syntax.is_error && bad_syntax.text.contains("invalid regex"),
+        "expected error for invalid /foo(/ filter:\n{}",
+        bad_syntax.text
+    );
+
+    let bad_syntax_flagged = block_on(run_quick_outline(
+        json!({ "paths": ["ops.md"], "filter": "/[bad/i" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        bad_syntax_flagged.is_error && bad_syntax_flagged.text.contains("invalid regex"),
+        "expected error for invalid /[bad/i filter:\n{}",
+        bad_syntax_flagged.text
+    );
+
+    let path_literal = block_on(run_quick_outline(
+        json!({ "paths": ["ops.md"], "filter": "/api/users" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        !path_literal.is_error,
+        "path literal /api/users must fall back to substring:\n{}",
+        path_literal.text
+    );
+    assert!(path_literal.text.contains("GET /api/users"));
+    assert!(!path_literal.text.contains("other"));
+
+    let dotted_path_literal = block_on(run_quick_outline(
+        json!({ "paths": ["ops.md"], "filter": "/api/v1.0/users" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        !dotted_path_literal.is_error && dotted_path_literal.text.contains("GET /api/v1.0/users"),
+        "dotted path literal /api/v1.0/users must match as substring:\n{}",
+        dotted_path_literal.text
+    );
+
+    let bare_literal = block_on(run_quick_outline(
+        json!({ "paths": ["ops.md"], "filter": "operator[]" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        !bare_literal.is_error,
+        "bare operator[] must fall back to substring:\n{}",
+        bare_literal.text
+    );
+    assert!(bare_literal.text.contains("operator[]"));
+    assert!(!bare_literal.text.contains("other"));
+}
+
+#[test]
+fn quick_outline_extracts_common_base_dir_for_deep_multi_file_paths() {
+    let ws = TempWorkspace::new("common_base_dir");
+    let files = [
+        (
+            "packages/workspace-core/src/handlers/alpha.rs",
+            "pub fn alpha_handler(x: i32) -> i32 {\n    x + 1\n}\n",
+        ),
+        (
+            "packages/workspace-core/src/handlers/beta.rs",
+            "pub fn beta_handler(y: i32) -> i32 {\n    y * 2\n}\n",
+        ),
+        (
+            "packages/workspace-core/src/services/gamma.rs",
+            "pub fn gamma_service(z: i32) -> i32 {\n    z - 1\n}\n",
+        ),
+    ];
+    for (rel, content) in files {
+        ws.write(rel, content);
+    }
+
+    let cfg = OutlineRuntimeConfig::default();
+    let multi = block_on(run_quick_outline(
+        json!({
+            "paths": [
+                "packages/workspace-core/src/handlers/alpha.rs",
+                "packages/workspace-core/src/handlers/beta.rs",
+                "packages/workspace-core/src/services/gamma.rs"
+            ]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!multi.is_error, "unexpected error: {}", multi.text);
+    assert!(
+        multi
+            .text
+            .starts_with("[Base: \"packages/workspace-core/src\"]\n"),
+        "expected [Base: ...] header, got:\n{}",
+        multi.text
+    );
+    assert!(multi.text.contains("## Outline: handlers/alpha.rs ("));
+    assert!(multi.text.contains("## Outline: handlers/beta.rs ("));
+    assert!(multi.text.contains("## Outline: services/gamma.rs ("));
+    assert!(!multi.text.contains("## Outline: packages/workspace-core/src/"));
+
+    // Compare against the full-path equivalent built from single-file outlines.
+    let mut full_path_sections = Vec::new();
+    for (rel, _) in files {
+        let single = block_on(run_quick_outline(json!({ "paths": [rel] }), &ws.dir, cfg));
+        assert!(!single.is_error, "unexpected single error: {}", single.text);
+        assert!(
+            !single.text.contains("[Base:"),
+            "single-file outline must not emit [Base: ...]:\n{}",
+            single.text
+        );
+        assert!(single.text.contains(&format!("## Outline: {rel} (")));
+        full_path_sections.push(single.text);
+    }
+    let full_path_equivalent = full_path_sections.join("\n\n");
+    assert!(
+        multi.text.len() < full_path_equivalent.len(),
+        "expected compact [Base] output ({} B) to be strictly smaller than full-path output ({} B)",
+        multi.text.len(),
+        full_path_equivalent.len()
+    );
+
+    // Tight byte cap still respects inline_max_bytes after prepending the [Base: ...] header.
+    let tight_cap = 160usize;
+    let tight = block_on(run_quick_outline(
+        json!({
+            "paths": [
+                "packages/workspace-core/src/handlers/alpha.rs",
+                "packages/workspace-core/src/handlers/beta.rs",
+                "packages/workspace-core/src/services/gamma.rs"
+            ],
+            "maxChars": tight_cap
+        }),
+        &ws.dir,
+        OutlineRuntimeConfig::with_inline_max_bytes(tight_cap),
+    ));
+    assert!(!tight.is_error, "unexpected tight error: {}", tight.text);
+    assert!(
+        tight
+            .text
+            .starts_with("[Base: \"packages/workspace-core/src\"]\n"),
+        "expected [Base: ...] header under tight cap:\n{}",
+        tight.text
+    );
+    assert!(
+        tight.text.len() <= tight_cap,
+        "output exceeded tight byte cap: {} > {tight_cap}",
+        tight.text.len()
+    );
+}
+
+#[test]
+fn quick_outline_reports_exact_line_counts_for_trailing_newlines_and_empty_files() {
+    let ws = TempWorkspace::new("line_counts");
+    ws.write("lf_trailing.rs", "pub fn a() {}\npub fn b() {}\n");
+    ws.write("no_trailing.rs", "pub fn a() {}\npub fn b() {}");
+    ws.write("crlf_trailing.rs", "pub fn a() {}\r\npub fn b() {}\r\n");
+    ws.write("trailing_blank.rs", "pub fn a() {}\n\n");
+    ws.write("empty.rs", "");
+
+    let out = block_on(run_quick_outline(
+        json!({
+            "paths": [
+                "lf_trailing.rs",
+                "no_trailing.rs",
+                "crlf_trailing.rs",
+                "trailing_blank.rs",
+                "empty.rs"
+            ]
+        }),
+        &ws.dir,
+        OutlineRuntimeConfig::default(),
+    ));
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(out.text.contains("## Outline: lf_trailing.rs (2 lines)"), "{}", out.text);
+    assert!(out.text.contains("## Outline: no_trailing.rs (2 lines)"), "{}", out.text);
+    assert!(out.text.contains("## Outline: crlf_trailing.rs (2 lines)"), "{}", out.text);
+    assert!(out.text.contains("## Outline: trailing_blank.rs (2 lines)"), "{}", out.text);
+    assert!(out.text.contains("## Outline: empty.rs (0 lines)"), "{}", out.text);
+}
+
+#[test]
+fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tight_budget() {
+    let ws = TempWorkspace::new("sig_degrade_and_exported");
+    let mut mixed_src = String::new();
+    for i in 0..14 {
+        mixed_src.push_str(&format!(
+            "/// Private internal helper {i} with verbose doc line 1.\n/// Verbose doc line 2 explaining step {i}.\nfn private_helper_{i}(\n    arg_a: usize,\n    arg_b: usize,\n) -> usize {{\n    arg_a + arg_b + {i}\n}}\n\n"
+        ));
+    }
+    mixed_src.push_str(
+        "/// Crucial public API in the middle of the file.\n/// Must not be dropped by blind positional sampling.\npub fn critical_public_entry(\n    input: &str,\n    strict: bool,\n) -> Result<usize, String> {\n    if strict && input.is_empty() { Err(\"empty\".to_string()) } else { Ok(input.len()) }\n}\n\n",
+    );
+    for i in 14..24 {
+        mixed_src.push_str(&format!(
+            "/// Trailing private helper {i}.\nfn private_helper_{i}(x: usize) -> usize {{ x + {i} }}\n"
+        ));
+    }
+    ws.write("api.rs", &mixed_src);
+    ws.write("peer.rs", &mixed_src.replace("critical_public_entry", "secondary_public_entry"));
+
+    // 1. Moderate cap: verbose doc+multiline signatures exceed cap, so progressive degradation
+    //    compacts signatures and preserves ALL symbols across both files without omitting public APIs.
+    let mod_cap = 2_800usize;
+    let degraded = block_on(run_quick_outline(
+        json!({
+            "paths": ["api.rs", "peer.rs"],
+            "signatures": true,
+            "maxChars": mod_cap
+        }),
+        &ws.dir,
+        OutlineRuntimeConfig::with_inline_max_bytes(mod_cap),
+    ));
+    assert!(!degraded.is_error, "unexpected error: {}", degraded.text);
+    assert!(degraded.text.len() <= mod_cap);
+    assert!(
+        degraded.text.contains("pub fn critical_public_entry(input: &str, strict: bool)"),
+        "expected compact public signature preserved in:\n{}",
+        degraded.text
+    );
+    assert!(
+        degraded.text.contains("pub fn secondary_public_entry(input: &str, strict: bool)"),
+        "expected peer public signature preserved in:\n{}",
+        degraded.text
+    );
+    assert!(
+        !degraded.text.contains("omitted"),
+        "expected zero omitted symbols after signature compaction:\n{}",
+        degraded.text
+    );
+
+    // 2. Very tight cap: even bare outline overflows, so exported APIs are prioritized over privates.
+    let tiny_cap = 450usize;
+    let prioritized = block_on(run_quick_outline(
+        json!({
+            "paths": ["api.rs"],
+            "signatures": true,
+            "maxChars": tiny_cap
+        }),
+        &ws.dir,
+        OutlineRuntimeConfig::with_inline_max_bytes(tiny_cap),
+    ));
+    assert!(!prioritized.is_error, "unexpected error: {}", prioritized.text);
+    assert!(prioritized.text.len() <= tiny_cap);
+    assert!(
+        prioritized.text.contains("critical_public_entry"),
+        "expected exported symbol preserved over private helpers:\n{}",
+        prioritized.text
+    );
+    assert!(
+        prioritized.text.contains("omitted"),
+        "expected omission footer under tiny cap:\n{}",
+        prioritized.text
+    );
+}
+
+#[test]
+fn quick_outline_auto_decodes_gb18030_and_preserves_chinese_through_workspace_ast_cache() {
+    let ws = TempWorkspace::new("gb18030_auto_cache");
+    let src = "\
+/** 计算订单总金额 */
+export function 计算总价(单价: number, 数量: number): number {
+  return 单价 * 数量;
+}
+";
+    let gb_bytes = encode_text_buffer(src, DetectedEncoding::Gb18030, false);
+    ws.write_bytes("order.ts", &gb_bytes);
+
+    // 1. Direct (uncached) path with default encoding: "auto" decodes GB18030 without U+FFFD
+    let uncached = block_on(run_quick_outline(
+        json!({ "paths": ["order.ts"] }),
+        &ws.dir,
+        OutlineRuntimeConfig::default(),
+    ));
+    assert!(!uncached.is_error, "unexpected error: {}", uncached.text);
+    assert!(uncached.text.contains("计算总价"), "{}", uncached.text);
+    assert!(!uncached.text.contains('\u{FFFD}'), "garbled output:\n{}", uncached.text);
+
+    // 2. Cached path via WorkspaceEngine::ast_cache(): both cold miss and warm hit stay clean
+    static TEST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = TEST_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cached_cfg = OutlineRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    let abs_path = ws.dir.join("order.ts");
+    let fp = FileFingerprint::from_path(&abs_path).expect("stat gb18030 file");
+
+    let first = block_on(run_quick_outline(
+        json!({ "paths": ["order.ts"] }),
+        &ws.dir,
+        cached_cfg,
+    ));
+    assert!(!first.is_error, "{}", first.text);
+    assert!(first.text.contains("计算总价"), "{}", first.text);
+    assert!(!first.text.contains('\u{FFFD}'), "{}", first.text);
+
+    let cached_entry = engine
+        .ast_cache()
+        .get_outline(&abs_path, fp)
+        .expect("expected FileAstCache entry populated after cold miss");
+    assert!(cached_entry.source_text.contains("计算总价"));
+    assert!(!cached_entry.source_text.contains('\u{FFFD}'));
+
+    // Second call (warm cache hit via alternate relative path + signatures mode)
+    let second = block_on(run_quick_outline(
+        json!({ "paths": ["./order.ts"], "signatures": true }),
+        &ws.dir,
+        cached_cfg,
+    ));
+    assert!(!second.is_error, "{}", second.text);
+    assert!(second.text.contains("计算订单总金额"), "{}", second.text);
+    assert!(second.text.contains("计算总价(单价: number, 数量: number)"), "{}", second.text);
+    assert!(!second.text.contains('\u{FFFD}'), "{}", second.text);
+
+    // Explicit gb18030 still works cleanly
+    let explicit_gb = block_on(run_quick_outline(
+        json!({ "paths": ["order.ts"], "encoding": "gb18030" }),
+        &ws.dir,
+        cached_cfg,
+    ));
+    assert!(!explicit_gb.is_error, "{}", explicit_gb.text);
+    assert!(explicit_gb.text.contains("计算总价"), "{}", explicit_gb.text);
+    assert!(!explicit_gb.text.contains('\u{FFFD}'), "{}", explicit_gb.text);
+
+    engine.ast_cache().invalidate_path(&abs_path);
+}

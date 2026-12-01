@@ -1,0 +1,1040 @@
+//! Persistent MCP workspace engine: OS-watched repository snapshots, trigram index,
+//! fingerprint-verified AST cache, and bounded verified-result cache (256 MiB ceiling).
+
+pub mod ast_cache;
+pub mod repo;
+mod sync;
+pub mod trigram;
+
+pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
+pub use repo::{IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix};
+pub use trigram::{TrigramIndex, TrigramQueryResult};
+
+use crate::paths::{canonicalize_best_effort, find_git_root};
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// Default total memory cap across all tracked workspaces + AST cache (256 MiB).
+pub const DEFAULT_MAX_ENGINE_BYTES: usize = 256 * 1024 * 1024;
+/// Portion of total memory cap reserved for per-file AST/outline cache (64 MiB).
+const AST_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum cached verified `diff_impact` outputs.
+const MAX_DIFF_CACHE_ENTRIES: usize = 32;
+
+struct DiffCacheEntry {
+    output: String,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct DiffImpactCache {
+    entries: HashMap<String, DiffCacheEntry>,
+    clock: u64,
+}
+
+pub(super) struct RepoRegistry {
+    max_repo_bytes: usize,
+    repos: RwLock<HashMap<PathBuf, Arc<RepoHandle>>>,
+    access_clock: AtomicU64,
+}
+
+impl RepoRegistry {
+    fn new(max_repo_bytes: usize) -> Self {
+        Self {
+            max_repo_bytes,
+            repos: RwLock::new(HashMap::new()),
+            access_clock: AtomicU64::new(1),
+        }
+    }
+
+    pub(super) fn next_tick(&self) -> u64 {
+        self.access_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Evicts cached content from least-recently-used repos if total tracked memory exceeds budget.
+    pub(super) fn enforce_memory_budget(&self, keep_root: &Path) {
+        let snapshot: Vec<(PathBuf, Arc<RepoHandle>, usize, bool, u64)> = {
+            let repos = self.repos.read();
+            repos
+                .iter()
+                .map(|(k, v)| {
+                    let (approx, has_reclaimable) = v.memory_accounting();
+                    (
+                        k.clone(),
+                        Arc::clone(v),
+                        approx,
+                        has_reclaimable,
+                        v.last_access_tick(),
+                    )
+                })
+                .collect()
+        };
+        let mut total: usize = snapshot.iter().map(|(_, _, b, _, _)| *b).sum();
+        if total <= self.max_repo_bytes {
+            return;
+        }
+        let mut victims: Vec<_> = snapshot
+            .into_iter()
+            .filter(|(root, _, _, has_reclaimable, _)| root != keep_root && *has_reclaimable)
+            .collect();
+        victims.sort_unstable_by_key(|(_, _, _, _, tick)| *tick);
+        for (_, handle, _, _, _) in victims {
+            if total <= self.max_repo_bytes {
+                break;
+            }
+            let freed = handle.evict_content_returning_freed();
+            total = total.saturating_sub(freed);
+        }
+    }
+}
+
+/// Process-lifetime workspace acceleration engine injected into persistent MCP servers.
+///
+/// One-shot CLI subcommands leave `ToolRuntimeConfig::workspace_engine = None` so they
+/// incur zero watcher or background initialization cost.
+pub struct WorkspaceEngine {
+    ast_cache: Arc<FileAstCache>,
+    registry: Arc<RepoRegistry>,
+    diff_cache: Mutex<DiffImpactCache>,
+}
+
+impl WorkspaceEngine {
+    /// Returns the shared process-lifetime `WorkspaceEngine` instance (256 MiB ceiling),
+    /// initialized lazily on first access by persistent MCP tool handlers.
+    pub fn global() -> &'static Self {
+        static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+        ENGINE.get_or_init(Self::new_default)
+    }
+
+    /// Creates a `WorkspaceEngine` with the default 256 MiB total memory budget.
+    pub fn new_default() -> Self {
+        Self::with_max_memory_bytes(DEFAULT_MAX_ENGINE_BYTES)
+    }
+
+    /// Creates a `WorkspaceEngine` with a custom total memory budget in bytes.
+    pub fn with_max_memory_bytes(total_max_bytes: usize) -> Self {
+        let ast_budget = (total_max_bytes / 4).min(AST_CACHE_BUDGET_BYTES);
+        let repo_budget = total_max_bytes.saturating_sub(ast_budget).max(8 * 1024 * 1024);
+        Self {
+            ast_cache: Arc::new(FileAstCache::new(ast_budget)),
+            registry: Arc::new(RepoRegistry::new(repo_budget)),
+            diff_cache: Mutex::new(DiffImpactCache::default()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_exact_repo_budget_for_test(repo_budget: usize) -> Self {
+        Self {
+            ast_cache: Arc::new(FileAstCache::new(1024 * 1024)),
+            registry: Arc::new(RepoRegistry::new(repo_budget)),
+            diff_cache: Mutex::new(DiffImpactCache::default()),
+        }
+    }
+
+    /// Shared per-file AST & outline cache verified by `(len, mtime_ns)`.
+    pub fn ast_cache(&self) -> &FileAstCache {
+        &self.ast_cache
+    }
+
+    /// Resolves the canonical workspace root to track for `target_dir`: prefers an already-tracked
+    /// ancestor repo or the enclosing git root so subdirectory queries share one live index.
+    pub fn resolve_tracked_root(&self, target_dir: &Path) -> PathBuf {
+        let canon = canonicalize_best_effort(target_dir);
+        if let Some(existing) = self.find_tracked_ancestor_root(&canon) {
+            return existing;
+        }
+        if let Some(git_root) = find_git_root(&canon) {
+            return canonicalize_best_effort(&git_root);
+        }
+        canon
+    }
+
+    /// Gets or creates the live `RepoHandle` for `dir` (reusing an enclosing tracked repo if any).
+    pub fn get_or_create_repo(&self, dir: &Path) -> Arc<RepoHandle> {
+        let root = self.resolve_tracked_root(dir);
+        let tick = self.registry.next_tick();
+
+        {
+            let repos = self.registry.repos.read();
+            if let Some(existing) = repos.get(&root)
+                && !existing.is_root_removed()
+            {
+                existing.touch(tick);
+                return Arc::clone(existing);
+            }
+        }
+
+        let handle = {
+            let mut repos = self.registry.repos.write();
+            if let Some(existing) = repos.get(&root) {
+                if !existing.is_root_removed() {
+                    existing.touch(tick);
+                    return Arc::clone(existing);
+                }
+                existing.stop_watcher();
+                repos.remove(&root);
+            }
+            let created = Arc::new(RepoHandle::new(
+                root.clone(),
+                self.registry.max_repo_bytes,
+                Arc::clone(&self.ast_cache),
+                tick,
+                Some(Arc::downgrade(&self.registry)),
+            ));
+            repos.insert(root.clone(), Arc::clone(&created));
+            created
+        };
+
+        self.registry.enforce_memory_budget(&root);
+        handle
+    }
+
+    /// Synchronously notifies all matching tracked repositories and the AST cache that `paths`
+    /// were committed by `apply_edits`.
+    pub fn notify_paths_mutated(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let canon_paths: Vec<PathBuf> = paths.iter().map(|p| canonicalize_best_effort(p)).collect();
+        for p in &canon_paths {
+            self.ast_cache.invalidate_path(p);
+        }
+
+        let matching_repos: Vec<(Arc<RepoHandle>, Vec<PathBuf>)> = {
+            let repos = self.registry.repos.read();
+            repos
+                .iter()
+                .filter_map(|(root, handle)| {
+                    let hits: Vec<PathBuf> = canon_paths
+                        .iter()
+                        .filter(|p| path_is_under_root(p, root))
+                        .cloned()
+                        .collect();
+                    if hits.is_empty() {
+                        None
+                    } else {
+                        Some((Arc::clone(handle), hits))
+                    }
+                })
+                .collect()
+        };
+
+        for (handle, hits) in matching_repos {
+            handle.apply_write_through(&hits);
+        }
+    }
+
+    /// Looks up a verified cached `diff_impact` response by composite freshness key.
+    pub fn get_diff_cache(&self, key: &str) -> Option<String> {
+        let mut cache = self.diff_cache.lock();
+        cache.clock = cache.clock.wrapping_add(1);
+        let now = cache.clock;
+        let entry = cache.entries.get_mut(key)?;
+        entry.last_used = now;
+        Some(entry.output.clone())
+    }
+
+    /// Stores a verified `diff_impact` response under `key`.
+    pub fn put_diff_cache(&self, key: String, output: String) {
+        let mut cache = self.diff_cache.lock();
+        cache.clock = cache.clock.wrapping_add(1);
+        let now = cache.clock;
+        cache.entries.insert(
+            key,
+            DiffCacheEntry {
+                output,
+                last_used: now,
+            },
+        );
+        if cache.entries.len() > MAX_DIFF_CACHE_ENTRIES
+            && let Some(oldest_key) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            cache.entries.remove(&oldest_key);
+        }
+    }
+
+    fn find_tracked_ancestor_root(&self, canon: &Path) -> Option<PathBuf> {
+        let repos = self.registry.repos.read();
+        let mut best: Option<&PathBuf> = None;
+        for (root, handle) in repos.iter() {
+            if handle.is_root_removed() {
+                continue;
+            }
+            if path_is_under_root(canon, root)
+                && best.is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
+            {
+                best = Some(root);
+            }
+        }
+        best.cloned()
+    }
+}
+
+fn path_is_under_root(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p = path.to_string_lossy().to_ascii_lowercase();
+        let r = root.to_string_lossy().to_ascii_lowercase();
+        p == r || p.starts_with(&format!("{r}\\")) || p.starts_with(&format!("{r}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_local_test_dir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-ws-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).expect("create temp test dir");
+        base
+    }
+
+    #[test]
+    fn workspace_engine_tracks_incremental_write_through_and_deletions() {
+        let root = make_local_test_dir("inc");
+        let file_a = root.join("alpha.rs");
+        let file_b = root.join("beta.rs");
+        fs::write(&file_a, "pub fn alpha_unique_sym() -> usize { 1 }\n").unwrap();
+        fs::write(&file_b, "pub fn beta_unique_sym() -> usize { 2 }\n").unwrap();
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&root);
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            assert_eq!(st.files.len(), 2);
+            let tri = st.trigrams.as_ref().expect("trigrams built");
+            assert!(matches!(
+                tri.query_literal("alpha_unique_sym", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // Mutate alpha.rs and notify write-through synchronously.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&file_a, "pub fn gamma_replaced_sym() -> usize { 42 }\n").unwrap();
+        engine.notify_paths_mutated(std::slice::from_ref(&file_a));
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            let tri = st.trigrams.as_ref().expect("trigrams updated");
+            assert_eq!(
+                tri.query_literal("alpha_unique_sym", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("gamma_replaced_sym", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // Delete beta.rs and verify removal.
+        fs::remove_file(&file_b).unwrap();
+        engine.notify_paths_mutated(std::slice::from_ref(&file_b));
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            assert_eq!(st.files.len(), 1);
+            let tri = st.trigrams.as_ref().expect("trigrams still present");
+            assert_eq!(
+                tri.query_literal("beta_unique_sym", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_cache_enforces_lru_cap() {
+        let engine = WorkspaceEngine::new_default();
+        for i in 0..40 {
+            engine.put_diff_cache(format!("k{i}"), format!("v{i}"));
+        }
+        assert_eq!(engine.get_diff_cache("k39").as_deref(), Some("v39"));
+        assert!(engine.get_diff_cache("k0").is_none());
+    }
+
+    #[test]
+    fn incremental_dirty_paths_with_unknown_new_file_preserves_generations() {
+        let root = make_local_test_dir("dirty-gen");
+        let manifest = root.join("Cargo.toml");
+        let gitignore = root.join(".gitignore");
+        let ignored_new = root.join("ignored.log");
+        fs::write(&gitignore, "*.log\n").unwrap();
+        fs::write(&manifest, "[package]\nname = \"a\"\n").unwrap();
+
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        let (cgen0, mgen0) = {
+            let st = repo.read_state();
+            (st.content_generation, st.manifest_generation)
+        };
+
+        // Mutate Cargo.toml AND create a brand-new gitignored file in the SAME dirty batch.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&manifest, "[package]\nname = \"b\"\nversion = \"0.2.0\"\n").unwrap();
+        fs::write(&ignored_new, "transient log\n").unwrap();
+
+        let mut dirty = std::collections::HashSet::new();
+        dirty.insert(canonicalize_best_effort(&manifest));
+        dirty.insert(canonicalize_best_effort(&ignored_new));
+
+        // Pass 1 must return `true` WITHOUT overwriting Cargo.toml's fingerprint in place.
+        assert!(repo.apply_incremental_dirty_paths(&dirty));
+        repo.full_catalog_sync(true, true);
+
+        let st = repo.read_state();
+        assert!(
+            st.content_generation > cgen0,
+            "content_generation must advance after sibling manifest edit + ignored new file"
+        );
+        assert!(
+            st.manifest_generation > mgen0,
+            "manifest_generation must advance after sibling Cargo.toml edit + ignored new file"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tsconfig_extended_manifest_and_dir_dirty_events_invalidate_cleanly() {
+        assert!(repo::is_manifest_rel_path("tsconfig.base.json"));
+        assert!(repo::is_manifest_rel_path("packages/app/tsconfig.app.json"));
+        assert!(repo::is_manifest_rel_path("jsconfig.shared.json"));
+        assert!(!repo::is_manifest_rel_path("src/tsconfig_helper.ts"));
+
+        let root = make_local_test_dir("dir-any");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.ts"), "export const x = 1;\n").unwrap();
+
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        assert!(repo.read_state().dirs.iter().any(|d| d.rel_posix == "sub"));
+
+        // Creating a new directory delivered via `dirty_paths` (e.g. `CreateKind::Any`) must trigger full sync.
+        let new_dir = root.join("fresh_dir");
+        fs::create_dir_all(&new_dir).unwrap();
+        let mut add_dirty = std::collections::HashSet::new();
+        add_dirty.insert(canonicalize_best_effort(&new_dir));
+        assert!(repo.apply_incremental_dirty_paths(&add_dirty));
+        repo.full_catalog_sync(true, true);
+        assert!(
+            repo.read_state()
+                .dirs
+                .iter()
+                .any(|d| d.rel_posix == "fresh_dir")
+        );
+
+        // Removing a directory delivered via `dirty_paths` (e.g. `RemoveKind::Any`) must trigger full sync.
+        let removed_norm = canonicalize_best_effort(&new_dir);
+        fs::remove_dir_all(&new_dir).unwrap();
+        let mut del_dirty = std::collections::HashSet::new();
+        del_dirty.insert(removed_norm);
+        assert!(repo.apply_incremental_dirty_paths(&del_dirty));
+        repo.full_catalog_sync(true, true);
+        assert!(
+            !repo
+                .read_state()
+                .dirs
+                .iter()
+                .any(|d| d.rel_posix == "fresh_dir")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_content_cap_does_not_retrigger_populate_on_warm_sync() {
+        let root = make_local_test_dir("partial-cap");
+        fs::write(root.join("big.rs"), "a".repeat(256)).unwrap();
+
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            32, // Tiny content cap forces `content_partial = true`.
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        {
+            let st = repo.read_state();
+            assert!(st.content_partial);
+            assert!(!st.content_loaded);
+            assert!(st.trigrams.is_none());
+        }
+        // Repeated warm `sync_if_needed(true)` must take fast path without mutating state or thrashing disk.
+        let cgen_before = repo.read_state().content_generation;
+        for _ in 0..5 {
+            repo.sync_if_needed(true);
+        }
+        let st = repo.read_state();
+        assert!(st.content_partial);
+        assert!(!st.content_loaded);
+        assert_eq!(st.content_generation, cgen_before);
+
+        // Write-through on a hidden/vendor path must still bump `worktree_event_generation`.
+        let wgen_before = st.worktree_event_generation;
+        drop(st);
+        repo.apply_write_through(&[root.join("vendor/lib.go")]);
+        repo.sync_if_needed(false);
+        assert!(repo.read_state().worktree_event_generation > wgen_before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_sync_if_needed_inside_global_rayon_pool_never_deadlocks() {
+        use rayon::prelude::*;
+        let root = make_local_test_dir("rayon-sync");
+        for i in 0..24 {
+            fs::write(
+                root.join(format!("mod_{i}.rs")),
+                format!("pub fn func_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        let engine = Arc::new(WorkspaceEngine::new_default());
+        let repo = engine.get_or_create_repo(&root);
+        // Launch 8 concurrent `sync_if_needed(true)` tasks directly inside global Rayon pool.
+        (0..8).into_par_iter().for_each(|_| {
+            repo.sync_if_needed(true);
+        });
+        assert_eq!(repo.read_state().files.len(), 24);
+
+        // Also stress a narrow 2-thread Rayon pool with 16 queued tasks so even high-core dev
+        // machines reliably catch cross-pool work-stealing self-deadlocks (e.g. 2-4 core CI).
+        let narrow_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("build narrow test rayon pool");
+        let engine2 = Arc::new(WorkspaceEngine::new_default());
+        let repo2 = engine2.get_or_create_repo(&root);
+        narrow_pool.install(|| {
+            (0..16).into_par_iter().for_each(|_| {
+                repo2.sync_if_needed(true);
+            });
+        });
+        assert_eq!(repo2.read_state().files.len(), 24);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_full_sync_and_populate_never_expose_empty_or_inconsistent_state() {
+        use std::sync::atomic::AtomicBool;
+
+        let root = make_local_test_dir("concurrent-atomic-state");
+        for i in 0..12 {
+            fs::write(
+                root.join(format!("file_{i}.rs")),
+                format!("pub fn atomic_sym_{i}(x: usize) -> usize {{ x + {i} }}\n"),
+            )
+            .unwrap();
+        }
+        let repo = Arc::new(RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        ));
+        repo.sync_if_needed(true);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for reader_id in 0..4 {
+            let repo_c = Arc::clone(&repo);
+            let done_c = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let mut checks = 0usize;
+                while !done_c.load(Ordering::Acquire) || checks < 60 {
+                    if (checks + reader_id).is_multiple_of(3) {
+                        repo_c.sync_if_needed(true);
+                    }
+                    let st = repo_c.read_state();
+                    assert!(st.initialized, "initialized must never regress");
+                    assert!(
+                        !st.files.is_empty(),
+                        "concurrent reader observed drained empty files"
+                    );
+                    assert_eq!(st.path_to_idx.len(), st.files.len());
+                    assert_eq!(st.abs_to_idx.len(), st.files.len());
+                    assert_eq!(st.id_to_idx.len(), st.files.len());
+                    for &idx in st
+                        .path_to_idx
+                        .values()
+                        .chain(st.abs_to_idx.values())
+                        .chain(st.id_to_idx.values())
+                    {
+                        assert!(idx < st.files.len(), "lookup index {idx} out of bounds");
+                    }
+                    if st.content_loaded {
+                        assert!(
+                            st.trigrams.is_some(),
+                            "content_loaded == true must always have trigrams present"
+                        );
+                    }
+                    if st.content_partial {
+                        assert!(!st.content_loaded);
+                        assert_eq!(st.content_bytes, 0);
+                        assert!(st.trigrams.is_none());
+                    }
+                    checks += 1;
+                }
+            }));
+        }
+
+        // Alternately trigger full catalog syncs AND evict + populate_content_and_trigrams.
+        for round in 0..24 {
+            fs::write(
+                root.join("file_0.rs"),
+                format!("pub fn atomic_sym_0_r{round}(x: usize) -> usize {{ x + {round} }}\n"),
+            )
+            .unwrap();
+            repo.mark_full_rescan_for_test();
+            repo.sync_if_needed(true);
+
+            repo.evict_content();
+            repo.populate_content_under_sync_lock_for_test();
+        }
+        done.store(true, Ordering::Release);
+        for h in readers {
+            h.join().expect("reader thread panicked");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_partial_releases_all_loaded_content_and_trigram_budget_is_enforced() {
+        assert_eq!(repo::MAX_INDEXED_FILE_BYTES, 2 * 1024 * 1024);
+
+        let root = make_local_test_dir("partial-release");
+        // High-diversity ~320 B file: raw text fits in 1,024 B, but text + trigrams exceeds 1,024 B.
+        let mut diverse = String::new();
+        for i in 0..24 {
+            diverse.push_str(&format!("fn s{i:02}_x{i:02}() {{}}\n"));
+        }
+        let file_a = root.join("a.rs");
+        let file_b = root.join("b.rs");
+        fs::write(&file_a, &diverse).unwrap();
+        fs::write(&file_b, "pub fn small_ok() {}\n").unwrap();
+
+        // 1) Exceeding budget during `full_catalog_sync` must release ALL files (including `b.rs`).
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            1_024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        {
+            let st = repo.read_state();
+            assert!(st.content_partial);
+            assert!(!st.content_loaded);
+            assert_eq!(st.content_bytes, 0);
+            assert!(st.trigrams.is_none());
+            assert!(
+                st.files
+                    .iter()
+                    .all(|f| f.text.is_none() && f.decode_kind == IndexedDecodeKind::Unloaded),
+                "content_partial must release every loaded file text"
+            );
+        }
+        // `evict_content` must clear `content_partial` even when `content_loaded` is false.
+        repo.evict_content();
+        assert!(!repo.read_state().content_partial);
+
+        // 2) Exceeding budget during `populate_content_and_trigrams` also releases all files.
+        repo.full_catalog_sync(true, false);
+        repo.populate_content_under_sync_lock_for_test();
+        {
+            let st = repo.read_state();
+            assert!(st.content_partial);
+            assert!(!st.content_loaded);
+            assert_eq!(st.content_bytes, 0);
+            assert!(st.trigrams.is_none());
+            assert!(st.files.iter().all(|f| f.text.is_none()));
+        }
+
+        // 3) Exceeding budget during `apply_incremental_dirty_paths` releases all loaded files.
+        let root2 = make_local_test_dir("partial-inc");
+        let small = root2.join("small.rs");
+        let grow = root2.join("grow.rs");
+        fs::write(&small, "fn s() {}\n").unwrap();
+        fs::write(&grow, "fn g() {}\n").unwrap();
+        let repo2 = RepoHandle::new(
+            canonicalize_best_effort(&root2),
+            8 * 1024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        repo2.full_catalog_sync(true, true);
+        assert!(repo2.read_state().content_loaded);
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&grow, "x".repeat(12 * 1024)).unwrap();
+        let mut dirty = std::collections::HashSet::new();
+        dirty.insert(canonicalize_best_effort(&grow));
+        assert!(!repo2.apply_incremental_dirty_paths(&dirty));
+        {
+            let st = repo2.read_state();
+            assert!(st.content_partial);
+            assert!(!st.content_loaded);
+            assert_eq!(st.content_bytes, 0);
+            assert!(st.trigrams.is_none());
+            assert!(st.files.iter().all(|f| f.text.is_none()));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn cross_repo_lru_eviction_triggers_on_content_load() {
+        let root_a = make_local_test_dir("lru-a");
+        let root_b = make_local_test_dir("lru-b");
+        let root_c = make_local_test_dir("lru-c");
+
+        let make_body = |tag: &str| {
+            let mut s = format!("pub fn repo_marker_{tag}() -> usize {{ 1 }}\n");
+            for _ in 0..400 {
+                s.push_str("// repeated padding line for predictable memory footprint 0123456789\n");
+            }
+            s
+        };
+        fs::write(root_a.join("lib.rs"), make_body("alpha")).unwrap();
+        fs::write(root_b.join("lib.rs"), make_body("beta")).unwrap();
+        fs::write(root_c.join("lib.rs"), make_body("gamma")).unwrap();
+
+        // Each repo uses ~30 KiB (text + trigrams + meta); 72 KiB fits 2 repos, overflows on 3rd.
+        let budget = 72 * 1024;
+        let engine = WorkspaceEngine::with_exact_repo_budget_for_test(budget);
+        let repo_a = engine.get_or_create_repo(&root_a);
+        repo_a.sync_if_needed(true);
+        assert!(repo_a.read_state().content_loaded);
+        assert!(repo_a.approx_memory_bytes() < budget / 2);
+
+        let repo_b = engine.get_or_create_repo(&root_b);
+        repo_b.sync_if_needed(true);
+        assert!(repo_a.read_state().content_loaded);
+        assert!(repo_b.read_state().content_loaded);
+
+        let repo_c = engine.get_or_create_repo(&root_c);
+        repo_c.sync_if_needed(true);
+
+        assert!(
+            !repo_a.read_state().content_loaded,
+            "oldest repo A must be evicted automatically after C loads content"
+        );
+        assert_eq!(repo_a.read_state().content_bytes, 0);
+        assert!(repo_a.read_state().trigrams.is_none());
+        assert!(repo_c.read_state().content_loaded, "newest repo C must stay loaded");
+
+        let total_mem = repo_a.approx_memory_bytes()
+            + repo_b.approx_memory_bytes()
+            + repo_c.approx_memory_bytes();
+        assert!(
+            total_mem <= budget,
+            "total repo memory {total_mem} must stay within budget {budget}"
+        );
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+        let _ = fs::remove_dir_all(&root_c);
+    }
+
+    #[test]
+    fn write_through_before_init_notify_flags_and_case_insensitive_delete_work_cleanly() {
+        let root = make_local_test_dir("wt-and-notify");
+        let file_a = root.join("Alpha.rs");
+        let file_b = root.join("Beta.rs");
+        fs::write(&file_a, "pub fn a() {}\n").unwrap();
+        fs::write(&file_b, "pub fn b() {}\n").unwrap();
+
+        // 1) Write-through on uninitialized repo must NOT be dropped.
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+        repo.apply_write_through(std::slice::from_ref(&file_a));
+        repo.sync_if_needed(true);
+        assert!(
+            repo.read_state().worktree_event_generation >= 1,
+            "write-through queued before init must advance worktree_event_generation"
+        );
+
+        // 2) `handle_notify_event` error sets `worktree_event_dirty`, and rename does NOT force `full_rescan`.
+        let dirty = Arc::new(Mutex::new(repo::DirtyState::default()));
+        let canon_root = canonicalize_best_effort(&root);
+        repo::handle_notify_event(
+            Err(notify::Error::generic("simulated watcher overflow")),
+            &canon_root,
+            &dirty,
+        );
+        {
+            let d = dirty.lock();
+            assert!(d.full_rescan);
+            assert!(d.git_meta_dirty);
+            assert!(d.worktree_event_dirty);
+        }
+
+        let dirty2 = Arc::new(Mutex::new(repo::DirtyState::default()));
+        let rename_target = if cfg!(windows) {
+            PathBuf::from(
+                canonicalize_best_effort(&file_a)
+                    .to_string_lossy()
+                    .to_ascii_lowercase(),
+            )
+        } else {
+            canonicalize_best_effort(&file_a)
+        };
+        let rename_event = notify::Event {
+            kind: notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::To,
+            )),
+            paths: vec![rename_target],
+            attrs: Default::default(),
+        };
+        repo::handle_notify_event(Ok(rename_event), &canon_root, &dirty2);
+        {
+            let d = dirty2.lock();
+            assert!(
+                !d.full_rescan,
+                "Modify(Name(_)) must route to dirty_paths instead of forcing full_rescan"
+            );
+            assert_eq!(d.dirty_paths.len(), 1);
+            assert!(d.worktree_event_dirty);
+        }
+
+        // 3) Deleting a file via case-mismatched path on Windows (or non-canonical path) removes it cleanly.
+        let canon_b = canonicalize_best_effort(&file_b);
+        fs::remove_file(&file_b).unwrap();
+        let delete_arg = if cfg!(windows) {
+            PathBuf::from(canon_b.to_string_lossy().to_ascii_uppercase())
+        } else {
+            file_b.clone()
+        };
+        let mut del_dirty = std::collections::HashSet::new();
+        del_dirty.insert(delete_arg);
+        assert!(!repo.apply_incremental_dirty_paths(&del_dirty));
+        assert_eq!(repo.read_state().files.len(), 1);
+
+        // 4) On Windows, exclusively locked file returns Unreadable without clobbering fingerprint to `new_fp`.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&file_a)
+                .expect("acquire exclusive lock on alpha.rs");
+            let real_fp = FileFingerprint::from_path(&file_a).expect("stat locked file");
+            let mut lock_dirty = std::collections::HashSet::new();
+            lock_dirty.insert(canonicalize_best_effort(&file_a));
+            assert!(!repo.apply_incremental_dirty_paths(&lock_dirty));
+            {
+                let st = repo.read_state();
+                let entry = &st.files[0];
+                assert_eq!(entry.decode_kind, IndexedDecodeKind::Unreadable);
+                assert_ne!(
+                    entry.fingerprint, real_fp,
+                    "unreadable file must not commit new_fp"
+                );
+                assert_eq!(entry.fingerprint, FileFingerprint::INVALID);
+            }
+            drop(locked_handle);
+
+            // Once unlocked, subsequent catalog sync sees fingerprint mismatch and reloads cleanly.
+            repo.full_catalog_sync(false, true);
+            let st = repo.read_state();
+            assert_eq!(st.files[0].decode_kind, IndexedDecodeKind::Utf8);
+            assert_eq!(st.files[0].text.as_deref(), Some("pub fn a() {}\n"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_os_watcher_handles_external_write_and_atomic_rename_incrementally() {
+        struct WatcherTestGuard {
+            path: PathBuf,
+            repo: Option<Arc<RepoHandle>>,
+        }
+        impl Drop for WatcherTestGuard {
+            fn drop(&mut self) {
+                if let Some(ref repo) = self.repo {
+                    repo.stop_watcher();
+                }
+                for _ in 0..20 {
+                    if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+
+        // Create a temporary directory strictly OUTSIDE `std::env::temp_dir()` so the real OS
+        // directory watcher is activated (`ephemeral_temp == false`).
+        let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("target");
+        let base_dir = workspace_target.join(format!(
+            "agy-ws-watcher-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base_dir).expect("create watcher test dir");
+        // Marker `.git` isolates `find_git_root` so the test repo tracks `base_dir` rather than
+        // walking up to the enclosing workspace `.git` (where `target/` would be ignored).
+        fs::create_dir(base_dir.join(".git")).expect("create marker .git dir");
+        let mut guard = WatcherTestGuard {
+            path: base_dir.clone(),
+            repo: None,
+        };
+
+        let alpha = base_dir.join("alpha.rs");
+        let beta = base_dir.join("beta.rs");
+        fs::write(&alpha, "pub fn watcher_initial_alpha() -> u32 { 1 }\n").unwrap();
+        fs::write(&beta, "pub fn watcher_initial_beta() -> u32 { 2 }\n").unwrap();
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&base_dir);
+        guard.repo = Some(Arc::clone(&repo));
+
+        repo.sync_if_needed(true);
+        assert!(
+            repo.read_state().watcher_active,
+            "real OS watcher must be active outside std::env::temp_dir()"
+        );
+        assert_eq!(repo.full_sync_count(), 1);
+
+        // Give OS watcher a brief settle window before external edits.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        // 1) External direct write to alpha.rs without calling `notify_paths_mutated`.
+        fs::write(&alpha, "pub fn watcher_external_write_v2() -> u32 { 22 }\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut alpha_updated = false;
+        while std::time::Instant::now() < deadline {
+            repo.sync_if_needed(true);
+            let st = repo.read_state();
+            if let Some(&idx) = st.path_to_idx.get("alpha.rs")
+                && st.files[idx]
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("watcher_external_write_v2"))
+            {
+                let tri = st.trigrams.as_ref().expect("trigrams present");
+                assert_eq!(
+                    tri.query_literal("watcher_initial_alpha", true),
+                    TrigramQueryResult::Candidates(vec![])
+                );
+                assert!(matches!(
+                    tri.query_literal("watcher_external_write_v2", true),
+                    TrigramQueryResult::Candidates(ref v) if v.len() == 1
+                ));
+                alpha_updated = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            alpha_updated,
+            "OS watcher did not observe external write to alpha.rs within 3s"
+        );
+        assert_eq!(
+            repo.full_sync_count(),
+            1,
+            "external write to known file must refresh incrementally without full catalog rescan"
+        );
+        let inc_after_alpha = repo.incremental_sync_count();
+        assert!(inc_after_alpha >= 1);
+
+        // 2) Atomic rename overwrite of beta.rs via transient temp file (matching `apply_edits`).
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let tmp_beta = base_dir.join(".beta.rs.agy-tmp-watcher-test");
+        fs::write(&tmp_beta, "pub fn watcher_atomic_rename_v3() -> u32 { 333 }\n").unwrap();
+        fs::rename(&tmp_beta, &beta).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut beta_updated = false;
+        while std::time::Instant::now() < deadline {
+            repo.sync_if_needed(true);
+            let st = repo.read_state();
+            if let Some(&idx) = st.path_to_idx.get("beta.rs")
+                && st.files[idx]
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("watcher_atomic_rename_v3"))
+            {
+                let tri = st.trigrams.as_ref().expect("trigrams present");
+                assert_eq!(
+                    tri.query_literal("watcher_initial_beta", true),
+                    TrigramQueryResult::Candidates(vec![])
+                );
+                assert!(matches!(
+                    tri.query_literal("watcher_atomic_rename_v3", true),
+                    TrigramQueryResult::Candidates(ref v) if v.len() == 1
+                ));
+                beta_updated = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            beta_updated,
+            "OS watcher did not observe atomic rename overwrite of beta.rs within 3s"
+        );
+        assert_eq!(
+            repo.full_sync_count(),
+            1,
+            "atomic rename overwrite of known file must NOT trigger full catalog rescan"
+        );
+        assert!(repo.incremental_sync_count() > inc_after_alpha);
+    }
+}

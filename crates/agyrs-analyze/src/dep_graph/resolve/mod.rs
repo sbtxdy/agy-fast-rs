@@ -1,0 +1,159 @@
+//! Multi-language static local module path resolver for `dep_graph`.
+
+mod c_cpp;
+mod go;
+pub(crate) mod js_ts;
+mod js_workspace;
+mod python;
+mod rust;
+
+use agyrs_core::ImportedModule;
+use agyrs_core::lang::{DepLangFamily, FileLang, detect_file_lang};
+use go::{GoModuleEntry, index_go_files, load_go_modules};
+use js_ts::{TsConfigPaths, load_tsconfig_paths};
+use js_workspace::{JsWorkspacePackage, discover_js_workspaces};
+use rust::{RustWorkspaceInfo, discover_rust_workspace};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+#[cfg(test)]
+pub(crate) use js_ts::strip_jsonc;
+
+const MAX_CONFIG_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedImport {
+    Local(Vec<String>),
+    External(String),
+}
+
+pub(crate) struct ImportResolver {
+    known_files: HashSet<String>,
+    known_files_lower: HashMap<String, String>,
+    dir_go_files: HashMap<String, Vec<String>>,
+    ts_config: Option<TsConfigPaths>,
+    js_workspaces: HashMap<String, JsWorkspacePackage>,
+    rust_workspace: RustWorkspaceInfo,
+    go_modules: Vec<GoModuleEntry>,
+}
+
+impl ImportResolver {
+    pub(crate) fn build(root: &Path, known_files: HashSet<String>) -> Self {
+        let mut known_files_lower = HashMap::with_capacity(known_files.len());
+        for rel in &known_files {
+            known_files_lower
+                .entry(rel.to_ascii_lowercase())
+                .or_insert_with(|| rel.clone());
+        }
+
+        let dir_go_files = index_go_files(&known_files);
+        let ts_config = load_tsconfig_paths(root, &known_files);
+        let js_workspaces = discover_js_workspaces(root);
+        let rust_workspace = discover_rust_workspace(root, &known_files);
+        let go_modules = load_go_modules(root, &known_files);
+
+        Self {
+            known_files,
+            known_files_lower,
+            dir_go_files,
+            ts_config,
+            js_workspaces,
+            rust_workspace,
+            go_modules,
+        }
+    }
+
+    fn lookup_known(&self, candidate: &str) -> Option<String> {
+        let cleaned = candidate.trim_start_matches('/');
+        if self.known_files.contains(cleaned) {
+            return Some(cleaned.to_string());
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            return self
+                .known_files_lower
+                .get(&cleaned.to_ascii_lowercase())
+                .cloned();
+        }
+        None
+    }
+
+    pub(crate) fn resolve(&self, source_rel: &str, imp: &ImportedModule) -> ResolvedImport {
+        match detect_file_lang(Path::new(source_rel)).and_then(FileLang::dep_family) {
+            Some(DepLangFamily::JsTs) => self.resolve_js_ts(source_rel, &imp.specifier),
+            Some(DepLangFamily::Rust) => self.resolve_rust(source_rel, imp),
+            Some(DepLangFamily::Python) => self.resolve_python(source_rel, &imp.specifier),
+            Some(DepLangFamily::Go) => self.resolve_go(source_rel, &imp.specifier),
+            Some(DepLangFamily::CCpp) => self.resolve_c_cpp(source_rel, imp),
+            None => ResolvedImport::External(clean_specifier(&imp.specifier)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WildcardPattern {
+    pub prefix: String,
+    pub suffix: String,
+    pub has_wildcard: bool,
+}
+
+impl WildcardPattern {
+    pub(super) fn from_pattern(pattern: &str) -> Self {
+        if let Some((prefix, suffix)) = pattern.split_once('*') {
+            Self {
+                prefix: prefix.to_string(),
+                suffix: suffix.to_string(),
+                has_wildcard: true,
+            }
+        } else {
+            Self {
+                prefix: pattern.to_string(),
+                suffix: String::new(),
+                has_wildcard: false,
+            }
+        }
+    }
+
+    pub(super) fn capture<'a>(&self, text: &'a str) -> Option<&'a str> {
+        if self.has_wildcard {
+            if text.starts_with(&self.prefix)
+                && text.ends_with(&self.suffix)
+                && text.len() >= self.prefix.len() + self.suffix.len()
+            {
+                Some(&text[self.prefix.len()..text.len() - self.suffix.len()])
+            } else {
+                None
+            }
+        } else if text == self.prefix {
+            Some("")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn expand(&self, template: &str, captured: &str) -> String {
+        if self.has_wildcard {
+            template.replacen('*', captured, 1)
+        } else {
+            template.to_string()
+        }
+    }
+}
+
+pub(super) fn push_unique_str(vec: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !vec.iter().any(|existing| existing == &item) {
+        vec.push(item);
+    }
+}
+
+fn clean_specifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('`') && trimmed.ends_with('`')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}

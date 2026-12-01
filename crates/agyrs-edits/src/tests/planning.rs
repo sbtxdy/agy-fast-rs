@@ -1,0 +1,304 @@
+//! Phase 1 hunk planning, encoding preservation, indentation, anchored range, and lifecycle tests.
+
+use super::{TestDir, default_cfg};
+use crate::run_apply_edits;
+use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
+use serde_json::json;
+use std::fs;
+
+#[tokio::test]
+async fn literal_replacement_never_interprets_dollar_sequences() {
+    let dir = TestDir::new("dollar");
+    let file = dir.path().join("template.ts");
+    fs::write(&file, "const s = 'OLD_TOKEN';\n").expect("write");
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "template.ts",
+                "hunks": [{
+                    "target": "OLD_TOKEN",
+                    "replacement": "$& $$ $1 $' $` $<name>"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let updated = fs::read_to_string(&file).expect("read");
+    assert_eq!(updated, "const s = '$& $$ $1 $' $` $<name>';\n");
+}
+
+#[tokio::test]
+async fn overlap_guard_rejects_overlapping_hunks_atomically() {
+    let dir = TestDir::new("overlap");
+    let file = dir.path().join("code.rs");
+    let orig = "fn main() {\n    let a = 1;\n    let b = 2;\n}\n";
+    fs::write(&file, orig).expect("write");
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "code.rs",
+                "hunks": [
+                    { "target": "    let a = 1;\n    let b = 2;", "replacement": "    let x = 10;" },
+                    { "target": "    let b = 2;", "replacement": "    let y = 20;" }
+                ]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        out.text.contains("overlap"),
+        "expected overlap msg: {}",
+        out.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("read"), orig);
+}
+
+#[tokio::test]
+async fn create_overwrite_delete_and_rename_to_lifecycle() {
+    let dir = TestDir::new("lifecycle");
+
+    // 1. Create new file
+    let res1 = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "sub/hello.txt", "create": "hello world\n" },
+                { "path": "drop.txt", "create": "to delete\n" }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!res1.is_error, "res1: {}", res1.text);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sub/hello.txt")).expect("read"),
+        "hello world\n"
+    );
+
+    // 2. Create without overwrite fails on existing file
+    let res_no_ov = run_apply_edits(
+        json!({
+            "edits": [{ "path": "sub/hello.txt", "create": "replaced\n" }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(res_no_ov.is_error);
+    assert!(res_no_ov.text.contains("already exists"));
+
+    // 3. Overwrite + delete + renameTo with hunks in one atomic batch
+    let res2 = run_apply_edits(
+        json!({
+            "showDiff": true,
+            "edits": [
+                { "path": "drop.txt", "delete": true },
+                { "path": "sub/hello.txt", "renameTo": "sub/greet.txt", "hunks": [{ "target": "world", "replacement": "rust" }] },
+                { "path": "fresh.txt", "create": "v1\n" }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!res2.is_error, "res2: {}", res2.text);
+    assert!(!dir.path().join("drop.txt").exists());
+    assert!(!dir.path().join("sub/hello.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sub/greet.txt")).expect("read"),
+        "hello rust\n"
+    );
+    assert!(res2.text.contains("Diff:"));
+
+    // 4. Overwrite existing file succeeds with overwrite: true
+    let res3 = run_apply_edits(
+        json!({
+            "edits": [{ "path": "fresh.txt", "create": "v2\n", "overwrite": true }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!res3.is_error, "res3: {}", res3.text);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("fresh.txt")).expect("read"),
+        "v2\n"
+    );
+
+    // 5. Cyclic swap renameTo (a -> b, b -> a)
+    fs::write(dir.path().join("swap_a.txt"), "AAA\n").expect("write a");
+    fs::write(dir.path().join("swap_b.txt"), "BBB\n").expect("write b");
+    let res_swap = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "swap_a.txt", "renameTo": "swap_b.txt" },
+                { "path": "swap_b.txt", "renameTo": "swap_a.txt" }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!res_swap.is_error, "swap: {}", res_swap.text);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("swap_a.txt")).expect("a"),
+        "BBB\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("swap_b.txt")).expect("b"),
+        "AAA\n"
+    );
+}
+
+#[tokio::test]
+async fn preserves_utf16le_bom_and_crlf_endings() {
+    let dir = TestDir::new("utf16-crlf");
+    let file = dir.path().join("win.txt");
+    let original_text = "line1 中文\r\nold_val = 1\r\nline3\r\n";
+    let encoded = encode_text_buffer(original_text, DetectedEncoding::Utf16Le, true);
+    fs::write(&file, &encoded).expect("write utf16le");
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "win.txt",
+                "hunks": [{
+                    "target": "old_val = 1\nline3",
+                    "replacement": "new_val = 2\nline3_updated"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+
+    let raw_after = fs::read(&file).expect("read raw");
+    assert_eq!(&raw_after[..2], &[0xFF, 0xFE], "UTF-16LE BOM lost");
+    let expected = encode_text_buffer(
+        "line1 中文\r\nnew_val = 2\r\nline3_updated\r\n",
+        DetectedEncoding::Utf16Le,
+        true,
+    );
+    assert_eq!(raw_after, expected);
+}
+
+#[tokio::test]
+async fn ignore_indentation_realigns_replacement_and_trailing_ws_tolerates_unique_match() {
+    let dir = TestDir::new("indent-ws");
+    let file = dir.path().join("indented.rs");
+    fs::write(
+        &file,
+        "fn demo() {\n    if true {\n        let x = 1;\n        let y = 2;\n    }\n    let trail = 3;   \n}\n",
+    )
+    .expect("write");
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "indented.rs",
+                "hunks": [
+                    {
+                        "target": "if true {\n    let x = 1;\n    let y = 2;\n}",
+                        "replacement": "if ready {\n    let x = 10;\n    let y = 20;\n}",
+                        "ignoreIndentation": true
+                    },
+                    {
+                        "target": "    let trail = 3;\n",
+                        "replacement": "    let trail = 30;\n"
+                    }
+                ]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(out.text.contains("indent-adjusted"));
+    assert!(out.text.contains("trailing-ws normalized"));
+    let updated = fs::read_to_string(&file).expect("read");
+    assert_eq!(
+        updated,
+        "fn demo() {\n    if ready {\n        let x = 10;\n        let y = 20;\n    }\n    let trail = 30;\n}\n"
+    );
+}
+
+#[tokio::test]
+async fn end_target_and_insert_before_after_and_regex_work_accurately() {
+    let dir = TestDir::new("anchored-insert");
+    let file = dir.path().join("app.ts");
+    fs::write(
+        &file,
+        "import { a } from './a';\n// BEGIN\nconst old1 = 1;\nconst old2 = 2;\n// END\n// OTHER\n// END\nexport const tail = 9;",
+    )
+    .expect("write");
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [
+                    {
+                        "target": "import { a } from './a';",
+                        "replacement": "// file header",
+                        "insert": "before"
+                    },
+                    {
+                        "target": "// BEGIN",
+                        "endTarget": "// END",
+                        "endLine": 5,
+                        "replacement": "// BEGIN\nconst fresh = 42;\n// END"
+                    },
+                    {
+                        "target": "export const tail = 9;",
+                        "replacement": "export const footer = 10;",
+                        "insert": "after"
+                    }
+                ]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let updated = fs::read_to_string(&file).expect("read");
+    assert_eq!(
+        updated,
+        "// file header\nimport { a } from './a';\n// BEGIN\nconst fresh = 42;\n// END\n// OTHER\n// END\nexport const tail = 9;\nexport const footer = 10;"
+    );
+
+    // Regex with capture expansion and flags
+    let re_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [{
+                    "target": "const (FRESH) = (\\d+);",
+                    "replacement": "const $1_V2 = $2;",
+                    "regex": true,
+                    "regexFlags": "i"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!re_out.is_error, "regex err: {}", re_out.text);
+    assert!(
+        fs::read_to_string(&file)
+            .expect("read")
+            .contains("const fresh_V2 = 42;")
+    );
+}

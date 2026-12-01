@@ -1,0 +1,345 @@
+//! Atomic CAS multi-file `apply_edits` engine with rollback and inline verify.
+
+mod commit;
+mod parse;
+mod plan;
+mod render;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+use crate::commit::cas::verify_plans_unchanged_on_disk;
+use crate::commit::file_lock::acquire_for_plans;
+use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
+use crate::parse::validation::{is_outside_cwd_write_allowed, prepare_request_batch};
+use crate::plan::planner::plan_batch_entries;
+use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
+use crate::render::diff::build_plans_diff_section;
+use crate::render::format::{
+    PartialResultParams, format_abort_result, format_best_effort_partial_result,
+    format_error_bullets_within_bytes, format_plan_summary_lines, format_write_failure_text,
+};
+use crate::render::inline_verify::{InlineVerifyContext, run_inline_verify};
+use crate::render::{
+    SuccessFormatParams, format_success_without_verify, render_syntax_warnings_budgeted,
+};
+use agyrs_core::budget::clamp_output_to_bytes;
+use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::Arc;
+
+pub use crate::parse::diagnostics::{
+    EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS,
+};
+pub use crate::parse::validation::parse_apply_edits_from_json;
+pub use crate::types::{
+    ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,
+    MAX_EDITS_PER_CALL, SyntaxCheckMode, VerifySpec,
+};
+pub use agyrs_verify::{StandaloneVerifyConfig, run_standalone_verify};
+
+pub type EditsRuntimeConfig = ToolRuntimeConfig;
+
+pub async fn run_apply_edits(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+) -> ToolOutput {
+    run_apply_edits_with_provider(args, base_cwd, config, None).await
+}
+
+pub async fn run_apply_edits_with_provider(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+) -> ToolOutput {
+    let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
+        Ok(req) => req,
+        Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
+    };
+    run_apply_edits_request(request, base_cwd, config, ast_analyzer).await
+}
+
+pub async fn run_apply_edits_request(
+    request: ApplyEditsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+) -> ToolOutput {
+    run_apply_edits_request_inner(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        is_outside_cwd_write_allowed(),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_apply_edits_with_outside_cwd(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    allow_outside_cwd: bool,
+) -> ToolOutput {
+    let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
+        Ok(req) => req,
+        Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
+    };
+    run_apply_edits_request_inner(request, base_cwd, config, None, allow_outside_cwd).await
+}
+
+async fn run_apply_edits_request_inner(
+    request: ApplyEditsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    allow_outside_cwd: bool,
+) -> ToolOutput {
+    let call_started = std::time::Instant::now();
+    let max_bytes = config.inline_max_bytes;
+    let workspace_engine = config.workspace_engine;
+
+    // Phase 0: validate cwd, verify.cwd, path safety, and batch collisions.
+    let batch = match prepare_request_batch(request, base_cwd, config, allow_outside_cwd) {
+        Ok(b) => b,
+        Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
+    };
+
+    // Phase 1: plan every file in memory and capture CAS snapshots.
+    let (plans, mut errors) = plan_batch_entries(&batch.all_entries);
+    if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
+        return format_abort_result(&errors, batch.best_effort, max_bytes);
+    }
+
+    // Phase 1.5: optional Tree-sitter delta syntax preflight (runs for both dryRun and live writes).
+    let had_phase1_errors = !errors.is_empty();
+    let (mut active_plans, mut syntax_warnings, syntax_errors) = if let Some(analyzer) =
+        ast_analyzer.as_ref()
+        && batch.syntax_check != SyntaxCheckMode::Off
+    {
+        let res = run_syntax_preflight(
+            plans,
+            batch.syntax_check,
+            analyzer.as_ref(),
+            batch.best_effort,
+        );
+        (res.valid_plans, res.warnings, res.errors)
+    } else {
+        (plans, Vec::new(), Vec::new())
+    };
+
+    if !syntax_errors.is_empty() {
+        if !batch.best_effort {
+            return clamp_output_to_bytes(
+                ToolOutput::err(format_error_bullets_within_bytes(
+                    "Syntax check failed (strict) [effects: none]:",
+                    &syntax_errors,
+                    max_bytes,
+                )),
+                max_bytes,
+            );
+        }
+        errors.extend(syntax_errors);
+        if active_plans.is_empty() {
+            if !had_phase1_errors {
+                return clamp_output_to_bytes(
+                    ToolOutput::err(format_error_bullets_within_bytes(
+                        "Syntax check failed (strict) [effects: none]:",
+                        &errors,
+                        max_bytes,
+                    )),
+                    max_bytes,
+                );
+            }
+            return format_abort_result(&errors, true, max_bytes);
+        }
+    }
+
+    // Phase 2: transaction-gated commit with parallel CAS verification, parallel temp staging/cleanup, atomic swap, and reverse rollback.
+    let mut commit_receipt: Option<CommitReceipt> = None;
+    if !batch.dry_run {
+        let _guard = commit_mutex().lock().await;
+        let (plans_back, lock_res) = match tokio::task::spawn_blocking(move || {
+            let res = acquire_for_plans(&active_plans);
+            (active_plans, res)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(join_err) => {
+                let msg = format!("Failed to join edit lock task: {join_err}");
+                return format_abort_result(&[msg], batch.best_effort, max_bytes);
+            }
+        };
+        active_plans = plans_back;
+        let _file_locks = match lock_res {
+            Ok(locks) => locks,
+            Err(lock_err) => {
+                return format_abort_result(&[lock_err], batch.best_effort, max_bytes);
+            }
+        };
+
+        let cas = verify_plans_unchanged_on_disk(active_plans);
+        if cas.stale_count > 0 {
+            if !batch.best_effort {
+                return format_abort_result(&cas.errors, false, max_bytes);
+            }
+            errors.extend(cas.errors);
+            active_plans = cas.fresh_plans;
+            if active_plans.is_empty() {
+                return format_abort_result(&errors, true, max_bytes);
+            }
+            syntax_warnings = retain_warnings_for_plans(syntax_warnings, &active_plans);
+        } else {
+            active_plans = cas.fresh_plans;
+        }
+
+        match commit_planned_writes(&active_plans) {
+            Ok(receipt) => commit_receipt = Some(receipt),
+            Err(commit_err) => {
+                return clamp_output_to_bytes(
+                    ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
+                    max_bytes,
+                );
+            }
+        }
+    }
+
+    let mutated_paths: Vec<std::path::PathBuf> = if !batch.dry_run && workspace_engine.is_some() {
+        let mut paths = Vec::with_capacity(active_plans.len());
+        for plan in &active_plans {
+            if !plan.is_no_op {
+                paths.push(plan.write_target_path.clone());
+                if let Some(ref target) = plan.rename_target_path {
+                    paths.push(target.clone());
+                }
+            }
+        }
+        paths
+    } else {
+        Vec::new()
+    };
+    if let Some(engine) = workspace_engine
+        && !mutated_paths.is_empty()
+    {
+        engine.notify_paths_mutated(&mutated_paths);
+    }
+
+    let summary_lines = format_plan_summary_lines(&active_plans);
+    let no_op_count = active_plans.iter().filter(|p| p.is_no_op).count();
+    let written_count = active_plans.len().saturating_sub(no_op_count);
+
+    if batch.best_effort && !errors.is_empty() {
+        let total_files = batch.all_entries.len();
+        let failed_file_count = total_files.saturating_sub(active_plans.len()).max(1);
+        let unchanged_suffix = if no_op_count > 0 {
+            format!(", {no_op_count} unchanged")
+        } else {
+            String::new()
+        };
+        let partial_header = if batch.dry_run {
+            format!(
+                "Partial dry-run ({}/{total_files} file(s) valid; {failed_file_count} file(s) failed):",
+                active_plans.len()
+            )
+        } else {
+            format!(
+                "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
+            )
+        };
+        let warnings_section =
+            render_syntax_warnings_budgeted(&syntax_warnings, max_bytes, 25, 140, max_bytes / 3);
+        let partial_budget = max_bytes.saturating_sub(warnings_section.len()).max(256);
+        let mut partial_text = format_best_effort_partial_result(&PartialResultParams {
+            partial_header: &partial_header,
+            errors: &errors,
+            summary_lines: &summary_lines,
+            no_op_count,
+            dry_run: batch.dry_run,
+            verify_skipped: !batch.dry_run && batch.verify.is_some(),
+            max_bytes: partial_budget,
+        });
+        if batch.show_diff {
+            let rem_for_diff =
+                max_bytes.saturating_sub(partial_text.len() + warnings_section.len());
+            if rem_for_diff >= 140 {
+                let fitted_diff = build_plans_diff_section(&active_plans, rem_for_diff);
+                if !fitted_diff.is_empty() {
+                    partial_text.push_str(&fitted_diff);
+                }
+            }
+        }
+        if !warnings_section.is_empty() {
+            partial_text.push_str(&warnings_section);
+        }
+        return clamp_output_to_bytes(ToolOutput::err(partial_text), max_bytes);
+    }
+
+    let header = if batch.dry_run {
+        format!(
+            "Dry run validated {} file(s) (0 files modified):",
+            active_plans.len()
+        )
+    } else if no_op_count > 0 {
+        format!("Applied edits to {written_count} file(s) ({no_op_count} unchanged):")
+    } else {
+        format!("Applied edits to {} file(s):", active_plans.len())
+    };
+    let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
+
+    // Phase 3: optional inline verify (only when not dryRun and all writes succeeded).
+    // Reserve cleanup/rollback headroom inside `MCP_CALL_BUDGET_SEC` so process-tree teardown
+    // and `rollbackOnVerifyFail` always finish before an outer MCP timeout can drop the future.
+    const INLINE_VERIFY_CLEANUP_HEADROOM_SECS: u64 = 5;
+    if !batch.dry_run
+        && let Some(ref verify_spec) = batch.verify
+    {
+        let elapsed_secs = call_started.elapsed().as_secs();
+        let safe_budget_cap = agyrs_core::limits::MCP_CALL_BUDGET_SEC
+            .saturating_sub(INLINE_VERIFY_CLEANUP_HEADROOM_SECS)
+            .saturating_sub(elapsed_secs)
+            .max(1);
+        let effective_verify_timeout_sec = batch.verify_timeout_sec.min(safe_budget_cap);
+        let out = run_inline_verify(InlineVerifyContext {
+            spec: verify_spec,
+            base_cwd,
+            verify_timeout_sec: effective_verify_timeout_sec,
+            max_verify_chars: batch.max_verify_chars,
+            show_diff: batch.show_diff,
+            rollback_on_verify_fail: batch.rollback_on_verify_fail,
+            commit_receipt: commit_receipt.as_ref(),
+            plans: &active_plans,
+            header: &header,
+            applied_full: &applied_full,
+            summary_lines: &summary_lines,
+            no_op_count,
+            syntax_warnings: &syntax_warnings,
+            max_bytes,
+        })
+        .await;
+        if batch.rollback_on_verify_fail
+            && let Some(engine) = workspace_engine
+            && !mutated_paths.is_empty()
+        {
+            engine.notify_paths_mutated(&mutated_paths);
+        }
+        return out;
+    }
+
+    format_success_without_verify(&SuccessFormatParams {
+        dry_run: batch.dry_run,
+        show_diff: batch.show_diff,
+        plans: &active_plans,
+        header: &header,
+        applied_full: &applied_full,
+        summary_lines: &summary_lines,
+        no_op_count,
+        syntax_warnings: &syntax_warnings,
+        max_bytes,
+    })
+}

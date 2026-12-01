@@ -1,0 +1,194 @@
+//! Root and per-subcommand CLI help text.
+
+pub fn root_help_text() -> String {
+    format!(
+        "agyrs (Rust dual-shell core) {}\n\
+         \n\
+         Usage:\n\
+           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph]  Start MCP stdio server\n\
+           agyrs mcp [--tools ...]                                  Start MCP stdio server explicitly\n\
+           agyrs session-start                                      SessionStart hook (JSON stdin)\n\
+           agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
+           agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
+           agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
+           agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
+           agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
+           agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
+           agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
+           agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
+         \n\
+         Exit codes:\n\
+           0  Success (result on stdout)\n\
+           1  Tool/business failure (diagnostics on stderr)\n\
+           2  CLI usage, argument, or JSON input error (details on stderr)",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
+    match subcmd {
+        "mcp" => Some(
+            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph]\n\
+             \n\
+             Runs the resident MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
+             Equivalent to invoking `agyrs` with no subcommand.",
+        ),
+        "session-start" => Some(
+            "Usage: agyrs session-start\n\
+             \n\
+             Reads SessionStart hook JSON from stdin and writes fail-open injectSteps JSON to stdout.",
+        ),
+        "snapshot" => Some(
+            "Usage: agyrs snapshot [DIR] [OPTIONS]\n\
+             \n\
+             Produces a bounded workspace summary (Git status/commits, manifests, docs, 2-level tree).\n\
+             \n\
+             Options:\n\
+               --cwd <DIR>              Target directory (alias for positional [DIR], default: current dir)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (128..=65536, default: 2800)\n\
+               --git-timeout-ms <MS>    Git command timeout in ms (50..=30000, default: 800)\n\
+               -h, --help               Show this help",
+        ),
+        "outline" => Some(
+            "Usage: agyrs outline [OPTIONS] <PATHS...>\n\
+                    agyrs outline --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Extracts symbol/section line ranges for 1..=40 files (18 Tree-sitter + 12 lightweight formats).\n\
+             \n\
+             Options:\n\
+               --cwd <DIR>              Base directory for relative paths (default: current dir)\n\
+               -f, --filter <STR>       Filter by name/detail, Parent.member/Parent::member, or /regex/\n\
+               -e, --exported           Show exported/public symbols only\n\
+               --signatures             API skeleton mode: docs, declaration signatures, and compact type fields\n\
+               --include-body, --body   Extract merged symbol source bodies within budget\n\
+               --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --json-file <FILE>       Read JSON object {paths,...} or string array from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               -h, --help               Show this help",
+        ),
+        "search" => Some(
+            "Usage: agyrs search [OPTIONS] <PATTERN>\n\
+                    agyrs search -t git [OPTIONS] [--] <GIT_SUBCOMMAND...>\n\
+                    agyrs search --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             In-process ripgrep text/regex/glob/read-only-git search. Supports 1..=20 parallel queries via JSON.\n\
+             \n\
+             Options:\n\
+               -t, --type <KIND>        text (default) | regex | glob | git\n\
+               -p, --path <PATH>        Restrict search to file or subdirectory\n\
+               -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\
+               --kind <KIND>            Glob entry kind: file (default) | directory | all\n\
+               --max-depth <N>          Max directory traversal depth (1..=32)\n\
+               --file-type <TYPE>       Language/file type shorthand (e.g. rs, ts, py, md)\n\
+               -m, --mode <MODE>        content (default) | files_with_matches | count | summary\n\
+               --sort <BY>              path (default) | mtime\n\
+               -i, --ignore-case        Case-insensitive matching (default for glob)\n\
+               -s, --case-sensitive     Case-sensitive matching (default for text/regex)\n\
+               -U, --multiline          Enable multiline matching\n\
+               -C, --context <N>        Context lines around matches (0..=10)\n\
+               --max-results <N>        Max matches/files per query (1..=200, default: 40)\n\
+               --max-line-chars <N>     Max chars per displayed line (80..=2000)\n\
+               --include-ignored        Search ignored directories (dist/build/target/.gitignore)\n\
+               --with-stats             Include line counts and sizes on glob queries\n\
+               --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
+               -w, --word               Whole-word boundary matching (text queries only)\n\
+               --enclosing              Annotate AST enclosing symbols and def/ref counts\n\
+               --role <ROLE>            Filter AST enclosing role: all (default) | def | ref\n\
+               --no-comments            Exclude matches inside AST comments\n\
+               --no-strings             Exclude matches inside AST string literals\n\
+               --code-only              Shorthand for --no-comments --no-strings\n\
+               --cwd <DIR>              Workspace root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Query timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read batch JSON ({queries,...} or query array/object) from file\n\
+               --json-stdin             Read batch JSON payload from stdin\n\
+               -h, --help               Show this help",
+        ),
+        "apply" => Some(
+            "Usage: agyrs apply --json-file <FILE> [OPTIONS]\n\
+                    agyrs apply --json-stdin [OPTIONS] < patch.json\n\
+             \n\
+             Applies 1..=50 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
+             Accepts full {edits,...} JSON object or a bare edits array [...].\n\
+             All hunks match against original file content; regex replacements support $1 and \\1.\n\
+             Hunk modes: endTarget replaces a whole-line range; insert=before|after inserts whole lines.\n\
+             Writes and verify.cwd are confined to workspace --cwd by default (set AGYRS_ALLOW_OUTSIDE_CWD=1 to opt out).\n\
+             \n\
+             Options:\n\
+               --json-file <FILE>       Read edit payload JSON from file\n\
+               --json-stdin             Read edit payload JSON from stdin (auto-used when stdin is piped)\n\
+               --cwd <DIR>              Override workspace root (default: JSON cwd or current dir)\n\
+               --dry-run                Validate and plan without modifying disk\n\
+               --best-effort            Commit valid files even if others fail\n\
+               --show-diff              Include compact unified diff in output\n\
+               --syntax-check <MODE>    Pre-commit AST syntax check: warn (default) | strict | off\n\
+               --no-syntax-check        Shorthand for --syntax-check off\n\
+               --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\
+               --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
+               --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd)\n\
+               --verify-timeout <SEC>   Inline verify timeout in seconds (1..=150)\n\
+               --max-verify-chars <N>   Max chars reserved for verify output\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               -h, --help               Show this help",
+        ),
+        "verify" => Some(
+            "Usage: agyrs verify [OPTIONS] [--] <COMMAND...>\n\
+             \n\
+             Executes a shell command with CI=1 NO_COLOR=1 (Git Bash on Windows), captures up to 8 MiB,\n\
+             folds noisy passing build output, and extracts failing lines within a strict byte budget.\n\
+             Returns exit 0 on PASS, exit 1 on FAIL/TIMEOUT/ERROR.\n\
+             \n\
+             Options (must appear before <COMMAND>):\n\
+               --cwd <DIR>              Working directory (default: current dir)\n\
+               -t, --timeout <SEC>      Timeout in seconds (1..=3600, default: 60)\n\
+               --max-chars <N>          Max compacted output chars (300..=1048576, default: 4000)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (256..=1048576, default: 9800 / env)\n\
+               -h, --help               Show this help",
+        ),
+        "diff-impact" => Some(
+            "Usage: agyrs diff-impact [OPTIONS] [PATHS...]\n\
+                    agyrs diff-impact --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Summarizes git diff at AST symbol level (added/removed/modified, [SIG CHANGED]) and\n\
+             scans cross-file callers for signature changes or removed symbols.\n\
+             \n\
+             Options:\n\
+               --base <REF>             Git ref or range: ref, a..b, a...b, or main...WORKTREE\n\
+                                        (e.g. HEAD~1, main..HEAD, main...WORKTREE; default: HEAD..WORKTREE)\n\
+               --staged, --cached       Inspect staged index changes instead of worktree\n\
+               --with-callers           Include cross-file caller blast radius (default)\n\
+               --no-callers             Skip cross-file caller scan\n\
+               --max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)\n\
+               --cwd <DIR>              Repository root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               -h, --help               Show this help",
+        ),
+        "dep-graph" => Some(
+            "Usage: agyrs dep-graph [OPTIONS] <PATHS...>\n\
+                    agyrs dep-graph --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Builds zero-LSP static import/reverse-dependency graphs and detects circular dependencies.\n\
+             \n\
+             Options:\n\
+               -d, --direction <DIR>    both (default) | deps | rdeps\n\
+               --depth <N>              Expansion hops (1..=5, default: 1)\n\
+               --no-cycles              Disable Tarjan SCC cycle detection\n\
+               --external               Include external/third-party package imports\n\
+               --cwd <DIR>              Repository root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload ({paths,...} or string array) from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               -h, --help               Show this help",
+        ),
+        _ => None,
+    }
+}

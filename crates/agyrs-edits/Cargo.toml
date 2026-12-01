@@ -1,0 +1,24 @@
+[package]
+name = "agyrs-edits"
+description = "Two-phase atomic CAS multi-file editing transaction engine with Tree-sitter syntax gates and rollback for agyrs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agyrs-core.workspace = true
+agyrs-verify.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+agyrs-outline.workspace = true

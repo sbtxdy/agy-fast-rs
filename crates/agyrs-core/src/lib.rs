@@ -1,0 +1,310 @@
+//! Shared L0 foundation for `agyrs`.
+
+pub mod args;
+pub mod budget;
+pub mod encoding;
+pub mod git;
+pub mod lang;
+pub mod lex;
+pub mod limits;
+pub mod paths;
+pub mod process;
+pub mod rayon_bridge;
+pub mod toml;
+pub mod workspace;
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Shared runtime budget, timeout, and optional persistent workspace engine across tool crates.
+#[derive(Clone, Copy)]
+pub struct ToolRuntimeConfig {
+    pub inline_max_bytes: usize,
+    pub call_timeout_secs: u64,
+    pub workspace_engine: Option<&'static workspace::WorkspaceEngine>,
+}
+
+impl PartialEq for ToolRuntimeConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.inline_max_bytes == other.inline_max_bytes
+            && self.call_timeout_secs == other.call_timeout_secs
+            && match (self.workspace_engine, other.workspace_engine) {
+                (Some(a), Some(b)) => std::ptr::eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ToolRuntimeConfig {}
+
+impl std::fmt::Debug for ToolRuntimeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolRuntimeConfig")
+            .field("inline_max_bytes", &self.inline_max_bytes)
+            .field("call_timeout_secs", &self.call_timeout_secs)
+            .field("has_workspace_engine", &self.workspace_engine.is_some())
+            .finish()
+    }
+}
+
+impl ToolRuntimeConfig {
+    pub fn with_inline_max_bytes(inline_max_bytes: usize) -> Self {
+        Self {
+            inline_max_bytes,
+            call_timeout_secs: limits::MCP_CALL_BUDGET_SEC,
+            workspace_engine: None,
+        }
+    }
+
+    pub fn with_workspace_engine(
+        mut self,
+        engine: Option<&'static workspace::WorkspaceEngine>,
+    ) -> Self {
+        self.workspace_engine = engine;
+        self
+    }
+}
+
+impl Default for ToolRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            inline_max_bytes: limits::DEFAULT_INLINE_MAX_BYTES,
+            call_timeout_secs: limits::MCP_CALL_BUDGET_SEC,
+            workspace_engine: None,
+        }
+    }
+}
+
+/// Unified tool response returned by all MCP tool handlers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
+    }
+
+    pub fn err(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
+    }
+}
+
+/// Structured outline symbol entry shared between `agyrs-outline` and `agyrs-search` (`enclosing`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineSymbol {
+    pub name: String,
+    pub kind: String,
+    /// 1-based inclusive start line (including leading attributes/decorators when present).
+    pub start_line: usize,
+    /// 1-based inclusive end line.
+    pub end_line: usize,
+    /// 1-based line where the actual declaration keyword/header starts (`0` defaults to `start_line`).
+    #[serde(default)]
+    pub decl_line: usize,
+    pub exported: bool,
+    pub detail: Option<String>,
+    /// Compact single-line field/variant entries extracted directly from the AST for type previews.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    pub children: Vec<OutlineSymbol>,
+}
+
+impl OutlineSymbol {
+    /// Returns the 1-based declaration line, falling back to `start_line` when unset.
+    pub fn decl_line_or_start(&self) -> usize {
+        if self.decl_line > 0 {
+            self.decl_line
+        } else {
+            self.start_line
+        }
+    }
+}
+
+/// Single Tree-sitter syntax diagnostic entry returned by `AstAnalyzer::check_syntax`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxIssue {
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based UTF-8 byte/column offset within the line.
+    pub column: usize,
+    /// Diagnostic kind (e.g. `"syntax_error"` or `"missing }"`).
+    pub kind: String,
+    /// Trimmed excerpt of the offending source line.
+    pub snippet: String,
+}
+
+/// Result of running lightweight AST syntax validation on a source file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SyntaxCheckReport {
+    pub supported: bool,
+    pub issues: Vec<SyntaxIssue>,
+}
+
+impl SyntaxCheckReport {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            issues: Vec::new(),
+        }
+    }
+
+    pub fn clean() -> Self {
+        Self {
+            supported: true,
+            issues: Vec::new(),
+        }
+    }
+}
+
+/// Kind of non-code AST span used to filter noise in search results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoiseKind {
+    Comment,
+    StringLiteral,
+}
+
+/// Per-line half-open byte range `[start_byte, end_byte)` within the line text (excluding `\r`/`\n`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseSpan {
+    /// 1-based line number.
+    pub line: usize,
+    /// 0-based inclusive UTF-8 byte offset within the line.
+    pub start_byte: usize,
+    /// 0-based exclusive UTF-8 byte offset within the line.
+    pub end_byte: usize,
+    pub kind: NoiseKind,
+}
+
+/// Static module dependency / import statement extracted by `AstAnalyzer::extract_imports`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedModule {
+    /// Raw import specifier or module path (e.g. `"./foo"`, `"crate::paths"`, `"std::fs"`).
+    pub specifier: String,
+    /// Statement kind (e.g. `"import"`, `"reexport"`, `"require"`, `"use"`, `"mod"`, `"include"`).
+    pub kind: String,
+    /// 1-based start line number.
+    pub line: usize,
+    /// 1-based inclusive end line number (`0` defaults to `line`).
+    #[serde(default)]
+    pub end_line: usize,
+    pub is_reexport: bool,
+}
+
+impl ImportedModule {
+    /// Returns the 1-based inclusive end line of the import statement.
+    pub fn end_line_or_start(&self) -> usize {
+        self.end_line.max(self.line)
+    }
+}
+
+/// Flags selecting which AST artifacts `AstAnalyzer::analyze_bundle` should extract in a single parse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AstBundleRequest {
+    pub symbols: bool,
+    pub noise_spans: bool,
+    pub imports: bool,
+}
+
+/// Combined AST extraction output produced from a single Tree-sitter parse pass.
+#[derive(Debug, Clone, Default)]
+pub struct AstBundle {
+    pub symbols: Vec<OutlineSymbol>,
+    pub noise_spans: Vec<NoiseSpan>,
+    pub imports: Vec<ImportedModule>,
+}
+
+/// Dependency-inversion boundary so downstream crates (`agyrs-search`, `agyrs-edits`, `agyrs-analyze`)
+/// can consume Tree-sitter symbols, syntax checks, noise spans, and imports without depending
+/// directly on `agyrs-outline` or its C grammars.
+pub trait AstAnalyzer: Send + Sync {
+    fn is_supported_path(&self, path: &Path) -> bool;
+    fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<OutlineSymbol>;
+
+    /// Extracts symbols directly from full file text without forcing a line-split + join round-trip.
+    fn extract_symbols_from_str(&self, path: &Path, source: &str) -> Vec<OutlineSymbol> {
+        if source.is_empty() {
+            return Vec::new();
+        }
+        let mut lines: Vec<&str> = source
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        if source.ends_with('\n') {
+            lines.pop();
+        }
+        self.extract_symbols(path, &lines)
+    }
+
+    /// Extracts symbols when the caller already holds both `&str` source and `&[&str]` lines.
+    /// Tree-sitter languages consume `source` directly while lightweight line-based extractors
+    /// reuse `lines` verbatim.
+    fn extract_symbols_with_lines(
+        &self,
+        path: &Path,
+        source: &str,
+        lines: &[&str],
+    ) -> Vec<OutlineSymbol> {
+        let _ = source;
+        self.extract_symbols(path, lines)
+    }
+
+    /// Runs lightweight Tree-sitter syntax validation on `source`.
+    fn check_syntax(&self, _path: &Path, _source: &str) -> SyntaxCheckReport {
+        SyntaxCheckReport::unsupported()
+    }
+
+    /// Extracts per-line byte ranges covering comments and string literals.
+    fn extract_noise_spans(&self, _path: &Path, _source: &str) -> Vec<NoiseSpan> {
+        Vec::new()
+    }
+
+    /// Extracts static import/use/mod/include specifiers for dependency analysis.
+    fn extract_imports(&self, _path: &Path, _source: &str) -> Vec<ImportedModule> {
+        Vec::new()
+    }
+
+    /// Extracts any combination of symbols, noise spans, and imports in a single AST parse pass.
+    fn analyze_bundle(&self, path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
+        AstBundle {
+            symbols: if req.symbols {
+                self.extract_symbols_from_str(path, source)
+            } else {
+                Vec::new()
+            },
+            noise_spans: if req.noise_spans {
+                self.extract_noise_spans(path, source)
+            } else {
+                Vec::new()
+            },
+            imports: if req.imports {
+                self.extract_imports(path, source)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+/// No-op analyzer used in standalone tests when AST enrichment is disabled.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopAstAnalyzer;
+
+impl AstAnalyzer for NoopAstAnalyzer {
+    fn is_supported_path(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn extract_symbols(&self, _path: &Path, _lines: &[&str]) -> Vec<OutlineSymbol> {
+        Vec::new()
+    }
+}
