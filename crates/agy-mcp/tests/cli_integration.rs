@@ -66,7 +66,11 @@ fn run_bin_with_env(
     let mut child = cmd.spawn().expect("spawn agy-fast binary");
     if let Some(bytes) = stdin_bytes {
         let mut stdin = child.stdin.take().expect("take stdin");
-        stdin.write_all(bytes).expect("write stdin");
+        if let Err(err) = stdin.write_all(bytes)
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write stdin: {err}");
+        }
     }
     child.wait_with_output().expect("wait agy-fast")
 }
