@@ -25,8 +25,6 @@ use std::sync::{Arc, OnceLock};
 const MAX_WALK_DEPTH: usize = 32;
 
 /// Dedicated Rayon thread pool for workspace content/trigram sync.
-/// Isolates `sync_lock`-protected parallel work from the global `spawn_rayon` pool so a thread
-/// holding `sync_lock` can never work-steal an external `sync_if_needed` call and self-deadlock.
 fn workspace_sync_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -39,6 +37,27 @@ fn workspace_sync_pool() -> &'static rayon::ThreadPool {
             .build()
             .expect("build workspace sync rayon pool")
     })
+}
+
+/// Runs `f` on `workspace_sync_pool()` and blocks the caller via a channel instead of
+/// `ThreadPool::install`. Using `install` from a global Rayon worker thread lets that worker
+/// work-steal queued tasks from the global pool while holding `sync_lock`, causing a same-thread
+/// mutex self-deadlock on low-core machines whenever queued global tasks also call `sync_if_needed`.
+fn run_on_sync_pool<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    workspace_sync_pool().spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = tx.send(outcome);
+    });
+    match rx.recv() {
+        Ok(Ok(value)) => value,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(_) => panic!("workspace sync pool worker terminated before returning result"),
+    }
 }
 
 impl RepoHandle {
@@ -153,20 +172,17 @@ impl RepoHandle {
         let mut final_trigrams: Option<TrigramIndex> = None;
 
         if load_content {
-            let loaded: Vec<(usize, LoadedFileContent)> = workspace_sync_pool().install(|| {
-                to_load_indices
+            let load_targets: Vec<(usize, PathBuf, String, u64)> = to_load_indices
+                .iter()
+                .map(|&idx| {
+                    let f = &new_files[idx];
+                    (idx, f.abs_path.clone(), f.rel_posix.clone(), f.fingerprint.len)
+                })
+                .collect();
+            let loaded: Vec<(usize, LoadedFileContent)> = run_on_sync_pool(move || {
+                load_targets
                     .par_iter()
-                    .map(|&idx| {
-                        let f = &new_files[idx];
-                        (
-                            idx,
-                            read_and_decode_for_index(
-                                &f.abs_path,
-                                &f.rel_posix,
-                                f.fingerprint.len,
-                            ),
-                        )
-                    })
+                    .map(|(idx, abs, rel, len)| (*idx, read_and_decode_for_index(abs, rel, *len)))
                     .collect()
             });
 
@@ -191,9 +207,8 @@ impl RepoHandle {
                 final_trigrams = None;
             } else if reuse_count == 0 {
                 // First-time content load: reuse `fresh_tri_entries` directly (zero duplicate extraction!).
-                final_trigrams = Some(workspace_sync_pool().install(|| {
-                    TrigramIndex::build_from_files(fresh_tri_entries)
-                }));
+                final_trigrams =
+                    Some(run_on_sync_pool(move || TrigramIndex::build_from_files(fresh_tri_entries)));
             } else if let Some(mut tri) = old_trigrams
                 && fresh_tri_entries.len() < new_files.len() / 2
             {
@@ -206,13 +221,14 @@ impl RepoHandle {
                 final_trigrams = Some(tri);
             } else {
                 // Majority changed: rebuild from cached text in parallel on the isolated pool.
-                final_trigrams = Some(workspace_sync_pool().install(|| {
-                    let all_entries: Vec<(u32, Option<Vec<u32>>)> = new_files
+                let text_inputs: Vec<(u32, Arc<str>)> = new_files
+                    .iter()
+                    .filter_map(|f| Some((f.id, Arc::clone(f.text.as_ref()?))))
+                    .collect();
+                final_trigrams = Some(run_on_sync_pool(move || {
+                    let all_entries: Vec<(u32, Option<Vec<u32>>)> = text_inputs
                         .par_iter()
-                        .filter_map(|f| {
-                            let text = f.text.as_ref()?;
-                            Some((f.id, extract_unique_trigrams(text.as_bytes())))
-                        })
+                        .map(|(id, text)| (*id, extract_unique_trigrams(text.as_bytes())))
                         .collect();
                     TrigramIndex::build_from_files(all_entries)
                 }));
@@ -269,7 +285,7 @@ impl RepoHandle {
                 .collect()
         };
 
-        let loaded: Vec<(usize, u32, LoadedFileContent)> = workspace_sync_pool().install(|| {
+        let loaded: Vec<(usize, u32, LoadedFileContent)> = run_on_sync_pool(move || {
             targets
                 .par_iter()
                 .map(|(idx, id, abs, rel, len)| {
@@ -311,7 +327,7 @@ impl RepoHandle {
         let built_trigrams = if partial {
             None
         } else {
-            Some(workspace_sync_pool().install(|| TrigramIndex::build_from_files(tri_entries)))
+            Some(run_on_sync_pool(move || TrigramIndex::build_from_files(tri_entries)))
         };
         self.state.write().trigrams = built_trigrams;
     }

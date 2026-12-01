@@ -494,6 +494,22 @@ mod tests {
             repo.sync_if_needed(true);
         });
         assert_eq!(repo.read_state().files.len(), 24);
+
+        // Also stress a narrow 2-thread Rayon pool with 16 queued tasks so even high-core dev
+        // machines reliably catch cross-pool work-stealing self-deadlocks (e.g. 2-4 core CI).
+        let narrow_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("build narrow test rayon pool");
+        let engine2 = Arc::new(WorkspaceEngine::new_default());
+        let repo2 = engine2.get_or_create_repo(&root);
+        narrow_pool.install(|| {
+            (0..16).into_par_iter().for_each(|_| {
+                repo2.sync_if_needed(true);
+            });
+        });
+        assert_eq!(repo2.read_state().files.len(), 24);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
