@@ -241,7 +241,7 @@ function stopChild(child) {
  */
 export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir }) {
   const t0 = performance.now();
-  const baseTmp = makeTmpDir("s11-plugin");
+  const baseTmp = fs.realpathSync.native(makeTmpDir("s11-plugin"));
   // Intentionally include spaces in the target path to verify quoting & JSON escaping.
   const pluginDir = path.join(baseTmp, "agy fast plugin dir");
   const binName = process.platform === "win32" ? "agy-fast.exe" : "agy-fast";
