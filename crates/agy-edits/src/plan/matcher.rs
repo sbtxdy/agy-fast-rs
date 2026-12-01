@@ -179,6 +179,7 @@ pub(crate) fn match_trailing_ws_fallback(
     let collect_all = ctx.hunk.replace_all
         || (ctx.hunk.start_line.is_some() && ctx.hunk.end_line.is_none());
     let mut tw_spans: Vec<(usize, usize)> = Vec::new();
+    let mut tw_norm_hits: Vec<usize> = Vec::new();
     if !collect_all {
         let hit = tw_mapped.norm.find(&tw_target)?;
         let step = tw_mapped.norm[hit..].chars().next().map_or(1, char::len_utf8);
@@ -187,6 +188,7 @@ pub(crate) fn match_trailing_ws_fallback(
         }
         let (s, e) = tw_mapped.map_span(hit, hit + tw_target.len());
         tw_spans.push((ctx.window_start + s, ctx.window_start + e));
+        tw_norm_hits.push(hit);
     } else {
         let mut tw_pos = 0usize;
         while tw_pos + tw_target.len() <= tw_mapped.norm.len() {
@@ -196,7 +198,19 @@ pub(crate) fn match_trailing_ws_fallback(
             let hit = tw_pos + rel_hit;
             let (s, e) = tw_mapped.map_span(hit, hit + tw_target.len());
             tw_spans.push((ctx.window_start + s, ctx.window_start + e));
+            tw_norm_hits.push(hit);
             tw_pos = hit + tw_target.len().max(1);
+        }
+    }
+
+    if !ctx.hunk.replace_all && tw_spans.len() == 1 && collect_all {
+        let first_hit = tw_norm_hits[0];
+        let step = tw_mapped.norm[first_hit..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        if tw_mapped.norm[first_hit + step..].contains(&tw_target) {
+            return None;
         }
     }
 
@@ -221,6 +235,26 @@ pub(crate) fn match_trailing_ws_fallback(
             .map(|&(start, _)| offset_to_line(ctx.line_starts, start))
             .collect();
         if let Some((chosen_idx, note)) = disambiguate_by_start_line_only(ctx.hunk, &match_lines) {
+            let chosen_hit = tw_norm_hits[chosen_idx];
+            let chosen_line = match_lines[chosen_idx];
+            let step = tw_mapped.norm[chosen_hit..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            let overlap_start = chosen_hit + step;
+            let has_same_line_overlap = overlap_start + tw_target.len() <= tw_mapped.norm.len()
+                && tw_mapped.norm[overlap_start..]
+                    .find(&tw_target)
+                    .is_some_and(|rel| {
+                        let (orig_s, _) = tw_mapped.map_span(
+                            overlap_start + rel,
+                            overlap_start + rel + tw_target.len(),
+                        );
+                        offset_to_line(ctx.line_starts, ctx.window_start + orig_s) == chosen_line
+                    });
+            if has_same_line_overlap {
+                return None;
+            }
             let (start, end) = tw_spans[chosen_idx];
             return Some((
                 vec![MatchSpan {

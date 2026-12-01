@@ -497,3 +497,167 @@ async fn multi_hunk_diagnostics_explain_original_content_matching_and_merge_advi
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
 }
+
+#[tokio::test]
+async fn tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic() {
+    let dir = TestDir::new("ws-mismatch-diag");
+    let tabs_file = dir.path().join("tabs.go");
+    fs::write(
+        &tabs_file,
+        "func run() {\n\tif ok {\n\t\tdoWork()\n\t}\n}\n",
+    )
+    .expect("seed tabs.go");
+
+    // 1. Target uses spaces while file uses tabs.
+    let space_vs_tab = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "tabs.go",
+                "hunks": [{
+                    "target": "    if ok {\n        doWork()\n    }",
+                    "replacement": "    if ok {\n        doBetter()\n    }"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(space_vs_tab.is_error);
+    assert!(
+        space_vs_tab
+            .text
+            .contains("Whitespace mismatch at L2-L4: target uses spaces while file uses tabs.")
+            && space_vs_tab.text.contains("ignoreIndentation: true"),
+        "expected tab-vs-space diagnostic, got: {}",
+        space_vs_tab.text
+    );
+
+    // 2. Target uses tabs while file uses spaces.
+    let spaces_file = dir.path().join("spaces.rs");
+    fs::write(
+        &spaces_file,
+        "fn run() {\n    if ok {\n        do_work();\n    }\n}\n",
+    )
+    .expect("seed spaces.rs");
+    let tab_vs_space = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "spaces.rs",
+                "hunks": [{
+                    "target": "\tif ok {\n\t\tdo_work();\n\t}",
+                    "replacement": "\tif ok {\n\t\tdo_new();\n\t}"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(tab_vs_space.is_error);
+    assert!(
+        tab_vs_space
+            .text
+            .contains("Whitespace mismatch at L2-L4: target uses tabs while file uses spaces.")
+            && tab_vs_space.text.contains("ignoreIndentation: true"),
+        "expected tabs-vs-spaces diagnostic, got: {}",
+        tab_vs_space.text
+    );
+
+    // 3. Space width mismatch (2 spaces vs 4 spaces).
+    let width_mismatch = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "spaces.rs",
+                "hunks": [{
+                    "target": "  if ok {\n    do_work();\n  }",
+                    "replacement": "  if ok {\n    do_new();\n  }"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(width_mismatch.is_error);
+    assert!(
+        width_mismatch.text.contains("Whitespace mismatch at L2-L4:")
+            && width_mismatch
+                .text
+                .contains("indentation differs (target: 2 spaces, file: 4 spaces)")
+            && width_mismatch.text.contains("ignoreIndentation: true"),
+        "expected indentation-width diagnostic, got: {}",
+        width_mismatch.text
+    );
+}
+
+#[tokio::test]
+async fn self_overlapping_targets_rejected_consistently_with_start_line_and_trailing_ws() {
+    let dir = TestDir::new("self-overlap-consistency");
+
+    // 1. Primary path: multiple lines with "aaa", `startLine: 1` (no `endLine`) must still reject "aa" on L1 as ambiguous.
+    let primary = dir.path().join("primary.txt");
+    fs::write(&primary, "aaa\naaa\n").expect("seed primary.txt");
+    let primary_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "primary.txt",
+                "hunks": [{ "target": "aa", "replacement": "XX", "startLine": 1 }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        primary_out.is_error && primary_out.text.contains("matched"),
+        "self-overlapping target on startLine must be rejected: {}",
+        primary_out.text
+    );
+    assert_eq!(fs::read_to_string(&primary).expect("unchanged"), "aaa\naaa\n");
+
+    // 2. Trailing-whitespace fallback path: `startLine: 1` (no `endLine`) must reject self-overlapping target on L1.
+    let tw = dir.path().join("trailing.txt");
+    fs::write(&tw, "aaa\naaa\n").expect("seed trailing.txt");
+    let tw_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "trailing.txt",
+                "hunks": [{ "target": "aa ", "replacement": "XX", "startLine": 1 }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        tw_out.is_error,
+        "trailing-ws fallback must reject self-overlapping target on startLine: {}",
+        tw_out.text
+    );
+    assert_eq!(fs::read_to_string(&tw).expect("unchanged tw"), "aaa\naaa\n");
+
+    // 3. Multiline self-overlapping target under trailing-ws fallback must also be rejected when ambiguous.
+    let tw_multi = dir.path().join("trailing_multi.txt");
+    fs::write(&tw_multi, "foo  \nfoo  \nfoo  \n").expect("seed trailing_multi.txt");
+    let tw_multi_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "trailing_multi.txt",
+                "hunks": [{ "target": "foo\nfoo", "replacement": "bar\nbar" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        tw_multi_out.is_error,
+        "multiline self-overlapping target under trailing-ws must be rejected: {}",
+        tw_multi_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&tw_multi).expect("unchanged tw_multi"),
+        "foo  \nfoo  \nfoo  \n"
+    );
+}

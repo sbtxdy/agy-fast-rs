@@ -1,5 +1,8 @@
 //! Phase 0 argument parsing, option validation, and typed batch preparation.
 
+use crate::commit::fs_ops::{
+    anchor_workspace_boundary, canonicalize_target_path, is_path_within_dir,
+};
 use crate::parse::batch_merge::merge_and_validate_entries;
 use crate::parse::diagnostics::{
     TOP_LEVEL_EXTRA_ALLOWED, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS, collect_unknown_key_errors,
@@ -17,7 +20,8 @@ use agy_core::limits::{
     compute_max_verify_chars_upper,
 };
 use agy_core::paths::{
-    is_windows_drive_relative_path, normalize_msys_path, resolve_path, validate_existing_dir,
+    is_windows_drive_relative_path, normalize_msys_path, resolve_path, to_posix_path,
+    validate_existing_dir,
 };
 use agy_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
@@ -292,10 +296,24 @@ pub fn parse_apply_edits_from_json(
     })
 }
 
+pub(crate) fn parse_outside_cwd_env_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+pub(crate) fn is_outside_cwd_write_allowed() -> bool {
+    std::env::var("AGY_FAST_ALLOW_OUTSIDE_CWD")
+        .ok()
+        .is_some_and(|v| parse_outside_cwd_env_value(&v))
+}
+
 pub(crate) fn prepare_request_batch(
     request: ApplyEditsRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
+    allow_outside_cwd: bool,
 ) -> Result<PreparedBatch, ToolOutput> {
     let max_bytes = config.inline_max_bytes;
 
@@ -316,6 +334,7 @@ pub(crate) fn prepare_request_batch(
     if let Err(err) = validate_existing_dir(base_cwd, "cwd") {
         return Err(clamp_output_to_bytes(ToolOutput::err(err), max_bytes));
     }
+    let (norm_base, canon_base) = anchor_workspace_boundary(base_cwd);
 
     if let Some(ref v) = request.verify {
         if v.command.trim().is_empty() {
@@ -337,7 +356,26 @@ pub(crate) fn prepare_request_batch(
                     max_bytes,
                 ));
             }
-            let resolved = resolve_path(raw_cwd, base_cwd);
+            let resolved = resolve_path(raw_cwd, &norm_base);
+            if !allow_outside_cwd {
+                let canon_verify = canonicalize_target_path(&resolved);
+                let lexical_ok = is_path_within_dir(&resolved, &norm_base);
+                let canon_ok = is_path_within_dir(&canon_verify, &canon_base);
+                if !lexical_ok || !canon_ok {
+                    let via_symlink = if lexical_ok && !canon_ok {
+                        " (resolved target escapes cwd via symlink)"
+                    } else {
+                        ""
+                    };
+                    let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+                    return Err(clamp_output_to_bytes(
+                        ToolOutput::err(format!(
+                            "Validation failed (0 files modified) [effects: none]:\n- Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}){via_symlink}. Pass a directory inside 'cwd', or set AGY_FAST_ALLOW_OUTSIDE_CWD=1."
+                        )),
+                        max_bytes,
+                    ));
+                }
+            }
             if let Err(err) = validate_existing_dir(&resolved, "verify.cwd") {
                 return Err(clamp_output_to_bytes(
                     ToolOutput::err(format!(
@@ -376,7 +414,8 @@ pub(crate) fn prepare_request_batch(
         .unwrap_or(DEFAULT_VERIFY_MAX_CHARS)
         .clamp(MIN_VERIFY_MAX_CHARS.min(verify_chars_upper), verify_chars_upper);
 
-    let (all_entries, errors) = merge_and_validate_entries(request.edits, base_cwd);
+    let (all_entries, errors) =
+        merge_and_validate_entries(request.edits, &norm_base, allow_outside_cwd);
     if !errors.is_empty() {
         return Err(format_validation_errors_with_example(&errors, max_bytes));
     }
@@ -400,6 +439,16 @@ pub(crate) fn prepare_batch_entries(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
 ) -> Result<PreparedBatch, ToolOutput> {
+    prepare_batch_entries_with_outside_cwd(args, base_cwd, config, false)
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_batch_entries_with_outside_cwd(
+    args: &Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    allow_outside_cwd: bool,
+) -> Result<PreparedBatch, ToolOutput> {
     let request = parse_apply_edits_from_json(args, config.inline_max_bytes)?;
-    prepare_request_batch(request, base_cwd, config)
+    prepare_request_batch(request, base_cwd, config, allow_outside_cwd)
 }

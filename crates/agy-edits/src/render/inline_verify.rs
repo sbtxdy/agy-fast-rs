@@ -136,17 +136,36 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
     );
     let budget_after_warnings = ctx.max_bytes.saturating_sub(warnings_section.len());
 
+    let effective_header = if failed {
+        format!(
+            "{} [VERIFY {} — fix before proceeding]",
+            ctx.header, executed.status
+        )
+    } else {
+        ctx.header.to_string()
+    };
+    let effective_applied_full = if failed {
+        format!("{effective_header}\n{}", ctx.summary_lines.join("\n"))
+    } else {
+        ctx.applied_full.to_string()
+    };
+
     let min_applied = format!(
-        "{} ({}; list omitted to preserve verify diagnostics)",
-        ctx.header,
+        "{effective_header} ({}; list omitted to preserve verify diagnostics)",
         format_applied_summary_compact(ctx.summary_lines.len(), ctx.no_op_count, false)
     );
     let reserved_for_applied = if passed {
-        ctx.applied_full
+        effective_applied_full
             .len()
             .min(budget_after_warnings.saturating_sub(512))
     } else {
-        ctx.applied_full.len().min(min_applied.len())
+        let min_badge_floor = effective_header
+            .len()
+            .min(budget_after_warnings.saturating_sub(128));
+        effective_applied_full
+            .len()
+            .min(min_applied.len())
+            .max(min_badge_floor)
     };
     let raw_avail_verify_bytes =
         budget_after_warnings.saturating_sub(reserved_for_applied + verify_prefix.len());
@@ -159,13 +178,17 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
     let formatted =
         render_prepared_to_bytes(&prepared, ctx.max_verify_chars, max_verify_body_bytes);
     let verify_section = format!("{verify_prefix}{formatted}");
+    let header_floor = effective_header
+        .len()
+        .min(budget_after_warnings / 2)
+        .max(64);
     let applied_section = compact_summary_lines_to_bytes(
-        ctx.header,
+        &effective_header,
         ctx.summary_lines,
         ctx.no_op_count,
         budget_after_warnings
             .saturating_sub(verify_section.len())
-            .max(64),
+            .max(header_floor),
         false,
         SummaryOmitReason::Verify,
     );

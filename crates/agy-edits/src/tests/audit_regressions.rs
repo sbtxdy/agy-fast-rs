@@ -5,11 +5,14 @@
 use super::{TestDir, default_cfg};
 use crate::commit::cas::verify_plans_unchanged_on_disk;
 use crate::commit::transaction::commit_planned_writes_with_hook;
-use crate::parse::validation::prepare_batch_entries;
+use crate::parse::validation::{
+    parse_outside_cwd_env_value, prepare_batch_entries, prepare_batch_entries_with_outside_cwd,
+};
 use crate::plan::planner::plan_batch_entries;
 use crate::{
     ApplyEditsRequest, EDIT_ENTRY_KEYS, EditHunk, FileEditInput, HUNK_KEYS, TOP_LEVEL_KEYS,
-    VERIFY_SPEC_KEYS, run_apply_edits, run_apply_edits_request, run_apply_edits_with_provider,
+    VERIFY_SPEC_KEYS, run_apply_edits, run_apply_edits_request, run_apply_edits_with_outside_cwd,
+    run_apply_edits_with_provider,
 };
 use agy_core::AstAnalyzer;
 use agy_core::process::find_windows_git_bash;
@@ -101,6 +104,241 @@ async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
 }
 
 #[tokio::test]
+async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
+    assert!(parse_outside_cwd_env_value("1"));
+    assert!(parse_outside_cwd_env_value(" true "));
+    assert!(parse_outside_cwd_env_value("YES"));
+    assert!(parse_outside_cwd_env_value("On"));
+    assert!(!parse_outside_cwd_env_value(""));
+    assert!(!parse_outside_cwd_env_value("0"));
+    assert!(!parse_outside_cwd_env_value("false"));
+
+    let root = TestDir::new("cwd-boundary");
+    let workspace = root.path().join("workspace");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&workspace).expect("mkdir workspace");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    let in_file = workspace.join("ok.txt");
+    let out_file = outside.join("secret.txt");
+    fs::write(&in_file, "in = 1\n").expect("seed ok.txt");
+    fs::write(&out_file, "secret = 1\n").expect("seed secret.txt");
+
+    // 1. Relative `../` escape rejected atomically with 0 files modified.
+    let rel_escape = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [
+                { "path": "ok.txt", "hunks": [{ "target": "in = 1", "replacement": "in = 2" }] },
+                { "path": "../outside/secret.txt", "hunks": [{ "target": "secret = 1", "replacement": "secret = 2" }] }
+            ]
+        }),
+        &workspace,
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        rel_escape.is_error
+            && rel_escape.text.contains("outside workspace cwd")
+            && rel_escape.text.contains("AGY_FAST_ALLOW_OUTSIDE_CWD=1")
+            && rel_escape.text.contains("[effects: none]"),
+        "expected outside-cwd rejection, got: {}",
+        rel_escape.text
+    );
+    assert_eq!(fs::read_to_string(&in_file).expect("read in"), "in = 1\n");
+    assert_eq!(fs::read_to_string(&out_file).expect("read out"), "secret = 1\n");
+
+    // 2. Absolute out-of-workspace path rejected.
+    let abs_escape = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": out_file.to_string_lossy(), "create": "pwn\n", "overwrite": true }]
+        }),
+        &workspace,
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        abs_escape.is_error && abs_escape.text.contains("outside workspace cwd"),
+        "expected abs outside-cwd rejection, got: {}",
+        abs_escape.text
+    );
+    assert_eq!(fs::read_to_string(&out_file).expect("read out"), "secret = 1\n");
+
+    // 3. `renameTo` escaping cwd rejected.
+    let rename_escape = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": "ok.txt", "renameTo": "../outside/moved.txt" }]
+        }),
+        &workspace,
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        rename_escape.is_error && rename_escape.text.contains("outside workspace cwd"),
+        "expected renameTo outside-cwd rejection, got: {}",
+        rename_escape.text
+    );
+    assert!(in_file.exists());
+    assert!(!outside.join("moved.txt").exists());
+
+    // 4. `verify.cwd` escaping cwd rejected before writing any files.
+    let verify_escape = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": "ok.txt", "hunks": [{ "target": "in = 1", "replacement": "in = 2" }] }],
+            "verify": { "command": "echo hi", "cwd": "../outside" }
+        }),
+        &workspace,
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        verify_escape.is_error
+            && verify_escape.text.contains("'verify.cwd' cannot escape workspace cwd")
+            && verify_escape.text.contains("[effects: none]"),
+        "expected verify.cwd escape rejection, got: {}",
+        verify_escape.text
+    );
+    assert_eq!(fs::read_to_string(&in_file).expect("read in"), "in = 1\n");
+
+    // 5. In-workspace `..hidden` filename is allowed (must not be confused with `../`).
+    let hidden_ok = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": "..hidden", "create": "visible = true\n" }]
+        }),
+        &workspace,
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        !hidden_ok.is_error,
+        "..hidden inside workspace must be allowed: {}",
+        hidden_ok.text
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("..hidden")).expect("read ..hidden"),
+        "visible = true\n"
+    );
+
+    // 6. Symlink checks (run whenever OS allows symlink creation in this environment).
+    #[cfg(unix)]
+    let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
+        std::os::unix::fs::symlink(orig, link)
+    };
+    #[cfg(windows)]
+    let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
+        std::os::windows::fs::symlink_file(orig, link)
+    };
+    #[cfg(unix)]
+    let mk_dir_link = |orig: &std::path::Path, link: &std::path::Path| {
+        std::os::unix::fs::symlink(orig, link)
+    };
+    #[cfg(windows)]
+    let mk_dir_link = |orig: &std::path::Path, link: &std::path::Path| {
+        std::os::windows::fs::symlink_dir(orig, link)
+    };
+
+    let in_link = workspace.join("in_link.txt");
+    if mk_file_link(&in_file, &in_link).is_ok() {
+        let in_sym_ok = run_apply_edits_with_outside_cwd(
+            json!({
+                "edits": [{ "path": "in_link.txt", "hunks": [{ "target": "in = 1", "replacement": "in = 2" }] }]
+            }),
+            &workspace,
+            default_cfg(),
+            false,
+        )
+        .await;
+        assert!(
+            !in_sym_ok.is_error,
+            "in-workspace symlink must be allowed: {}",
+            in_sym_ok.text
+        );
+    }
+
+    let out_link = workspace.join("out_link.txt");
+    if mk_file_link(&out_file, &out_link).is_ok() {
+        let sym_escape = run_apply_edits_with_outside_cwd(
+            json!({
+                "edits": [{ "path": "out_link.txt", "hunks": [{ "target": "secret = 1", "replacement": "secret = 2" }] }]
+            }),
+            &workspace,
+            default_cfg(),
+            false,
+        )
+        .await;
+        assert!(
+            sym_escape.is_error && sym_escape.text.contains("via symlink"),
+            "file symlink escape must be rejected: {}",
+            sym_escape.text
+        );
+        assert_eq!(fs::read_to_string(&out_file).expect("unchanged out"), "secret = 1\n");
+    }
+
+    let dir_link = workspace.join("out_dir_link");
+    if mk_dir_link(&outside, &dir_link).is_ok() {
+        let dir_escape = run_apply_edits_with_outside_cwd(
+            json!({
+                "edits": [{ "path": "out_dir_link/created.txt", "create": "bad\n" }]
+            }),
+            &workspace,
+            default_cfg(),
+            false,
+        )
+        .await;
+        assert!(
+            dir_escape.is_error && dir_escape.text.contains("via symlink"),
+            "dir symlink escape must be rejected: {}",
+            dir_escape.text
+        );
+        assert!(!outside.join("created.txt").exists());
+    }
+
+    // 7. Relative `base_cwd` (".") fails closed instead of matching `strip_prefix("")`.
+    let dot_escape = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": "../definitely_outside_dot.txt", "create": "nope\n" }]
+        }),
+        std::path::Path::new("."),
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        dot_escape.is_error && dot_escape.text.contains("outside workspace cwd"),
+        "relative '.' base_cwd must still reject '../' escapes: {}",
+        dot_escape.text
+    );
+
+    // 8. Windows verbatim `\\?\` base_cwd must NOT falsely reject in-workspace absolute paths.
+    #[cfg(windows)]
+    {
+        if let Ok(verbatim_ws) = fs::canonicalize(&workspace) {
+            let verbatim_ok = run_apply_edits_with_outside_cwd(
+                json!({
+                    "edits": [{
+                        "path": in_file.to_string_lossy(),
+                        "hunks": [{ "target": "in = ", "replacement": "in_v = " }]
+                    }]
+                }),
+                &verbatim_ws,
+                default_cfg(),
+                false,
+            )
+            .await;
+            assert!(
+                !verbatim_ok.is_error,
+                "verbatim base_cwd must accept in-workspace absolute path: {}",
+                verbatim_ok.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_effort_and_cas() {
     let root = TestDir::new("sibling-external");
     let workspace = root.path().join("workspace");
@@ -117,8 +355,8 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     fs::write(&file_a, "export const a = 1;\n").expect("seed pkg-a");
     fs::write(&file_b, "export const b = 1;\n").expect("seed pkg-b");
 
-    // 1. Editing sibling external files + in-workspace file preserves distinct display & diff headers.
-    let out = run_apply_edits(
+    // 1. Editing sibling external files + in-workspace file preserves distinct display & diff headers (when opted out).
+    let out = run_apply_edits_with_outside_cwd(
         json!({
             "showDiff": true,
             "edits": [
@@ -129,6 +367,7 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
         }),
         &workspace,
         default_cfg(),
+        true,
     )
     .await;
     assert!(!out.is_error, "sibling edit failed: {}", out.text);
@@ -139,7 +378,7 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     assert!(out.text.contains("a/../pkg-b/index.ts"), "pkg-b diff header missing: {}", out.text);
 
     // 2. bestEffort distinguishes failed external sibling from applied external sibling.
-    let partial = run_apply_edits(
+    let partial = run_apply_edits_with_outside_cwd(
         json!({
             "bestEffort": true,
             "edits": [
@@ -149,6 +388,7 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
         }),
         &workspace,
         default_cfg(),
+        true,
     )
     .await;
     assert!(partial.is_error);
@@ -164,7 +404,8 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
             { "path": "../pkg-b/index.ts", "hunks": [{ "target": "b = 2", "replacement": "b = 3" }] }
         ]
     });
-    let batch = prepare_batch_entries(&args, &workspace, default_cfg()).expect("prepare");
+    let batch =
+        prepare_batch_entries_with_outside_cwd(&args, &workspace, default_cfg(), true).expect("prepare");
     let (plans, errs) = plan_batch_entries(&batch.all_entries);
     assert!(errs.is_empty(), "plan errs: {errs:?}");
     fs::write(&file_a, "export const a = 99;\n").expect("mutate a");

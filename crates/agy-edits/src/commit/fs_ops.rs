@@ -2,13 +2,39 @@
 
 use crate::types::MAX_EDIT_FILE_BYTES;
 use agy_core::encoding::is_likely_binary_text_buffer;
-use agy_core::paths::strip_windows_verbatim;
+use agy_core::paths::{normalize_lexical, rel_posix_under, strip_windows_verbatim};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const WINDOWS_FILE_LOCK_HINT: &str =
     " (Windows file lock suspected; inspect holding processes before retrying)";
+
+/// Anchors `base_cwd` to a verbatim-free lexical absolute path plus its canonical path so
+/// boundary checks stay fail-closed even when callers pass relative paths (e.g. `"."`) or `\\?\` paths.
+pub(crate) fn anchor_workspace_boundary(base_cwd: &Path) -> (PathBuf, PathBuf) {
+    let abs_base = if base_cwd.is_absolute() {
+        base_cwd.to_path_buf()
+    } else if let Ok(cur) = std::env::current_dir() {
+        cur.join(base_cwd)
+    } else {
+        canonicalize_target_path(base_cwd)
+    };
+    let norm_base = strip_windows_verbatim(normalize_lexical(&abs_base));
+    let canon_base = canonicalize_target_path(&norm_base);
+    (norm_base, canon_base)
+}
+
+/// Returns true iff `target` lies at or under `root` after verbatim-stripping lexical normalization.
+/// Fails closed (returns `false`) if `root` is empty.
+pub(crate) fn is_path_within_dir(target: &Path, root: &Path) -> bool {
+    let norm_root = strip_windows_verbatim(normalize_lexical(root));
+    if norm_root.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_target = strip_windows_verbatim(normalize_lexical(target));
+    rel_posix_under(&norm_root, &norm_target).is_some()
+}
 
 /// Returns true if any path segment targets Git internal metadata (`.git`),
 /// without blocking `.gitignore`, `.github`, `.gitattributes`, `.gitmodules`, `.gitkeep`, etc.

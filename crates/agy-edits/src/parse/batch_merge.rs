@@ -1,7 +1,8 @@
 //! Path safety guards, per-path edit merging, and batch destination collision checks.
 
 use crate::commit::fs_ops::{
-    canonicalize_link_path, canonicalize_target_path, is_git_internal_path, normalize_path_key,
+    anchor_workspace_boundary, canonicalize_link_path, canonicalize_target_path,
+    is_git_internal_path, is_path_within_dir, normalize_path_key,
 };
 use crate::types::{FileEditInput, MergedEditEntry};
 use agy_core::paths::{
@@ -77,11 +78,44 @@ fn format_edit_display_path(base_cwd: &Path, abs_path: &Path) -> String {
     to_posix_path(&norm_target.to_string_lossy())
 }
 
+#[derive(Clone, Copy)]
+struct CwdBoundary<'a> {
+    norm: &'a Path,
+    canon: &'a Path,
+}
+
+fn check_outside_cwd_boundary(
+    abs_path: &Path,
+    chosen: &Path,
+    extra_target_to_check: Option<&Path>,
+    boundary: CwdBoundary<'_>,
+    rel_path: &str,
+    verb: &str,
+) -> Result<(), String> {
+    let lexical_ok = is_path_within_dir(abs_path, boundary.norm);
+    let chosen_ok = is_path_within_dir(chosen, boundary.canon);
+    let extra_ok = extra_target_to_check.is_none_or(|other| is_path_within_dir(other, boundary.canon));
+    if lexical_ok && chosen_ok && extra_ok {
+        return Ok(());
+    }
+    let via_symlink = if lexical_ok && (!chosen_ok || !extra_ok) {
+        " (resolved target escapes cwd via symlink)"
+    } else {
+        ""
+    };
+    let cwd_display = to_posix_path(&boundary.norm.to_string_lossy());
+    Err(format!(
+        "{rel_path}: refusing to {verb} outside workspace cwd ({cwd_display}){via_symlink}. Pass 'cwd' pointing to the target workspace, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 to allow cross-workspace writes."
+    ))
+}
+
 fn resolve_safe_paths(
     abs_path: &Path,
     rel_path: &str,
     operates_on_link: bool,
+    check_extra_boundary: bool,
     is_rename: bool,
+    boundary: Option<CwdBoundary<'_>>,
 ) -> Result<PathBuf, String> {
     if is_windows_reserved_device_path(&abs_path.to_string_lossy()) {
         let dev_verb = if is_rename { "rename into" } else { "access" };
@@ -113,6 +147,13 @@ fn resolve_safe_paths(
         return Err(format!(
             "{rel_path}: refusing to {git_verb} Git internal metadata path (.git)"
         ));
+    }
+    if let Some(bound) = boundary {
+        let verb = if is_rename { "rename into" } else { "modify" };
+        let extra_to_check = check_extra_boundary
+            .then_some(extra_check.as_deref())
+            .flatten();
+        check_outside_cwd_boundary(abs_path, &chosen, extra_to_check, bound, rel_path, verb)?;
     }
     Ok(chosen)
 }
@@ -200,7 +241,14 @@ fn collect_entries_and_check_collisions(
 pub(crate) fn merge_and_validate_entries(
     edits: Vec<FileEditInput>,
     base_cwd: &Path,
+    allow_outside_cwd: bool,
 ) -> (Vec<MergedEditEntry>, Vec<String>) {
+    let (norm_base, canon_base) = anchor_workspace_boundary(base_cwd);
+    let effective_base = norm_base.as_path();
+    let boundary = (!allow_outside_cwd).then_some(CwdBoundary {
+        norm: effective_base,
+        canon: canon_base.as_path(),
+    });
     let mut merged_by_path: HashMap<String, MergedEditEntry> = HashMap::new();
     let mut merged_order: Vec<String> = Vec::new();
     let mut creates_by_path: HashMap<String, MergedEditEntry> = HashMap::new();
@@ -222,8 +270,8 @@ pub(crate) fn merge_and_validate_entries(
             continue;
         }
 
-        let abs_path = resolve_path(&raw_path, base_cwd);
-        let rel_path = format_edit_display_path(base_cwd, &abs_path);
+        let abs_path = resolve_path(&raw_path, effective_base);
+        let rel_path = format_edit_display_path(effective_base, &abs_path);
 
         if let Some(ref raw_ren) = entry.rename_to {
             let trimmed_ren = raw_ren.trim();
@@ -267,14 +315,20 @@ pub(crate) fn merge_and_validate_entries(
         }
 
         let operates_on_link = has_create || has_delete || has_rename;
-        let write_target_path =
-            match resolve_safe_paths(&abs_path, &rel_path, operates_on_link, false) {
-                Ok(path) => path,
-                Err(err) => {
-                    errors.push(err);
-                    continue;
-                }
-            };
+        let write_target_path = match resolve_safe_paths(
+            &abs_path,
+            &rel_path,
+            operates_on_link,
+            has_hunks,
+            false,
+            boundary,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                errors.push(err);
+                continue;
+            }
+        };
         let path_key = normalize_path_key(&write_target_path);
 
         if has_create {
@@ -307,10 +361,10 @@ pub(crate) fn merge_and_validate_entries(
         let mut rename_target_path = None;
         let mut rename_rel_path = None;
         if let Some(raw_rename) = entry.rename_to {
-            let ren_abs = resolve_path(&raw_rename, base_cwd);
-            match resolve_safe_paths(&ren_abs, &rel_path, true, true) {
+            let ren_abs = resolve_path(&raw_rename, effective_base);
+            match resolve_safe_paths(&ren_abs, &rel_path, true, false, true, boundary) {
                 Ok(ren_link) => {
-                    rename_rel_path = Some(format_edit_display_path(base_cwd, &ren_abs));
+                    rename_rel_path = Some(format_edit_display_path(effective_base, &ren_abs));
                     rename_target_path = Some(ren_link);
                     rename_to_abs = Some(ren_abs);
                 }

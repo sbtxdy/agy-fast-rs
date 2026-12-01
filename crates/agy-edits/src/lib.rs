@@ -12,7 +12,7 @@ mod tests;
 use crate::commit::cas::verify_plans_unchanged_on_disk;
 use crate::commit::file_lock::acquire_for_plans;
 use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
-use crate::parse::validation::prepare_request_batch;
+use crate::parse::validation::{is_outside_cwd_write_allowed, prepare_request_batch};
 use crate::plan::planner::plan_batch_entries;
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
 use crate::render::diff::build_plans_diff_section;
@@ -69,11 +69,42 @@ pub async fn run_apply_edits_request(
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
 ) -> ToolOutput {
+    run_apply_edits_request_inner(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        is_outside_cwd_write_allowed(),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_apply_edits_with_outside_cwd(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    allow_outside_cwd: bool,
+) -> ToolOutput {
+    let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
+        Ok(req) => req,
+        Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
+    };
+    run_apply_edits_request_inner(request, base_cwd, config, None, allow_outside_cwd).await
+}
+
+async fn run_apply_edits_request_inner(
+    request: ApplyEditsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    allow_outside_cwd: bool,
+) -> ToolOutput {
     let max_bytes = config.inline_max_bytes;
     let workspace_engine = config.workspace_engine;
 
     // Phase 0: validate cwd, verify.cwd, path safety, and batch collisions.
-    let batch = match prepare_request_batch(request, base_cwd, config) {
+    let batch = match prepare_request_batch(request, base_cwd, config, allow_outside_cwd) {
         Ok(b) => b,
         Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
     };

@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 
 const MAX_CONTEXT_CHARS: usize = 30;
 const MAX_DIFF_SEGMENT_CHARS: usize = 80;
+const MAX_WS_MISMATCH_SCAN_LINES: usize = 5_000;
 
 pub(crate) fn clip_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -187,6 +188,212 @@ pub(crate) fn format_char_level_mismatch_diagnostic(
         mid.push_str(&format!("{{+{bounded_added}+}}"));
     }
     format!("Diff L{line_num}: {bounded_prefix}{mid}{bounded_suffix}")
+}
+
+fn describe_leading_ws(ws: &str) -> String {
+    if ws.is_empty() {
+        return "none".to_string();
+    }
+    let tabs = ws.bytes().filter(|&b| b == b'\t').count();
+    let spaces = ws.bytes().filter(|&b| b == b' ').count();
+    match (tabs, spaces) {
+        (1, 0) => "1 tab".to_string(),
+        (t, 0) => format!("{t} tabs"),
+        (0, 1) => "1 space".to_string(),
+        (0, s) => format!("{s} spaces"),
+        (t, s) => format!("{t}t+{s}s"),
+    }
+}
+
+fn split_leading_ws(line: &str) -> &str {
+    let idx = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &line[..idx]
+}
+
+fn analyze_whitespace_mismatch_reasons(target_lines: &[&str], file_slice: &[&str]) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for (&t_line, &f_line) in target_lines.iter().zip(file_slice.iter()) {
+        if t_line == f_line {
+            continue;
+        }
+        let t_lead = split_leading_ws(t_line);
+        let f_lead = split_leading_ws(f_line);
+        let reason = if t_lead != f_lead {
+            let t_tab = t_lead.contains('\t');
+            let f_tab = f_lead.contains('\t');
+            let t_sp = t_lead.contains(' ');
+            let f_sp = f_lead.contains(' ');
+            if (t_tab && t_sp) || (f_tab && f_sp) {
+                format!(
+                    "mixed tab/space indentation (target: {}, file: {})",
+                    describe_leading_ws(t_lead),
+                    describe_leading_ws(f_lead)
+                )
+            } else if !t_tab && f_tab {
+                if t_sp {
+                    "target uses spaces while file uses tabs".to_string()
+                } else {
+                    format!(
+                        "indentation differs (target: none, file: {})",
+                        describe_leading_ws(f_lead)
+                    )
+                }
+            } else if t_tab && !f_tab {
+                if f_sp {
+                    "target uses tabs while file uses spaces".to_string()
+                } else {
+                    format!(
+                        "indentation differs (target: {}, file: none)",
+                        describe_leading_ws(t_lead)
+                    )
+                }
+            } else {
+                format!(
+                    "indentation differs (target: {}, file: {})",
+                    describe_leading_ws(t_lead),
+                    describe_leading_ws(f_lead)
+                )
+            }
+        } else if t_line.trim_end_matches([' ', '\t']) == f_line.trim_end_matches([' ', '\t']) {
+            "trailing whitespace differs".to_string()
+        } else {
+            "whitespace differs".to_string()
+        };
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+        if reasons.len() >= 2 {
+            break;
+        }
+    }
+    reasons
+}
+
+fn find_trimmed_line_matches(
+    file_lines: &[&str],
+    target_lines: &[&str],
+    target_trimmed: &[&str],
+    scan_start: usize,
+    scan_end_excl: usize,
+) -> Vec<usize> {
+    let k = target_lines.len();
+    if k == 0 || scan_start + k > scan_end_excl {
+        return Vec::new();
+    }
+    let bounded_end = scan_end_excl.min(scan_start.saturating_add(MAX_WS_MISMATCH_SCAN_LINES));
+    if scan_start + k > bounded_end {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut i = scan_start;
+    while i + k <= bounded_end {
+        let mut trimmed_eq = true;
+        let mut raw_diff = false;
+        for j in 0..k {
+            let f_line = file_lines[i + j];
+            if f_line.trim() != target_trimmed[j] {
+                trimmed_eq = false;
+                break;
+            }
+            if f_line != target_lines[j] {
+                raw_diff = true;
+            }
+        }
+        if trimmed_eq && raw_diff {
+            hits.push(i);
+            if hits.len() >= 16 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    hits
+}
+
+/// Detects when a failed literal target matches file lines modulo leading/trailing whitespace
+/// (e.g. tab-vs-space or indentation width mismatch), within a bounded line scan budget.
+pub(crate) fn detect_whitespace_mismatch_hint(
+    normalized_content: &str,
+    norm_target: &str,
+    window_start: usize,
+    window_end: usize,
+    has_range: bool,
+    line_starts: &[usize],
+) -> Option<String> {
+    let body = norm_target.strip_suffix('\n').unwrap_or(norm_target);
+    let target_lines: Vec<&str> = body.split('\n').collect();
+    let target_trimmed: Vec<&str> = target_lines.iter().map(|l| l.trim()).collect();
+    if !target_trimmed.iter().any(|l| !l.is_empty()) {
+        return None;
+    }
+
+    let file_lines = split_content_lines(normalized_content);
+    if file_lines.len() < target_lines.len() {
+        return None;
+    }
+
+    let win_start_idx = offset_to_line(line_starts, window_start)
+        .saturating_sub(1)
+        .min(file_lines.len());
+    let win_end_excl = if window_end >= normalized_content.len() {
+        file_lines.len()
+    } else {
+        offset_to_line(line_starts, window_end.saturating_sub(1)).min(file_lines.len())
+    };
+
+    let mut scope_prefix = "";
+    let mut hits = find_trimmed_line_matches(
+        &file_lines,
+        &target_lines,
+        &target_trimmed,
+        win_start_idx,
+        win_end_excl,
+    );
+    if hits.is_empty() && has_range {
+        hits = find_trimmed_line_matches(
+            &file_lines,
+            &target_lines,
+            &target_trimmed,
+            0,
+            file_lines.len(),
+        );
+        if !hits.is_empty() {
+            scope_prefix = " outside range";
+        }
+    }
+    let &first_idx = hits.first()?;
+    let reasons = analyze_whitespace_mismatch_reasons(
+        &target_lines,
+        &file_lines[first_idx..first_idx + target_lines.len()],
+    );
+    if reasons.is_empty() {
+        return None;
+    }
+    let start_ln = first_idx + 1;
+    let end_ln = first_idx + target_lines.len();
+    let loc = if start_ln == end_ln {
+        format!("L{start_ln}")
+    } else {
+        format!("L{start_ln}-L{end_ln}")
+    };
+    let more_suffix = if hits.len() > 1 {
+        format!(" (+{} more)", hits.len() - 1)
+    } else {
+        String::new()
+    };
+    let only_trailing = reasons.len() == 1 && reasons[0] == "trailing whitespace differs";
+    let advice = if only_trailing {
+        "Match trailing whitespace or inspect nearby lines."
+    } else {
+        "Match file indentation (→ = tab) or retry with ignoreIndentation: true."
+    };
+    Some(format!(
+        "Whitespace mismatch{scope_prefix} at {loc}{more_suffix}: {}. {advice}",
+        reasons.join("; ")
+    ))
 }
 
 pub(crate) fn detect_eof_trailing_newline_mismatch_hint(

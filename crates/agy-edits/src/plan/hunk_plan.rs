@@ -6,8 +6,9 @@ use crate::plan::closest_region::{
     format_nearby_lines,
 };
 use crate::plan::diagnostics::{
-    compute_line_starts, detect_eof_trailing_newline_mismatch_hint, format_match_line_range,
-    get_content_line_count, get_line_window_offsets, offset_to_line,
+    compute_line_starts, detect_eof_trailing_newline_mismatch_hint,
+    detect_whitespace_mismatch_hint, format_match_line_range, get_content_line_count,
+    get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, disambiguate_by_start_line_only,
@@ -41,6 +42,20 @@ pub(crate) fn count_lines(text: &str) -> usize {
 }
 
 fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
+    let ws_hint = if !ctx.hunk.ignore_indentation {
+        detect_whitespace_mismatch_hint(
+            ctx.normalized_content,
+            ctx.norm_target,
+            ctx.window_start,
+            ctx.window_end,
+            ctx.has_range,
+            ctx.line_starts,
+        )
+        .map(|h| format!("\n  {h}"))
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
         ctx.normalized_content,
         ctx.norm_target,
@@ -53,7 +68,7 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
     if !ctx.has_range {
         let snippet =
             find_closest_region_snippet(ctx.normalized_content, ctx.norm_target, None, None);
-        return format!("{snippet}{eof_nl_hint}");
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
     }
 
     let mut global_offsets = Vec::new();
@@ -96,7 +111,7 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
                 "",
             );
         }
-        return format!("{snippet}{eof_nl_hint}");
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
     }
 
     if clamped_end.saturating_sub(eff_start) + 1 > MAX_NEARBY_LINES - 4 {
@@ -118,7 +133,7 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
                 "",
             );
         }
-        return format!("{snippet}{eof_nl_hint}");
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
     }
 
     let inline_diff = find_closest_region_inline_diff(
@@ -133,7 +148,7 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
         Some(clamped_end),
         &inline_diff,
     );
-    format!("{nearby}{eof_nl_hint}")
+    format!("{ws_hint}{nearby}{eof_nl_hint}")
 }
 
 fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
@@ -211,15 +226,29 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
             .collect();
         if let Some((chosen_idx, note)) = disambiguate_by_start_line_only(ctx.hunk, &match_lines) {
             let start = found_offsets[chosen_idx];
-            return SingleHunkOutcome::Matched {
-                spans: vec![MatchSpan {
-                    start,
-                    end: start + ctx.norm_target.len(),
-                    replacement: ctx.norm_replacement.to_string(),
-                    hunk_index: ctx.idx,
-                }],
-                notes: vec![note],
-            };
+            let chosen_line = match_lines[chosen_idx];
+            let step = ctx.normalized_content[start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            let overlap_start = start + step;
+            let has_same_line_overlap = overlap_start + ctx.norm_target.len() <= ctx.window_end
+                && ctx.normalized_content[overlap_start..ctx.window_end]
+                    .find(ctx.norm_target)
+                    .is_some_and(|rel| {
+                        offset_to_line(ctx.line_starts, overlap_start + rel) == chosen_line
+                    });
+            if !has_same_line_overlap {
+                return SingleHunkOutcome::Matched {
+                    spans: vec![MatchSpan {
+                        start,
+                        end: start + ctx.norm_target.len(),
+                        replacement: ctx.norm_replacement.to_string(),
+                        hunk_index: ctx.idx,
+                    }],
+                    notes: vec![note],
+                };
+            }
         }
         let lines = found_offsets
             .iter()

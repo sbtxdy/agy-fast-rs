@@ -363,6 +363,12 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
         "committed edit with failed inline verify must keep is_error == false: {}",
         fix_forward.text
     );
+    let first_line = fix_forward.text.lines().next().unwrap_or("");
+    assert!(
+        first_line.contains("[VERIFY FAIL") && first_line.contains("— fix before proceeding]"),
+        "expected prominent line-1 VERIFY FAIL badge, got first line: {first_line:?}\nfull:\n{}",
+        fix_forward.text
+    );
     assert!(fix_forward.text.contains("Verify [FAIL"));
     assert!(
         fix_forward
@@ -373,7 +379,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
     );
     assert_eq!(fs::read_to_string(&file).expect("read"), "alpha = 2\n");
 
-    // 5. Passing inline verify keeps standard Verify header without fix-forward tag
+    // 5. Passing inline verify keeps standard Verify header without fix-forward tag or fail badge
     let passed = run_apply_edits(
         json!({
             "edits": [{
@@ -389,6 +395,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
     assert!(!passed.is_error, "expected pass: {}", passed.text);
     assert!(passed.text.contains("Verify [PASS"));
     assert!(!passed.text.contains("[effects: applied"));
+    assert!(!passed.text.contains("fix before proceeding"));
     assert_eq!(fs::read_to_string(&file).expect("read"), "alpha = 3\n");
 }
 
