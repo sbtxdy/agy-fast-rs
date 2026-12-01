@@ -40,7 +40,6 @@ const BASELINE_EXEMPTIONS = {
   badNames: [],
   prodUnwrap: [],
   intraCrateCycles: [
-    "agyrs-edits: plan -> render -> plan",
     "agyrs-outline: lightweight -> ts -> lightweight",
     "agyrs-search: ast -> scan -> ast",
     "agyrs-search: render -> scan -> render",

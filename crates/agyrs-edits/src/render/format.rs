@@ -1,6 +1,7 @@
 //! Result summary, error bullet packing, best-effort partial output, and write-failure formatting.
 
 use crate::commit::transaction::{CommitWriteError, RollbackFailure};
+use crate::plan::syntax_check::{SyntaxWarningEntry, format_issue_line};
 use crate::types::{PlanKind, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
@@ -394,4 +395,26 @@ pub(crate) fn format_write_failure_text(err: &CommitWriteError, max_bytes: usize
 
 fn format_rollback_failure_item(failure: &RollbackFailure) -> String {
     format!("{}: {}", failure.path, failure.reason)
+}
+
+pub(crate) fn format_syntax_warnings_section(
+    warnings: &[SyntaxWarningEntry],
+    max_bytes: usize,
+) -> String {
+    if warnings.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let heading = format!("\n\nSyntax warnings ({} issue(s)):", warnings.len());
+    let bullets: Vec<String> = warnings
+        .iter()
+        .map(|w| format_issue_line("- ", &w.rel_path, &w.issue, ": "))
+        .collect();
+    let full = format!("{heading}\n{}", bullets.join("\n"));
+    if full.len() <= max_bytes {
+        return full;
+    }
+    pack_lines_within_bytes(&format!("{heading}\n"), &bullets, max_bytes, |rem| {
+        format!("\n... (+{rem} more syntax warning(s) omitted)")
+    })
+    .unwrap_or_else(|| truncate_with_byte_notice(&full, max_bytes))
 }

@@ -4,9 +4,11 @@ pub(crate) mod diff;
 pub(crate) mod format;
 pub(crate) mod inline_verify;
 
-use crate::plan::syntax_check::{SyntaxWarningEntry, format_syntax_warnings_section};
+use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
-use crate::render::format::{SummaryOmitReason, compact_summary_lines_to_bytes};
+use crate::render::format::{
+    SummaryOmitReason, compact_summary_lines_to_bytes, format_syntax_warnings_section,
+};
 use crate::types::PlannedWrite;
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
