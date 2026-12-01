@@ -11,6 +11,7 @@ use super::engine::{
 };
 use super::glob_filter::{
     ParsedGlobFilter, build_glob_path_mismatch_hint, parse_glob_filter, resolve_unignored_dirs,
+    should_skip_lockfile,
 };
 use super::matcher::{CompiledMatcher, FileTypeMatcher, compile_matcher};
 use super::walk::{WalkOptions, WalkResult, walk_files};
@@ -333,6 +334,9 @@ pub(crate) fn run_fused_text_group(
     for (raw_rel, target) in master_entries {
         let mut mask = 0u32;
         for (q_idx, item) in active_items.iter().enumerate() {
+            if should_skip_lockfile(&item.query, &raw_rel) {
+                continue;
+            }
             if !item.type_matcher.matches(&raw_rel) {
                 continue;
             }

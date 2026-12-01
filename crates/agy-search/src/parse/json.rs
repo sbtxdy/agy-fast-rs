@@ -206,6 +206,8 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         }
     };
 
+    let default_case_sensitive = query_type != SearchQueryType::Glob;
+
     validate_and_normalize_query(SearchQuery {
         query_type,
         pattern,
@@ -215,7 +217,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         multiline: parse_opt_bool(raw, "multiline", false)?,
         output_mode,
         sort_by,
-        case_sensitive: parse_opt_bool(raw, "caseSensitive", true)?,
+        case_sensitive: parse_opt_bool(raw, "caseSensitive", default_case_sensitive)?,
         context_lines: parse_optional_usize(raw.get("contextLines")).unwrap_or(0),
         max_results: parse_optional_usize(raw.get("maxResults")).unwrap_or(DEFAULT_MAX_RESULTS),
         max_line_chars: parse_optional_usize(raw.get("maxLineChars"))

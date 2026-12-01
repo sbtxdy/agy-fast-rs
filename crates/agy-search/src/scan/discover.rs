@@ -1,7 +1,9 @@
 //! Target file discovery, shared walk setup, and single-file preflight for `text` / `regex` searches.
 
 use super::decode::is_single_file_binary;
-use super::glob_filter::{ParsedGlobFilter, build_glob_path_mismatch_hint, resolve_unignored_dirs};
+use super::glob_filter::{
+    ParsedGlobFilter, build_glob_path_mismatch_hint, resolve_unignored_dirs, should_skip_lockfile,
+};
 use super::matcher::FileTypeMatcher;
 use super::walk::{WalkOptions, walk_files};
 use crate::parse::types::{
@@ -145,6 +147,9 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
     let rel_prefix = relative_prefix(p.base_cwd, p.search_root);
     let display_prefix = rel_prefix.as_deref().filter(|s| !s.is_empty());
     let matches_file = |rel_posix: &str, is_dir: bool| {
+        if !is_dir && should_skip_lockfile(p.query, rel_posix) {
+            return false;
+        }
         if !p.type_matcher.matches(rel_posix) {
             return false;
         }

@@ -30,11 +30,12 @@ use crate::scan::fused::{
 use crate::scan::git::run_git_query;
 use crate::scan::glob::run_glob_query;
 use crate::scan::indexed::{
-    IndexedTextSearchParams, try_run_indexed_glob, try_run_indexed_text_or_regex,
+    IndexedTextSearchParams, eligible_repo_sub_prefix, try_run_indexed_glob,
+    try_run_indexed_text_or_regex,
 };
 use agy_core::args::{parse_clamped_usize, with_validation_example};
 use agy_core::encoding::RequestedEncoding;
-use agy_core::paths::{resolve_path, validate_existing_dir};
+use agy_core::paths::{resolve_checked_path, validate_existing_dir};
 use agy_core::rayon_bridge::spawn_rayon;
 use agy_core::workspace::{RepoHandle, WorkspaceEngine};
 use agy_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -63,6 +64,15 @@ struct ResolvedQueryParams {
     walk_cache: BatchWalkCache,
 }
 
+fn resolve_search_path(raw: &str, base_cwd: &Path) -> Result<PathBuf, String> {
+    let resolved = resolve_checked_path(raw, base_cwd)?;
+    if resolved.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
+    } else {
+        Ok(resolved)
+    }
+}
+
 async fn execute_parsed_query(
     header: String,
     query: SearchQuery,
@@ -73,7 +83,10 @@ async fn execute_parsed_query(
     walk_cache: BatchWalkCache,
 ) -> ExecutedQuerySection {
     let search_root = match query.path.as_deref() {
-        Some(p) => resolve_path(p, &base_cwd),
+        Some(p) => match resolve_search_path(p, &base_cwd) {
+            Ok(path) => path,
+            Err(msg) => return ExecutedQuerySection::err(header, &msg),
+        },
         None => base_cwd.clone(),
     };
 
@@ -210,11 +223,14 @@ fn execute_indexed_batch(
     // Pre-sync each unique tracked repo ONCE before fanning out all queries in parallel.
     let mut repo_plan: HashMap<PathBuf, (Arc<RepoHandle>, bool)> = HashMap::new();
     for (_, _, query, search_root, _) in &candidates {
+        let root_key = engine.resolve_tracked_root(search_root);
+        if eligible_repo_sub_prefix(&root_key, search_root).is_none() {
+            continue;
+        }
         let needs_content = matches!(
             query.query_type,
             SearchQueryType::Text | SearchQueryType::Regex
         );
-        let root_key = engine.resolve_tracked_root(search_root);
         let entry = repo_plan
             .entry(root_key)
             .or_insert_with(|| (engine.get_or_create_repo(search_root), false));
@@ -330,7 +346,14 @@ async fn run_prepared_queries(
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
-    let validated_cwd = match validate_existing_dir(base_cwd, "cwd") {
+    let checked_cwd = match base_cwd.to_str() {
+        Some(raw_cwd) => match resolve_search_path(raw_cwd, Path::new(".")) {
+            Ok(path) => path,
+            Err(err) => return ToolOutput::err(err),
+        },
+        None => base_cwd.to_path_buf(),
+    };
+    let validated_cwd = match validate_existing_dir(&checked_cwd, "cwd") {
         Ok(dir) => dir,
         Err(err) => return ToolOutput::err(err),
     };
@@ -356,7 +379,13 @@ async fn run_prepared_queries(
             }
             PreparedQuery::Ready { header, query } => {
                 let search_root = match query.path.as_deref() {
-                    Some(p) => resolve_path(p, &validated_cwd),
+                    Some(p) => match resolve_search_path(p, &validated_cwd) {
+                        Ok(path) => path,
+                        Err(msg) => {
+                            executed[idx] = Some(ExecutedQuerySection::err(header, &msg));
+                            continue;
+                        }
+                    },
                     None => validated_cwd.clone(),
                 };
                 if total_slots == 1 && workspace_engine.is_none() {

@@ -6,6 +6,7 @@ mod audit_regressions;
 mod coverage_and_glob_kind;
 mod glob_filters_depth_and_omitted;
 mod glob_git_budget;
+mod indexed_lockfile_and_paths;
 mod paths_encoding_and_omitted;
 mod search_and_parse;
 

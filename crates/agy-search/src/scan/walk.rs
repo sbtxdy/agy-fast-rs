@@ -6,8 +6,8 @@ use crate::parse::types::{
     GlobKind, MAX_MAX_DEPTH, MAX_SKIP_SAMPLES, QueryBudget, relative_prefix,
 };
 use agy_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, strip_windows_verbatim,
-    to_posix_path,
+    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
+    strip_windows_verbatim, to_posix_path,
 };
 use ignore::{WalkBuilder, WalkState};
 use ignore::gitignore::GitignoreBuilder;
@@ -62,21 +62,12 @@ pub struct WalkResult {
 }
 
 
-pub(crate) fn explicit_path_penetrates_ignored(search_root: &Path, base_cwd: &Path) -> bool {
-    if let Some(rel) = relative_prefix(base_cwd, search_root) {
-        for seg in rel.split('/').filter(|s| !s.is_empty()) {
-            if seg.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&seg) {
-                return true;
-            }
-        }
-    } else if let Some(name) = search_root.file_name().map(|n| n.to_string_lossy())
-        && (name.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&name.as_ref()))
-    {
-        return true;
-    }
-
+pub(crate) fn path_ignored_by_ancestor_gitignore(search_root: &Path, base_cwd: &Path) -> bool {
     let git_root = find_git_root(search_root);
     let stop_at = git_root.as_deref().unwrap_or(base_cwd);
+    if rel_posix_under(stop_at, search_root).is_none_or(|r| r.is_empty()) {
+        return false;
+    }
     let mut ancestor = search_root.parent();
     while let Some(dir) = ancestor {
         for ignore_name in [".gitignore", ".ignore"] {
@@ -95,12 +86,28 @@ pub(crate) fn explicit_path_penetrates_ignored(search_root: &Path, base_cwd: &Pa
                 }
             }
         }
-        if dir == stop_at {
+        if dir == stop_at || rel_posix_under(stop_at, dir).is_none_or(|r| r.is_empty()) {
             break;
         }
         ancestor = dir.parent();
     }
     false
+}
+
+pub(crate) fn explicit_path_penetrates_ignored(search_root: &Path, base_cwd: &Path) -> bool {
+    if let Some(rel) = relative_prefix(base_cwd, search_root) {
+        for seg in rel.split('/').filter(|s| !s.is_empty()) {
+            if seg.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&seg) {
+                return true;
+            }
+        }
+    } else if let Some(name) = search_root.file_name().map(|n| n.to_string_lossy())
+        && (name.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&name.as_ref()))
+    {
+        return true;
+    }
+
+    path_ignored_by_ancestor_gitignore(search_root, base_cwd)
 }
 
 fn resolve_walk_canon_path(
@@ -144,9 +151,12 @@ where
         return result;
     }
 
-    let penetrate_ignored = opts.explicit_path
-        && !opts.include_ignored
-        && explicit_path_penetrates_ignored(opts.search_root, opts.base_cwd);
+    let penetrate_ignored = !opts.include_ignored
+        && if opts.explicit_path {
+            explicit_path_penetrates_ignored(opts.search_root, opts.base_cwd)
+        } else {
+            path_ignored_by_ancestor_gitignore(opts.search_root, opts.base_cwd)
+        };
     let in_git_repo = find_git_root(opts.search_root).is_some();
 
     let effective_depth = opts

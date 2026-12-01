@@ -1,6 +1,7 @@
 //! Comma-separated glob filter parsing with `!` negation and hidden/ignored dir detection.
 
-use crate::parse::types::GlobKind;
+use crate::parse::types::{GlobKind, SearchQuery, SearchQueryType};
+use agy_core::lang::is_lockfile_path;
 use agy_core::paths::{DEFAULT_IGNORE_DIRS, to_posix_path};
 use globset::{GlobBuilder, GlobMatcher};
 use std::collections::HashSet;
@@ -208,6 +209,70 @@ pub fn glob_targets_dir(glob: &str, dir: &str) -> bool {
     to_posix_path(glob)
         .split(['/', ',', '{', '}'])
         .any(|seg| seg == dir)
+}
+
+const LOCKFILE_GLOB_MARKERS: &[&str] = &[
+    ".lock",
+    "*lock",
+    "lockfile",
+    "-lock.",
+    "-lock*",
+    "lock.json",
+    "lock.yaml",
+    "lock.yml",
+    "lock.toml",
+    "lock.hcl",
+    "locks",
+    "shrinkwrap",
+    "go.sum",
+    ".sum",
+];
+
+/// Returns `true` when any positive (non-`!`) segment in `raw_glob` explicitly targets lockfiles
+/// (e.g. `*.lock`, `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`), rather than
+/// generic wildcards like `*`, `**/*`, `*.json`, or `*.yaml`.
+pub(crate) fn glob_explicitly_targets_lockfile(raw_glob: Option<&str>) -> bool {
+    let Some(raw) = raw_glob else {
+        return false;
+    };
+    split_top_level_glob_list(raw).into_iter().any(|part| {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            return false;
+        }
+        let lower = to_posix_path(trimmed).to_ascii_lowercase();
+        LOCKFILE_GLOB_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+    })
+}
+
+fn file_type_explicitly_targets_lockfile(file_type: Option<&str>) -> bool {
+    let Some(raw) = file_type else {
+        return false;
+    };
+    let key = raw.trim().trim_start_matches('.');
+    key.eq_ignore_ascii_case("lock")
+        || key.eq_ignore_ascii_case("lockb")
+        || key.eq_ignore_ascii_case("sum")
+}
+
+/// Returns `true` when `rel_posix` is a known package-manager lockfile that should be skipped by
+/// default during `text`/`regex` directory searches (consistent across indexed and disk scanners).
+pub(crate) fn should_skip_lockfile(query: &SearchQuery, rel_posix: &str) -> bool {
+    if query.include_ignored
+        || !matches!(
+            query.query_type,
+            SearchQueryType::Text | SearchQueryType::Regex
+        )
+    {
+        return false;
+    }
+    if !is_lockfile_path(Path::new(rel_posix)) {
+        return false;
+    }
+    !glob_explicitly_targets_lockfile(query.glob.as_deref())
+        && !file_type_explicitly_targets_lockfile(query.file_type.as_deref())
 }
 
 pub fn parse_glob_filter(

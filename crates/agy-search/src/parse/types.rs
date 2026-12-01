@@ -18,7 +18,8 @@ pub const DEFAULT_MAX_LINE_CHARS: usize = 240;
 pub const MIN_MAX_DEPTH: usize = 1;
 pub const MAX_MAX_DEPTH: usize = 32;
 
-pub const DIR_SEARCH_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const DIR_SEARCH_MAX_FILE_BYTES: usize =
+    agy_core::workspace::repo::MAX_INDEXED_FILE_BYTES as usize;
 pub const SINGLE_FILE_SEARCH_MAX_BYTES: usize = 50 * 1024 * 1024;
 pub const DIR_PER_FILE_CAP: usize = 50;
 pub const DEFAULT_WITH_STATS_MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
@@ -192,7 +193,7 @@ impl SearchQuery {
             multiline: false,
             output_mode: OutputMode::Content,
             sort_by: SortBy::Path,
-            case_sensitive: true,
+            case_sensitive: query_type != SearchQueryType::Glob,
             context_lines: 0,
             max_results: DEFAULT_MAX_RESULTS,
             max_line_chars: DEFAULT_MAX_LINE_CHARS,
