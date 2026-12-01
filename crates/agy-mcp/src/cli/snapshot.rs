@@ -1,7 +1,9 @@
 //! `agy-fast snapshot` CLI subcommand adapter.
 
 use super::CliOutcome;
-use super::common::{parse_int_flag, resolve_cli_cwd, split_flag, take_value};
+use super::common::{
+    parse_int_flag, resolve_cli_cwd, split_flag, take_value, unknown_option_error,
+};
 use super::help::subcommand_help_text;
 use agy_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
 use agy_snapshot::build_workspace_snapshot;
@@ -32,9 +34,7 @@ pub(crate) async fn run_snapshot_cli(args: &[String]) -> Result<CliOutcome, CliO
                 git_timeout_ms = parse_int_flag(&raw, "--git-timeout-ms", 50, 30_000)?;
             }
             other if other.starts_with('-') => {
-                return Err(CliOutcome::usage_err(format!(
-                    "Error: unknown option '{other}' for `snapshot`. Run `agy-fast snapshot --help`."
-                )));
+                return Err(unknown_option_error("snapshot", other));
             }
             pos => {
                 if dir_arg.is_some() {

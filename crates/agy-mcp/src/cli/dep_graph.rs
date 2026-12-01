@@ -2,7 +2,7 @@
 
 use super::common::{
     CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag, resolve_cli_cwd, split_flag,
-    take_value,
+    take_value, unknown_option_error,
 };
 use super::help::subcommand_help_text;
 use agy_analyze::{
@@ -63,9 +63,7 @@ pub(crate) async fn run_dep_graph_cli(
             "--external" | "--include-external" => include_external = true,
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
             other if other.starts_with('-') => {
-                return Err(CliOutcome::usage_err(format!(
-                    "Error: unknown option '{other}' for `dep-graph`. Run `agy-fast dep-graph --help`."
-                )));
+                return Err(unknown_option_error("dep-graph", other));
             }
             pos => paths.push(pos.to_string()),
         }

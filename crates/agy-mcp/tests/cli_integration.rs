@@ -36,10 +36,26 @@ impl Drop for TempDirGuard {
 }
 
 fn run_bin(args: &[&str], cwd: Option<&Path>, stdin_bytes: Option<&[u8]>) -> Output {
+    run_bin_with_env(args, cwd, stdin_bytes, &[], &[])
+}
+
+fn run_bin_with_env(
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    set_envs: &[(&str, &str)],
+    remove_envs: &[&str],
+) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    for key in remove_envs {
+        cmd.env_remove(key);
+    }
+    for (k, v) in set_envs {
+        cmd.env(k, v);
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_bytes.is_some() {
@@ -726,4 +742,82 @@ fn cli_regressions_diff_impact_ext_diff_single_json_cwd_and_flag_checks() {
     // apply --max-verify-chars below MIN_VERIFY_MAX_CHARS (200) must exit 2.
     let bad_mvc = run_bin(&["apply", "--max-verify-chars", "50"], Some(root), Some(b"[]"));
     assert_eq!(bad_mvc.status.code(), Some(2), "stderr: {}", stderr_str(&bad_mvc));
+}
+
+#[test]
+fn apply_cwd_boundary_blocks_by_default_and_allows_env_opt_out() {
+    let parent = TempDirGuard::new("apply-cwd-env");
+    let ws = parent.path().join("ws");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    let target = outside.join("ext.txt");
+    std::fs::write(&target, "val = 1\n").expect("seed ext.txt");
+
+    let payload = json!({
+        "edits": [{
+            "path": "../outside/ext.txt",
+            "hunks": [{ "target": "val = 1", "replacement": "val = 2" }]
+        }]
+    })
+    .to_string();
+
+    // 1. Default (env unset): rejected with exit 1 and 0 disk changes.
+    let blocked = run_bin_with_env(
+        &["apply", "--json-stdin"],
+        Some(&ws),
+        Some(payload.as_bytes()),
+        &[],
+        &["AGY_FAST_ALLOW_OUTSIDE_CWD"],
+    );
+    assert_eq!(blocked.status.code(), Some(1), "stderr: {}", stderr_str(&blocked));
+    assert!(
+        stderr_str(&blocked).contains("outside workspace cwd")
+            && stderr_str(&blocked).contains("AGY_FAST_ALLOW_OUTSIDE_CWD=1"),
+        "stderr: {}",
+        stderr_str(&blocked)
+    );
+    assert_eq!(std::fs::read_to_string(&target).expect("unchanged"), "val = 1\n");
+
+    // 2. With AGY_FAST_ALLOW_OUTSIDE_CWD=1: succeeds with exit 0.
+    let allowed = run_bin_with_env(
+        &["apply", "--json-stdin"],
+        Some(&ws),
+        Some(payload.as_bytes()),
+        &[("AGY_FAST_ALLOW_OUTSIDE_CWD", "1")],
+        &[],
+    );
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "stdout={}, stderr={}",
+        stdout_str(&allowed),
+        stderr_str(&allowed)
+    );
+    assert_eq!(std::fs::read_to_string(&target).expect("updated"), "val = 2\n");
+}
+
+#[test]
+fn cli_mcp_flag_misuse_emits_actionable_hints() {
+    let ws = TempDirGuard::new("cli-mcp-hints");
+    let cases: &[(&[&str], &str)] = &[
+        (&["search", "--outputMode", "summary", "foo"], "'--mode'"),
+        (&["search", "--maxResults", "10", "foo"], "'--max-results'"),
+        (&["outline", "--exportedOnly", "a.rs"], "'--exported'"),
+        (&["apply", "--dryRun"], "'--dry-run'"),
+        (&["apply", "--maxChars", "1000"], "'--max-verify-chars <N>'"),
+        (&["snapshot", "--maxChars", "1000"], "'--max-bytes <N>'"),
+        (&["diff-impact", "--withCallers"], "'--with-callers'"),
+        (&["dep-graph", "--detectCycles", "a.rs"], "'--no-cycles'"),
+        (&["search", "--toolSummary", "hi", "foo"], "MCP-only metadata"),
+    ];
+    for (args, expected_hint) in cases {
+        let out = run_bin(args, Some(ws.path()), None);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}, stderr={}", stderr_str(&out));
+        let err = stderr_str(&out);
+        assert!(
+            err.contains("Hint:") && err.contains(expected_hint),
+            "args={args:?}, expected {expected_hint} in stderr: {err}"
+        );
+    }
 }

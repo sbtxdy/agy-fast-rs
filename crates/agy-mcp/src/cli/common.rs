@@ -194,6 +194,97 @@ impl CommonCliFlags {
     }
 }
 
+pub(crate) fn unknown_option_error(subcmd: &str, flag: &str) -> CliOutcome {
+    let hint = mcp_camel_flag_hint(subcmd, flag);
+    let msg = match hint {
+        Some(h) => format!(
+            "Error: unknown option '{flag}' for `{subcmd}`. {h} Run `agy-fast {subcmd} --help`."
+        ),
+        None => format!(
+            "Error: unknown option '{flag}' for `{subcmd}`. Run `agy-fast {subcmd} --help`."
+        ),
+    };
+    CliOutcome::usage_err(msg)
+}
+
+fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
+    match flag {
+        "--maxChars" if matches!(subcmd, "search" | "outline" | "diff-impact" | "dep-graph") => {
+            Some("Hint: MCP field 'maxChars' maps to CLI flag '--max-chars'.")
+        }
+        "--maxChars" if subcmd == "apply" => {
+            Some("Hint: `apply` uses '--max-verify-chars <N>' or '--max-bytes <N>'.")
+        }
+        "--maxChars" if subcmd == "snapshot" => {
+            Some("Hint: `snapshot` uses '--max-bytes <N>'.")
+        }
+        "--maxBytes" => Some("Hint: use '--max-bytes'."),
+        "--toolSummary" => Some("Hint: 'toolSummary' is MCP-only metadata; omit it in CLI."),
+        "--queries" if subcmd == "search" => {
+            Some("Hint: pass batch queries JSON via --json-stdin or --json-file <FILE>.")
+        }
+        "--edits" if subcmd == "apply" => {
+            Some("Hint: pass edits JSON via --json-stdin or --json-file <FILE>.")
+        }
+        "--paths" if matches!(subcmd, "outline" | "diff-impact" | "dep-graph") => {
+            Some("Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.")
+        }
+        "--outputMode" if subcmd == "search" => Some("Hint: use '-m' / '--mode'."),
+        "--fileType" if subcmd == "search" => Some("Hint: use '--file-type'."),
+        "--sortBy" if subcmd == "search" => Some("Hint: use '--sort'."),
+        "--caseSensitive" if subcmd == "search" => {
+            Some("Hint: use '--case-sensitive' (-s) or '--ignore-case' (-i).")
+        }
+        "--contextLines" if subcmd == "search" => Some("Hint: use '-C' / '--context'."),
+        "--maxResults" if subcmd == "search" => Some("Hint: use '--max-results'."),
+        "--maxLineChars" if subcmd == "search" => Some("Hint: use '--max-line-chars'."),
+        "--maxDepth" if subcmd == "search" => Some("Hint: use '--max-depth'."),
+        "--includeIgnored" if subcmd == "search" => Some("Hint: use '--include-ignored'."),
+        "--withStats" if subcmd == "search" => Some("Hint: use '--with-stats'."),
+        "--wordBoundary" if subcmd == "search" => Some("Hint: use '-w' / '--word'."),
+        "--enclosingRole" if subcmd == "search" => Some("Hint: use '--role'."),
+        "--excludeComments" if subcmd == "search" => {
+            Some("Hint: use '--no-comments' (or '--code-only').")
+        }
+        "--excludeStrings" if subcmd == "search" => {
+            Some("Hint: use '--no-strings' (or '--code-only').")
+        }
+        "--exportedOnly" if subcmd == "outline" => Some("Hint: use '-e' / '--exported'."),
+        "--includeBody" if subcmd == "outline" => {
+            Some("Hint: use '--include-body' (or '--body').")
+        }
+        "--dryRun" if subcmd == "apply" => Some("Hint: use '--dry-run'."),
+        "--bestEffort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
+        "--showDiff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
+        "--syntaxCheck" if subcmd == "apply" => {
+            Some("Hint: use '--syntax-check <off|warn|strict>'.")
+        }
+        "--rollbackOnVerifyFail" if subcmd == "apply" => {
+            Some("Hint: use '--rollback-on-verify-fail'.")
+        }
+        "--verifyTimeoutSec" if subcmd == "apply" => {
+            Some("Hint: use '--verify-timeout <SEC>'.")
+        }
+        "--maxVerifyChars" if subcmd == "apply" => {
+            Some("Hint: use '--max-verify-chars <N>'.")
+        }
+        "--withCallers" if subcmd == "diff-impact" => {
+            Some("Hint: use '--with-callers' or '--no-callers'.")
+        }
+        "--maxCallersPerSymbol" if subcmd == "diff-impact" => {
+            Some("Hint: use '--max-callers <N>'.")
+        }
+        "--detectCycles" if subcmd == "dep-graph" => {
+            Some("Hint: use '--cycles' or '--no-cycles'.")
+        }
+        "--includeExternal" if subcmd == "dep-graph" => Some("Hint: use '--external'."),
+        "--gitTimeoutMs" if subcmd == "snapshot" => {
+            Some("Hint: use '--git-timeout-ms <MS>'.")
+        }
+        _ => None,
+    }
+}
+
 pub fn split_flag(arg: &str) -> (&str, Option<&str>) {
     if let Some((k, v)) = arg.split_once('=')
         && k.starts_with('-')

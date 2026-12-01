@@ -2,6 +2,7 @@
 
 use super::common::{
     CliOutcome, CommonCliFlags, parse_int_flag, resolve_cli_cwd, split_flag, take_value,
+    unknown_option_error,
 };
 use super::help::subcommand_help_text;
 use agy_analyze::{
@@ -59,9 +60,7 @@ pub(crate) async fn run_diff_impact_cli(
             }
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
             other if other.starts_with('-') => {
-                return Err(CliOutcome::usage_err(format!(
-                    "Error: unknown option '{other}' for `diff-impact`. Run `agy-fast diff-impact --help`."
-                )));
+                return Err(unknown_option_error("diff-impact", other));
             }
             pos => paths.push(pos.to_string()),
         }

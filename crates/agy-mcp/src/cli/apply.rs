@@ -2,7 +2,7 @@
 
 use super::common::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag,
-    resolve_cli_cwd, split_flag, take_value,
+    resolve_cli_cwd, split_flag, take_value, unknown_option_error,
 };
 use super::help::subcommand_help_text;
 use agy_core::limits::{MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS};
@@ -63,6 +63,9 @@ pub(crate) async fn run_apply_cli(
                 )?);
             }
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, false, false)? => {}
+            other if other.starts_with('-') => {
+                return Err(unknown_option_error("apply", other));
+            }
             other => {
                 return Err(CliOutcome::usage_err(format!(
                     "Error: unexpected argument '{other}' for `apply`. Pass edits via --json-file <FILE> or --json-stdin."

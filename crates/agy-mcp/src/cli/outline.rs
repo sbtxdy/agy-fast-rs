@@ -2,6 +2,7 @@
 
 use super::common::{
     CliOutcome, CommonCliFlags, parse_encoding_flag, resolve_cli_cwd, split_flag, take_value,
+    unknown_option_error,
 };
 use super::help::subcommand_help_text;
 use agy_core::ToolRuntimeConfig;
@@ -52,9 +53,7 @@ pub(crate) async fn run_outline_cli(
             "--encoding" => encoding = Some(take_value(args, &mut i, inline_val, "--encoding")?),
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, false)? => {}
             other if other.starts_with('-') => {
-                return Err(CliOutcome::usage_err(format!(
-                    "Error: unknown option '{other}' for `outline`. Run `agy-fast outline --help`."
-                )));
+                return Err(unknown_option_error("outline", other));
             }
             pos => paths.push(pos.to_string()),
         }

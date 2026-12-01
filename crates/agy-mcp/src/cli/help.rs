@@ -115,6 +115,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: endTarget replaces a whole-line range; insert=before|after inserts whole lines.\n\
+             Writes and verify.cwd are confined to workspace --cwd by default (set AGY_FAST_ALLOW_OUTSIDE_CWD=1 to opt out).\n\
              \n\
              Options:\n\
                --json-file <FILE>       Read edit payload JSON from file\n\

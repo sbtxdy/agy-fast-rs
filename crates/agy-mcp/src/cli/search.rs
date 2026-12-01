@@ -2,7 +2,7 @@
 
 use super::common::{
     CliOutcome, CommonCliFlags, join_git_tokens, parse_encoding_flag, parse_enum_flag,
-    parse_int_flag, resolve_cli_cwd, split_flag, take_value,
+    parse_int_flag, resolve_cli_cwd, split_flag, take_value, unknown_option_error,
 };
 use super::help::subcommand_help_text;
 use agy_core::encoding::RequestedEncoding;
@@ -131,9 +131,7 @@ pub(crate) async fn run_search_cli(
             }
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
             other if other.starts_with('-') => {
-                return Err(CliOutcome::usage_err(format!(
-                    "Error: unknown option '{other}' for `search`. Run `agy-fast search --help`."
-                )));
+                return Err(unknown_option_error("search", other));
             }
             pos => positionals.push(pos.to_string()),
         }
