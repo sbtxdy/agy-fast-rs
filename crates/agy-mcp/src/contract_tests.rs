@@ -576,3 +576,143 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
         "apply_edits hunk schema properties drifted from HUNK_KEYS"
     );
 }
+
+#[test]
+fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
+    use std::path::Path;
+
+    const ANTIGRAVITY_RULE_CAP_BYTES: usize = 24_000;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root");
+
+    let read_utf8_no_bom = |rel: &str| -> (String, usize) {
+        let path = repo_root.join(rel);
+        let raw = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        assert!(
+            !raw.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "{rel} must be UTF-8 without BOM"
+        );
+        let len = raw.len();
+        let text = String::from_utf8(raw)
+            .unwrap_or_else(|e| panic!("{rel} must be valid UTF-8: {e}"));
+        (text, len)
+    };
+
+    // 1. plugin/plugin.json matches Cargo workspace version & logo asset exists.
+    let (manifest_raw, _) = read_utf8_no_bom("plugin/plugin.json");
+    let manifest: Value =
+        serde_json::from_str(&manifest_raw).expect("plugin/plugin.json valid JSON");
+    assert_eq!(
+        manifest["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "plugin/plugin.json version drifted from Cargo.toml workspace version"
+    );
+    let logo_rel = manifest["logo"]
+        .as_str()
+        .expect("plugin/plugin.json logo string");
+    assert!(
+        repo_root.join("plugin").join(logo_rel).is_file(),
+        "plugin logo asset missing: plugin/{logo_rel}"
+    );
+
+    // 2. plugin/mcp_config.template.json stays aligned with TOOL_SPECS and inline byte budget.
+    let (mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.template.json");
+    let mcp_tpl: Value =
+        serde_json::from_str(&mcp_tpl_raw).expect("plugin/mcp_config.template.json valid JSON");
+    let fast_srv = &mcp_tpl["mcpServers"]["fast"];
+    assert_eq!(fast_srv["command"].as_str(), Some("__AGY_FAST_BIN__"));
+
+    let args = fast_srv["args"]
+        .as_array()
+        .expect("mcp_config.template.json args array");
+    let tools_flag_idx = args
+        .iter()
+        .position(|v| v.as_str() == Some("--tools"))
+        .expect("mcp_config.template.json missing --tools flag");
+    let tools_csv = args
+        .get(tools_flag_idx + 1)
+        .and_then(Value::as_str)
+        .expect("mcp_config.template.json missing --tools value");
+    let expected_csv = TOOL_SPECS
+        .iter()
+        .map(|s| s.name)
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        tools_csv, expected_csv,
+        "plugin/mcp_config.template.json --tools list drifted from TOOL_SPECS"
+    );
+
+    let spec_names: BTreeSet<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
+    let eager_tools: BTreeSet<&str> = fast_srv["tools"]
+        .as_object()
+        .expect("mcp_config.template.json tools map")
+        .iter()
+        .filter_map(|(name, cfg)| {
+            assert!(
+                spec_names.contains(name.as_str()),
+                "unknown tool '{name}' in plugin/mcp_config.template.json"
+            );
+            cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str())
+        })
+        .collect();
+    let expected_eager: BTreeSet<&str> =
+        ["apply_edits", "batch_search", "quick_outline"].into_iter().collect();
+    assert_eq!(
+        eager_tools, expected_eager,
+        "plugin/mcp_config.template.json eager tool set drifted"
+    );
+
+    let max_inline_env = fast_srv["env"]["AGY_FAST_MAX_INLINE_BYTES"]
+        .as_str()
+        .expect("AGY_FAST_MAX_INLINE_BYTES env string")
+        .parse::<usize>()
+        .expect("AGY_FAST_MAX_INLINE_BYTES numeric");
+    assert_eq!(max_inline_env, DEFAULT_INLINE_MAX_BYTES);
+
+    // 3. plugin/hooks.template.json stays valid and targets `session-start`.
+    let (hooks_tpl_raw, _) = read_utf8_no_bom("plugin/hooks.template.json");
+    let hooks_tpl: Value =
+        serde_json::from_str(&hooks_tpl_raw).expect("plugin/hooks.template.json valid JSON");
+    let hook = &hooks_tpl["agy-fast-snapshot"]["SessionStart"][0];
+    assert_eq!(hook["type"].as_str(), Some("command"));
+    assert_eq!(
+        hook["command"].as_str(),
+        Some("__AGY_FAST_BIN_CMD__ session-start")
+    );
+    assert!(
+        hook["timeout"].as_u64().is_some_and(|t| t >= 1),
+        "plugin/hooks.template.json SessionStart timeout must be >= 1"
+    );
+
+    // 4. Root AGENTS.md, plugin rules/AGENTS.md, and all skills/*/SKILL.md stay under 24,000 B.
+    for rel in ["AGENTS.md", "rules/AGENTS.md"] {
+        let (_, bytes) = read_utf8_no_bom(rel);
+        assert!(
+            bytes < ANTIGRAVITY_RULE_CAP_BYTES,
+            "{rel} is {bytes} B, exceeding Antigravity's {ANTIGRAVITY_RULE_CAP_BYTES} B cap"
+        );
+    }
+
+    let skills_dir = repo_root.join("skills");
+    let mut skill_count = 0usize;
+    for entry in std::fs::read_dir(&skills_dir).expect("read skills/") {
+        let entry = entry.expect("skill dir entry");
+        if entry.file_type().expect("file_type").is_dir() {
+            skill_count += 1;
+            let name = entry.file_name();
+            let rel = format!("skills/{}/SKILL.md", name.to_string_lossy());
+            let (_, bytes) = read_utf8_no_bom(&rel);
+            assert!(
+                bytes < ANTIGRAVITY_RULE_CAP_BYTES,
+                "{rel} is {bytes} B, exceeding Antigravity's {ANTIGRAVITY_RULE_CAP_BYTES} B cap"
+            );
+        }
+    }
+    assert!(skill_count >= 1, "expected at least one skill under skills/");
+}

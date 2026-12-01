@@ -13,6 +13,8 @@
  *   S7: `session-start` hook latency, UTF-8 byte ceiling, and fail-open safety
  *   S8: Dual-shell CLI subcommand & exit-code contracts
  *   S9: End-to-end regressions & features (B1-B11, U1-U6, F1-F5)
+ *   S10: Deep audit regressions (#1-#19, NF1-NF3)
+ *   S11: Plugin sync script dry-run, spaced-path templates, stale cleanup & locked hot-swap
  *
  * Usage:
  *   node tests/run-blackbox-stress.mjs [--json] [--bin <PATH>]
@@ -25,6 +27,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { s10Audit20261201 } from "./s10-audit-2026-12-01.mjs";
+import { s11PluginPackagingAndSync } from "./s11-plugin-sync.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUST_ROOT = path.resolve(__dirname, "..");
@@ -765,6 +768,11 @@ async function main() {
 
   const s7 = s7SessionStartHook();
   const s8 = s8CliDualShellContracts();
+  const s11 = await s11PluginPackagingAndSync({
+    repoRoot: RUST_ROOT,
+    binPath: RUST_BIN,
+    makeTmpDir,
+  });
 
   const report = {
     ok: true,
@@ -781,13 +789,14 @@ async function main() {
       s8_cli_dual_shell_contracts: s8,
       s9_regressions_and_new_features: s9,
       s10_audit_2026_12_01: s10,
+      s11_plugin_packaging_and_sync: s11,
     },
   };
 
   if (JSON_MODE) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`PASS: all 10 self-contained black-box scenarios succeeded in ${report.totalElapsedSec}s`);
+    console.log(`PASS: all 11 self-contained black-box scenarios succeeded in ${report.totalElapsedSec}s`);
     console.log(`  S1 MCP 40-way concurrent ping : ${s1.concurrent40Ms} ms`);
     console.log(`  S2 batch_search 20q + AST     : ${s2.batch20Ms} ms`);
     console.log(`  S3 outline 12 langs / 6k body : ${s3.multi12Ms} ms / ${s3.hugeBodyMs} ms`);
@@ -798,6 +807,7 @@ async function main() {
     console.log(`  S8 CLI dual-shell contracts   : ${s8.version}`);
     console.log(`  S9 regressions B1-B11/U1-6/F1-5: ok`);
     console.log(`  S10 audit 2026-12-01 #1-#19+NF: ok`);
+    console.log(`  S11 plugin sync (${s11.platform}${s11.lockedHotSwapTested ? ", locked hot-swap" : ""}): ${s11.elapsedMs} ms`);
   }
 }
 
