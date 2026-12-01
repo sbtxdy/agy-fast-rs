@@ -10,7 +10,7 @@
 ## 2. 可量化达标标准（Success Metrics）
 
 - **MCP Schema 字节预算（由 `contract_tests` 硬校验）**：
-  - Eager 工具：`batch_search <= 1570 B`、`apply_edits <= 1490 B`、`quick_outline <= 880 B`（Eager 总计 `<= 3860 B`）。
+  - Eager 工具：`batch_search <= 1570 B`、`apply_edits <= 1650 B`（含 `verify` 字符串/对象双形态定义）、`quick_outline <= 880 B`（Eager 总计 `<= 4020 B`）。
   - Lazy 工具：`diff_impact <= 640 B`、`dep_graph <= 725 B`（Lazy 总计 `<= 1340 B`）。
 - **启动速度与无挂死退出**：`--version`、`--help` 与参数用法错误完全不初始化 Tokio；CLI 与 `session-start` 刷新输出后立即退出；`session-start` 严格 `<= 2,800 B` UTF-8（`MAX_SNAPSHOT_BYTES`）且 Git 超时默认 `800 ms`（`DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS`）。
 - **校验日志捕获与原样保留**：`agy-verify` 捕获上限 `8 MiB`（`VERIFY_MAX_CAPTURE_BYTES`），缺省注入 `CI=1 NO_COLOR=1`；短通过日志（`<= 20` 行且 `<= 2,000` 字符）原样保留（`PassVerbatim`）。
@@ -28,10 +28,10 @@
   - 挂钩测试：`agy-mcp::contract_tests::registry_tools_filter_and_cli_help_stay_aligned`、`agy-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants`、`agy-mcp::contract_tests::mcp_schema_fields_are_covered_by_cli_help`、`agy-mcp::contract_tests::mcp_schema_byte_budgets_stay_bounded`、`agy-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly`
 - **运行时形态与立即退出不变量（不可变更）**：同步 `fn main()` 对 `--version`/`--help`/用法错误零 Tokio 启动；`session-start` 与 CLI 子命令用 `current_thread` + `workspace_engine: None`；`mcp` 用有界 `multi_thread`（`2..=8` 线程）+ `WorkspaceEngine::global()`；退出前刷新 stdio 并调 `std::process::exit(...)`。
   - 挂钩测试：`agy-mcp::help_version_and_unknown_subcommand_exit_codes`（`crates/agy-mcp/tests/cli_integration.rs`）、`agy-mcp::verify_pass_and_fail_exit_codes`（`crates/agy-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S1`、`S8`）
-- **MCP 帧协议、并发隔离与 CLI 严格退出码**：支持 NDJSON 与 `Content-Length`、畸形帧恢复、40 路并发与工具 panic 隔离；CLI 严格遵守 `0`/`1`/`2` 退出码，误传 MCP 驼峰参数（如 `--outputMode`/`--dryRun`）时给出可执行的正确 CLI 参数提示。
-  - 挂钩测试：`agy-mcp::contract_snapshot_tests::public_contract_snapshot_initialize_and_tools_list`、`agy-mcp::contract_snapshot_tests::supports_content_length_batch_and_malformed_frame_recovery`、`agy-mcp::framing::framing_tests::isolates_tool_panic_and_keeps_serving_subsequent_requests`、`agy-mcp::framing::framing_tests::pipelined_initialize_completes_before_following_tool_call`、`agy-mcp::snapshot_and_outline_subcommands`、`agy-mcp::search_single_flags_and_bom_json_stdin_batch`、`agy-mcp::apply_dry_run_commit_and_failure_rollback`、`agy-mcp::cli_usage_errors_return_exit_code_2_consistently`、`agy-mcp::cli_mcp_flag_misuse_emits_actionable_hints`（以上 5 项均位于 `crates/agy-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S1`、`S8`、`S9`）
-- **MCP 单次调用超时熔断**：单次 MCP 工具调用超过 `MCP_CALL_BUDGET_SEC`（`150s`）时强制中止且不阻断后续请求。
-  - 挂钩测试：Schema 上限值由 `agy-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants` 覆盖；超时实际触发与服务恢复的直接单元测试：`[待补测试]`
+- **MCP 帧协议、并发隔离与 CLI 严格退出码**：支持 NDJSON（含纯空白行自动跳过不阻塞后续帧）与 `Content-Length`、畸形帧恢复、40 路并发与工具 panic 隔离；CLI 严格遵守 `0`/`1`/`2` 退出码，仅在显式传 `--json-file` 或 `--json-stdin` 时读取 JSON（非 TTY 漏传位置参数直接报清晰用法错而不误读/卡死 stdin），误传 MCP 驼峰参数（如 `--outputMode`/`--dryRun`）时给出可执行的正确 CLI 参数提示。
+  - 挂钩测试：`agy-mcp::contract_snapshot_tests::public_contract_snapshot_initialize_and_tools_list`、`agy-mcp::contract_snapshot_tests::supports_content_length_batch_and_malformed_frame_recovery`、`agy-mcp::framing::framing_tests::isolates_tool_panic_and_keeps_serving_subsequent_requests`、`agy-mcp::framing::framing_tests::pipelined_initialize_completes_before_following_tool_call`、`agy-mcp::framing::framing_tests::ndjson_skips_whitespace_only_lines_without_stalling_buffered_frames`、`agy-mcp::snapshot_and_outline_subcommands`、`agy-mcp::search_single_flags_and_bom_json_stdin_batch`、`agy-mcp::apply_dry_run_commit_and_failure_rollback`、`agy-mcp::apply_verify_cwd_flag_and_validation`、`agy-mcp::non_tty_missing_positionals_return_usage_error_instead_of_reading_stdin`、`agy-mcp::cli_usage_errors_return_exit_code_2_consistently`、`agy-mcp::cli_mcp_flag_misuse_emits_actionable_hints`（以上 7 项均位于 `crates/agy-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S1`、`S8`、`S9`）
+- **MCP 单次调用超时熔断**：`McpServer` 在 `tools/call` 分发层使用 `tokio::time::timeout` 强制执行 `MCP_CALL_BUDGET_SEC`（`150s`）超时熔断（对写入工具 `apply_edits` 内联校验在 `150s` 内预留 `5s` 进程树清理与回滚余量，并在分发层给生产预算额外留 `5s` 回滚宽限窗，避免回滚中途被强杀），超时返回明确错误且不阻断后续请求。
+  - 挂钩测试：`agy-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants`、`agy-mcp::protocol::tests::tools_call_enforces_call_budget_timeout_and_keeps_serving`
 
 ### 独立与共享校验器（`agy-verify`）
 - **通过日志保留、Cargo 多目标汇总与失败根因压噪**：缺省注入 `CI=1 NO_COLOR=1`；短通过日志原样保留；长 Cargo workspace 通过日志汇总所有 `test result:` 并排除 `Doc-tests` 标题；非 Cargo 通过摘要可扩展至 `maxChars.min(1_200)`；失败时优先保留 panic/根因行并折叠绿灯阶段（含 pytest 嵌套括号 `PASSED` 与纯点号 `.py .... [N%]` 行，不折叠 `F`/`E`/`x`/`s`）。

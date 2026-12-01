@@ -171,7 +171,7 @@ Star-topology Cargo workspace enforcing `unsafe_code = "forbid"`, zero productio
 - `crates/agy-mcp` — Dual-shell binary (`agy-fast`), single `TOOL_SPECS` SSOT, MCP stdio server, CLI parser & contract tests
 - `plugin/` — Antigravity plugin manifest (`plugin.json`), SVG logo, and path-independent config templates
 - `rules/` & `skills/` — Portable tool-routing rules (`rules/AGENTS.md`) and 3 companion Agent Skills (`agy-fast-cli`, `agy-fast-recon`, `agy-fast-atomic-refactor`)
-- `tests/` — Zero-dependency E2E black-box regression & stress suite (S1–S10)
+- `tests/` — Zero-dependency E2E black-box regression & stress suite (S1–S11)
 
 See [`AGENTS.md`](AGENTS.md) for architecture invariants and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor guidelines.
 

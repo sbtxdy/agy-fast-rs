@@ -24,14 +24,14 @@
 - **版本号严格对齐门禁**：`Cargo.toml` 与 `plugin/plugin.json` 版本不一致时，单元测试、CI、发版流程及两端同步脚本均立即报错退出；推送 `v*` 标签时还强制校验 `tag == v<version>`。
   - 挂钩测试与检查：`agy-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`、`.github/workflows/ci.yml`（`Verify Cargo.toml and plugin/plugin.json version alignment`）、`.github/workflows/release.yml`（`Resolve release tag and verify version alignment`）
 - **Windows 安全热替换与同步（`scripts/sync-plugin.ps1`）**：
-  - 默认先跑 `cargo clippy`、`cargo test` 与 `cargo build --release`（可用 `-SkipChecks` / `-BinaryPath` 跳过或复用预编译件）；`-DryRun` 不修改任何磁盘文件。
+  - 默认先跑 `cargo clippy`、`cargo test` 与 `cargo build --release`（可用 `-SkipChecks` / `-BinaryPath` 跳过或复用预编译件；在无 `Cargo.toml` 的 Release 解压目录内自动探测同级 `agy-fast.exe`）；`-DryRun` 不修改任何磁盘文件；自定义相对 `-PluginDir` 自动转为绝对路径；全链路使用 `-LiteralPath` 防 `[`/`]` 通配符故障。
   - 目标 `agy-fast.exe` 存在时先改名为带时间戳的 `agy-fast.exe.old.<stamp>` 再复制新文件，复制失败自动把旧备份移回原位；下次同步自动清理残留 `.old.*` 文件。
   - 首次安装按 UTF-8 无 BOM 渲染 `mcp_config.json`（替换 `__AGY_FAST_BIN__`）和 `hooks.json`（替换 `__AGY_FAST_BIN_CMD__`，路径含空格自动加引号并做 JSON 转义）；升级时默认保留已有用户配置，仅 `-ForceTemplates` 覆盖。
-  - 同步 `plugin.json`、`assets/`、`LICENSE`、`skills/` 与 `rules/`，并清理目标目录下源仓库已删除的过期技能/规则条目；最后对已安装程序跑 `--version` 与 `snapshot` 冒烟检查。
-  - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`，含真实锁定进程热替换与含空格路径转义；复制中途失败恢复旧备份的故障注入为 `[待补测试]`）
+  - 同步 `plugin.json`、`assets/`、`LICENSE`、`skills/` 与 `rules/`，并清理目标目录下源仓库已删除的过期技能/规则条目；对 `rules/` 记录已同步校验和（存放在插件根目录 `.rules-sha256` 避免被宿主当规则加载），升级时自动更新未改动的默认规则、**默认保留用户自定义改动的规则文件**（仅 `-ForceRules` 覆盖）；最后对已安装程序跑 `--version` 与 `snapshot` 冒烟检查。
+  - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`，含真实锁定进程热替换、含空格路径转义、自定义规则保留与 `-ForceRules` 覆盖、Release 预编译包免参探测与复制失败恢复旧备份故障注入）
 - **macOS / Linux 原子安装与同步（`scripts/install-plugin.sh`）**：
-  - 支持 `--plugin-dir`、`--binary`、`--skip-checks`、`--skip-skills`、`--skip-rules`、`--force-templates`、`--dry-run`；通过临时文件 + `chmod +x` + `mv -f` 原子替换二进制。
-  - 首次渲染 `mcp_config.json` 与 `hooks.json` 时正确转义空格路径与反斜杠/引号，升级保留用户自定义配置；完成后跑 `--version` 与 `snapshot` 冒烟检查。
+  - 支持 `--plugin-dir`（相对路径自动转绝对路径）、`--binary`（无 `Cargo.toml` 时自动探测同级 `agy-fast`）、`--skip-checks`、`--skip-skills`、`--skip-rules`、`--force-templates`、`--force-rules`、`--dry-run` 及缺失选项值友好报错；通过临时文件 + `chmod +x` + `mv -f` 原子替换二进制。
+  - 首次渲染 `mcp_config.json` 与 `hooks.json` 时正确转义空格路径与反斜杠/引号，升级默认保留用户自定义配置与定制规则（仅 `--force-templates`/`--force-rules` 覆盖）；完成后跑 `--version` 与 `snapshot` 冒烟检查。
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`，在 Linux/macOS CI 环境下自动执行）
 - **配置模板、工具名单与配套规则防漂移**：
   - `plugin/mcp_config.template.json` 注册的 `--tools` 清单（`batch_search,apply_edits,quick_outline,diff_impact,dep_graph`）和 `eager` 标记与 `crates/agy-mcp/src/tools.rs` 保持一致；`plugin/hooks.template.json` 配置有效且指向 `session-start`（5 秒超时）。
@@ -41,7 +41,7 @@
 ## 5. 明确不做什么（Non-Goals）
 
 - **不强杀正在运行的宿主或其他会话进程**：Windows 同步脚本通过改名旧 `.exe` 实现安全替换，绝不暴力 `taskkill` 正在服务的进程。
-- **不静默覆盖用户已定制的本机配置文件**：升级同步默认跳过已存在的 `mcp_config.json` 与 `hooks.json`，防止冲掉用户自定义环境变量或参数。
+- **不静默覆盖用户已定制的本机配置文件与规则**：升级同步默认跳过已存在的 `mcp_config.json`、`hooks.json` 以及本地已修改的 `rules/` 文件（未修改的默认规则正常自动升级），防止冲掉用户自定义环境变量、参数或工具路由规则。
 - **不在仓库里硬编码任何个人绝对路径**：模板一律使用 `__AGY_FAST_BIN__` / `__AGY_FAST_BIN_CMD__` 占位符，由安装脚本在目标机器上按实际路径渲染。
 
 ## 6. 技术约束（Constraints）

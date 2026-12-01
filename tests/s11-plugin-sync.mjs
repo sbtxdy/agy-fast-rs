@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -19,7 +20,16 @@ function findWindowsShell() {
   throw new Error("Neither `pwsh` nor `powershell` was found in PATH on Windows");
 }
 
-function runSyncScript({ repoRoot, pluginDir, binPath, dryRun = false, forceTemplates = false }) {
+function runSyncScript({
+  repoRoot,
+  cwd = repoRoot,
+  pluginDir,
+  binPath = "",
+  skipChecks = true,
+  dryRun = false,
+  forceTemplates = false,
+  forceRules = false,
+}) {
   if (process.platform === "win32") {
     const shell = findWindowsShell();
     const script = path.join(repoRoot, "scripts", "sync-plugin.ps1");
@@ -30,14 +40,16 @@ function runSyncScript({ repoRoot, pluginDir, binPath, dryRun = false, forceTemp
       script,
       "-PluginDir",
       pluginDir,
-      "-BinaryPath",
-      binPath,
-      "-SkipChecks",
     ];
+    if (binPath) {
+      args.push("-BinaryPath", binPath);
+    }
+    if (skipChecks) args.push("-SkipChecks");
     if (dryRun) args.push("-DryRun");
     if (forceTemplates) args.push("-ForceTemplates");
+    if (forceRules) args.push("-ForceRules");
     const stdout = execFileSync(shell, args, {
-      cwd: repoRoot,
+      cwd,
       encoding: "utf8",
       timeout: 60_000,
       stdio: ["ignore", "pipe", "pipe"],
@@ -46,18 +58,16 @@ function runSyncScript({ repoRoot, pluginDir, binPath, dryRun = false, forceTemp
   }
 
   const script = path.join(repoRoot, "scripts", "install-plugin.sh");
-  const args = [
-    script,
-    "--plugin-dir",
-    pluginDir,
-    "--binary",
-    binPath,
-    "--skip-checks",
-  ];
+  const args = [script, "--plugin-dir", pluginDir];
+  if (binPath) {
+    args.push("--binary", binPath);
+  }
+  if (skipChecks) args.push("--skip-checks");
   if (dryRun) args.push("--dry-run");
   if (forceTemplates) args.push("--force-templates");
+  if (forceRules) args.push("--force-rules");
   const stdout = execFileSync("bash", args, {
-    cwd: repoRoot,
+    cwd,
     encoding: "utf8",
     timeout: 60_000,
     stdio: ["ignore", "pipe", "pipe"],
@@ -65,14 +75,81 @@ function runSyncScript({ repoRoot, pluginDir, binPath, dryRun = false, forceTemp
   return stdout;
 }
 
-function readJsonNoBom(filePath) {
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function assertNoUtf8Bom(filePath) {
   const buf = fs.readFileSync(filePath);
   assert.ok(
     !(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf),
     `Expected UTF-8 without BOM: ${filePath}`,
   );
+  return buf;
+}
+
+function readJsonNoBom(filePath) {
+  const buf = assertNoUtf8Bom(filePath);
   const raw = buf.toString("utf8");
   return { raw, parsed: JSON.parse(raw) };
+}
+
+function spawnExclusiveFileLockWindows(filePath) {
+  const shell = findWindowsShell();
+  const cmd = [
+    "$fs = [System.IO.File]::Open($env:AGY_LOCK_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)",
+    "try { [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [void][Console]::In.ReadLine() } finally { $fs.Dispose() }",
+  ].join("; ");
+  return new Promise((resolve, reject) => {
+    const child = spawn(shell, ["-NoProfile", "-Command", cmd], {
+      env: { ...process.env, AGY_LOCK_PATH: filePath },
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try {
+          child.kill();
+        } catch {}
+        reject(new Error(`Timed out waiting for exclusive lock on ${filePath}. stderr=${stderr}`));
+      }
+    }, 15_000);
+
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      if (!settled && stdout.includes("LOCKED")) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(child);
+      }
+    });
+
+    child.once("exit", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`Exclusive lock helper exited early (${code}). stderr=${stderr}`));
+      }
+    });
+  });
 }
 
 function spawnLockedMcpProcess(exePath) {
@@ -172,11 +249,20 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
   const mcpConfigPath = path.join(pluginDir, "mcp_config.json");
   const hooksConfigPath = path.join(pluginDir, "hooks.json");
 
+  const targetRulesPath = path.join(pluginDir, "rules", "AGENTS.md");
+  const rulesManifestPath = path.join(pluginDir, ".rules-sha256");
+  const repoDefaultRuleRaw = fs.readFileSync(path.join(repoRoot, "rules", "AGENTS.md"), "utf8");
+
   let lockHolder = null;
+  let sourceLockHolder = null;
   try {
     // 1. Dry-run must not create or modify any target files.
     const dryOut = runSyncScript({ repoRoot, pluginDir, binPath, dryRun: true });
     assert.ok(dryOut.includes("[DryRun]"), `Expected [DryRun] output, got:\n${dryOut}`);
+    assert.ok(
+      dryOut.includes(".rules-sha256"),
+      `Expected [DryRun] rules preservation hint, got:\n${dryOut}`,
+    );
     assert.equal(fs.existsSync(pluginDir), false, "DryRun must not create target pluginDir");
 
     // 2. First install into spaced path: renders valid UTF-8 (no BOM) JSON & syncs assets/rules/skills.
@@ -186,7 +272,14 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
     assert.ok(fs.existsSync(path.join(pluginDir, "plugin.json")), "Missing plugin.json");
     assert.ok(fs.existsSync(path.join(pluginDir, "LICENSE")), "Missing LICENSE");
     assert.ok(fs.existsSync(path.join(pluginDir, "assets", "logo.svg")), "Missing assets/logo.svg");
-    assert.ok(fs.existsSync(path.join(pluginDir, "rules", "AGENTS.md")), "Missing rules/AGENTS.md");
+    assert.ok(fs.existsSync(targetRulesPath), "Missing rules/AGENTS.md");
+    assert.ok(fs.existsSync(rulesManifestPath), "Missing .rules-sha256 manifest in plugin root");
+    assert.equal(
+      fs.existsSync(path.join(pluginDir, "rules", ".rules-sha256")),
+      false,
+      ".rules-sha256 must NOT live inside rules/ where the host would load it as a rule",
+    );
+    assertNoUtf8Bom(rulesManifestPath);
     assert.ok(
       fs.existsSync(path.join(pluginDir, "skills", "agy-fast-cli", "SKILL.md")),
       "Missing synced skill",
@@ -204,12 +297,14 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
       "Spaced binary path must be quoted inside hooks.json command",
     );
 
-    // 3. Upgrade preserves custom user configs, removes stale skills/rules,
+    // 3. Upgrade preserves custom user configs & customized rules, removes stale skills/rules,
     //    and on Windows hot-swaps the binary even while an old MCP process locks it.
     const customMcp = JSON.stringify({ customUserConfig: true, marker: "keep-mcp" }, null, 2);
     const customHooks = JSON.stringify({ customUserHooks: true, marker: "keep-hooks" }, null, 2);
+    const customRule = "# Custom User Rules\nKeep my local tool routing preferences.\n";
     fs.writeFileSync(mcpConfigPath, customMcp, "utf8");
     fs.writeFileSync(hooksConfigPath, customHooks, "utf8");
+    fs.writeFileSync(targetRulesPath, customRule, "utf8");
 
     const staleSkillDir = path.join(pluginDir, "skills", "stale-obsolete-skill");
     const staleRulePath = path.join(pluginDir, "rules", "STALE_RULE.md");
@@ -223,7 +318,7 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
       lockedHotSwapTested = true;
     }
 
-    runSyncScript({ repoRoot, pluginDir, binPath });
+    const upgradeOut = runSyncScript({ repoRoot, pluginDir, binPath });
 
     assert.equal(
       fs.readFileSync(mcpConfigPath, "utf8"),
@@ -234,6 +329,15 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
       fs.readFileSync(hooksConfigPath, "utf8"),
       customHooks,
       "Upgrade without force-templates must preserve existing hooks.json",
+    );
+    assert.equal(
+      fs.readFileSync(targetRulesPath, "utf8"),
+      customRule,
+      "Upgrade without force-rules must preserve locally customized rules/AGENTS.md",
+    );
+    assert.ok(
+      upgradeOut.includes("Preserving customized rule: AGENTS.md"),
+      `Expected customized rule preservation message, got:\n${upgradeOut}`,
     );
     assert.equal(fs.existsSync(staleSkillDir), false, "Upgrade must remove stale skill directory");
     assert.equal(fs.existsSync(staleRulePath), false, "Upgrade must remove stale rule file");
@@ -248,8 +352,8 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
       lockHolder = null;
     }
 
-    // 4. Force-templates overwrites custom configs and cleans up prior Windows `.old.*` backups.
-    runSyncScript({ repoRoot, pluginDir, binPath, forceTemplates: true });
+    // 4. Force-templates + force-rules overwrites custom configs/rules and cleans up prior Windows `.old.*` backups.
+    runSyncScript({ repoRoot, pluginDir, binPath, forceTemplates: true, forceRules: true });
 
     const { parsed: reRenderedMcp } = readJsonNoBom(mcpConfigPath);
     assert.equal(reRenderedMcp.mcpServers.fast.command, targetBin);
@@ -257,6 +361,11 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
     assert.equal(
       reRenderedHooks["agy-fast-snapshot"].SessionStart[0].command,
       `"${targetBin}" session-start`,
+    );
+    assert.equal(
+      fs.readFileSync(targetRulesPath, "utf8"),
+      repoDefaultRuleRaw,
+      "force-rules must restore rules/AGENTS.md to the repository default",
     );
 
     if (process.platform === "win32") {
@@ -268,14 +377,159 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
       );
     }
 
+    // 5. Simulated prebuilt release archive (no Cargo.toml):
+    //    auto-detects sibling binary without passing --binary/-BinaryPath or --skip-checks/-SkipChecks,
+    //    resolves relative --plugin-dir/-PluginDir against caller cwd (including spaces & [brackets]),
+    //    and auto-upgrades unmodified default rules when upstream rule changes.
+    const releasePkgDir = path.join(baseTmp, "release-pkg");
+    fs.mkdirSync(releasePkgDir, { recursive: true });
+    const pkgSiblingBin = path.join(releasePkgDir, binName);
+    fs.copyFileSync(binPath, pkgSiblingBin);
+    if (process.platform !== "win32") {
+      fs.chmodSync(pkgSiblingBin, 0o755);
+    }
+    fs.copyFileSync(path.join(repoRoot, "LICENSE"), path.join(releasePkgDir, "LICENSE"));
+    for (const dirName of ["plugin", "rules", "skills", "scripts"]) {
+      fs.cpSync(path.join(repoRoot, dirName), path.join(releasePkgDir, dirName), { recursive: true });
+    }
+    assert.equal(
+      fs.existsSync(path.join(releasePkgDir, "Cargo.toml")),
+      false,
+      "Simulated release package must not contain Cargo.toml",
+    );
+
+    const callerCwd = path.join(baseTmp, "caller-workdir");
+    fs.mkdirSync(callerCwd, { recursive: true });
+    const relPluginDir = path.join("nested", "rel [v1] plugin");
+    const expectedAbsPluginDir = path.resolve(callerCwd, relPluginDir);
+    const expectedAbsBin = path.join(expectedAbsPluginDir, "bin", binName);
+
+    const releaseInstallOut = runSyncScript({
+      repoRoot: releasePkgDir,
+      cwd: callerCwd,
+      pluginDir: relPluginDir,
+      binPath: "",
+      skipChecks: false,
+    });
+    assert.ok(
+      releaseInstallOut.includes("Auto-detected prebuilt binary"),
+      `Expected sibling binary auto-detection message, got:\n${releaseInstallOut}`,
+    );
+    assert.ok(fs.existsSync(expectedAbsBin), `Missing auto-detected installed binary: ${expectedAbsBin}`);
+    assert.ok(
+      fs.existsSync(path.join(expectedAbsPluginDir, "assets", "logo.svg")),
+      "Assets copy must work for paths containing [brackets] and spaces",
+    );
+
+    const { parsed: relMcp } = readJsonNoBom(path.join(expectedAbsPluginDir, "mcp_config.json"));
+    assert.equal(
+      relMcp.mcpServers.fast.command,
+      expectedAbsBin,
+      "Relative pluginDir must resolve to absolute command path in mcp_config.json",
+    );
+    const { parsed: relHooks } = readJsonNoBom(path.join(expectedAbsPluginDir, "hooks.json"));
+    assert.equal(
+      relHooks["agy-fast-snapshot"].SessionStart[0].command,
+      `"${expectedAbsBin}" session-start`,
+    );
+
+    // Unmodified default rule auto-upgrades cleanly when upstream package rule updates.
+    const updatedRuleV2 = `${repoDefaultRuleRaw}\n<!-- upgraded-rule-v2 -->\n`;
+    fs.writeFileSync(path.join(releasePkgDir, "rules", "AGENTS.md"), updatedRuleV2, "utf8");
+    const ruleAutoUpgradeOut = runSyncScript({
+      repoRoot: releasePkgDir,
+      cwd: callerCwd,
+      pluginDir: relPluginDir,
+      binPath: "",
+      skipChecks: false,
+    });
+    assert.ok(
+      ruleAutoUpgradeOut.includes("Upgrading unmodified default rule: AGENTS.md"),
+      `Expected unmodified default rule auto-upgrade message, got:\n${ruleAutoUpgradeOut}`,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(expectedAbsPluginDir, "rules", "AGENTS.md"), "utf8"),
+      updatedRuleV2,
+      "Unmodified default rule should auto-upgrade without force-rules",
+    );
+
+    // On Unix, verify missing option values fail cleanly with exit code 2 (not unbound $2).
+    if (process.platform !== "win32") {
+      const shScript = path.join(repoRoot, "scripts", "install-plugin.sh");
+      for (const flag of ["--plugin-dir", "--binary"]) {
+        let missingErr = null;
+        try {
+          execFileSync("bash", [shScript, flag], {
+            cwd: repoRoot,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        } catch (err) {
+          missingErr = err;
+        }
+        assert.ok(missingErr, `Expected ${flag} with missing value to fail`);
+        assert.equal(missingErr.status, 2, `Expected exit 2 for missing ${flag} value`);
+        assert.ok(
+          String(missingErr.stderr || "").includes(`requires a non-empty`),
+          `Expected friendly missing-value message for ${flag}, got: ${missingErr.stderr}`,
+        );
+      }
+    }
+
+    // 6. Windows copy-failure fault injection: when Copy-Item throws while replacing an active
+    //    binary, sync-plugin.ps1 catch block must restore the renamed .old.* backup to targetBin.
+    let rollbackFaultInjected = false;
+    if (process.platform === "win32") {
+      const originalHash = sha256File(targetBin);
+      const lockedSourceExe = path.join(baseTmp, "unreadable-source.exe");
+      fs.writeFileSync(lockedSourceExe, "corrupted-locked-payload", "utf8");
+
+      sourceLockHolder = await spawnExclusiveFileLockWindows(lockedSourceExe);
+
+      let copyErr = null;
+      try {
+        runSyncScript({ repoRoot, pluginDir, binPath: lockedSourceExe });
+      } catch (err) {
+        copyErr = err;
+      } finally {
+        await stopChild(sourceLockHolder);
+        sourceLockHolder = null;
+      }
+
+      assert.ok(copyErr, "Expected sync-plugin.ps1 to fail when source binary is exclusively locked");
+      assert.notEqual(copyErr.status, 0, "Expected non-zero exit code on binary copy failure");
+      assert.ok(fs.existsSync(targetBin), "Catch rollback must restore target binary after copy failure");
+      assert.equal(
+        sha256File(targetBin),
+        originalHash,
+        "Restored binary after copy failure must match pre-failure backup byte-for-byte",
+      );
+      const binEntriesAfterRollback = fs.readdirSync(path.join(pluginDir, "bin"));
+      assert.equal(
+        binEntriesAfterRollback.some((name) => name.startsWith("agy-fast.exe.old.")),
+        false,
+        `Rollback must move .old.* backup back to targetBin with no backup left behind, saw: ${binEntriesAfterRollback.join(", ")}`,
+      );
+      const verOut = execFileSync(targetBin, ["--version"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      assert.match(verOut.trim(), /^agy-fast \d+\.\d+\.\d+$/);
+      rollbackFaultInjected = true;
+    }
+
     return {
       ok: true,
       platform: process.platform,
       lockedHotSwapTested,
+      customRulesProtected: true,
+      releaseAutoDetectTested: true,
+      rollbackFaultInjected,
       elapsedMs: +(performance.now() - t0).toFixed(1),
     };
   } finally {
     await stopChild(lockHolder);
+    await stopChild(sourceLockHolder);
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
 }

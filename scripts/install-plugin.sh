@@ -9,10 +9,12 @@ set -euo pipefail
 # Options:
 #   --plugin-dir <DIR>    Target plugin directory (default: ~/.gemini/config/plugins/agy-fast)
 #   --binary <PATH>       Use a prebuilt `agy-fast` binary instead of compiling
+#                         (auto-detects sibling `./agy-fast` in release archives without Cargo.toml)
 #   --skip-checks         Skip cargo clippy & cargo test
 #   --skip-skills         Do not sync skills/
 #   --skip-rules          Do not sync rules/
 #   --force-templates     Overwrite existing mcp_config.json and hooks.json
+#   --force-rules         Overwrite locally customized rules/ files
 #   --dry-run             Print planned actions without writing files
 
 PLUGIN_DIR="${HOME}/.gemini/config/plugins/agy-fast"
@@ -21,15 +23,24 @@ SKIP_CHECKS=0
 SKIP_SKILLS=0
 SKIP_RULES=0
 FORCE_TEMPLATES=0
+FORCE_RULES=0
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --plugin-dir)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --plugin-dir requires a non-empty directory argument" >&2
+        exit 2
+      fi
       PLUGIN_DIR="$2"
       shift 2
       ;;
     --binary)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --binary requires a non-empty file path argument" >&2
+        exit 2
+      fi
       BINARY_PATH="$2"
       shift 2
       ;;
@@ -49,12 +60,16 @@ while [[ $# -gt 0 ]]; do
       FORCE_TEMPLATES=1
       shift
       ;;
+    --force-rules)
+      FORCE_RULES=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
       ;;
     -h|--help)
-      sed -n '3,16p' "$0"
+      sed -n '4,18p' "$0"
       exit 0
       ;;
     *)
@@ -63,6 +78,57 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+to_abs_path() {
+  local p="$1"
+  local base="$2"
+  if [[ "${p}" != /* ]]; then
+    p="${base}/${p}"
+  fi
+  local -a parts=()
+  local n=0
+  local seg
+  local IFS='/'
+  set -f
+  for seg in ${p}; do
+    case "${seg}" in
+      ""|".")
+        continue
+        ;;
+      "..")
+        if [[ "${n}" -gt 0 ]]; then
+          n=$((n - 1))
+        fi
+        ;;
+      *)
+        parts[$n]="${seg}"
+        n=$((n + 1))
+        ;;
+    esac
+  done
+  set +f
+  if [[ "${n}" -eq 0 ]]; then
+    printf '/\n'
+  else
+    local joined=""
+    local i=0
+    while [[ "${i}" -lt "${n}" ]]; do
+      joined="${joined}/${parts[$i]}"
+      i=$((i + 1))
+    done
+    printf '%s\n' "${joined}"
+  fi
+}
+
+CALLER_PWD="$(pwd)"
+PLUGIN_DIR="$(to_abs_path "${PLUGIN_DIR}" "${CALLER_PWD}")"
+if [[ -n "${BINARY_PATH}" ]]; then
+  if [[ ! -f "${BINARY_PATH}" ]]; then
+    echo "Error: expected binary not found: ${BINARY_PATH}" >&2
+    exit 1
+  fi
+  BINARY_PATH="$(cd "$(dirname "${BINARY_PATH}")" && pwd)/$(basename "${BINARY_PATH}")"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -74,6 +140,7 @@ SOURCE_HOOKS_TEMPLATE="${REPO_ROOT}/plugin/hooks.template.json"
 SOURCE_LICENSE="${REPO_ROOT}/LICENSE"
 SOURCE_SKILLS="${REPO_ROOT}/skills"
 SOURCE_RULES="${REPO_ROOT}/rules"
+SIBLING_BIN="${REPO_ROOT}/agy-fast"
 
 cd "${REPO_ROOT}"
 
@@ -94,7 +161,18 @@ if [[ -f "${CARGO_TOML}" ]]; then
   fi
 fi
 
-if [[ -z "${BINARY_PATH}" ]]; then
+AUTO_DETECTED_SIBLING=0
+if [[ -n "${BINARY_PATH}" ]]; then
+  RELEASE_BIN="${BINARY_PATH}"
+elif [[ ! -f "${CARGO_TOML}" && -f "${SIBLING_BIN}" ]]; then
+  RELEASE_BIN="${SIBLING_BIN}"
+  AUTO_DETECTED_SIBLING=1
+  echo "==> Auto-detected prebuilt binary: ${RELEASE_BIN}"
+else
+  if [[ ! -f "${CARGO_TOML}" ]]; then
+    echo "Error: neither Cargo.toml nor prebuilt sibling binary (${SIBLING_BIN}) was found in ${REPO_ROOT}. Pass --binary explicitly." >&2
+    exit 1
+  fi
   if [[ "${SKIP_CHECKS}" -eq 0 ]]; then
     echo "==> cargo clippy --workspace --all-targets -- -D warnings"
     cargo clippy --workspace --all-targets -- -D warnings
@@ -104,8 +182,6 @@ if [[ -z "${BINARY_PATH}" ]]; then
   echo "==> cargo build --release"
   cargo build --release
   RELEASE_BIN="${REPO_ROOT}/target/release/agy-fast"
-else
-  RELEASE_BIN="$(cd "$(dirname "${BINARY_PATH}")" && pwd)/$(basename "${BINARY_PATH}")"
 fi
 
 if [[ ! -f "${RELEASE_BIN}" ]]; then
@@ -117,8 +193,12 @@ PLUGIN_BIN_DIR="${PLUGIN_DIR}/bin"
 TARGET_BIN="${PLUGIN_BIN_DIR}/agy-fast"
 TARGET_MCP="${PLUGIN_DIR}/mcp_config.json"
 TARGET_HOOKS="${PLUGIN_DIR}/hooks.json"
+RULES_MANIFEST="${PLUGIN_DIR}/.rules-sha256"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
+  if [[ "${AUTO_DETECTED_SIBLING}" -eq 1 ]]; then
+    echo "[DryRun] Auto-detected prebuilt sibling binary: ${RELEASE_BIN}"
+  fi
   echo "[DryRun] Would install ${RELEASE_BIN} -> ${TARGET_BIN}"
   echo "[DryRun] Would sync plugin manifest/assets/LICENSE -> ${PLUGIN_DIR}"
   if [[ "${FORCE_TEMPLATES}" -eq 1 || ! -f "${TARGET_MCP}" ]]; then
@@ -128,7 +208,13 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[DryRun] Would render ${SOURCE_HOOKS_TEMPLATE} -> ${TARGET_HOOKS}"
   fi
   [[ "${SKIP_SKILLS}" -eq 0 ]] && echo "[DryRun] Would sync ${SOURCE_SKILLS} -> ${PLUGIN_DIR}/skills"
-  [[ "${SKIP_RULES}" -eq 0 ]] && echo "[DryRun] Would sync ${SOURCE_RULES} -> ${PLUGIN_DIR}/rules"
+  if [[ "${SKIP_RULES}" -eq 0 ]]; then
+    if [[ "${FORCE_RULES}" -eq 1 ]]; then
+      echo "[DryRun] Would sync ${SOURCE_RULES} -> ${PLUGIN_DIR}/rules (forcing overwrite of customized rules)"
+    else
+      echo "[DryRun] Would sync ${SOURCE_RULES} -> ${PLUGIN_DIR}/rules (preserving customized rules via .rules-sha256)"
+    fi
+  fi
   exit 0
 fi
 
@@ -190,11 +276,99 @@ if [[ "${SKIP_SKILLS}" -eq 0 && -d "${SOURCE_SKILLS}" ]]; then
   cp -R "${SOURCE_SKILLS}/." "${PLUGIN_DIR}/skills/"
 fi
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  else
+    echo "Error: neither sha256sum nor shasum is available to verify rules/ checksums" >&2
+    exit 1
+  fi
+}
+
+lookup_recorded_rule_hash() {
+  local manifest="$1"
+  local name="$2"
+  [[ -f "${manifest}" ]] || return 1
+  awk -v target="${name}" '
+    {
+      hash = $1
+      sub(/^[^[:space:]]+[[:space:]]+/, "")
+      if ($0 == target) {
+        print tolower(hash)
+        found = 1
+        exit 0
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "${manifest}"
+}
+
 if [[ "${SKIP_RULES}" -eq 0 && -d "${SOURCE_RULES}" ]]; then
   echo "==> Syncing rules/ -> ${PLUGIN_DIR}/rules"
-  rm -rf "${PLUGIN_DIR}/rules"
   mkdir -p "${PLUGIN_DIR}/rules"
-  cp -R "${SOURCE_RULES}/." "${PLUGIN_DIR}/rules/"
+  TMP_MANIFEST="${RULES_MANIFEST}.tmp.$$"
+  : > "${TMP_MANIFEST}"
+
+  for src_entry in "${SOURCE_RULES}"/*; do
+    [[ -e "${src_entry}" ]] || continue
+    name="$(basename "${src_entry}")"
+    dst_entry="${PLUGIN_DIR}/rules/${name}"
+    if [[ -d "${src_entry}" ]]; then
+      rm -rf "${dst_entry}"
+      cp -R "${src_entry}" "${dst_entry}"
+      continue
+    fi
+
+    src_hash="$(sha256_file "${src_entry}")"
+    old_hash=""
+    if old_hash="$(lookup_recorded_rule_hash "${RULES_MANIFEST}" "${name}" 2>/dev/null)"; then
+      :
+    else
+      old_hash=""
+    fi
+
+    if [[ ! -e "${dst_entry}" ]]; then
+      cp "${src_entry}" "${dst_entry}"
+      printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+    elif [[ -d "${dst_entry}" ]]; then
+      rm -rf "${dst_entry}"
+      cp "${src_entry}" "${dst_entry}"
+      printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+    else
+      dst_hash="$(sha256_file "${dst_entry}")"
+      if [[ "${dst_hash}" == "${src_hash}" ]]; then
+        printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+      elif [[ "${FORCE_RULES}" -eq 1 ]]; then
+        echo "    Overwriting rule (--force-rules): ${name}"
+        cp "${src_entry}" "${dst_entry}"
+        printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+      elif [[ -n "${old_hash}" && "${dst_hash}" == "${old_hash}" ]]; then
+        echo "    Upgrading unmodified default rule: ${name}"
+        cp "${src_entry}" "${dst_entry}"
+        printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
+      else
+        echo "    Preserving customized rule: ${name} (pass --force-rules to overwrite)"
+        if [[ -n "${old_hash}" ]]; then
+          printf '%s  %s\n' "${old_hash}" "${name}" >> "${TMP_MANIFEST}"
+        fi
+      fi
+    fi
+  done
+
+  for dst_entry in "${PLUGIN_DIR}/rules"/*; do
+    [[ -e "${dst_entry}" ]] || continue
+    name="$(basename "${dst_entry}")"
+    if [[ ! -e "${SOURCE_RULES}/${name}" ]]; then
+      echo "    Removing stale rule entry: ${name}"
+      rm -rf "${dst_entry}"
+    fi
+  done
+
+  LC_ALL=C sort -k2 "${TMP_MANIFEST}" > "${TMP_MANIFEST}.sorted"
+  mv -f "${TMP_MANIFEST}.sorted" "${RULES_MANIFEST}"
+  rm -f "${TMP_MANIFEST}"
 fi
 
 echo "==> Running smoke checks against installed binary"

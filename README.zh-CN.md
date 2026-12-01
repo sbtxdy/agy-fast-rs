@@ -134,7 +134,7 @@ agy-fast verify --timeout 120 cargo test --workspace                    # 折叠
 - `crates/agy-mcp`：单二进制双壳入口（`agy-fast`）、`TOOL_SPECS` 单一真源、MCP stdio 服务、CLI 与契约测试
 - `plugin/`：Antigravity 插件清单（`plugin.json`）、SVG 图标与路径无关配置模板
 - `rules/` 与 `skills/`：通用工具路由规则（`rules/AGENTS.md`）与 3 个配套 Agent Skills
-- `tests/`：零外部依赖的 10 场景端到端黑盒回归与压测套件（S1–S10）
+- `tests/`：零外部依赖的 11 场景端到端黑盒回归与压测套件（S1–S11）
 
 架构铁律详见 [`AGENTS.md`](AGENTS.md)，贡献流程详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
@@ -144,7 +144,7 @@ agy-fast verify --timeout 120 cargo test --workspace                    # 折叠
 cargo clippy --workspace --all-targets -- -D warnings   # 静态门禁（零告警、禁 unsafe）
 cargo test --workspace                                  # 全量单元与集成测试
 cargo build --release                                   # 编译 release 单一二进制
-node tests/run-blackbox-stress.mjs --json               # 自包含 S1–S10 端到端黑盒回归与压测
+node tests/run-blackbox-stress.mjs --json               # 自包含 S1–S11 端到端黑盒回归与压测
 ```
 
 ## 开源协议

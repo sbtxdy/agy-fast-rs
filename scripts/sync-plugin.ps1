@@ -4,11 +4,13 @@
 
 .DESCRIPTION
     Verifies workspace vs plugin.json version alignment, runs quality gates (unless
-    -SkipChecks), builds release `agy-fast.exe` (or uses -BinaryPath), safely swaps
-    the installed Windows binary even while an older MCP process holds a file lock,
-    syncs `plugin.json`, `assets/`, `LICENSE`, `skills/`, and `rules/`, renders
-    `mcp_config.json` and `hooks.json` from `plugin/*.template.json` on first install
-    (preserving existing user configs unless -ForceTemplates), and runs smoke checks.
+    -SkipChecks), builds release `agy-fast.exe` (or uses -BinaryPath, or auto-detects
+    a sibling `agy-fast.exe` in a prebuilt release archive without `Cargo.toml`),
+    safely swaps the installed Windows binary even while an older MCP process holds
+    a file lock, syncs `plugin.json`, `assets/`, `LICENSE`, `skills/`, and `rules/`
+    (preserving locally customized rules via `.rules-sha256` unless -ForceRules),
+    renders `mcp_config.json` and `hooks.json` from `plugin/*.template.json` on first
+    install (preserving existing user configs unless -ForceTemplates), and runs smoke checks.
 #>
 [CmdletBinding()]
 param(
@@ -18,13 +20,31 @@ param(
     [switch]$SkipSkills,
     [switch]$SkipRules,
     [switch]$ForceTemplates,
+    [switch]$ForceRules,
     [switch]$DryRun
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+function Resolve-CallerAbsolutePath {
+    param(
+        [string]$InputPath,
+        [string]$BaseDir
+    )
+    if ([System.IO.Path]::IsPathRooted($InputPath)) {
+        return [System.IO.Path]::GetFullPath($InputPath)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $BaseDir $InputPath))
+}
+
+$CallerCwd = (Get-Location).ProviderPath
+$PluginDir = Resolve-CallerAbsolutePath -InputPath $PluginDir -BaseDir $CallerCwd
+if ($BinaryPath) {
+    $BinaryPath = Resolve-CallerAbsolutePath -InputPath $BinaryPath -BaseDir $CallerCwd
+}
+
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $CargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
 $SourcePluginDir = Join-Path $RepoRoot "plugin"
 $SourceManifestPath = Join-Path $SourcePluginDir "plugin.json"
@@ -32,7 +52,16 @@ $SourceAssetsDir = Join-Path $SourcePluginDir "assets"
 $SourceMcpTemplate = Join-Path $SourcePluginDir "mcp_config.template.json"
 $SourceHooksTemplate = Join-Path $SourcePluginDir "hooks.template.json"
 $SourceLicensePath = Join-Path $RepoRoot "LICENSE"
-$ReleaseExe = if ($BinaryPath) { (Resolve-Path -LiteralPath $BinaryPath).Path } else { Join-Path $RepoRoot "target\release\agy-fast.exe" }
+$SiblingReleaseExe = Join-Path $RepoRoot "agy-fast.exe"
+$AutoDetectedSiblingBinary = $false
+if ($BinaryPath) {
+    $ReleaseExe = $BinaryPath
+} elseif (-not (Test-Path -LiteralPath $CargoTomlPath) -and (Test-Path -LiteralPath $SiblingReleaseExe -PathType Leaf)) {
+    $ReleaseExe = $SiblingReleaseExe
+    $AutoDetectedSiblingBinary = $true
+} else {
+    $ReleaseExe = Join-Path $RepoRoot "target\release\agy-fast.exe"
+}
 $PluginBinDir = Join-Path $PluginDir "bin"
 $TargetExe = Join-Path $PluginBinDir "agy-fast.exe"
 $TargetManifestPath = Join-Path $PluginDir "plugin.json"
@@ -43,6 +72,7 @@ $SourceSkillsDir = Join-Path $RepoRoot "skills"
 $TargetSkillsDir = Join-Path $PluginDir "skills"
 $SourceRulesDir = Join-Path $RepoRoot "rules"
 $TargetRulesDir = Join-Path $PluginDir "rules"
+$TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
 
 function Invoke-Step {
     param(
@@ -70,7 +100,43 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
-Push-Location $RepoRoot
+function Get-FileSha256Hex {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Read-RulesHashManifest {
+    param([string]$Path)
+    $hashes = @{}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $hashes
+    }
+    foreach ($line in @(Get-Content -LiteralPath $Path -Encoding UTF8)) {
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            continue
+        }
+        $m = [regex]::Match($line, '^([0-9a-fA-F]{64})\s+(.+)$')
+        if ($m.Success) {
+            $hashes[$m.Groups[2].Value] = $m.Groups[1].Value.ToLowerInvariant()
+        }
+    }
+    return $hashes
+}
+
+function Write-RulesHashManifest {
+    param(
+        [string]$Path,
+        [hashtable]$Hashes
+    )
+    $lines = @()
+    foreach ($name in @($Hashes.Keys | Sort-Object)) {
+        $lines += "$($Hashes[$name])  $name"
+    }
+    $content = if ($lines.Count -gt 0) { ($lines -join "`n") + "`n" } else { "" }
+    Write-Utf8NoBom -Path $Path -Content $content
+}
+
+Push-Location -LiteralPath $RepoRoot
 try {
     if (Test-Path -LiteralPath $CargoTomlPath) {
         $cargoRaw = Get-Content -LiteralPath $CargoTomlPath -Raw -Encoding UTF8
@@ -90,7 +156,12 @@ try {
         }
     }
 
-    if (-not $BinaryPath) {
+    if ($AutoDetectedSiblingBinary) {
+        Write-Host "==> Auto-detected prebuilt binary: $ReleaseExe" -ForegroundColor Cyan
+    } elseif (-not $BinaryPath) {
+        if (-not (Test-Path -LiteralPath $CargoTomlPath)) {
+            throw "Neither Cargo.toml nor prebuilt sibling binary ($SiblingReleaseExe) was found in $RepoRoot. Pass -BinaryPath explicitly."
+        }
         if (-not $SkipChecks) {
             Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
                 cargo clippy --workspace --all-targets -- -D warnings
@@ -105,11 +176,14 @@ try {
         }
     }
 
-    if (-not (Test-Path -LiteralPath $ReleaseExe)) {
+    if (-not (Test-Path -LiteralPath $ReleaseExe -PathType Leaf)) {
         throw "Expected release binary not found: $ReleaseExe"
     }
 
     if ($DryRun) {
+        if ($AutoDetectedSiblingBinary) {
+            Write-Host "[DryRun] Auto-detected prebuilt sibling binary: $ReleaseExe" -ForegroundColor Yellow
+        }
         Write-Host "[DryRun] Would swap $ReleaseExe -> $TargetExe" -ForegroundColor Yellow
         Write-Host "[DryRun] Would sync plugin manifest/assets/LICENSE -> $PluginDir" -ForegroundColor Yellow
         if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetMcpConfig)) {
@@ -122,14 +196,16 @@ try {
             Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
         }
         if (-not $SkipRules) {
-            Write-Host "[DryRun] Would sync $SourceRulesDir -> $TargetRulesDir" -ForegroundColor Yellow
+            if ($ForceRules) {
+                Write-Host "[DryRun] Would sync $SourceRulesDir -> $TargetRulesDir (forcing overwrite of customized rules)" -ForegroundColor Yellow
+            } else {
+                Write-Host "[DryRun] Would sync $SourceRulesDir -> $TargetRulesDir (preserving customized rules via .rules-sha256)" -ForegroundColor Yellow
+            }
         }
         return
     }
 
-    if (-not (Test-Path -LiteralPath $PluginBinDir)) {
-        New-Item -ItemType Directory -Path $PluginBinDir -Force | Out-Null
-    }
+    [System.IO.Directory]::CreateDirectory($PluginBinDir) | Out-Null
 
     # Best-effort cleanup of stale renamed binaries from prior swaps.
     Get-ChildItem -LiteralPath $PluginBinDir -Filter "agy-fast.exe.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -138,7 +214,7 @@ try {
 
     $backupExe = $null
     if (Test-Path -LiteralPath $TargetExe) {
-        $stamp = Get-Date -Format "yyyyMMddHHmmss"
+        $stamp = "$(Get-Date -Format 'yyyyMMddHHmmssfff')-$PID"
         $backupExe = Join-Path $PluginBinDir "agy-fast.exe.old.$stamp"
         Write-Host "==> Renaming active plugin binary -> $(Split-Path -Leaf $backupExe)" -ForegroundColor Cyan
         Move-Item -LiteralPath $TargetExe -Destination $backupExe -Force
@@ -148,8 +224,13 @@ try {
         Write-Host "==> Copying release binary -> $TargetExe" -ForegroundColor Cyan
         Copy-Item -LiteralPath $ReleaseExe -Destination $TargetExe -Force
     } catch {
-        if ($backupExe -and (Test-Path -LiteralPath $backupExe) -and -not (Test-Path -LiteralPath $TargetExe)) {
-            Move-Item -LiteralPath $backupExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+        if ($backupExe -and (Test-Path -LiteralPath $backupExe)) {
+            if (Test-Path -LiteralPath $TargetExe) {
+                Remove-Item -LiteralPath $TargetExe -Force -ErrorAction SilentlyContinue
+            }
+            if (-not (Test-Path -LiteralPath $TargetExe)) {
+                Move-Item -LiteralPath $backupExe -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+            }
         }
         throw
     }
@@ -168,10 +249,14 @@ try {
         Copy-Item -LiteralPath $SourceLicensePath -Destination (Join-Path $PluginDir "LICENSE") -Force
     }
     if (Test-Path -LiteralPath $SourceAssetsDir) {
-        if (-not (Test-Path -LiteralPath $TargetAssetsDir)) {
-            New-Item -ItemType Directory -Path $TargetAssetsDir -Force | Out-Null
+        [System.IO.Directory]::CreateDirectory($TargetAssetsDir) | Out-Null
+        Get-ChildItem -LiteralPath $SourceAssetsDir | ForEach-Object {
+            $destAsset = Join-Path $TargetAssetsDir $_.Name
+            if ($_.PSIsContainer -and (Test-Path -LiteralPath $destAsset)) {
+                Remove-Item -LiteralPath $destAsset -Recurse -Force
+            }
+            Copy-Item -LiteralPath $_.FullName -Destination $destAsset -Recurse -Force
         }
-        Copy-Item -Path (Join-Path $SourceAssetsDir "*") -Destination $TargetAssetsDir -Recurse -Force
     }
 
     $jsonBin = ConvertTo-JsonStringContent -Value $TargetExe
@@ -191,9 +276,7 @@ try {
 
     if (-not $SkipSkills -and (Test-Path -LiteralPath $SourceSkillsDir)) {
         Write-Host "==> Syncing skills/ -> $TargetSkillsDir" -ForegroundColor Cyan
-        if (-not (Test-Path -LiteralPath $TargetSkillsDir)) {
-            New-Item -ItemType Directory -Path $TargetSkillsDir -Force | Out-Null
-        }
+        [System.IO.Directory]::CreateDirectory($TargetSkillsDir) | Out-Null
         $sourceSkillNames = @{}
         Get-ChildItem -LiteralPath $SourceSkillsDir -Directory | ForEach-Object {
             $sourceSkillNames[$_.Name] = $true
@@ -213,17 +296,49 @@ try {
 
     if (-not $SkipRules -and (Test-Path -LiteralPath $SourceRulesDir)) {
         Write-Host "==> Syncing rules/ -> $TargetRulesDir" -ForegroundColor Cyan
-        if (-not (Test-Path -LiteralPath $TargetRulesDir)) {
-            New-Item -ItemType Directory -Path $TargetRulesDir -Force | Out-Null
-        }
+        [System.IO.Directory]::CreateDirectory($TargetRulesDir) | Out-Null
+        $oldHashes = Read-RulesHashManifest -Path $TargetRulesManifest
+        $newHashes = @{}
         $sourceRuleNames = @{}
         Get-ChildItem -LiteralPath $SourceRulesDir | ForEach-Object {
-            $sourceRuleNames[$_.Name] = $true
-            $destRule = Join-Path $TargetRulesDir $_.Name
-            if (Test-Path -LiteralPath $destRule) {
-                Remove-Item -LiteralPath $destRule -Recurse -Force
+            $name = $_.Name
+            $sourceRuleNames[$name] = $true
+            $destRule = Join-Path $TargetRulesDir $name
+            if ($_.PSIsContainer) {
+                if (Test-Path -LiteralPath $destRule) {
+                    Remove-Item -LiteralPath $destRule -Recurse -Force
+                }
+                Copy-Item -LiteralPath $_.FullName -Destination $destRule -Recurse -Force
+                return
             }
-            Copy-Item -LiteralPath $_.FullName -Destination $destRule -Recurse -Force
+
+            $srcHash = Get-FileSha256Hex -Path $_.FullName
+            if (-not (Test-Path -LiteralPath $destRule)) {
+                Copy-Item -LiteralPath $_.FullName -Destination $destRule -Force
+                $newHashes[$name] = $srcHash
+            } elseif (Test-Path -LiteralPath $destRule -PathType Container) {
+                Remove-Item -LiteralPath $destRule -Recurse -Force
+                Copy-Item -LiteralPath $_.FullName -Destination $destRule -Force
+                $newHashes[$name] = $srcHash
+            } else {
+                $dstHash = Get-FileSha256Hex -Path $destRule
+                if ($dstHash -eq $srcHash) {
+                    $newHashes[$name] = $srcHash
+                } elseif ($ForceRules) {
+                    Write-Host "    Overwriting rule (-ForceRules): $name" -ForegroundColor DarkYellow
+                    Copy-Item -LiteralPath $_.FullName -Destination $destRule -Force
+                    $newHashes[$name] = $srcHash
+                } elseif ($oldHashes.ContainsKey($name) -and $oldHashes[$name] -eq $dstHash) {
+                    Write-Host "    Upgrading unmodified default rule: $name" -ForegroundColor Cyan
+                    Copy-Item -LiteralPath $_.FullName -Destination $destRule -Force
+                    $newHashes[$name] = $srcHash
+                } else {
+                    Write-Host "    Preserving customized rule: $name (pass -ForceRules to overwrite)" -ForegroundColor Yellow
+                    if ($oldHashes.ContainsKey($name)) {
+                        $newHashes[$name] = $oldHashes[$name]
+                    }
+                }
+            }
         }
         Get-ChildItem -LiteralPath $TargetRulesDir | ForEach-Object {
             if (-not $sourceRuleNames.ContainsKey($_.Name)) {
@@ -231,6 +346,7 @@ try {
                 Remove-Item -LiteralPath $_.FullName -Recurse -Force
             }
         }
+        Write-RulesHashManifest -Path $TargetRulesManifest -Hashes $newHashes
     }
 
     Write-Host "==> Running smoke checks against installed binary" -ForegroundColor Cyan

@@ -21,8 +21,8 @@
 
 ## 4. 验收标准（Acceptance Criteria）
 
-- **严格未知字段与损坏参数拦截**：顶层、`verify`、`edits[i]`、`hunks[j]` 出现未知键名时以 `[effects: none]` 拒绝并给出拼写建议（放行宿主 `toolSummary` 与兼容旧别名 `oldText`/`old_string`/`newText`/`new_string`）；宿主序列化坍塌（`bool`/`null`）给出明确诊断；`null` 的 `hunks`/`renameTo` 视作省略。
-  - 挂钩测试：`agy-edits::tests::validation::unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects`、`agy-edits::tests::validation::corrupted_arguments_conflicts_and_mismatch_diagnostics`、`agy-edits::tests::audit_regressions::strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_verify`、`agy-edits::tests::audit_regressions::real_tree_sitter_syntax_check_and_exported_schema_key_constants`、`agy-edits::tests::regressions::null_hunks_with_other_ops_and_null_rename_to_are_treated_as_omitted`、`node tests/run-blackbox-stress.mjs`（`S10`）
+- **严格未知字段与损坏参数拦截**：顶层、`verify` 对象（`{ command, cwd?, timeoutSec? }`，MCP Schema 同步支持字符串与对象形态，CLI 配套 `--verify-cwd`）、`edits[i]`、`hunks[j]` 出现未知键名时以 `[effects: none]` 拒绝并给出拼写建议（放行宿主 `toolSummary` 与兼容旧别名 `oldText`/`old_string`/`newText`/`new_string`）；拒绝 `regex: true` 与 `ignoreIndentation: true` 冲突组合以及空白 `verify.cwd`；宿主序列化坍塌（`bool`/`null`）给出明确诊断；`null` 的 `hunks`/`renameTo` 视作省略。
+  - 挂钩测试：`agy-edits::tests::validation::unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects`、`agy-edits::tests::validation::corrupted_arguments_conflicts_and_mismatch_diagnostics`、`agy-edits::tests::audit_regressions::strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_verify`、`agy-edits::tests::audit_regressions::strict_validation_rejects_regex_with_ignore_indentation_and_blank_verify_cwd`、`agy-edits::tests::audit_regressions::real_tree_sitter_syntax_check_and_exported_schema_key_constants`、`agy-edits::tests::regressions::null_hunks_with_other_ops_and_null_rename_to_are_treated_as_omitted`、`agy-mcp::apply_verify_cwd_flag_and_validation`（`crates/agy-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S10`）
 - **默认工作区 `cwd` 写入安全边界**：默认在第 0 阶段以 `[effects: none]` 拒绝任何逃逸 `cwd` 的写/改名/删操作及 `verify.cwd`（含 `../`、越界绝对路径、符号链接及目录符号链接逃逸），同时保留工作区内合法符号链接与 `..hidden` 文件名；仅 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`（`true`/`yes`/`on`）显式放行跨工作区写入。
   - 挂钩测试：`agy-edits::tests::audit_regressions::workspace_cwd_write_boundary_rejects_escapes_by_default`、`agy-edits::tests::audit_regressions::sibling_external_paths_keep_unique_display_identities_across_diff_best_effort_and_cas`、`agy-mcp::apply_cwd_boundary_blocks_by_default_and_allows_env_opt_out`（`crates/agy-mcp/tests/cli_integration.rs`）
 - **完整文件生命周期与编码保真**：支持 `hunks`、`create`、`overwrite`、`delete`、`renameTo`（含 Windows 仅大小写重命名及跨目录同名外部路径唯一标识），无损保持 UTF-16LE/BE BOM 与 CRLF。
@@ -48,5 +48,5 @@
 ## 6. 技术约束（Constraints）
 
 - **硬上限**：`MAX_EDITS_PER_CALL = 50`、`MAX_EDIT_FILE_BYTES = 10 MiB`、`LOCK_SLOTS = 256`、`verify` 默认超时 `60s`、`maxVerifyChars` 下限 `300`（默认 `4,000`）。
-- **Schema 白名单锁步**：`crates/agy-edits/src/parse/diagnostics.rs` 中的参数键白名单必须与 `apply_edits` MCP Schema 完全一致（由 `agy-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly` 强制锁死）。
+- **Schema 白名单锁步**：`crates/agy-edits/src/parse/diagnostics.rs` 中的全部参数键白名单（顶层、`edits[i]`、`hunks[j]` 与 `VERIFY_SPEC_KEYS`）必须与 `apply_edits` MCP Schema 完全一致（由 `agy-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly` 强制锁死）。
 - **C 语法库与校验隔离**：语法检查仅经 `Arc<dyn agy_core::AstAnalyzer>`，内联校验统一经 L1 `agy-verify`。

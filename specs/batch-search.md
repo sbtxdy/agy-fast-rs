@@ -21,8 +21,8 @@ AI 反复串行执行 `grep`、`find`、`git` 会把大量注释、字符串、�
 
 ## 4. 验收标准（Acceptance Criteria）
 
-- **内存索引与冷盘一致性**：热态索引搜索在 glob 过滤、大小写、UTF-16、路径排序与 `kind: "all"` 等维度与磁盘扫描结果一致。
-  - 挂钩测试：`agy-search::scan::indexed::tests::indexed_search_matches_disk_on_glob_case_utf16_path_sort_and_glob_all`
+- **内存索引与冷盘一致性（含锁文件默认降噪）**：热态索引搜索在 glob 过滤、大小写、UTF-16、`2 MiB` 大文件跳过与 `[incomplete scan]` 提示、路径排序、`kind: "all"` 以及 `cwd` 落在仓库隐藏/默认忽略目录（如 `.github`/`dist`/`target`）自动回落冷盘扫描等维度与磁盘扫描结果一致；`text`/`regex` 目录搜索在 `!includeIgnored` 且 `path`/`glob` 未显式指向锁文件时，默认跳过常见锁文件（`agy_core::lang::is_lockfile_path`），而 `type: "glob"` 仍正常列出锁文件且未显式传 `caseSensitive` 时默认不区分大小写（显式 `caseSensitive: true` 严格区分）。
+  - 挂钩测试：`agy-search::scan::indexed::tests::indexed_search_matches_disk_on_glob_case_utf16_path_sort_and_glob_all`、`agy-search::tests::indexed_lockfile_and_paths::indexed_hidden_default_ignored_and_gitignored_subdirs_fallback_cleanly`、`agy-search::tests::indexed_lockfile_and_paths::oversized_2mib_file_consistent_between_hot_index_and_cold_disk`、`agy-search::tests::indexed_lockfile_and_paths::lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_index`、`agy-search::tests::indexed_lockfile_and_paths::glob_defaults_to_case_insensitive_and_respects_explicit_case_sensitive_true`、`agy-search::tests::indexed_lockfile_and_paths::checked_path_rejects_drive_relative_and_control_char_paths`
 - **AST 所属符号与注释/字符串去噪**：`enclosing`、`enclosingRole`（`all`/`def`/`ref`）、`excludeComments`、`excludeStrings` 独立生效（含同行混合注释与代码），自动清理孤立上下文行，循环扩容候选池确保越过大量引用文件找到真实定义，并在 `count`（按符号明细）、`files_with_matches` 与 `summary` 模式下重新准确计数。
   - 挂钩测试：`agy-search::tests::ast_enclosing::enclosing_uses_outline_provider_and_caches_per_file`、`agy-search::tests::ast_enclosing::enclosing_role_def_and_ref_filter_with_orphan_context_cleanup`、`agy-search::tests::ast_enclosing::exclude_comments_and_strings_independent_and_mixed_lines`、`agy-search::tests::ast_enclosing::regex_enclosing_role_def_handles_multiple_matches_on_decl_line`、`agy-search::tests::ast_modes_and_caps::ast_filters_recount_in_count_files_with_matches_and_summary_modes`、`agy-search::tests::ast_modes_and_caps::ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches`、`agy-search::tests::ast_modes_and_caps::count_mode_with_enclosing_renders_per_symbol_breakdown`、`node tests/run-blackbox-stress.mjs`（`S2`、`S9`）
 - **混合编码解码与二进制跳过**：UTF-16LE/BE BOM 与 UTF-8 BOM 永远优先识别，含 NUL 字节的真二进制直接跳过；`auto` 按严格 UTF-8 → 严格 GB18030 → 有损 UTF-8 回退；显式 `gb18030`/`gbk` 走 ASCII 快路径并直接按 GB 解码无 BOM 非 ASCII 内容（防止恰好符合 UTF-8 字节序列的 GBK 中文被误判），同时仍尊重文件自带 BOM。
@@ -40,12 +40,12 @@ AI 反复串行执行 `grep`、`find`、`git` 会把大量注释、字符串、�
 
 ## 5. 明确不做什么（Non-Goals）
 
-- **不为 `wordBoundary`（`-w`）发明非标准词边界**：对含标点的词首/词尾（如 `foo(`）保持标准 ripgrep `\b` 语义。
+- **不为 `wordBoundary`（`-w`）发明非标准跨符号词边界**：保持基于 ASCII 词字符集（`[A-Za-z0-9_$]`）的整词边界判定，对含标点的词首/词尾（如 `foo(`）不额外放宽。
 - **不执行任何写操作的 Git 命令**：`type: "git"` 严格只读，提交/变基等写操作一律由外部终端承担。
 - **不做无上限的大文件全盘暴力扫**：目录扫描跳过大于 `2 MiB` 的文件（`DIR_SEARCH_MAX_FILE_BYTES`），单文件命中封顶 `50` 条（`DIR_PER_FILE_CAP`），避免 OOM 与延迟飙升。
 
 ## 6. 技术约束（Constraints）
 
 - **运行硬上限**：`DIR_SEARCH_MAX_FILE_BYTES = 2 MiB`、`SINGLE_FILE_SEARCH_MAX_BYTES = 50 MiB`、`DIR_PER_FILE_CAP = 50`、`DEFAULT_WITH_STATS_MAX_SCAN_BYTES = 16 MiB`、`DEFAULT_WALK_TIMEOUT_MS = 12,000`、`DEFAULT_WALK_MAX_DIRS = 20,000`。
-- **索引路径激活范围**：仅在目标是目录且 `!include_ignored`（文本/正则且编码为 `auto`/`utf-8`）时走内存 `WorkspaceEngine`，其余条件透明降级为并行/融合扫盘且保持输出契约一致。
+- **索引路径激活范围**：仅在目标是目录、`!include_ignored`、`search_root` 相对 `repo.root()` 未穿透隐藏或默认忽略目录，且为 `type: "glob"` 或 `text`/`regex`（编码为 `auto`/`utf-8`）时走内存 `WorkspaceEngine`，其余条件透明降级为并行/融合扫盘且保持输出契约一致（双重校验 `2 MiB` 上限）。
 - **C 语法库隔离**：`agy-search` 仅通过 `Arc<dyn agy_core::AstAnalyzer>` 使用 AST 过滤，严禁在 `[dependencies]` 中依赖 `agy-outline`。
