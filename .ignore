@@ -1,0 +1,14 @@
+/target/
+node_modules/
+dist/
+build/
+**/*.exe
+**/*.dll
+**/*.pdb
+**/*.so
+**/*.dylib
+**/*.rlib
+**/*.rmeta
+**/*.mp4
+**/*.zip
+**/*.tar.gz
