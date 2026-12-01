@@ -29,19 +29,14 @@
 
 ## 3. 三级痛觉校验与本机同步
 
-| 级别 | 触发时机 | 标准命令 | 目标耗时 |
+| 级别 | 触发时机 | 一键命令（Windows `pwsh -File scripts/check.ps1` / Unix `bash scripts/check.sh`） | 目标耗时 |
 | :--- | :--- | :--- | :--- |
-| **L1 小步快检** | 每改完一小步（禁 `--release`） | `cargo check -p <crate> && cargo nextest run -p <crate> --lib` | ≤10 秒 |
-| **L2 模块收尾** | 单模块/需求改完 | `cargo clippy -p <crate> --all-targets -- -D warnings && cargo nextest run -p <crate> && cargo fmt -p <crate> -- --check` | ≤1 分钟 |
-| **L3 合并终检** | 合并回本地 `main` 前 | `cargo clippy --workspace --all-targets -- -D warnings && cargo test -p agyrs-shell --test architecture --test contract_snapshot && cargo nextest run --workspace && cargo build --release` + 双引擎黑盒实测 | 全量必跑 |
+| **L1 小步快检** | 每改完一小步（禁 `--release`） | `pwsh -File scripts/check.ps1 l1 <crate>`（`cargo check` + 本 crate 单元测试） | ≤10 秒 |
+| **L2 模块收尾** | 单模块/需求改完 | `pwsh -File scripts/check.ps1 l2 <crate>`（`clippy` + 全测 + `fmt` + 规则巡检） | ≤1 分钟 |
+| **L3 合并终检** | 合并回本地 `main` 前 | `pwsh -File scripts/check.ps1 l3 -WithE2e`（全仓静态/测试/依赖/规则巡检 + Release 双引擎黑盒实测） | 全量必跑 |
+| **规则巡检** | 随时单独运行 | `node scripts/check-hygiene.mjs`（报错直接指明原因与改法） | <1 秒 |
 
-双引擎端到端黑盒与本机插件同步：
-
-```bash
-node tests/run-blackbox-stress.mjs
-AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
-# 本机同步：Windows 用 pwsh -File scripts/sync-plugin.ps1；Unix 用 bash scripts/install-plugin.sh
-```
+本机插件同步：Windows 运行 `pwsh -File scripts/sync-plugin.ps1`（加 `-SkipShell` 为纯代码版）；macOS/Linux 运行 `bash scripts/install-plugin.sh`。
 
 ---
 

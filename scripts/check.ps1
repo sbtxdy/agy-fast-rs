@@ -1,0 +1,103 @@
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet("l1", "l2", "l3", "hygiene")]
+    [string]$Level = "l1",
+
+    [Parameter(Position = 1)]
+    [string]$Crate = "",
+
+    [switch]$WithE2e
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+Push-Location $RepoRoot
+
+function Invoke-Step {
+    param([string]$Label, [scriptblock]$Action)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host "==> $Label" -ForegroundColor Cyan
+    & $Action
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Step failed ($Label) with exit code $LASTEXITCODE"
+        exit $LASTEXITCODE
+    }
+    $sw.Stop()
+    Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
+}
+
+function Has-Command([string]$Name) {
+    return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
+    $hasNextest = Has-Command "cargo-nextest"
+    $isBinOnly = ($TargetCrate -eq "agyrs-mcp")
+    if ($LibOnly) {
+        if ($isBinOnly) {
+            if ($hasNextest) { cargo nextest run -p $TargetCrate --bins --status-level fail }
+            else { cargo test -p $TargetCrate --bins }
+        } else {
+            if ($hasNextest) { cargo nextest run -p $TargetCrate --lib --status-level fail }
+            else { cargo test -p $TargetCrate --lib }
+        }
+    } else {
+        if ($hasNextest) { cargo nextest run -p $TargetCrate --status-level fail }
+        else { cargo test -p $TargetCrate }
+    }
+}
+
+try {
+    switch ($Level) {
+        "hygiene" {
+            Invoke-Step "Repository hygiene & spec anchors" { node scripts/check-hygiene.mjs }
+        }
+        "l1" {
+            if (-not $Crate) {
+                Write-Error "Usage: pwsh -File scripts/check.ps1 l1 <crate-name> (e.g. agyrs-search)"
+                exit 2
+            }
+            Invoke-Step "L1 cargo check -p $Crate" { cargo check -p $Crate }
+            Invoke-Step "L1 fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly }
+        }
+        "l2" {
+            if (-not $Crate) {
+                Write-Error "Usage: pwsh -File scripts/check.ps1 l2 <crate-name> (e.g. agyrs-search)"
+                exit 2
+            }
+            Invoke-Step "L2 clippy ($Crate)" { cargo clippy -p $Crate --all-targets -- -D warnings }
+            Invoke-Step "L2 all tests ($Crate)" { Run-CrateTests $Crate }
+            Invoke-Step "L2 rustfmt check ($Crate)" { cargo fmt -p $Crate -- --check }
+            Invoke-Step "L2 hygiene guard" { node scripts/check-hygiene.mjs }
+        }
+        "l3" {
+            Invoke-Step "L3 hygiene & spec anchor guard" { node scripts/check-hygiene.mjs }
+            Invoke-Step "L3 workspace rustfmt check" { cargo fmt --all -- --check }
+            Invoke-Step "L3 workspace clippy" { cargo clippy --workspace --all-targets -- -D warnings }
+            Invoke-Step "L3 agyrs-shell architecture & contract guards" {
+                cargo test -p agyrs-shell --test architecture --test contract_snapshot
+            }
+            Invoke-Step "L3 full workspace tests" {
+                if (Has-Command "cargo-nextest") {
+                    cargo nextest run --workspace --status-level fail
+                } else {
+                    cargo test --workspace
+                }
+            }
+            if (Has-Command "cargo-machete") {
+                Invoke-Step "L3 unused dependency check (cargo-machete)" { cargo machete }
+            }
+            if ($WithE2e) {
+                Invoke-Step "L3 release build" { cargo build --release }
+                Invoke-Step "L3 code engine black-box E2E (S1-S11)" { node tests/run-blackbox-stress.mjs }
+                Invoke-Step "L3 Windows shell engine black-box E2E (15 cases)" {
+                    $env:AGYRS_SHELL_BIN = "./target/release/agyrs-shell.exe"
+                    node --test tests/shell-blackbox/run.mjs
+                }
+            }
+        }
+    }
+} finally {
+    Pop-Location
+}
