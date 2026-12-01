@@ -161,43 +161,36 @@ if [[ -f "${CARGO_TOML}" ]]; then
   fi
 fi
 
-AUTO_DETECTED_SIBLING=0
-if [[ -n "${BINARY_PATH}" ]]; then
-  RELEASE_BIN="${BINARY_PATH}"
-elif [[ ! -f "${CARGO_TOML}" && -f "${SIBLING_BIN}" ]]; then
-  RELEASE_BIN="${SIBLING_BIN}"
-  AUTO_DETECTED_SIBLING=1
-  echo "==> Auto-detected prebuilt binary: ${RELEASE_BIN}"
-else
-  if [[ ! -f "${CARGO_TOML}" ]]; then
-    echo "Error: neither Cargo.toml nor prebuilt sibling binary (${SIBLING_BIN}) was found in ${REPO_ROOT}. Pass --binary explicitly." >&2
-    exit 1
-  fi
-  if [[ "${SKIP_CHECKS}" -eq 0 ]]; then
-    echo "==> cargo clippy --workspace --all-targets -- -D warnings"
-    cargo clippy --workspace --all-targets -- -D warnings
-    echo "==> cargo test --workspace"
-    cargo test --workspace
-  fi
-  echo "==> cargo build --release -p agyrs-mcp"
-  cargo build --release -p agyrs-mcp
-  RELEASE_BIN="${REPO_ROOT}/target/release/agyrs"
-fi
-
-if [[ ! -f "${RELEASE_BIN}" ]]; then
-  echo "Error: expected binary not found: ${RELEASE_BIN}" >&2
-  exit 1
-fi
-
 PLUGIN_BIN_DIR="${PLUGIN_DIR}/bin"
 TARGET_BIN="${PLUGIN_BIN_DIR}/agyrs"
 TARGET_MCP="${PLUGIN_DIR}/mcp_config.json"
 TARGET_HOOKS="${PLUGIN_DIR}/hooks.json"
 RULES_MANIFEST="${PLUGIN_DIR}/.rules-sha256"
 
+AUTO_DETECTED_SIBLING=0
+NEED_BUILD=0
+if [[ -n "${BINARY_PATH}" ]]; then
+  RELEASE_BIN="${BINARY_PATH}"
+elif [[ ! -f "${CARGO_TOML}" && -f "${SIBLING_BIN}" ]]; then
+  RELEASE_BIN="${SIBLING_BIN}"
+  AUTO_DETECTED_SIBLING=1
+else
+  if [[ ! -f "${CARGO_TOML}" ]]; then
+    echo "Error: neither Cargo.toml nor prebuilt sibling binary (${SIBLING_BIN}) was found in ${REPO_ROOT}. Pass --binary explicitly." >&2
+    exit 1
+  fi
+  RELEASE_BIN="${REPO_ROOT}/target/release/agyrs"
+  NEED_BUILD=1
+fi
+
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   if [[ "${AUTO_DETECTED_SIBLING}" -eq 1 ]]; then
     echo "[DryRun] Auto-detected prebuilt sibling binary: ${RELEASE_BIN}"
+  elif [[ "${NEED_BUILD}" -eq 1 ]]; then
+    if [[ "${SKIP_CHECKS}" -eq 0 ]]; then
+      echo "[DryRun] Would run cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+    fi
+    echo "[DryRun] Would run cargo build --release -p agyrs-mcp"
   fi
   echo "[DryRun] Would install ${RELEASE_BIN} -> ${TARGET_BIN}"
   echo "[DryRun] Would sync plugin manifest/assets/LICENSE -> ${PLUGIN_DIR}"
@@ -216,6 +209,24 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     fi
   fi
   exit 0
+fi
+
+if [[ "${AUTO_DETECTED_SIBLING}" -eq 1 ]]; then
+  echo "==> Auto-detected prebuilt binary: ${RELEASE_BIN}"
+elif [[ "${NEED_BUILD}" -eq 1 ]]; then
+  if [[ "${SKIP_CHECKS}" -eq 0 ]]; then
+    echo "==> cargo clippy --workspace --all-targets -- -D warnings"
+    cargo clippy --workspace --all-targets -- -D warnings
+    echo "==> cargo test --workspace"
+    cargo test --workspace
+  fi
+  echo "==> cargo build --release -p agyrs-mcp"
+  cargo build --release -p agyrs-mcp
+fi
+
+if [[ ! -f "${RELEASE_BIN}" ]]; then
+  echo "Error: expected binary not found: ${RELEASE_BIN}" >&2
+  exit 1
 fi
 
 mkdir -p "${PLUGIN_BIN_DIR}"

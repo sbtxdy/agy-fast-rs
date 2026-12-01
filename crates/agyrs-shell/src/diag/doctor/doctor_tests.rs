@@ -263,7 +263,7 @@ async fn diagnose_host_degrades_gracefully_without_git_bash() {
         .as_deref()
         .expect("BASH_NOT_FOUND must include actionable hint");
     assert!(
-        hint.contains("Git Bash") || hint.contains("AGYRS_SHELL_BASH_PATH"),
+        hint.contains("Git Bash") || hint.contains("AGYRS_SHELL_BASH"),
         "unexpected hint: {hint}"
     );
     assert!(report.bash_path.is_none());

@@ -206,9 +206,9 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
    cargo test
    cargo build --release
    ```
-2. **用新建 Release 二进制跑完 `tests/blackbox/run.mjs` 全部 15 项端到端 MCP 黑盒测试**：
+2. **用新建 Release 二进制跑完 `tests/shell-blackbox/run.mjs` 全部 15 项端到端 MCP 黑盒测试**：
    ```bash
-   AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/blackbox/run.mjs
+   AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
    ```
 3. **热替换正在运行的固定路径 `.exe`**：
    - Windows 禁止直接覆写运行中进程映射的 `.exe`，但**允许对其重命名**；

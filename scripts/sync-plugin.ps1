@@ -152,7 +152,10 @@ $TargetSkillsDir = Join-Path $PluginDir "skills"
 $TargetRulesDir = Join-Path $PluginDir "rules"
 $TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
 
-# Validate shell inputs upfront before mutating disk state.
+# Validate explicit binary and shell inputs upfront before mutating disk state.
+if ($BinaryPath -and -not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
+    throw "Expected agyrs binary not found: $BinaryPath"
+}
 $InstallingShell = (-not $SkipShell) -and (-not [string]::IsNullOrWhiteSpace($SourceShellExe))
 if ($ShellBinaryPath -and (-not $SkipShell) -and -not (Test-Path -LiteralPath $ShellBinaryPath -PathType Leaf)) {
     throw "Expected agyrs-shell binary not found: $ShellBinaryPath"
@@ -440,6 +443,51 @@ try {
         }
     }
 
+    $EffectiveRulePath = if ($HasShell -and (Test-Path -LiteralPath $SourceWindowsRulePath -PathType Leaf)) {
+        $SourceWindowsRulePath
+    } else {
+        $SourceUnixRulePath
+    }
+
+    if ($DryRun) {
+        if ($AutoDetectedSiblingBinary) {
+            Write-Host "[DryRun] Auto-detected prebuilt sibling binary: $ReleaseExe" -ForegroundColor Yellow
+        } elseif (-not $BinaryPath) {
+            if (-not $HasCargoToml) {
+                throw "Neither Cargo.toml nor prebuilt sibling binary ($SiblingReleaseExe) was found in $RepoRoot. Pass -BinaryPath explicitly."
+            }
+            if (-not $SkipChecks) {
+                Write-Host "[DryRun] Would run cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace" -ForegroundColor Yellow
+            }
+            $buildCmd = if ($SkipShell) { "cargo build --release -p agyrs-mcp" } else { "cargo build --release" }
+            Write-Host "[DryRun] Would run $buildCmd" -ForegroundColor Yellow
+        }
+        Write-Host "[DryRun] Would swap $ReleaseExe -> $TargetExe" -ForegroundColor Yellow
+        if ($InstallingShell) {
+            Write-Host "[DryRun] Would swap $SourceShellExe -> $TargetShellExe" -ForegroundColor Yellow
+        }
+        Write-Host "[DryRun] Would sync plugin manifest/assets/LICENSE -> $PluginDir" -ForegroundColor Yellow
+        if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetMcpConfig)) {
+            $modeNote = if ($HasShell) { " (code + shell)" } else { " (code only)" }
+            Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
+        }
+        if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)) {
+            Write-Host "[DryRun] Would render $SourceHooksTemplate -> $TargetHooksConfig" -ForegroundColor Yellow
+        }
+        if (-not $SkipSkills) {
+            Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
+        }
+        if (-not $SkipRules) {
+            $ruleLabel = Split-Path -Leaf $EffectiveRulePath
+            if ($ForceRules) {
+                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (forcing overwrite of customized rules)" -ForegroundColor Yellow
+            } else {
+                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (preserving customized rules via .rules-sha256)" -ForegroundColor Yellow
+            }
+        }
+        return
+    }
+
     if ($AutoDetectedSiblingBinary) {
         Write-Host "==> Auto-detected prebuilt binary: $ReleaseExe" -ForegroundColor Cyan
     } elseif (-not $BinaryPath) {
@@ -475,42 +523,6 @@ try {
     }
     if ($InstallingShell -and -not (Test-Path -LiteralPath $SourceShellExe -PathType Leaf)) {
         throw "Expected agyrs-shell release binary not found: $SourceShellExe"
-    }
-
-    $EffectiveRulePath = if ($HasShell -and (Test-Path -LiteralPath $SourceWindowsRulePath -PathType Leaf)) {
-        $SourceWindowsRulePath
-    } else {
-        $SourceUnixRulePath
-    }
-
-    if ($DryRun) {
-        if ($AutoDetectedSiblingBinary) {
-            Write-Host "[DryRun] Auto-detected prebuilt sibling binary: $ReleaseExe" -ForegroundColor Yellow
-        }
-        Write-Host "[DryRun] Would swap $ReleaseExe -> $TargetExe" -ForegroundColor Yellow
-        if ($InstallingShell) {
-            Write-Host "[DryRun] Would swap $SourceShellExe -> $TargetShellExe" -ForegroundColor Yellow
-        }
-        Write-Host "[DryRun] Would sync plugin manifest/assets/LICENSE -> $PluginDir" -ForegroundColor Yellow
-        if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetMcpConfig)) {
-            $modeNote = if ($HasShell) { " (code + shell)" } else { " (code only)" }
-            Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
-        }
-        if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)) {
-            Write-Host "[DryRun] Would render $SourceHooksTemplate -> $TargetHooksConfig" -ForegroundColor Yellow
-        }
-        if (-not $SkipSkills) {
-            Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
-        }
-        if (-not $SkipRules) {
-            $ruleLabel = Split-Path -Leaf $EffectiveRulePath
-            if ($ForceRules) {
-                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (forcing overwrite of customized rules)" -ForegroundColor Yellow
-            } else {
-                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (preserving customized rules via .rules-sha256)" -ForegroundColor Yellow
-            }
-        }
-        return
     }
 
     [System.IO.Directory]::CreateDirectory($PluginBinDir) | Out-Null

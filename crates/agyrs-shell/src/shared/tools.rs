@@ -196,16 +196,28 @@ pub const MUTATING_OPEN_WORLD_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
     open_world_hint: true,
 };
 
-/// Strip YAML frontmatter from the embedded SKILL.md for `prompts/get` (`agyrs-shell-guide`).
-pub fn shell_guide_body() -> &'static str {
-    let trimmed = EMBEDDED_SKILL_MD.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---\n")
-        && let Some(end) = rest.find("\n---")
-    {
-        let after = &rest[end + 4..];
-        return after.trim();
+/// Strip leading YAML frontmatter (`---` ... `---`), supporting both LF and CRLF line endings.
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    let Some(after_open) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+    else {
+        return trimmed.trim();
+    };
+    let mut offset = 0usize;
+    for line in after_open.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return after_open[offset + line.len()..].trim();
+        }
+        offset += line.len();
     }
     trimmed.trim()
+}
+
+/// Strip YAML frontmatter from the embedded SKILL.md for `prompts/get` (`agyrs-shell-guide`).
+pub fn shell_guide_body() -> &'static str {
+    strip_frontmatter(EMBEDDED_SKILL_MD)
 }
 
 #[cfg(test)]
@@ -217,6 +229,9 @@ mod tests {
         let body = shell_guide_body();
         assert!(body.starts_with("# agyrs-shell"));
         assert!(!body.contains("\nname: agyrs-shell"));
+
+        let crlf_sample = "---\r\nname: agyrs-shell\r\ndescription: demo\r\n---\r\n\r\n# agyrs-shell\r\nbody\r\n";
+        assert_eq!(strip_frontmatter(crlf_sample), "# agyrs-shell\r\nbody");
     }
 
     #[test]

@@ -207,7 +207,7 @@
 | 11 工具公开 MCP 契约、`ToolFilter`、Schema 不变量与字节预算守卫（`tests/contract_snapshot.rs`） | `cargo test --test contract_snapshot` |
 | 按模块跑单测（自动包含外置 `*_tests.rs`） | `cargo test shared::` / `win32::` / `env::` / `output::` / `audit::` / `exec::` / `jobs::` / `diag::` / `session::` / `mcp::` / `cli::` |
 | 全量静态门禁 + 单测 | `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` |
-| 零外部依赖 15 项端到端 MCP 黑盒测试（`tests/blackbox/run.mjs`） | `AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/blackbox/run.mjs` |
+| 零外部依赖 15 项端到端 MCP 黑盒测试（`tests/shell-blackbox/run.mjs`） | `AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs` |
 
 ## 4. 高频改动剧本（Common Change Playbooks）
 
