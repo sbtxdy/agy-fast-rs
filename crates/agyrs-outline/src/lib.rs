@@ -3,6 +3,7 @@
 mod lang;
 mod lightweight;
 mod render;
+mod sfc;
 mod tool;
 mod ts;
 

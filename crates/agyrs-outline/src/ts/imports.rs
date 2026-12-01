@@ -11,7 +11,7 @@ use super::analysis::{
 };
 use super::extract::{parse_tree_for_lang, strip_quotes};
 use super::js_exports::unwrap_js_parens;
-use crate::lightweight::markup::extract_sfc_script_blocks;
+use crate::sfc::extract_sfc_script_blocks;
 
 pub(crate) fn collect_imports_from_root(
     lang: FileLang,

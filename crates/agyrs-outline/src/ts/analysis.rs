@@ -14,7 +14,7 @@ use super::extract::{TsCtx, extract_code_symbols_from_root, parse_tree_for_lang}
 use super::imports;
 use super::markup_config::extract_markup_config_symbols_from_root;
 use crate::lang::{count_source_lines, extract_outline_symbols_from_str};
-use crate::lightweight::markup::{SfcSections, extract_sfc_script_blocks, extract_sfc_sections};
+use crate::sfc::{SfcSections, extract_sfc_script_blocks, extract_sfc_sections};
 
 pub(crate) const MAX_AST_ANALYSIS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SYNTAX_ISSUES: usize = 20;
