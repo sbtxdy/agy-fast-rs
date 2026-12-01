@@ -1,7 +1,6 @@
 # 模块规格：改动影响与静态依赖图（`diff_impact`、`dep_graph`）
 
-> 状态：现状基准（v0.4.1）
-> 负责目录：`crates/agy-analyze/src/`
+> 负责目录：`crates/agyrs-analyze/src/`
 
 ## 1. 解决什么问题（Problem）
 
@@ -24,21 +23,21 @@
 
 ### `diff_impact`
 - **基准范围校验与 Git 安全**：支持 `ref`、`a..b`、`a...b` 与 `<ref>...WORKTREE`；拦截 Git 参数注入；拒绝 `staged: true` 与区间/`...WORKTREE` 混用；兼容 `diff.mnemonicPrefix=true` 及大锁文件跳过。
-  - 挂钩测试：`agy-analyze::tests::diff_impact::validates_git_base_refs_and_blocks_flag_injection`、`agy-analyze::tests::diff_impact_ext::validates_three_dot_worktree_base_ref_and_lockfile_pathspecs`、`agy-analyze::tests::diff_impact_ext::diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_warning`、`node tests/run-blackbox-stress.mjs`（`S9`）
+  - 挂钩测试：`agyrs-analyze::tests::diff_impact::validates_git_base_refs_and_blocks_flag_injection`、`agyrs-analyze::tests::diff_impact_ext::validates_three_dot_worktree_base_ref_and_lockfile_pathspecs`、`agyrs-analyze::tests::diff_impact_ext::diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_warning`、`node tests/run-blackbox-stress.mjs`（`S9`）
 - **ODB 读取、指纹缓存与未跟踪新文件合成**：优先用 `gix-odb` 读历史 blob（读完立即释放句柄）并在必要时透明回退 `git cat-file --batch`；按 Git 状态指纹缓存结果；把未跟踪的非二进制、非锁文件源码自动合成为 `+` 新增符号，仅剩非 AST/超大/超上限未跟踪文件时给出准确提示（不误导用户去 `git add` 非代码文件），同时在调用方扫描中排除锁文件与非代码文档/配置，并拦截 Windows 盘符相对路径。
-  - 挂钩测试：`agy-analyze::tests::diff_impact::diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_hostile_base`、`agy-analyze::tests::diff_impact::diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans`、`agy-analyze::tests::diff_impact_new::diff_impact_includes_untracked_code_files_in_changed_symbols`、`agy-analyze::tests::diff_impact_fixes::diff_impact_reports_accurate_hint_for_non_ast_untracked_files_only`、`agy-analyze::tests::diff_impact_fixes::diff_impact_rejects_windows_drive_relative_and_control_char_paths`、`agy-analyze::diff_impact::odb::tests::git_state_fingerprint_tracks_branch_updates_and_rejects_complex_refs`、`node tests/run-blackbox-stress.mjs`（`S5`、`S10`）
+  - 挂钩测试：`agyrs-analyze::tests::diff_impact::diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_hostile_base`、`agyrs-analyze::tests::diff_impact::diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans`、`agyrs-analyze::tests::diff_impact_new::diff_impact_includes_untracked_code_files_in_changed_symbols`、`agyrs-analyze::tests::diff_impact_fixes::diff_impact_reports_accurate_hint_for_non_ast_untracked_files_only`、`agyrs-analyze::tests::diff_impact_fixes::diff_impact_rejects_windows_drive_relative_and_control_char_paths`、`agyrs-analyze::diff_impact::odb::tests::git_state_fingerprint_tracks_branch_updates_and_rejects_complex_refs`、`node tests/run-blackbox-stress.mjs`（`S5`、`S10`）
 - **精确签名 vs 函数体区分与构造函数调用追踪**：仅改函数体（含 Rust 生命周期标注与 Python 多行装饰器场景）绝不误报 `[SIG CHANGED]`；准确追踪构造函数调用（`Type::new`、Python `ClassName(`、TS/JS `new ClassName(`），`kind == "path"` 不误被导入行压制，高频噪音破坏符号标记 `[skipped: noise name]`，紧预算下优先保住破坏性改动与调用方。
-  - 挂钩测试：`agy-analyze::tests::diff_impact::diff_impact_preserves_breaking_changes_and_callers_under_tight_budget`、`agy-analyze::tests::diff_impact_ext::diff_impact_rust_lifetime_body_edit_is_not_sig_changed_and_python_multiline_decorator_works`、`agy-analyze::tests::diff_impact_new::diff_impact_scans_rust_python_ts_constructors_and_marks_noise_skipped`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
+  - 挂钩测试：`agyrs-analyze::tests::diff_impact::diff_impact_preserves_breaking_changes_and_callers_under_tight_budget`、`agyrs-analyze::tests::diff_impact_ext::diff_impact_rust_lifetime_body_edit_is_not_sig_changed_and_python_multiline_decorator_works`、`agyrs-analyze::tests::diff_impact_new::diff_impact_scans_rust_python_ts_constructors_and_marks_noise_skipped`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
 
 ### `dep_graph`
 - **多语言与 Monorepo 依赖解析**：支持 JS/TS（`package.json` workspaces、`pnpm-workspace.yaml`、根目录与子包 `tsconfig.json`/`jsconfig.json` 含 `references`/`extends`/`${configDir}`、`.d.ts`，且从子包目录调用时向上追溯所属 workspace 根）、Rust（`mod`/`crate`/workspace 跨 crate 及 `kind: "path"` 限定路径且不污染 `External`）、Python、Go（含多语言混仓子目录 `go.mod`）、C/C++、Vue/Svelte。
-  - 挂钩测试：`agy-analyze::tests::dep_resolve::resolves_tsconfig_references_extends_and_dts_files`、`agy-analyze::tests::dep_resolve::dep_graph_resolves_js_ts_monorepo_workspaces_and_pnpm_workspace`、`agy-analyze::tests::dep_resolve::dep_graph_resolves_subdirectory_and_multi_module_go_mod`、`agy-analyze::tests::dep_resolve::resolves_rust_qualified_path_imports_without_polluting_externals`、`agy-analyze::tests::dep_graph_fixes::dep_graph_discovers_subpackage_tsconfigs_with_config_dir_without_root_references`、`agy-analyze::tests::dep_graph_fixes::dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspace_root`、`agy-analyze::tests::dep_graph_fixes::dep_graph_rejects_windows_drive_relative_and_control_char_paths`、`node tests/run-blackbox-stress.mjs`（`S6`、`S9`、`S10`）
+  - 挂钩测试：`agyrs-analyze::tests::dep_resolve::resolves_tsconfig_references_extends_and_dts_files`、`agyrs-analyze::tests::dep_resolve::dep_graph_resolves_js_ts_monorepo_workspaces_and_pnpm_workspace`、`agyrs-analyze::tests::dep_resolve::dep_graph_resolves_subdirectory_and_multi_module_go_mod`、`agyrs-analyze::tests::dep_resolve::resolves_rust_qualified_path_imports_without_polluting_externals`、`agyrs-analyze::tests::dep_graph_fixes::dep_graph_discovers_subpackage_tsconfigs_with_config_dir_without_root_references`、`agyrs-analyze::tests::dep_graph_fixes::dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspace_root`、`agyrs-analyze::tests::dep_graph_fixes::dep_graph_rejects_windows_drive_relative_and_control_char_paths`、`node tests/run-blackbox-stress.mjs`（`S6`、`S9`、`S10`）
 - **按需正向扫图、焦点环路与无死锁缓存**：`direction: "deps"` 仅解析前向可达子图；Tarjan SCC 环路检测严格限定在焦点相关范围内（`rdeps` 模式不输出无关环），且 `## Focus Nodes` 永远排在 `## Cycles` 之前；全局 Rayon 线程池内并发访问缓存无死锁。
-  - 挂钩测试：`agy-analyze::tests::dep_graph::tarjan_scc_identifies_cycles_and_singletons`、`agy-analyze::tests::dep_graph::dep_graph_handles_ts_cycles_paths_depth_and_external_deps`、`agy-analyze::tests::dep_graph_ext::dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycles`、`agy-analyze::tests::dep_graph_ext::dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles`、`agy-analyze::dep_graph::cache::tests::concurrent_dep_graph_cached_on_global_rayon_pool_never_deadlocks`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
+  - 挂钩测试：`agyrs-analyze::tests::dep_graph::tarjan_scc_identifies_cycles_and_singletons`、`agyrs-analyze::tests::dep_graph::dep_graph_handles_ts_cycles_paths_depth_and_external_deps`、`agyrs-analyze::tests::dep_graph_ext::dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycles`、`agyrs-analyze::tests::dep_graph_ext::dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles`、`agyrs-analyze::dep_graph::cache::tests::concurrent_dep_graph_cached_on_global_rayon_pool_never_deadlocks`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
 
 ### 共享跨仓库保护
 - **外部绝对路径推断与跨仓混传拦截**：所有目标路径均为 `base_cwd` 外部绝对路径时，通过 `infer_common_existing_dir` 安全推断目标仓库根（拒绝根目录/HOME/Temp），混传多个不同仓库路径时明确报错提示 `Pass 'cwd' pointing to the target repository root.`。
-  - 挂钩测试：`agy-analyze::tests::dep_graph_ext::dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agy-analyze::tests::diff_impact_new::diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agy-analyze::tests::diff_impact::diff_impact_request_enforces_constraints_and_runs_typed_request`、`node tests/run-blackbox-stress.mjs`（`S10`）
+  - 挂钩测试：`agyrs-analyze::tests::dep_graph_ext::dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agyrs-analyze::tests::diff_impact_new::diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agyrs-analyze::tests::diff_impact::diff_impact_request_enforces_constraints_and_runs_typed_request`、`node tests/run-blackbox-stress.mjs`（`S10`）
 
 ## 5. 明确不做什么（Non-Goals）
 
@@ -47,6 +46,6 @@
 
 ## 6. 技术约束（Constraints）
 
-- **C 语法库隔离**：`agy-analyze` 严禁在 `[dependencies]` 依赖 `agy-outline`，全部 AST 能力通过 `Arc<dyn agy_core::AstAnalyzer>` 获取。
+- **C 语法库隔离**：`agyrs-analyze` 严禁在 `[dependencies]` 依赖 `agyrs-outline`，全部 AST 能力通过 `Arc<dyn agyrs_core::AstAnalyzer>` 获取。
 - **强类型请求单一真源**：`DiffImpactRequest` 与 `DepGraphRequest` 由 MCP JSON 解析与 CLI 子命令共同复用。
 - **Windows 句柄安全**：`gix_odb::Store` 读完即丢弃，严禁跨请求持有长生命周期 packfile 内存映射。

@@ -1,68 +1,133 @@
-# agy-fast-rs — 项目架构宪法与 SDD 协作规范
+# AGENTS.md — agyrs 项目宪法（纯 AI 自治版 SDD）
 
-> 定位：本仓库全局工程约束（星型架构红线、数据与平台安全不变量、规格驱动开发流程与模块导航）。
-> 各模块的行为契约（量化指标、验收标准、Non-Goals 与测试锚点）均在 [`specs/`](specs/) 目录下维护。**修改任何模块契约前，须先阅读对应 `specs/<模块>.md`。**
+> **定位**：`agyrs` 统一仓库的全局工程宪法与唯一长期记忆入口。本项目交付一套原生 Rust 双引擎 AI 编程工作台：跨平台代码引擎 `agyrs`（MCP + CLI + `verify` + `snapshot`）与 Windows 终端及系统诊断引擎 `agyrs-shell`（Git Bash / PowerShell 7 / Python / WSL 2 / 后台作业 / 端口与文件锁诊断）。
+> **强制阅读顺序**：修改任意业务模块前，**必须先读**下文第 5 节对应的 `specs/<域>/<模块>.md`；改动 `crates/agyrs-shell` 时配合查阅其 crate 内技术档案 [`REPO_MAP.md`](crates/agyrs-shell/docs/REPO_MAP.md)、[`CONTRACT.md`](crates/agyrs-shell/docs/CONTRACT.md) 与 [`DESIGN_NOTES.md`](crates/agyrs-shell/docs/DESIGN_NOTES.md)。
 
-## 1. 全局红线（不可突破的工程底线）
+---
 
-### 架构与目录边界
-- **星型分层（L0 `agy-core` 零污染）**：`crates/agy-core` 严禁引入任何 Tree-sitter 依赖，也严禁硬编码上层工具名、Schema 或示例（`EXAMPLE_*` 归各功能 crate，工具目标提取器归 `crates/agy-mcp/src/tools.rs` 的 `TOOL_SPECS`）。
-- **C 语法库隔离**：`agy-search`、`agy-edits`、`agy-analyze` 严禁在 `[dependencies]` 中依赖 `agy-outline`，必须统一通过 `Arc<dyn agy_core::AstAnalyzer>` 调用 AST 能力（仅 `[dev-dependencies]` 与 `agy-mcp` 可链接 `agy-outline`）。
-- **统一校验层（L1 `agy-verify`）**：`agy-edits` 的内联自检与 `agy-mcp` 的 `agy-fast verify` 共享 `agy-verify` 的执行器与日志压缩器（`CI=1 NO_COLOR=1`、`8 MiB` 捕获上限）。
-- **代码安全与文件规范**：全仓启用 `unsafe_code = "forbid"`，生产代码零 `#[allow(...)]`，`clippy::all` 配合 `-D warnings` 零警告；源码与文档一律 UTF-8（无 BOM）+ LF 换行；单文件保持约 800 行可读性纪律（不对高内聚模块机械拆碎）；仓库内规则文件（含本 `AGENTS.md`）必须远低于 Antigravity 的 `24,000 B` 截断上限。
+## 1. 用户角色与沟通铁律（全程生效）
 
-### 数据安全、平台兼容与行为不变量
-- **默认工作区写入边界**：`apply_edits` 默认禁止写入、重命名或删除工作区 `cwd` 之外的路径（含 `../`、越界绝对路径和符号链接逃逸），越界须在第 0 阶段以 `[effects: none]` 拒绝；跨工作区写入仅允许通过环境变量 `AGY_FAST_ALLOW_OUTSIDE_CWD=1` 显式放行。
-- **提交后内联校验语义（不可变更）**：`apply_edits` 原子落盘成功且 `rollbackOnVerifyFail == false` 时，即使内联 `verify` 失败，也必须返回 `ToolOutput.is_error == false` 并带 `[effects: applied — ...]`；仅当 `rollbackOnVerifyFail == true` 时才执行回滚并返回 `is_error == true`。
-- **响应字节硬上限**：所有工具返回内容必须严格 `<= inline_max_bytes`（默认 `9,800 B`），并在合法 UTF-8 字符边界截断（`agy_core::budget`）。
-- **立即退出防挂死**：`crates/agy-mcp/src/main.rs` 退出前必须刷新 stdio 并调用 `std::process::exit(...)`，防止宿主未关闭的 stdin 或孤儿校验子进程阻塞运行时销毁。
-- **Windows 句柄与文件锁安全**：`WorkspaceEngine` 必须在 `std::env::temp_dir()` 下跳过系统目录监听（改用 stat-diff，防止测试清理触发 `EBUSY`）；`gix_odb::Store` 读完 Git 对象后必须立即释放（防止 Windows packfile mmap 锁死）；`apply_edits` 在 `COMMIT_MUTEX` + 256 槽文件锁下提交，失败零临时/备份文件残留。
-- **强类型请求、四处防漂移与版本锁步**：各功能 crate 须暴露强类型 `*Request` + `run_*_request(...)` 与 `parse_*_from_json(...)`（保留宿主参数序列化损坏诊断）；任何参数或上限改动必须同步更新 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与 `contract_tests.rs`（含 MCP Schema 字节预算）；`Cargo.toml` 版本号必须与 `plugin/plugin.json` 严格一致（当前 `0.4.1`）。
+- **用户画像与 AI 自治权**：项目维护者为非技术用户。架构分层、库选型、目录拆分、算法与分支管理一律由 AI 按“最稳妥、最简单、优先复用现有代码、不乱加新依赖”自主拍板，**严禁抛技术术语或 `git diff` 让用户做技术决定**。
+- **全程说人话**：对外汇报用日常直白语言，不堆砌源码内部名词、缩写或黑话；只有涉及 **功能取舍、数据安全风险、或真绕不过去的卡点** 时才停下来请示。
+- **需要确认时只给选择题**：用大白话说明影响，给出 **2–3 个选项并标出「推荐」**，让用户只需回一个选项或“按推荐来”。
+- **重大改动前 3 条白话确认**：进入大改或跨模块重构前，先向用户复述以下 3 点并获同意后再动代码：
+  1. **改完能看到什么效果**（用户可感知的变化）；
+  2. **明确不会动哪些已有功能**（对应 Non-Goals）；
+  3. **怎么验证没改坏**（将跑哪些自动测试、实测与独立审查）。
 
-## 2. 规格驱动开发（SDD）分级流程
+---
 
-按改动影响面选择对应流程：
+## 2. 防官僚分界、SDD 四步工作流与大重构底线
 
-- **直接改动（局部与非契约变更）**：修改错误提示或文档文案、修复边界清晰且不影响既有契约的局部 Bug、单 crate 内部性能优化或清理、补充测试 → 直接实现并运行相关测试与静态门禁。
-- **规格先行（Spec-First，契约与跨模块变更必走）**：新增能力、调整工具参数/输出格式/字节预算、改动跨 crate 接口（`AstAnalyzer`、`WorkspaceEngine`、`TOOL_SPECS`）、变更错误/副作用/回滚语义、调整并发/缓存/文件锁机制，或修改 Non-Goals → 按四步推进：
-  1. **先改规格（Specify）**：更新对应 `specs/<模块>.md`（或建临时增量稿 `specs/changes/<主题>.md`），写齐 6 块内容（问题、量化指标、场景、验收标准、**Non-Goals**、**Constraints**）；只描述预期行为（WHAT），不写底层伪代码，确保更换底层实现时规格依然成立。
-  2. **拆解计划（Plan）**：拆为可独立验证的小步骤，明确受影响文件清单与测试锚点。
-  3. **实现与测试锚定（Implement & Spec-Anchored）**：按规格落地实现，并将每条核心验收标准固化为单元测试或 `S1–S11` 黑盒测试，防止回归。
-  4. **独立校验与归档（Validate）**：真实跑通相关/全量测试与静态门禁；涉及多模块、≥10 个生产文件或高风险改动（安全/持久化/并发锁/缓存/文件监听）时执行独立代码审查（聚焦安全边界、数据一致性、向后兼容与 Non-Goals）。验收通过后立即将增量规格合回 `specs/<模块>.md` 并删除临时稿，避免规格腐烂。
+### 2.1 小改直接做（不走重流程、不打扰用户）
 
-## 3. 排障熔断纪律
+适用范围：修改文案/错误提示、修范围明确且不改变外部接口/数据格式/跨模块行为的局部小 Bug、单 crate 内部清理优化、补齐测试或同步过期文档。
 
-- 同一根因或同类报错累计试修不超过 **3 次**，每次必须基于新证据定位，禁止无依据盲猜微调。
-- 连续 2 次失败后停止直接改代码，先转只读根因诊断并构造最小复现。
-- 第 3 次仍未解决时暂停修改，整理已排除假设、完整报错、最小复现命令及备选方案后再决策。
+- 执行方式：先读对应 `specs/` 确认未越界 → 直接修改并跑相关测试与静态门禁 → 用一句话大白话告知结果。
 
-## 4. 模块规格导航表（改任何模块前先读对应 Spec）
+### 2.2 大改 / 跨模块必须走 SDD 四步
 
-| 功能模块 | 基准规格（先读再改） | 负责的代码与文件目录 |
+适用范围：新增能力、调整工具参数/输出格式/字节预算、改动跨 crate 接口（`AstAnalyzer`、`WorkspaceEngine`、`TOOL_SPECS`）、变更错误/副作用/回滚语义、改动 `win32/` `unsafe` 或并发/锁/缓存/文件监听机制，或修改 Non-Goals。
+
+1. **先改规格（Specify）**：更新对应 `specs/<域>/<模块>.md`，或多模块大改期间在 `specs/changes/<变更名>.md` 建临时增量稿，写齐 6 块内容（问题、量化指标、使用场景、验收标准、**明确不做什么 Non-Goals**、**技术约束 Constraints**）；只写“要达成什么效果（WHAT）”，不写底层伪代码。先发用户 3 条白话确认再动代码。
+2. **拆任务（Plan）**：拆为可独立验证的小步骤，明确受影响文件、依赖方向与测试锚点。
+3. **写代码并钉测试（Implement & Spec-Anchored）**：按规格落地实现，并将每条核心验收标准固化为真实自动化测试（单测 / 架构守卫 / 端到端黑盒测试），同步维护规格中挂载的测试锚点，严禁编造测试名或留下悬空锚点。
+4. **独立质检与归档（Validate）**：真实跑通相关/全量测试、静态门禁与真实使用路径端到端实测；涉及多模块、≥10 个生产文件、`win32/` `unsafe`、安全边界、持久化或并发锁改动时，必须切换独立审查视角（优先派 `reviewer`/`verifier` 子代理，否则按“安全漏洞 / 数据丢失 / 破坏旧功能 / 违背 Non-Goals”四项独立冷审）。验收通过后**立刻**将增量稿合回基准 Spec 并删除 `specs/changes/` 临时稿。
+
+### 2.3 大重构与文档保鲜铁律
+
+- **唯一真源、绝不造两套账**：本仓库以根目录 `AGENTS.md` + `specs/` 为唯一契约真源，**绝不另建 `HANDOFF.md` 或保留过期流水账/历史审计归档**；否掉的方向写进对应 Spec 的 `Non-Goals`，已过时内容及时删除。
+- **隔离干活、收尾合回本地主版本、不自动推远端**：大改动在独立分支分步提交验证；合并回本地 `main` 前先打可整体退回的备份 tag（如 `backup/...`），确认旧功能全正常后由 AI 正常合并回本地 `main`（绝不强推），**绝不自动推送远端仓库**，交付时给出人话版一键退回方式。
+- **四严禁**：严禁作弊凑绿灯（禁跳过检查、放宽断言、加 `#[allow(clippy::...)]` 或 mock 核心逻辑假测试）；严禁套壳糊弄（旧调用迁干净、旧代码真删掉）；严禁机械拆碎与过度抽象；严禁脱离真实日常使用场景做理论边角过度防御或顺手扩范围（撞见非本次问题只记待办不顺手改）。
+
+---
+
+## 3. 熔断止损纪律
+
+- **常规排错 3 次熔断**：同一根因或报错最多试修 **3 次**，每次必须基于新证据；第 **2 次**失败后停止直接改代码，先转只读根因排查（或派 `debugger`）；第 **3 次**仍未解决立即停手，用大白话说明卡点、已排除方向并给 2 个止损选项。
+- **大重构 2 轮熔断**：同一处重构改动连续 **2 轮**修不好或引发未预料连锁破坏，立刻退回上一个已验证通过的存档，把卡点与已排除方向记入 `specs/changes/` 后再决策。
+
+---
+
+## 4. 全局工程红线（双引擎双域边界）
+
+### 4.1 代码规范与跨平台底线
+- **文件与体积规范**：源码与文档一律 UTF-8（无 BOM）+ LF 换行；`clippy::all` 配合 `-D warnings` 零警告，生产代码零 `#[allow(clippy::...)]`；本 `AGENTS.md` 及所有插件规则、技能单文件必须远低于 Antigravity 的 `24,000 B` 截断上限。
+- **跨平台工作区构建**：`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 必须在 Windows、Linux、macOS 上均零错误通过（`crates/agyrs-shell` 在非 Windows 下通过 `#[cfg(windows)]` 隔离依赖与模块，仅保留返回退出码 `2` 的轻量提示入口）。
+- **版本号锁步**：工作区 `Cargo.toml`（`[workspace.package].version`）必须与 `plugin/plugin.json` 严格一致。
+
+### 4.2 代码引擎红线（`crates/agyrs-{core,verify,search,outline,edits,snapshot,analyze,mcp}`）
+- **星型分层与零 `unsafe`**：8 个代码引擎 crate 全部继承工作区 `unsafe_code = "forbid"`，生产代码零 `#[allow(...)]`。L0 `agyrs-core` 严禁引入 Tree-sitter，也不得硬编码工具名、Schema 或示例；`agyrs-search`、`agyrs-edits`、`agyrs-analyze` 严禁在 `[dependencies]` 中依赖 `agyrs-outline`，统一通过 `Arc<dyn agyrs_core::AstAnalyzer>` 消费 AST；L1 `agyrs-verify` 为 `agyrs-edits` 内联校验与 `agyrs verify` 共享执行与压噪层（`CI=1 NO_COLOR=1`、`8 MiB` 捕获上限）。
+- **默认工作区写入边界**：`apply_edits` 默认在第 0 阶段以 `[effects: none]` 拒绝任何逃逸 `cwd` 的写/改名/删及 `verify.cwd`（含 `../`、越界绝对路径、符号链接逃逸）；跨工作区写入仅允许 `AGYRS_ALLOW_OUTSIDE_CWD=1` 显式放行。
+- **提交后内联校验语义（不可变更）**：`apply_edits` 原子落盘成功且 `rollbackOnVerifyFail == false` 时，即使内联 `verify` 失败，必须返回 `is_error == false` 与 `[effects: applied — ...]`；仅当 `rollbackOnVerifyFail == true` 时回滚并返回 `is_error == true`。
+- **响应预算与立即退出**：所有输出严格 `<= inline_max_bytes`（默认 `9,800 B`，合法 UTF-8 边界截断）；`crates/agyrs-mcp/src/main.rs` 退出前必须刷新 stdio 并调用 `std::process::exit(...)`。
+- **Windows 句柄安全与四处防漂移**：`WorkspaceEngine` 在 `std::env::temp_dir()` 下自动跳过目录监听改用 stat-diff；`gix_odb::Store` 读完即释放防 mmap 锁；`apply_edits` 在 `COMMIT_MUTEX` + 256 槽锁下提交、失败零残留；参数与上限改动必须同步更新 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与 `contract_tests.rs`。
+
+### 4.3 Windows 终端与诊断引擎红线（`crates/agyrs-shell`）
+- **7 层严格单向无环 DAG 与 `unsafe` 隔离**：由 `crates/agyrs-shell/tests/architecture.rs` 强守卫——`shared(T0) ← win32(T1) ← env/output/audit(T2) ← exec(T3) ← jobs/diag(T4) ← session(T5) ← mcp/cli(T6) ← main`；全局 `#![deny(unsafe_code)]`，仅 `src/win32/` 允许 `unsafe` 且所有 Win32 句柄须 RAII 封装、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 经 `ScopedAttrList<'a>` 守护；生产 `.rs` 文件 `mod tests` 前上限 `700` 行；`crates/agyrs-shell/docs/REPO_MAP.md` 与生产 `src/**/*.rs` 精确 1:1 映射。
+- **零常驻池、进程隔离与脱敏审计**：命令一律干净冷启（不维护预热 shell 池）；本工具以当前 Windows 用户权限运行、无文件系统沙箱；审计与诊断命令行须经 `audit::redaction` 脱敏，所有异步审计必须经 `audit::spawn_audit_append` 先登记刷盘屏障再 spawn；`ServerJob` 存进程全局 `OUTER_SERVER_JOB`；主进程严禁 `FreeConsole`/`AttachConsole`（优雅中断走 `__win32-console-break`）；关闭移交竞态由单锁 `TrackedHandles` 保护。
+- **11 工具手写内联 Schema 与预算**：零 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`，强制 `additionalProperties: false` 且守住 `8,500 B / 16,500 B` 预算；支持 `--tools`/`--eager-tools` 过滤并在 `tools/call` 拦截隐藏工具；全部 13 个 `AGYRS_SHELL_*` 设置对称解析，严禁在 `#[serde(flatten)]` 上叠加 `#[serde(deny_unknown_fields)]`。
+
+---
+
+## 5. 模块规格导航表（改任何模块前必读对应 Spec）
+
+### 代码引擎（`agyrs`）
+
+| 功能模块 | 基准规格（改前必读） | 负责目录 |
 | :--- | :--- | :--- |
-| 底层工作区引擎与通用底座 | [`specs/workspace-engine.md`](specs/workspace-engine.md) | `crates/agy-core/src/workspace/`, `crates/agy-core/src/{args,budget,encoding,git,lang,lex,lib,limits,paths,process,rayon_bridge,toml}.rs` |
-| 并行搜索（`batch_search` / `search`） | [`specs/batch-search.md`](specs/batch-search.md) | `crates/agy-search/src/{parse,scan,ast,render}/` |
-| 代码结构大纲与 AST 引擎（`quick_outline`） | [`specs/quick-outline.md`](specs/quick-outline.md) | `crates/agy-outline/src/{ts,lightweight,render}/`, `crates/agy-outline/src/{lang,tool}.rs` |
-| 批量原子改文件（`apply_edits` / `apply`） | [`specs/apply-edits.md`](specs/apply-edits.md) | `crates/agy-edits/src/{parse,plan,commit,render}/`, `crates/agy-edits/src/types.rs` |
-| 改动影响与静态依赖图（`diff_impact` / `dep_graph`） | [`specs/analyze.md`](specs/analyze.md) | `crates/agy-analyze/src/{diff_impact,dep_graph}/`, `crates/agy-analyze/src/common.rs` |
-| 双壳入口、校验与启动快照（MCP / CLI / verify / snapshot） | [`specs/cli-and-mcp.md`](specs/cli-and-mcp.md) | `crates/agy-mcp/src/`, `crates/agy-verify/src/`, `crates/agy-snapshot/src/` |
-| 插件打包、模板配置与本机同步脚本 | [`specs/plugin-packaging.md`](specs/plugin-packaging.md) | `plugin/`, `scripts/`, `rules/AGENTS.md`, `skills/*/SKILL.md`, `.github/workflows/` |
-| 端到端黑盒压力与回归测试（S1–S11） | — | `tests/run-blackbox-stress.mjs`, `tests/s10-audit-2026-12-01.mjs`, `tests/s11-plugin-sync.mjs` |
-| 历史审计与交接归档（v0.4.0） | — | `docs/archive/{audit-2026-12-01,handoff-2026-12-01}.md` |
+| 工作区实时引擎与 L0 底座 | [`specs/code/workspace-engine.md`](specs/code/workspace-engine.md) | `crates/agyrs-core/src/` |
+| 并行搜索（`batch_search` / `search`） | [`specs/code/batch-search.md`](specs/code/batch-search.md) | `crates/agyrs-search/src/` |
+| 代码结构大纲与 AST 引擎（`quick_outline`） | [`specs/code/quick-outline.md`](specs/code/quick-outline.md) | `crates/agyrs-outline/src/` |
+| 批量原子改文件（`apply_edits` / `apply`） | [`specs/code/apply-edits.md`](specs/code/apply-edits.md) | `crates/agyrs-edits/src/` |
+| 改动影响与静态依赖图（`diff_impact` / `dep_graph`） | [`specs/code/analyze.md`](specs/code/analyze.md) | `crates/agyrs-analyze/src/` |
+| 双壳入口、校验与启动快照（MCP / CLI / `verify` / `snapshot`） | [`specs/code/mcp-cli-verify.md`](specs/code/mcp-cli-verify.md) | `crates/agyrs-mcp/src/`、`crates/agyrs-verify/src/`、`crates/agyrs-snapshot/src/` |
 
-## 5. 标准验证与本机插件同步命令
+### Windows 终端与诊断引擎（`agyrs-shell`）
+
+| 功能模块 | 基准规格（改前必读） | 负责目录 |
+| :--- | :--- | :--- |
+| 命令执行与环境适配（Bash/Pwsh/Python/WSL） | [`specs/shell/command-execution.md`](specs/shell/command-execution.md) | `crates/agyrs-shell/src/{exec,env}/`、`crates/agyrs-shell/assets/wsl-*.py` |
+| 并发排队、批处理与后台作业 | [`specs/shell/session-and-jobs.md`](specs/shell/session-and-jobs.md) | `crates/agyrs-shell/src/{session,jobs}/` |
+| 流式解码、转存分页与 4 KiB 首屏 | [`specs/shell/output-and-logging.md`](specs/shell/output-and-logging.md) | `crates/agyrs-shell/src/output/`、`crates/agyrs-shell/src/shared/{present,preview}.rs` |
+| 本机体检与端口/文件锁诊断 | [`specs/shell/diagnostics.md`](specs/shell/diagnostics.md) | `crates/agyrs-shell/src/diag/` |
+| 11 工具 MCP 接口与终端 CLI | [`specs/shell/mcp-and-cli.md`](specs/shell/mcp-and-cli.md) | `crates/agyrs-shell/src/{mcp,cli,main.rs}`、`skills/agyrs-shell/SKILL.md` |
+| 脱敏审计、Win32 安全隔离与全局 SSOT | [`specs/shell/security-and-audit.md`](specs/shell/security-and-audit.md) | `crates/agyrs-shell/src/{audit,win32,shared,lib.rs}` |
+
+### 统一打包与增量变更
+
+| 模块 / 目录 | 规格说明 | 负责目录 |
+| :--- | :--- | :--- |
+| 插件打包、模板规则与本机同步 | [`specs/plugin-packaging.md`](specs/plugin-packaging.md) | `plugin/`、`scripts/`、`skills/`、`.github/workflows/` |
+| 多模块临时增量规格（日常为空） | [`specs/changes/README.md`](specs/changes/README.md) | `specs/changes/` |
+
+---
+
+## 6. 标准构建、全量验证与本机同步命令
 
 ```bash
+# 1. 静态门禁（全仓 9 个 crate 零警告）
 cargo clippy --workspace --all-targets -- -D warnings
+
+# 2. 架构、契约守卫与全量单元/集成测试
+cargo test -p agyrs-shell --test architecture --test contract_snapshot
 cargo test --workspace
+
+# 3. Release 构建（Windows 同时产出 agyrs.exe + agyrs-shell.exe；Unix 产出 agyrs）
 cargo build --release
+
+# 4. 端到端黑盒实测
 node tests/run-blackbox-stress.mjs
+# Windows 额外执行终端引擎 15 项端到端黑盒实测（无 WSL 宿主可设 AGYRS_SHELL_SKIP_WSL_TESTS=1）
+AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
 ```
 
-本机 Antigravity 插件同步（校验版本号一致、编译 Release、安全替换 Windows 占用中的 `.exe`、同步 `plugin.json`/`assets/`/`skills/`/`rules/` 并跑冒烟检查）：
+> 已知并发抖动纪律：`agyrs-shell` 的 `session::service::tests::real_git_bash_one_shot_kills_at_timeout_without_handoff` 在高并发冷启 MSYS2 时偶发超时，严禁放宽断言，定向单跑复核即可。
+
+本机 Antigravity 插件同步（校验版本一致、编译 Release、安全热替换运行中二进制、同步规则与技能并跑冒烟检查）：
 
 ```powershell
-# Windows
+# Windows（默认同时安装 agyrs.exe + agyrs-shell.exe；加 -SkipShell 可安装纯代码版）
 pwsh -File scripts/sync-plugin.ps1
 ```
 

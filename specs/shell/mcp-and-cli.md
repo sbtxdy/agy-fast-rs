@@ -1,0 +1,71 @@
+# 模块规格：AI 接口与命令行入口（mcp-and-cli）
+
+> 归属代码与资产：`crates/agyrs-shell/src/mcp/`、`crates/agyrs-shell/src/cli/`、`crates/agyrs-shell/src/main.rs`、`skills/agyrs-shell/SKILL.md`
+
+## 1. 解决什么问题（Problem）
+
+为 AI 编程客户端和上层插件提供标准化、极低 token 占用、按需可裁剪的 MCP 协议入口，同时保留轻量本地命令行入口用于一次性执行、宿主诊断与审计查询。
+
+## 2. 可量化达标标准（Metrics）
+
+- **11 工具公开契约与精简字节预算**（由 `tests/contract_snapshot.rs` 锁定）：精确暴露 `11` 个工具，默认仅 `3` 个高频工具（`exec`、`exec_batch`、`log_read`）标记预加载；序列化 Schema 体积严格受 `MAX_EAGER_SCHEMA_BYTES = 8,500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16,500` 守卫。
+- **按需裁剪与懒加载开关**：支持顶层启动参数 `--tools <csv>` 与 `--eager-tools <csv|none>`；未开启工具既不出现在 `tools/list`，调用时也在 `tools/call` 入口直接返回 `-32602` 拦截；`--eager-tools none` 可彻底移除所有 `_meta["anthropic/alwaysLoad"]`；非法工具名、空段或与 CLI 子命令混用均以退出码 `1` 报错退出。
+- **中立握手指引**：`INSTRUCTIONS` 仅客观说明 Windows 多运行时与诊断能力，不包含“覆盖/劫持客户端默认 shell”类指令，避免插件内多服务路由冲突。
+- **协议帧与一次性输入上限**：MCP 入站单条 NDJSON 帧与 CLI `exec --stdin-json` 输入硬上限均为 `16 MiB`；超限帧返回 JSON-RPC `-32600` 并无缝恢复解析下一帧，不崩溃断连。
+- **工作区 `roots` 缓存自适应 TTL**：客户端声明 `capabilities.roots.listChanged: true` 且根已校验时缓存 `60 s`；未声明或回退路径保持 `3 s`；收到 `notifications/roots/list_changed` 立即失效。
+
+## 3. 核心使用场景（Scenarios）
+
+1. **MCP 握手、按需过滤与实时协同**：客户端无参或带 `--tools`/`--eager-tools` 拉起 `agyrs-shell.exe` 走 stdio NDJSON JSON-RPC 2.0，支持并发请求、`prompts/get` 获取内嵌使用指南 `agyrs-shell-guide`、反向 `roots/list` 获取工作区、节流进度心跳与取消转后台（经 `job_list` 找回）。
+2. **严格入参防错**：所有工具在占用并发槽前完成参数校验；允许可选字段传 JSON `null`，严格拒绝未知字段、已下线字段（`request_id`、`compact_mode`）、非法类型、越界数值及退役工具名（`job_output`、`request_status`），统一返回 `-32602` 错误文本。
+3. **一次性终端执行、本地诊断与审计**：`exec --stdin-json [--log-dir]` 复用与 MCP 一致的执行引擎并可将完整原始输出实时落盘；本地子命令支持 `doctor`、`wsl-doctor`、`port-listeners`、`file-locks` 与 `audit`（含 `audit clean`）。
+
+## 4. 验收条件与测试锚点（Acceptance Criteria）
+
+- [x] **11 工具清单、3 预加载、中立指引、内联 Schema 无禁用关键字、精简字节预算与 `ToolFilter`**：
+  - `locks_public_11_tool_mcp_contract`（`cargo test -p agyrs-shell --test contract_snapshot`）
+  - `mcp::schemas::tests::tool_definitions_cover_exactly_11_closed_inline_tools_with_three_eager`
+  - `mcp::schemas::tests::tool_definitions_for_applies_subset_and_eager_override`
+  - `shared::tools::tests::tool_filter_parses_subsets_eager_none_and_rejects_invalid`
+  - `tests/shell-blackbox/run.mjs`（Case 1、Case 15）
+- [x] **Schema 与参数解析双向一致、拒绝未知/已移除字段与被隐藏工具调用**：
+  - `mcp::schemas::tests::schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_unknown_fields`
+  - `mcp::schemas::tests::parsers_reject_cross_operation_and_invalid_fields`
+  - `mcp::server::tests::strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32602`
+  - `mcp::server::tests::tool_filter_subsets_tools_list_overrides_eager_and_blocks_hidden_calls`
+  - `mcp::responses::tests::tool_invalid_params_matches_sdk_format_without_structured_content`
+  - `tests/shell-blackbox/run.mjs`（Case 2、Case 15）
+- [x] **16 MiB 有界读帧恢复、并发请求保护、取消移交与进度心跳**：
+  - `mcp::protocol::tests::read_bounded_line_rejects_oversized_frame_and_recovers_on_next_line`
+  - `mcp::protocol::tests::peer_driver_recovers_after_oversized_frame_with_32600_and_serves_next_request`
+  - `mcp::protocol::tests::in_flight_guard_reusing_same_id_does_not_evict_newer_request`
+  - `mcp::progress::tests::throttles_maps_phases_allows_finish_bypass_and_silences_after_stop`
+  - `mcp::server::tests::notifications_cancelled_triggers_foreground_handoff`
+  - `mcp::server::tests::handshake_tools_list_prompts_and_protocol_errors`
+- [x] **MCP `roots/list` 自适应缓存、即时失效与慢根不拖死后续根**：
+  - `mcp::workspace::tests::list_changed_extends_verified_ttl_invalidates_immediately_and_keeps_short_fallback_ttl`
+  - `mcp::workspace::tests::collects_ready_later_root_when_earlier_root_stalls_past_deadline`
+  - `mcp::server::tests::roots_list_changed_capability_controls_workspace_cache_ttl`
+  - `tests/shell-blackbox/run.mjs`（Case 9）
+- [x] **CLI 子命令解析（含 `--tools`/`--eager-tools` 与拒绝已下线 `init`/`uninstall`/`update`）、一次性 `exec --stdin-json` 与 `--log-dir` 全量落盘**：
+  - `cli::tests::parses_all_subcommands_aliases_version_and_mcp_filter_flags`
+  - `cli::tests::run_cli_routes_mcp_tool_filter_and_rejects_invalid_combinations`
+  - `cli::exec_cmd::tests::real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir`
+  - `cli::exec_cmd::tests::rejects_missing_flag_unknown_fields_oversized_and_blank_log_dir`
+  - `cli::audit_cmd::tests::audit_query_jsonl_filters_id_miss_and_clean`
+- [x] **一次性 CLI 收到真实 `Ctrl-C`（`SIGINT`）清理整树并返回退出码 `130`**：
+  - `tests/shell-blackbox/run.mjs`（Case 14）
+
+## 5. 明确不做什么（Non-Goals）
+
+- **不内置第三方客户端配置写入与自升级器**：已移除 `init`/`uninstall`/`doctor --target --probe`/`update` 与 `scripts/install.ps1`，安装与分发由上层插件体系负责，服务端本体零外部联网更新代码。
+- **不恢复退役工具或字段**：不恢复 v4 `job_output`、v5 `approval*`、已下线 `request_status`/`request_id` 与 `compact_mode`。
+- **不使用自动派生生成 MCP Schema**：严禁引入产出 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema` 的生成器破坏客户端兼容性。
+- **不向 MCP `stdout` 输出任何日志**：协议模式 `stdout` 严格只写 JSON-RPC 帧，一切诊断日志仅走 `stderr`。
+
+## 6. 技术约束（Constraints）
+
+- 归属分层：`crates/agyrs-shell/src/mcp/` 与 `crates/agyrs-shell/src/cli/` 同属 Tier 6，**严格禁止同层互相依赖**（`cli::run_cli` 返回 `CliAction::ServeMcp(ToolFilter)` 交由 `crates/agyrs-shell/src/main.rs` 分派至 `mcp`），且不得被任何下层依赖（`cargo test -p agyrs-shell --test architecture`）。
+- `crates/agyrs-shell/src/main.rs` 必须在 Tokio 初始化前拦截自调用助手参数（`__win32-console-break`）并抑制 Windows 错误弹窗。
+- 严禁在含 `#[serde(flatten)]` 的结构体上叠加 `#[serde(deny_unknown_fields)]`。
+- 定向验证命令：`cargo test -p agyrs-shell mcp:: && cargo test -p agyrs-shell cli:: && cargo test --test contract_snapshot`。

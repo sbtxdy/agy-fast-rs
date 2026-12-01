@@ -1,7 +1,6 @@
-# 模块规格：底层工作区引擎与通用底座（`agy-core`）
+# 模块规格：底层工作区引擎与通用底座（`agyrs-core`）
 
-> 状态：现状基准（v0.4.1）
-> 负责目录：`crates/agy-core/src/workspace/`、`crates/agy-core/src/{args,budget,encoding,git,lang,lex,lib,limits,paths,process,rayon_bridge,toml}.rs`
+> 负责目录：`crates/agyrs-core/src/workspace/`、`crates/agyrs-core/src/{args,budget,encoding,git,lang,lex,lib,limits,paths,process,rayon_bridge,toml}.rs`
 
 ## 1. 解决什么问题（Problem）
 
@@ -11,38 +10,38 @@
 
 - **热路径零盘检**：常驻 MCP 服务在监听到干净仓库时，状态检查不触发额外磁盘遍历；内部 `apply_edits` 或编辑器通过临时文件原子重命名覆盖已知文件时，走增量脏路径刷新而非盲目全盘重扫，且并发同步期间严禁向读请求暴露空文件表或半成品状态。
 - **严格内存封顶**：引擎总内存上限 `256 MiB`（`DEFAULT_MAX_ENGINE_BYTES`），其中 `FileAstCache` 最多占用 `64 MiB`（`AST_CACHE_BUDGET_BYTES`，按 `(total / 4).min(64 MiB)` 计算），其余预留给仓库内容与索引（`>= 8 MiB`）；仓库触及配额进入 `content_partial` 时立即释放已装入文本，`evict_content` 可回收任意残留内容，加载内容后主动执行跨仓库 LRU 淘汰（计量纳入三元组索引估算）；`diff_impact` 验证结果缓存封顶 `32` 条 LRU（`MAX_DIFF_CACHE_ENTRIES`）。
-- **响应字节上限**：所有工具返回严格遵守 `inline_max_bytes`（默认 `9,800 B`，可通过 `AGY_FAST_MAX_INLINE_BYTES` 钳制在 `1,024..=65,536 B`），并在合法 UTF-8 字符边界截断。
+- **响应字节上限**：所有工具返回严格遵守 `inline_max_bytes`（默认 `9,800 B`，可通过 `AGYRS_MAX_INLINE_BYTES` 钳制在 `1,024..=65,536 B`），并在合法 UTF-8 字符边界截断。
 - **结果完全等价**：内存索引搜索与缓存语法分析必须与冷盘扫描语义一致（单文件索引上限与目录搜索上限统一为 `2 MiB`），允许保守多扫、严禁漏报（零假阴性）。
 
 ## 3. 使用场景（User Stories）
 
 - 作为常驻 MCP 服务，高频响应 `batch_search`、`quick_outline`、`diff_impact`、`dep_graph` 并发请求时，需要一套在内存里实时保持新鲜的仓库目录、三元组索引与 AST 缓存，同时正确响应内部改文件和外部编辑器/Git 改动。
-- 作为一次性命令行调用（`agy-fast search|outline|apply|diff-impact|dep-graph|snapshot`），希望零后台监听开销，同时复用同一套路径、编码、预算和 Git 安全规则。
+- 作为一次性命令行调用（`agyrs search|outline|apply|diff-impact|dep-graph|snapshot`），希望零后台监听开销，同时复用同一套路径、编码、预算和 Git 安全规则。
 - 作为 Windows 用户或自动化测试套件，频繁创建和删除临时测试仓库时，不能因为进程残留目录句柄而触发 `EBUSY` 删除失败。
 
 ## 4. 验收标准（Acceptance Criteria）
 
 - **先监听后扫盘 & 热路径一致性**：非临时仓库在首次建目录索引前即启动文件监听，避免扫盘中途丢改动；增量脏路径遇到未知新文件时保持代际计数准确。
-  - 挂钩测试：`agy-core::workspace::tests::incremental_dirty_paths_with_unknown_new_file_preserves_generations`、`agy-core::workspace::tests::concurrent_full_sync_and_populate_never_expose_empty_or_inconsistent_state`、`agy-core::workspace::tests::real_os_watcher_handles_external_write_and_atomic_rename_incrementally`、`node tests/run-blackbox-stress.mjs`（`S1`）
+  - 挂钩测试：`agyrs-core::workspace::tests::incremental_dirty_paths_with_unknown_new_file_preserves_generations`、`agyrs-core::workspace::tests::concurrent_full_sync_and_populate_never_expose_empty_or_inconsistent_state`、`agyrs-core::workspace::tests::real_os_watcher_handles_external_write_and_atomic_rename_incrementally`、`node tests/run-blackbox-stress.mjs`（`S1`）
 - **临时目录防句柄锁死（全平台生效）**：位于 `std::env::temp_dir()` 下的仓库自动跳过系统目录监听（`ephemeral_temp = true`），改用并行 `(len, mtime_ns)` 差异对比，确保测试与临时目录可随时删除不报 Windows `EBUSY`。
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S1`–`S10` 全量临时目录场景）
 - **写穿透同步失效与跨平台路径统一**：`WorkspaceEngine::notify_paths_mutated` 同步失效对应 `FileAstCache`（缓存内部统一规范化路径键，兼容软链与 Windows 大小写）并标记受影响仓库为脏（含冷启动首次扫盘窗口内的通知不丢失；已知文件原子覆盖走增量刷新，脏路径超过 `256` 自动升格全量重扫），覆盖 Windows 大小写偏差删除、文件瞬时不可读保护及 `tsconfig`/清单目录变动。
-  - 挂钩测试：`agy-core::workspace::tests::workspace_engine_tracks_incremental_write_through_and_deletions`、`agy-core::workspace::tests::tsconfig_extended_manifest_and_dir_dirty_events_invalidate_cleanly`、`agy-core::workspace::tests::write_through_before_init_notify_flags_and_case_insensitive_delete_work_cleanly`、`agy-core::workspace::ast_cache::tests::path_key_normalization_matches_across_formats_case_and_deleted_files`
+  - 挂钩测试：`agyrs-core::workspace::tests::workspace_engine_tracks_incremental_write_through_and_deletions`、`agyrs-core::workspace::tests::tsconfig_extended_manifest_and_dir_dirty_events_invalidate_cleanly`、`agyrs-core::workspace::tests::write_through_before_init_notify_flags_and_case_insensitive_delete_work_cleanly`、`agyrs-core::workspace::ast_cache::tests::path_key_normalization_matches_across_formats_case_and_deleted_files`
 - **并发同步无死锁**：仓库同步在独立线程池执行，即使在全局 Rayon 线程池内部并发调用 `sync_if_needed` 也不会自死锁。
-  - 挂钩测试：`agy-core::workspace::tests::concurrent_sync_if_needed_inside_global_rayon_pool_never_deadlocks`
+  - 挂钩测试：`agyrs-core::workspace::tests::concurrent_sync_if_needed_inside_global_rayon_pool_never_deadlocks`
 - **三元组索引裁剪零漏报**：16 分片 `TrigramIndex` 对字面量、忽略大小写与正则（含量词、分支、多字符转义、嵌套 POSIX 类）均准确裁剪且零假阴性，增量更新/删除保持倒排一致。
-  - 挂钩测试：`agy-core::workspace::trigram::tests::literal_and_case_insensitive_queries_prune_accurately`、`agy-core::workspace::trigram::tests::regex_soundness_handles_quantifiers_and_alternation`、`agy-core::workspace::trigram::tests::incremental_upsert_and_remove_keep_postings_consistent`、`agy-core::workspace::trigram::tests::regex_multi_char_escapes_and_nested_posix_classes_never_false_negative`
+  - 挂钩测试：`agyrs-core::workspace::trigram::tests::literal_and_case_insensitive_queries_prune_accurately`、`agyrs-core::workspace::trigram::tests::regex_soundness_handles_quantifiers_and_alternation`、`agyrs-core::workspace::trigram::tests::incremental_upsert_and_remove_keep_postings_consistent`、`agyrs-core::workspace::trigram::tests::regex_multi_char_escapes_and_nested_posix_classes_never_false_negative`
 - **内存上限优雅降级与缓存淘汰**：仓库内容触及内存上限（`content_partial = true`）时平稳关闭三元组索引且热同步不再反复触发全量填充；`diff_impact` 缓存严格执行 LRU 上限。
-  - 挂钩测试：`agy-core::workspace::tests::partial_content_cap_does_not_retrigger_populate_on_warm_sync`、`agy-core::workspace::tests::content_partial_releases_all_loaded_content_and_trigram_budget_is_enforced`、`agy-core::workspace::tests::cross_repo_lru_eviction_triggers_on_content_load`、`agy-core::workspace::tests::diff_cache_enforces_lru_cap`、`agy-core::workspace::ast_cache::tests::lru_eviction_reclaims_least_recently_used_entries_past_budget`、`agy-core::workspace::ast_cache::tests::fingerprint_change_invalidates_stale_outline_and_bundle_and_caches_partial_slices`
+  - 挂钩测试：`agyrs-core::workspace::tests::partial_content_cap_does_not_retrigger_populate_on_warm_sync`、`agyrs-core::workspace::tests::content_partial_releases_all_loaded_content_and_trigram_budget_is_enforced`、`agyrs-core::workspace::tests::cross_repo_lru_eviction_triggers_on_content_load`、`agyrs-core::workspace::tests::diff_cache_enforces_lru_cap`、`agyrs-core::workspace::ast_cache::tests::lru_eviction_reclaims_least_recently_used_entries_past_budget`、`agyrs-core::workspace::ast_cache::tests::fingerprint_change_invalidates_stale_outline_and_bundle_and_caches_partial_slices`
 - **路径、编码、预算、进程与只读 Git 通用安全**：
   - 合法截断多字节中文/Emoji 不破坏 UTF-8；无损往返 UTF-16LE/BE BOM、UTF-8 BOM 与 GB18030/GBK；拒绝 Windows 保留设备名与不安全公共父目录推断；只读 Git 阻止写命令并注入 `--no-ext-diff`；子进程超时清理进程树不死锁。
-  - 挂钩测试：`agy-core::limits::tests::clamps_inline_limits`、`agy-core::budget::tests::emoji_and_cjk_truncation_stays_valid_and_within_budget`、`agy-core::encoding::tests::round_trips_utf16le_bom_and_utf8_bom`、`agy-core::encoding::tests::preserves_utf8_bom_identity_under_gb18030_and_round_trips_utf16be_and_gbk`、`agy-core::encoding::tests::auto_gb_fallback_decodes_gb18030_and_handles_invalid_and_bounded_reads`、`agy-core::paths::tests::infer_common_existing_dir_rejects_unsafe_common_ancestors`、`agy-core::paths::tests::windows_device_and_file_uri_checks`、`agy-core::paths::tests::resolve_checked_path_rejects_empty_control_and_windows_drive_relative`、`agy-core::lex::tests::lang_has_angle_generics_includes_vue_and_svelte`、`agy-core::git::tests::blocks_mutating_git_payloads_and_allows_readonly`、`agy-core::git::tests::harden_git_exec_args_avoids_empty_diff_external_and_adds_no_ext_diff`、`agy-core::process::tests::timeout_kills_process_tree_and_does_not_deadlock_on_inherited_stdout`、`node tests/run-blackbox-stress.mjs`（`S10`）
+  - 挂钩测试：`agyrs-core::limits::tests::clamps_inline_limits`、`agyrs-core::budget::tests::emoji_and_cjk_truncation_stays_valid_and_within_budget`、`agyrs-core::encoding::tests::round_trips_utf16le_bom_and_utf8_bom`、`agyrs-core::encoding::tests::preserves_utf8_bom_identity_under_gb18030_and_round_trips_utf16be_and_gbk`、`agyrs-core::encoding::tests::auto_gb_fallback_decodes_gb18030_and_handles_invalid_and_bounded_reads`、`agyrs-core::paths::tests::infer_common_existing_dir_rejects_unsafe_common_ancestors`、`agyrs-core::paths::tests::windows_device_and_file_uri_checks`、`agyrs-core::paths::tests::resolve_checked_path_rejects_empty_control_and_windows_drive_relative`、`agyrs-core::lex::tests::lang_has_angle_generics_includes_vue_and_svelte`、`agyrs-core::git::tests::blocks_mutating_git_payloads_and_allows_readonly`、`agyrs-core::git::tests::harden_git_exec_args_avoids_empty_diff_external_and_adds_no_ext_diff`、`agyrs-core::process::tests::timeout_kills_process_tree_and_does_not_deadlock_on_inherited_stdout`、`node tests/run-blackbox-stress.mjs`（`S10`）
 
 ## 5. 明确不做什么（Non-Goals）
 
 - **命令行模式不启监听或后台常驻**：一次性 CLI 调用必须保持 `ToolRuntimeConfig::workspace_engine = None`，严禁悄悄拉起后台守护进程或目录监听。
-- **不在用户仓库落盘缓存文件**：所有目录表、三元组与 AST 缓存仅存于进程内存，严禁往用户项目写入 `.agy-fast` 等隐藏缓存文件。
-- **L0 零语法树与零上层工具耦合**：`agy-core` 绝不直接解析源码，也不存放具体工具名、Schema 或示例。
+- **不在用户仓库落盘缓存文件**：所有目录表、三元组与 AST 缓存仅存于进程内存，严禁往用户项目写入 `.agyrs` 等隐藏缓存文件。
+- **L0 零语法树与零上层工具耦合**：`agyrs-core` 绝不直接解析源码，也不存放具体工具名、Schema 或示例。
 
 ## 6. 技术约束（Constraints）
 
