@@ -1,22 +1,24 @@
 //! Per-repository live file catalog, in-memory content store, trigram index, and OS file watcher.
 
+use super::RepoRegistry;
 use super::ast_cache::{FileAstCache, FileFingerprint};
 use super::trigram::TrigramIndex;
 use crate::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, strip_windows_verbatim,
-    to_posix_path,
+    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
+    rel_posix_under, strip_windows_verbatim,
 };
-use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use notify::event::{CreateKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
-/// Maximum single file size loaded into the in-memory content/trigram store (matches `agy-search`).
-pub const MAX_INDEXED_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Maximum single file size loaded into the in-memory content/trigram store (2 MiB, matching `agy-search`).
+pub const MAX_INDEXED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum number of files tracked in a single workspace snapshot.
 pub const MAX_INDEXED_FILES: usize = 50_000;
 /// If dirty paths exceed this threshold between syncs, switch to an incremental catalog diff.
@@ -123,6 +125,33 @@ impl RepoState {
         self.content_bytes + tri_bytes + meta_bytes
     }
 
+    /// Looks up a tracked file index by absolute path using platform-normalized keys
+    /// (case-insensitive POSIX-normalized on Windows, with canonical fallback).
+    pub fn lookup_abs_idx(&self, path: &Path) -> Option<usize> {
+        let key = abs_lookup_key(path);
+        if let Some(&idx) = self.abs_to_idx.get(&key) {
+            return Some(idx);
+        }
+        let canon = canonicalize_best_effort(path);
+        let canon_key = abs_lookup_key(&canon);
+        if canon_key != key {
+            return self.abs_to_idx.get(&canon_key).copied();
+        }
+        None
+    }
+
+    /// Releases all in-memory file contents and trigrams when the repository exceeds its budget.
+    pub(super) fn clear_content_for_partial(&mut self) {
+        for f in &mut self.files {
+            f.text = None;
+            f.decode_kind = IndexedDecodeKind::Unloaded;
+        }
+        self.content_bytes = 0;
+        self.trigrams = None;
+        self.content_loaded = false;
+        self.content_partial = true;
+    }
+
     pub(super) fn rebuild_lookups(&mut self) {
         self.files
             .sort_unstable_by(|a, b| cmp_dfs_posix(&a.rel_posix, &b.rel_posix));
@@ -136,19 +165,37 @@ impl RepoState {
         self.id_to_idx.reserve(self.files.len());
         for (idx, f) in self.files.iter().enumerate() {
             self.path_to_idx.insert(f.rel_posix.clone(), idx);
-            self.abs_to_idx.insert(f.abs_path.clone(), idx);
+            self.abs_to_idx.insert(abs_lookup_key(&f.abs_path), idx);
             self.id_to_idx.insert(f.id, idx);
         }
     }
 }
 
 #[derive(Default)]
-struct DirtyState {
-    full_rescan: bool,
-    dirty_paths: HashSet<PathBuf>,
-    git_meta_dirty: bool,
-    worktree_event_dirty: bool,
-    root_removed: bool,
+pub(super) struct DirtyState {
+    pub(super) full_rescan: bool,
+    pub(super) dirty_paths: HashSet<PathBuf>,
+    pub(super) git_meta_dirty: bool,
+    pub(super) worktree_event_dirty: bool,
+    pub(super) root_removed: bool,
+}
+
+/// RAII guard ensuring `RepoHandle::sync_in_flight` resets to `false` even on panic.
+struct SyncInFlightGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> SyncInFlightGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self { flag }
+    }
+}
+
+impl Drop for SyncInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 /// Live handle to one tracked repository inside `WorkspaceEngine`.
@@ -157,14 +204,19 @@ pub struct RepoHandle {
     ephemeral_temp: bool,
     pub(super) max_content_bytes: usize,
     pub(super) ast_cache: Arc<FileAstCache>,
+    budget_registry: Option<Weak<RepoRegistry>>,
     /// Singleflight lock serializing initial builds & sync mutations so concurrent
     /// cold tools share one scan instead of racing on disk.
     sync_lock: Mutex<()>,
+    /// True while a thread holds `sync_lock` and has drained dirty flags or is mutating state.
+    sync_in_flight: AtomicBool,
     pub(super) state: RwLock<RepoState>,
     dirty: Arc<Mutex<DirtyState>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     dep_graph_ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     last_access_tick: AtomicU64,
+    pub(super) full_sync_count: AtomicU64,
+    pub(super) incremental_sync_count: AtomicU64,
 }
 
 impl RepoHandle {
@@ -173,6 +225,7 @@ impl RepoHandle {
         max_content_bytes: usize,
         ast_cache: Arc<FileAstCache>,
         access_tick: u64,
+        budget_registry: Option<Weak<RepoRegistry>>,
     ) -> Self {
         let in_git_repo = find_git_root(&root).is_some();
         let ephemeral_temp = is_ephemeral_temp_dir(&root);
@@ -181,12 +234,16 @@ impl RepoHandle {
             ephemeral_temp,
             max_content_bytes,
             ast_cache,
+            budget_registry,
             sync_lock: Mutex::new(()),
+            sync_in_flight: AtomicBool::new(false),
             state: RwLock::new(RepoState::new(root, in_git_repo)),
             dirty: Arc::new(Mutex::new(DirtyState::default())),
             watcher: Mutex::new(None),
             dep_graph_ext: Mutex::new(None),
             last_access_tick: AtomicU64::new(access_tick),
+            full_sync_count: AtomicU64::new(0),
+            incremental_sync_count: AtomicU64::new(0),
         }
     }
 
@@ -204,6 +261,15 @@ impl RepoHandle {
 
     pub fn approx_memory_bytes(&self) -> usize {
         self.state.read().approx_memory_bytes()
+    }
+
+    pub(super) fn memory_accounting(&self) -> (usize, bool) {
+        let state = self.state.read();
+        let has_reclaimable = state.content_loaded
+            || state.content_partial
+            || state.content_bytes > 0
+            || state.trigrams.is_some();
+        (state.approx_memory_bytes(), has_reclaimable)
     }
 
     /// Acquires a shared read guard to the synchronized repository state.
@@ -229,11 +295,21 @@ impl RepoHandle {
 
     /// Evicts cached file contents and trigram index to reclaim memory while keeping the lightweight catalog.
     pub fn evict_content(&self) {
+        let _ = self.evict_content_returning_freed();
+    }
+
+    pub(super) fn evict_content_returning_freed(&self) -> usize {
         let _sync = self.sync_lock.lock();
+        let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
         let mut state = self.state.write();
-        if !state.content_loaded {
-            return;
+        if !state.content_loaded
+            && !state.content_partial
+            && state.content_bytes == 0
+            && state.trigrams.is_none()
+        {
+            return 0;
         }
+        let before = state.approx_memory_bytes();
         for f in &mut state.files {
             f.text = None;
             f.decode_kind = IndexedDecodeKind::Unloaded;
@@ -242,6 +318,8 @@ impl RepoHandle {
         state.content_bytes = 0;
         state.content_loaded = false;
         state.content_partial = false;
+        let after = state.approx_memory_bytes();
+        before.saturating_sub(after)
     }
 
     /// Drops the OS watcher handle (used on eviction or when root disappears).
@@ -263,13 +341,16 @@ impl RepoHandle {
     /// - Ephemeral temp dirs (no OS handle held so Windows `fs.rmSync` never hits `EBUSY`): fast parallel
     ///   catalog diff preserving unchanged `Arc<str>` + trigrams.
     pub fn sync_if_needed(&self, want_content: bool) {
-        // Ultra-fast warm path: single shared read lock + single mutex peek.
-        {
+        // Ultra-fast warm path: skip only when no sync is in flight and no dirty events exist.
+        // Re-check `sync_in_flight` while holding `dirty` so a concurrent sync that already
+        // drained `dirty` cannot be bypassed before committing its new state.
+        if !self.sync_in_flight.load(Ordering::Acquire) {
             let state = self.state.read();
             let content_ready = state.content_loaded || state.content_partial;
             if state.initialized && state.watcher_active && (!want_content || content_ready) {
                 let dirty = self.dirty.lock();
-                if !dirty.full_rescan
+                if !self.sync_in_flight.load(Ordering::Acquire)
+                    && !dirty.full_rescan
                     && dirty.dirty_paths.is_empty()
                     && !dirty.git_meta_dirty
                     && !dirty.worktree_event_dirty
@@ -279,80 +360,125 @@ impl RepoHandle {
             }
         }
 
-        let _sync = self.sync_lock.lock();
+        let did_load_content = {
+            let _sync = self.sync_lock.lock();
+            let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
 
-        // Double-check after acquiring singleflight sync lock.
-        let (initialized, watcher_active, content_loaded, content_partial) = {
-            let state = self.state.read();
-            (
-                state.initialized,
-                state.watcher_active,
-                state.content_loaded,
-                state.content_partial,
-            )
-        };
+            if let Some(registry) = self.budget_registry.as_ref().and_then(Weak::upgrade) {
+                self.touch(registry.next_tick());
+            }
 
-        if !initialized {
-            // Classic watch-before-scan: start OS watcher BEFORE walking disk so zero mutations
-            // occurring during the initial scan can be missed.
-            let watcher_ok = if self.ephemeral_temp {
-                false
+            // Double-check after acquiring singleflight sync lock.
+            let (initialized, watcher_active, content_loaded, content_partial) = {
+                let state = self.state.read();
+                (
+                    state.initialized,
+                    state.watcher_active,
+                    state.content_loaded,
+                    state.content_partial,
+                )
+            };
+
+            if !initialized {
+                // Classic watch-before-scan: start OS watcher BEFORE walking disk so zero mutations
+                // occurring during the initial scan can be missed.
+                let watcher_ok = if self.ephemeral_temp {
+                    false
+                } else {
+                    self.start_watcher()
+                };
+                // Drain dirty flags queued prior to the initial walk while preserving any
+                // concurrent write-through or watcher events that arrive DURING the walk.
+                let (pre_git_meta_dirty, pre_worktree_event_dirty) = {
+                    let mut d = self.dirty.lock();
+                    d.full_rescan = false;
+                    d.dirty_paths.clear();
+                    let gm = d.git_meta_dirty;
+                    let we = d.worktree_event_dirty;
+                    d.git_meta_dirty = false;
+                    d.worktree_event_dirty = false;
+                    (gm, we)
+                };
+                self.full_catalog_sync(watcher_ok, want_content);
+                if pre_git_meta_dirty || pre_worktree_event_dirty {
+                    let mut state = self.state.write();
+                    if pre_git_meta_dirty {
+                        state.git_meta_generation += 1;
+                    }
+                    if pre_worktree_event_dirty {
+                        state.worktree_event_generation += 1;
+                    }
+                }
+                want_content
             } else {
-                self.start_watcher()
-            };
-            self.full_catalog_sync(watcher_ok, want_content);
-            return;
-        }
+                let (full_rescan, dirty_paths, git_meta_dirty, worktree_event_dirty) = {
+                    let mut d = self.dirty.lock();
+                    let fr = d.full_rescan;
+                    let dp = std::mem::take(&mut d.dirty_paths);
+                    let gm = d.git_meta_dirty;
+                    let we = d.worktree_event_dirty;
+                    d.full_rescan = false;
+                    d.git_meta_dirty = false;
+                    d.worktree_event_dirty = false;
+                    (fr, dp, gm, we)
+                };
 
-        let (full_rescan, dirty_paths, git_meta_dirty, worktree_event_dirty) = {
-            let mut d = self.dirty.lock();
-            let fr = d.full_rescan;
-            let dp = std::mem::take(&mut d.dirty_paths);
-            let gm = d.git_meta_dirty;
-            let we = d.worktree_event_dirty;
-            d.full_rescan = false;
-            d.git_meta_dirty = false;
-            d.worktree_event_dirty = false;
-            (fr, dp, gm, we)
+                if git_meta_dirty || worktree_event_dirty {
+                    let mut state = self.state.write();
+                    if git_meta_dirty {
+                        state.git_meta_generation += 1;
+                    }
+                    if worktree_event_dirty {
+                        state.worktree_event_generation += 1;
+                    }
+                }
+
+                if !watcher_active {
+                    // Ephemeral temp directory: fast parallel diff walk (reuses unchanged text & trigrams).
+                    let load = want_content || content_loaded;
+                    self.full_catalog_sync(false, load);
+                    load
+                } else if full_rescan {
+                    let load = want_content || content_loaded;
+                    self.full_catalog_sync(true, load);
+                    load
+                } else {
+                    let mut ran_full = false;
+                    let mut updated_content = false;
+                    if !dirty_paths.is_empty() {
+                        let need_full = self.apply_incremental_dirty_paths(&dirty_paths);
+                        if need_full {
+                            let load = want_content || content_loaded;
+                            self.full_catalog_sync(true, load);
+                            ran_full = true;
+                            updated_content = load;
+                        } else {
+                            updated_content = content_loaded;
+                        }
+                    }
+
+                    if !ran_full && want_content && !content_loaded && !content_partial {
+                        let (loaded_now, partial_now) = {
+                            let s = self.state.read();
+                            (s.content_loaded, s.content_partial)
+                        };
+                        if !loaded_now && !partial_now {
+                            self.populate_content_and_trigrams();
+                            updated_content = true;
+                        }
+                    }
+                    updated_content
+                }
+            }
         };
 
-        if git_meta_dirty || worktree_event_dirty {
-            let mut state = self.state.write();
-            if git_meta_dirty {
-                state.git_meta_generation += 1;
-            }
-            if worktree_event_dirty {
-                state.worktree_event_generation += 1;
-            }
-        }
-
-        if !watcher_active {
-            // Ephemeral temp directory: fast parallel diff walk (reuses unchanged text & trigrams).
-            self.full_catalog_sync(false, want_content || content_loaded);
-            return;
-        }
-
-        if full_rescan {
-            self.full_catalog_sync(true, want_content || content_loaded);
-            return;
-        }
-
-        if !dirty_paths.is_empty() {
-            let need_full = self.apply_incremental_dirty_paths(&dirty_paths);
-            if need_full {
-                self.full_catalog_sync(true, want_content || content_loaded);
-                return;
-            }
-        }
-
-        if want_content && !content_loaded && !content_partial {
-            let (loaded_now, partial_now) = {
-                let s = self.state.read();
-                (s.content_loaded, s.content_partial)
-            };
-            if !loaded_now && !partial_now {
-                self.populate_content_and_trigrams();
-            }
+        // Enforce cross-repo LRU budget strictly AFTER releasing `sync_lock` and `sync_in_flight`
+        // so concurrent syncs across repositories can never form an AB-BA lock cycle.
+        if did_load_content
+            && self.state.read().content_loaded
+            && let Some(registry) = self.budget_registry.as_ref().and_then(Weak::upgrade)
+        {
+            registry.enforce_memory_budget(&self.root);
         }
     }
 
@@ -365,23 +491,48 @@ impl RepoHandle {
         if committed_paths.is_empty() {
             return;
         }
-        if !self.state.read().initialized {
-            return;
-        }
+        let normalized: Vec<PathBuf> = committed_paths
+            .iter()
+            .map(|p| {
+                let norm = normalize_event_path(p, &self.root);
+                self.ast_cache.invalidate_path(&norm);
+                norm
+            })
+            .collect();
         let mut d = self.dirty.lock();
         d.worktree_event_dirty = true;
         if d.full_rescan {
             return;
         }
-        for p in committed_paths {
-            let norm = normalize_event_path(p, &self.root);
-            self.ast_cache.invalidate_path(&norm);
+        for norm in normalized {
             d.dirty_paths.insert(norm);
         }
         if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
             d.full_rescan = true;
             d.dirty_paths.clear();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn full_sync_count(&self) -> u64 {
+        self.full_sync_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn incremental_sync_count(&self) -> u64 {
+        self.incremental_sync_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_full_rescan_for_test(&self) {
+        self.dirty.lock().full_rescan = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn populate_content_under_sync_lock_for_test(&self) {
+        let _sync = self.sync_lock.lock();
+        let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
+        self.populate_content_and_trigrams();
     }
 
     fn start_watcher(&self) -> bool {
@@ -401,11 +552,16 @@ impl RepoHandle {
     }
 }
 
-fn handle_notify_event(res: notify::Result<Event>, root: &Path, dirty: &Arc<Mutex<DirtyState>>) {
+pub(super) fn handle_notify_event(
+    res: notify::Result<Event>,
+    root: &Path,
+    dirty: &Arc<Mutex<DirtyState>>,
+) {
     let Ok(event) = res else {
         let mut d = dirty.lock();
         d.full_rescan = true;
         d.git_meta_dirty = true;
+        d.worktree_event_dirty = true;
         return;
     };
 
@@ -419,42 +575,47 @@ fn handle_notify_event(res: notify::Result<Event>, root: &Path, dirty: &Arc<Mute
 
     let is_structural = matches!(
         event.kind,
-        EventKind::Create(CreateKind::Folder)
-            | EventKind::Remove(RemoveKind::Folder)
-            | EventKind::Modify(ModifyKind::Name(_))
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
     );
 
     let mut d = dirty.lock();
     for raw_path in event.paths {
         let path = strip_windows_verbatim(raw_path);
-        if path == root && matches!(event.kind, EventKind::Remove(_)) {
-            d.root_removed = true;
-            d.full_rescan = true;
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(root) else {
+        let Some(rel_posix) = rel_posix_under(root, &path) else {
             continue;
         };
-
-        let mut comps = rel.components();
-        if let Some(Component::Normal(first)) = comps.next() {
-            let first_str = first.to_string_lossy();
-            if first_str == ".git" {
-                let rel_posix = to_posix_path(&rel.to_string_lossy());
-                if rel_posix.starts_with(".git/objects") || rel_posix.starts_with(".git/logs") {
-                    continue;
-                }
-                if rel_posix == ".git/info/exclude" {
-                    d.full_rescan = true;
-                }
-                d.git_meta_dirty = true;
-                continue;
+        if rel_posix.is_empty() {
+            if matches!(event.kind, EventKind::Remove(_)) {
+                d.root_removed = true;
+                d.full_rescan = true;
             }
+            continue;
         }
 
-        if let Some(fname) = path.file_name().and_then(|n| n.to_str())
-            && is_agy_transient_file(fname)
-        {
+        let first_seg = rel_posix.split('/').next().unwrap_or("");
+        let is_git_dir = if cfg!(windows) {
+            first_seg.eq_ignore_ascii_case(".git")
+        } else {
+            first_seg == ".git"
+        };
+        if is_git_dir {
+            let rel_cmp = if cfg!(windows) {
+                Cow::Owned(rel_posix.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(rel_posix.as_str())
+            };
+            if rel_cmp.starts_with(".git/objects") || rel_cmp.starts_with(".git/logs") {
+                continue;
+            }
+            if rel_cmp == ".git/info/exclude" {
+                d.full_rescan = true;
+            }
+            d.git_meta_dirty = true;
+            continue;
+        }
+
+        let file_name = rel_posix.rsplit('/').next().unwrap_or(&rel_posix);
+        if is_agy_transient_file(file_name) {
             continue;
         }
 
@@ -464,21 +625,14 @@ fn handle_notify_event(res: notify::Result<Event>, root: &Path, dirty: &Arc<Mute
         d.worktree_event_dirty = true;
 
         // Ignore catalog churn under DEFAULT_IGNORE_DIRS (node_modules, target, dist, etc.).
-        let ignored_dir_hit = rel.components().any(|c| {
-            if let Component::Normal(seg) = c {
-                let s = seg.to_string_lossy();
-                DEFAULT_IGNORE_DIRS.contains(&s.as_ref())
-            } else {
-                false
-            }
-        });
+        let ignored_dir_hit = rel_posix
+            .split('/')
+            .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg));
         if ignored_dir_hit {
             continue;
         }
 
-        if let Some(fname) = path.file_name().and_then(|n| n.to_str())
-            && (fname == ".gitignore" || fname == ".ignore")
-        {
+        if file_name == ".gitignore" || file_name == ".ignore" {
             d.full_rescan = true;
             continue;
         }
@@ -498,12 +652,24 @@ fn handle_notify_event(res: notify::Result<Event>, root: &Path, dirty: &Arc<Mute
     }
 }
 
-pub(super) fn normalize_event_path(path: &Path, root: &Path) -> PathBuf {
-    let stripped = strip_windows_verbatim(path.to_path_buf());
-    if stripped.starts_with(root) {
-        return stripped;
+pub(super) fn abs_lookup_key(path: &Path) -> PathBuf {
+    let lex = normalize_lexical(&strip_windows_verbatim(path.to_path_buf()));
+    #[cfg(windows)]
+    {
+        PathBuf::from(crate::paths::to_posix_path(&lex.to_string_lossy()).to_ascii_lowercase())
     }
-    canonicalize_best_effort(&stripped)
+    #[cfg(not(windows))]
+    {
+        lex
+    }
+}
+
+pub(super) fn normalize_event_path(path: &Path, root: &Path) -> PathBuf {
+    let lex = normalize_lexical(&strip_windows_verbatim(path.to_path_buf()));
+    if rel_posix_under(root, &lex).is_some() {
+        return lex;
+    }
+    canonicalize_best_effort(&lex)
 }
 
 /// Checks whether `root` resides inside the OS temporary directory.

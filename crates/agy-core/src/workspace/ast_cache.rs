@@ -20,6 +20,13 @@ pub struct FileFingerprint {
 }
 
 impl FileFingerprint {
+    /// Sentinel fingerprint guaranteed never to match real filesystem metadata
+    /// (used to force a re-read after a transient unreadable file lock error).
+    pub const INVALID: Self = Self {
+        len: u64::MAX,
+        mtime_ns: i128::MIN,
+    };
+
     pub fn from_metadata(meta: &Metadata) -> Self {
         let mtime_ns = meta
             .modified()
@@ -97,6 +104,7 @@ impl FileAstCache {
         analyzer: &dyn AstAnalyzer,
         want: AstBundleRequest,
     ) -> CachedAstBundle {
+        let cache_key = normalize_ast_cache_key(abs_path);
         let mut missing = AstBundleRequest::default();
         let mut cached = CachedAstBundle::default();
 
@@ -104,7 +112,7 @@ impl FileAstCache {
             let mut guard = self.inner.lock();
             guard.clock = guard.clock.wrapping_add(1);
             let now = guard.clock;
-            if let Some(entry) = guard.entries.get_mut(abs_path)
+            if let Some(entry) = guard.entries.get_mut(&cache_key)
                 && entry.fingerprint == fingerprint
             {
                 entry.last_used = now;
@@ -155,12 +163,12 @@ impl FileAstCache {
         let now = guard.clock;
         let old_bytes = guard
             .entries
-            .get(abs_path)
+            .get(&cache_key)
             .map(|e| e.approx_bytes)
             .unwrap_or(0);
         let entry = guard
             .entries
-            .entry(abs_path.to_path_buf())
+            .entry(cache_key)
             .or_insert_with(|| AstCacheEntry {
                 fingerprint,
                 source_text: None,
@@ -204,10 +212,11 @@ impl FileAstCache {
         abs_path: &Path,
         fingerprint: FileFingerprint,
     ) -> Option<CachedOutlineEntry> {
+        let cache_key = normalize_ast_cache_key(abs_path);
         let mut guard = self.inner.lock();
         guard.clock = guard.clock.wrapping_add(1);
         let now = guard.clock;
-        let entry = guard.entries.get_mut(abs_path)?;
+        let entry = guard.entries.get_mut(&cache_key)?;
         if entry.fingerprint != fingerprint {
             return None;
         }
@@ -228,17 +237,18 @@ impl FileAstCache {
         source_text: Arc<str>,
         symbols: Arc<Vec<OutlineSymbol>>,
     ) {
+        let cache_key = normalize_ast_cache_key(abs_path);
         let mut guard = self.inner.lock();
         guard.clock = guard.clock.wrapping_add(1);
         let now = guard.clock;
         let old_bytes = guard
             .entries
-            .get(abs_path)
+            .get(&cache_key)
             .map(|e| e.approx_bytes)
             .unwrap_or(0);
         let entry = guard
             .entries
-            .entry(abs_path.to_path_buf())
+            .entry(cache_key)
             .or_insert_with(|| AstCacheEntry {
                 fingerprint,
                 source_text: None,
@@ -267,8 +277,9 @@ impl FileAstCache {
 
     /// Immediately removes any cached AST entries for `abs_path`.
     pub fn invalidate_path(&self, abs_path: &Path) {
+        let cache_key = normalize_ast_cache_key(abs_path);
         let mut guard = self.inner.lock();
-        if let Some(removed) = guard.entries.remove(abs_path) {
+        if let Some(removed) = guard.entries.remove(&cache_key) {
             guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
         }
     }
@@ -276,6 +287,18 @@ impl FileAstCache {
     /// Current approximate memory usage in bytes.
     pub fn approx_bytes(&self) -> usize {
         self.inner.lock().total_bytes
+    }
+}
+
+fn normalize_ast_cache_key(path: &Path) -> PathBuf {
+    let canon = crate::paths::canonicalize_best_effort(path);
+    #[cfg(windows)]
+    {
+        PathBuf::from(crate::paths::to_posix_path(&canon.to_string_lossy()).to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canon
     }
 }
 
@@ -309,5 +332,268 @@ fn evict_if_over_cap(guard: &mut AstCacheInner, max_bytes: usize) {
         if let Some(removed) = guard.entries.remove(&key) {
             guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AstBundle, NoiseKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAnalyzer {
+        calls: AtomicUsize,
+        symbol_calls: AtomicUsize,
+        import_calls: AtomicUsize,
+    }
+
+    impl CountingAnalyzer {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                symbol_calls: AtomicUsize::new(0),
+                import_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl AstAnalyzer for CountingAnalyzer {
+        fn is_supported_path(&self, _path: &Path) -> bool {
+            true
+        }
+
+        fn extract_symbols(&self, _path: &Path, _lines: &[&str]) -> Vec<OutlineSymbol> {
+            Vec::new()
+        }
+
+        fn analyze_bundle(&self, _path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let symbols = if req.symbols {
+                self.symbol_calls.fetch_add(1, Ordering::SeqCst);
+                vec![OutlineSymbol {
+                    name: format!("sym_{}", source.len()),
+                    kind: "fn".to_string(),
+                    start_line: 1,
+                    end_line: 1,
+                    decl_line: 1,
+                    exported: true,
+                    detail: None,
+                    fields: Vec::new(),
+                    children: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let noise_spans = if req.noise_spans {
+                vec![NoiseSpan {
+                    line: 1,
+                    start_byte: 0,
+                    end_byte: 2,
+                    kind: NoiseKind::Comment,
+                }]
+            } else {
+                Vec::new()
+            };
+            let imports = if req.imports {
+                self.import_calls.fetch_add(1, Ordering::SeqCst);
+                vec![ImportedModule {
+                    specifier: format!("mod_{}", source.len()),
+                    kind: "use".to_string(),
+                    line: 1,
+                    end_line: 1,
+                    is_reexport: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            AstBundle {
+                symbols,
+                noise_spans,
+                imports,
+            }
+        }
+    }
+
+    fn sample_symbol(name: &str) -> OutlineSymbol {
+        OutlineSymbol {
+            name: name.to_string(),
+            kind: "fn".to_string(),
+            start_line: 1,
+            end_line: 2,
+            decl_line: 1,
+            exported: true,
+            detail: None,
+            fields: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lru_eviction_reclaims_least_recently_used_entries_past_budget() {
+        // Each entry with 600 B text + 1 symbol (160 B) + 128 B overhead = 888 B.
+        // Budget of 2,400 B fits 2 entries (1,776 B), overflows on the 3rd (2,664 B -> evicts to <= 1,800 B).
+        let cache = FileAstCache::new(2_400);
+        let fp = FileFingerprint {
+            len: 600,
+            mtime_ns: 100,
+        };
+        let payload: Arc<str> = Arc::from("x".repeat(600));
+
+        let path_a = PathBuf::from("/virtual/lru/a.rs");
+        let path_b = PathBuf::from("/virtual/lru/b.rs");
+        let path_c = PathBuf::from("/virtual/lru/c.rs");
+
+        cache.put_outline(&path_a, fp, Arc::clone(&payload), Arc::new(vec![sample_symbol("a")]));
+        cache.put_outline(&path_b, fp, Arc::clone(&payload), Arc::new(vec![sample_symbol("b")]));
+        // Touch A so B becomes the least-recently-used entry.
+        assert!(cache.get_outline(&path_a, fp).is_some());
+
+        // Inserting C pushes total bytes over budget; LRU eviction must drop B while keeping A & C.
+        cache.put_outline(&path_c, fp, Arc::clone(&payload), Arc::new(vec![sample_symbol("c")]));
+
+        assert!(
+            cache.approx_bytes() <= 2_400,
+            "cache bytes {} must stay within budget",
+            cache.approx_bytes()
+        );
+        assert!(cache.get_outline(&path_b, fp).is_none(), "oldest entry B must be evicted");
+        assert!(cache.get_outline(&path_a, fp).is_some(), "recently touched A must remain");
+        assert!(cache.get_outline(&path_c, fp).is_some(), "newest entry C must remain");
+    }
+
+    #[test]
+    fn fingerprint_change_invalidates_stale_outline_and_bundle_and_caches_partial_slices() {
+        let cache = FileAstCache::new(1024 * 1024);
+        let analyzer = CountingAnalyzer::new();
+        let path = PathBuf::from("/virtual/fp/sample.rs");
+        let fp1 = FileFingerprint {
+            len: 10,
+            mtime_ns: 1000,
+        };
+        let fp2 = FileFingerprint {
+            len: 20,
+            mtime_ns: 2000,
+        };
+
+        // Populate outline with fp1.
+        cache.put_outline(&path, fp1, Arc::from("fn v1() {}"), Arc::new(vec![sample_symbol("v1")]));
+        assert!(cache.get_outline(&path, fp1).is_some());
+        assert!(cache.get_outline(&path, fp2).is_none());
+
+        // Request symbols + imports under fp1: symbols hit from put_outline, only imports parsed!
+        let b1 = cache.get_or_compute_bundle(
+            &path,
+            fp1,
+            "fn v1() {}",
+            &analyzer,
+            AstBundleRequest {
+                symbols: true,
+                noise_spans: false,
+                imports: true,
+            },
+        );
+        assert_eq!(b1.symbols.as_ref().unwrap()[0].name, "v1");
+        assert_eq!(b1.imports.as_ref().unwrap()[0].specifier, "mod_10");
+        assert_eq!(analyzer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(analyzer.symbol_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(analyzer.import_calls.load(Ordering::SeqCst), 1);
+
+        // Repeat same request under fp1 -> 100% cache hit (0 extra parses).
+        let _ = cache.get_or_compute_bundle(
+            &path,
+            fp1,
+            "fn v1() {}",
+            &analyzer,
+            AstBundleRequest {
+                symbols: true,
+                noise_spans: false,
+                imports: true,
+            },
+        );
+        assert_eq!(analyzer.calls.load(Ordering::SeqCst), 1);
+
+        // Fingerprint changes to fp2 -> recomputes requested slices and discards stale outline text.
+        let b2 = cache.get_or_compute_bundle(
+            &path,
+            fp2,
+            "fn v2_longer_body() {}",
+            &analyzer,
+            AstBundleRequest {
+                symbols: true,
+                noise_spans: true,
+                imports: true,
+            },
+        );
+        assert_eq!(b2.symbols.as_ref().unwrap()[0].name, "sym_22");
+        assert_eq!(b2.imports.as_ref().unwrap()[0].specifier, "mod_22");
+        assert!(b2.noise_spans.is_some());
+        assert_eq!(analyzer.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(analyzer.symbol_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            cache.get_outline(&path, fp2).is_none(),
+            "source_text from fp1 must be cleared on fingerprint mismatch"
+        );
+    }
+
+    #[test]
+    fn path_key_normalization_matches_across_formats_case_and_deleted_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-ast-cache-norm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sub = dir.join("SubDir");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let file = sub.join("CamelCase.rs");
+        std::fs::write(&file, "pub fn hi() {}\n").expect("write file");
+        let fp = FileFingerprint::from_path(&file).expect("stat file");
+
+        let cache = FileAstCache::new(1024 * 1024);
+        // Put via non-canonical path containing `..` segment.
+        let messy_path = sub.join("..").join("SubDir").join("CamelCase.rs");
+        cache.put_outline(
+            &messy_path,
+            fp,
+            Arc::from("pub fn hi() {}\n"),
+            Arc::new(vec![sample_symbol("hi")]),
+        );
+
+        let canon_path = crate::paths::canonicalize_best_effort(&file);
+        assert!(
+            cache.get_outline(&canon_path, fp).is_some(),
+            "canonical path must hit entry inserted via messy path"
+        );
+
+        if cfg!(windows) {
+            let flipped = PathBuf::from(
+                canon_path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_uppercase(),
+            );
+            assert!(
+                cache.get_outline(&flipped, fp).is_some(),
+                "Windows uppercase/slash path variant must hit same AST cache entry"
+            );
+        }
+
+        // Delete file first, then invalidate via alternate/non-canonical path: must still evict!
+        std::fs::remove_file(&file).expect("remove file");
+        let invalidate_arg = if cfg!(windows) {
+            PathBuf::from(file.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+        } else {
+            messy_path
+        };
+        cache.invalidate_path(&invalidate_arg);
+        assert!(
+            cache.get_outline(&canon_path, fp).is_none(),
+            "invalidate_path after deletion must evict cached entry"
+        );
+        assert_eq!(cache.approx_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

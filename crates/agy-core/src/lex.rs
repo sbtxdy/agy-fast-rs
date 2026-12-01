@@ -28,6 +28,8 @@ pub fn lang_has_angle_generics(lang: Option<FileLang>) -> bool {
             FileLang::TypeScript
                 | FileLang::Tsx
                 | FileLang::JavaScript
+                | FileLang::Vue
+                | FileLang::Svelte
                 | FileLang::Rust
                 | FileLang::Cpp
                 | FileLang::Java
@@ -140,11 +142,12 @@ pub fn collapse_compact_ws(raw: &str) -> String {
             if matches!(first, b')' | b']') && out.ends_with(',') {
                 out.pop();
             }
-            let prev = out.as_bytes()[out.len() - 1];
-            let tight = matches!(prev, b'(' | b'[' | b'<')
-                || matches!(first, b')' | b']' | b',' | b';' | b':');
-            if !tight {
-                out.push(' ');
+            if let Some(&prev) = out.as_bytes().last() {
+                let tight = matches!(prev, b'(' | b'[' | b'<')
+                    || matches!(first, b')' | b']' | b',' | b';' | b':');
+                if !tight {
+                    out.push(' ');
+                }
             }
         }
         out.push_str(word);
@@ -173,5 +176,19 @@ mod tests {
             collapse_compact_ws("fn foo( a : i32 , b : Vec< String > , ) -> bool"),
             "fn foo(a: i32, b: Vec<String >) -> bool"
         );
+        // Leading comma popped before `)` or `]` must never underflow `out.len() - 1`.
+        assert_eq!(collapse_compact_ws(", )"), ")");
+        assert_eq!(collapse_compact_ws(", ]"), "]");
+        assert_eq!(collapse_compact_ws(" , ) "), ")");
+        assert_eq!(collapse_compact_ws(" , ] "), "]");
+    }
+
+    #[test]
+    fn lang_has_angle_generics_includes_vue_and_svelte() {
+        assert!(lang_has_angle_generics(Some(FileLang::Vue)));
+        assert!(lang_has_angle_generics(Some(FileLang::Svelte)));
+        assert!(lang_has_angle_generics(Some(FileLang::TypeScript)));
+        assert!(!lang_has_angle_generics(Some(FileLang::Python)));
+        assert!(!lang_has_angle_generics(None));
     }
 }

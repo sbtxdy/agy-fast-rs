@@ -3,7 +3,8 @@
 use super::ast_cache::FileFingerprint;
 use super::repo::{
     IndexedDecodeKind, IndexedDir, IndexedFile, MAX_INDEXED_FILE_BYTES, MAX_INDEXED_FILES,
-    RepoHandle, cmp_dfs_posix, is_agy_transient_file, is_manifest_rel_path, normalize_event_path,
+    RepoHandle, abs_lookup_key, cmp_dfs_posix, is_agy_transient_file, is_manifest_rel_path,
+    normalize_event_path,
 };
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
 use crate::encoding::{
@@ -60,57 +61,97 @@ where
     }
 }
 
+/// Conservative memory estimate combining raw UTF-8 text and trigram posting/file-map entries.
+fn estimate_file_index_bytes(text_len: usize, trigram_count: Option<usize>) -> usize {
+    let tri_est = match trigram_count {
+        Some(k) => k.saturating_mul(12),
+        None => text_len,
+    };
+    text_len.saturating_add(tri_est)
+}
+
+enum TrigramPlan {
+    None,
+    Built(TrigramIndex),
+    Incremental {
+        remove_ids: Vec<u32>,
+        upsert_entries: Vec<(u32, Option<Vec<u32>>)>,
+    },
+}
+
 impl RepoHandle {
     /// Walks the repository in parallel and diff-merges into `RepoState`, preserving unchanged
     /// `Arc<str>` texts and trigrams whenever `(len, mtime_ns)` is identical.
+    ///
+    /// Phase 1 reads existing metadata/Arc handles under a shared read lock without mutating or
+    /// draining the live `RepoState`; Phase 2 atomically commits the finished snapshot in a
+    /// single write lock so concurrent readers never observe empty or half-built state.
     pub(super) fn full_catalog_sync(&self, watcher_active: bool, load_content: bool) {
+        self.full_sync_count.fetch_add(1, Ordering::Relaxed);
         let in_git_repo = find_git_root(&self.root).is_some();
         let walked = walk_workspace_catalog(&self.root, in_git_repo);
 
-        // Snapshot existing file data so unchanged files keep their id, decoded text, and trigrams.
-        let mut old_by_rel: HashMap<String, IndexedFile> = HashMap::new();
-        let old_trigrams: Option<TrigramIndex>;
-        let mut next_file_id: u32;
-        let mut prev_catalog_sig: Vec<(String, FileFingerprint)> = Vec::new();
-        let mut prev_manifest_changed = false;
-        let mut prev_content_changed = false;
-        let mut prev_catalog_changed = false;
-
-        {
-            let mut state = self.state.write();
-            next_file_id = state.next_file_id;
-            if state.initialized {
-                prev_catalog_sig = state
-                    .files
-                    .iter()
-                    .map(|f| (f.rel_posix.clone(), f.fingerprint))
-                    .collect();
-            } else {
-                prev_catalog_changed = true;
-                prev_content_changed = true;
-                prev_manifest_changed = true;
+        // Phase 1: read-only snapshot (cloning lightweight `Arc<str>` handles only).
+        let (
+            was_initialized,
+            mut next_file_id,
+            prev_file_count,
+            has_old_trigrams,
+            mut old_by_rel,
+            old_tri_counts,
+        ) = {
+            let state = self.state.read();
+            let mut map: HashMap<String, IndexedFile> = HashMap::with_capacity(state.files.len());
+            let mut tri_counts: HashMap<u32, usize> = HashMap::new();
+            if let Some(ref tri) = state.trigrams {
+                tri_counts.reserve(state.files.len());
+                for f in &state.files {
+                    tri_counts.insert(f.id, tri.file_trigram_count(f.id));
+                }
             }
-            for f in state.files.drain(..) {
-                old_by_rel.insert(f.rel_posix.clone(), f);
+            for f in &state.files {
+                map.insert(f.rel_posix.clone(), f.clone());
             }
-            old_trigrams = state.trigrams.take();
-        }
+            (
+                state.initialized,
+                state.next_file_id,
+                state.files.len(),
+                state.trigrams.is_some(),
+                map,
+                tri_counts,
+            )
+        };
 
+        let mut prev_manifest_changed = !was_initialized;
+        let mut prev_content_changed = !was_initialized;
+        let mut prev_catalog_changed = !was_initialized;
         let mut new_files: Vec<IndexedFile> = Vec::with_capacity(walked.files.len());
-        let mut reuse_count = 0usize;
+        let mut reused_with_text_count = 0usize;
         let mut to_load_indices: Vec<usize> = Vec::new();
         let mut removed_ids: Vec<u32> = Vec::new();
         let mut changed_ids_for_tri: Vec<u32> = Vec::new();
         let mut kept_content_bytes = 0usize;
+        let mut kept_budget_bytes = 0usize;
 
         for wf in walked.files {
-            if let Some(old) = old_by_rel.remove(&wf.rel_posix) {
+            if let Some(mut old) = old_by_rel.remove(&wf.rel_posix) {
                 if old.fingerprint == wf.fingerprint {
-                    reuse_count += 1;
-                    if let Some(ref t) = old.text {
-                        kept_content_bytes += t.len();
-                    } else if load_content && old.decode_kind == IndexedDecodeKind::Unloaded {
-                        to_load_indices.push(new_files.len());
+                    if load_content {
+                        if let Some(ref t) = old.text {
+                            reused_with_text_count += 1;
+                            let tri_count = old_tri_counts.get(&old.id).copied();
+                            kept_content_bytes += t.len();
+                            kept_budget_bytes = kept_budget_bytes
+                                .saturating_add(estimate_file_index_bytes(t.len(), tri_count));
+                        } else if matches!(
+                            old.decode_kind,
+                            IndexedDecodeKind::Unloaded | IndexedDecodeKind::Unreadable
+                        ) {
+                            to_load_indices.push(new_files.len());
+                        }
+                    } else {
+                        old.text = None;
+                        old.decode_kind = IndexedDecodeKind::Unloaded;
                     }
                     new_files.push(old);
                 } else {
@@ -168,76 +209,171 @@ impl RepoHandle {
 
         // Load only newly added or modified files in parallel when content is requested.
         let mut content_partial = false;
-        let mut total_content_bytes = kept_content_bytes;
-        let mut final_trigrams: Option<TrigramIndex> = None;
+        let mut total_content_bytes = if load_content { kept_content_bytes } else { 0 };
+        let mut estimated_budget_bytes = if load_content { kept_budget_bytes } else { 0 };
+        let mut trigram_plan = TrigramPlan::None;
 
         if load_content {
-            let load_targets: Vec<(usize, PathBuf, String, u64)> = to_load_indices
-                .iter()
-                .map(|&idx| {
-                    let f = &new_files[idx];
-                    (idx, f.abs_path.clone(), f.rel_posix.clone(), f.fingerprint.len)
-                })
-                .collect();
-            let loaded: Vec<(usize, LoadedFileContent)> = run_on_sync_pool(move || {
-                load_targets
-                    .par_iter()
-                    .map(|(idx, abs, rel, len)| (*idx, read_and_decode_for_index(abs, rel, *len)))
-                    .collect()
-            });
+            if estimated_budget_bytes > self.max_content_bytes {
+                content_partial = true;
+            } else {
+                let load_targets: Vec<(usize, PathBuf, String, u64)> = to_load_indices
+                    .iter()
+                    .map(|&idx| {
+                        let f = &new_files[idx];
+                        (idx, f.abs_path.clone(), f.rel_posix.clone(), f.fingerprint.len)
+                    })
+                    .collect();
+                let loaded: Vec<(usize, LoadedFileContent)> = if load_targets.is_empty() {
+                    Vec::new()
+                } else {
+                    run_on_sync_pool(move || {
+                        load_targets
+                            .par_iter()
+                            .map(|(idx, abs, rel, len)| {
+                                (*idx, read_and_decode_for_index(abs, rel, *len))
+                            })
+                            .collect()
+                    })
+                };
 
-            let mut fresh_tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::new();
-            for (idx, item) in loaded {
-                let f = &mut new_files[idx];
-                f.decode_kind = item.decode_kind;
-                if let Some(text) = item.text {
-                    if total_content_bytes.saturating_add(text.len()) <= self.max_content_bytes {
-                        total_content_bytes += text.len();
-                        f.text = Some(text);
-                        fresh_tri_entries.push((f.id, item.trigrams));
-                    } else {
-                        content_partial = true;
+                let mut fresh_tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::new();
+                for (idx, item) in loaded {
+                    let f = &mut new_files[idx];
+                    if item.decode_kind == IndexedDecodeKind::Unreadable {
+                        f.fingerprint = FileFingerprint::INVALID;
+                        f.decode_kind = IndexedDecodeKind::Unreadable;
                         f.text = None;
-                        f.decode_kind = IndexedDecodeKind::Unloaded;
+                        continue;
+                    }
+                    f.decode_kind = item.decode_kind;
+                    if let Some(text) = item.text {
+                        if content_partial {
+                            f.text = None;
+                            f.decode_kind = IndexedDecodeKind::Unloaded;
+                            continue;
+                        }
+                        let file_budget = estimate_file_index_bytes(
+                            text.len(),
+                            item.trigrams.as_ref().map(Vec::len),
+                        );
+                        if estimated_budget_bytes.saturating_add(file_budget)
+                            <= self.max_content_bytes
+                        {
+                            estimated_budget_bytes += file_budget;
+                            total_content_bytes += text.len();
+                            f.text = Some(text);
+                            fresh_tri_entries.push((f.id, item.trigrams));
+                        } else {
+                            content_partial = true;
+                            f.text = None;
+                            f.decode_kind = IndexedDecodeKind::Unloaded;
+                        }
+                    }
+                }
+
+                if !content_partial {
+                    let mutated_count =
+                        removed_ids.len() + changed_ids_for_tri.len() + fresh_tri_entries.len();
+                    if !has_old_trigrams && reused_with_text_count == 0 {
+                        // First-time content load: reuse `fresh_tri_entries` directly (zero duplicate extraction).
+                        let tri = run_on_sync_pool(move || {
+                            TrigramIndex::build_from_files(fresh_tri_entries)
+                        });
+                        if total_content_bytes.saturating_add(tri.approx_bytes())
+                            > self.max_content_bytes
+                        {
+                            content_partial = true;
+                        } else {
+                            trigram_plan = TrigramPlan::Built(tri);
+                        }
+                    } else if has_old_trigrams
+                        && (mutated_count == 0
+                            || (mutated_count <= 64
+                                && fresh_tri_entries.len() <= new_files.len() / 2))
+                    {
+                        let remove_ids: Vec<u32> =
+                            removed_ids.into_iter().chain(changed_ids_for_tri).collect();
+                        trigram_plan = TrigramPlan::Incremental {
+                            remove_ids,
+                            upsert_entries: fresh_tri_entries,
+                        };
+                    } else {
+                        // Majority changed: rebuild from cached text in parallel on the isolated pool.
+                        let text_inputs: Vec<(u32, Arc<str>)> = new_files
+                            .iter()
+                            .filter_map(|f| Some((f.id, Arc::clone(f.text.as_ref()?))))
+                            .collect();
+                        let tri = run_on_sync_pool(move || {
+                            let all_entries: Vec<(u32, Option<Vec<u32>>)> = text_inputs
+                                .par_iter()
+                                .map(|(id, text)| (*id, extract_unique_trigrams(text.as_bytes())))
+                                .collect();
+                            TrigramIndex::build_from_files(all_entries)
+                        });
+                        if total_content_bytes.saturating_add(tri.approx_bytes())
+                            > self.max_content_bytes
+                        {
+                            content_partial = true;
+                        } else {
+                            trigram_plan = TrigramPlan::Built(tri);
+                        }
                     }
                 }
             }
-
-            if content_partial {
-                final_trigrams = None;
-            } else if reuse_count == 0 {
-                // First-time content load: reuse `fresh_tri_entries` directly (zero duplicate extraction!).
-                final_trigrams =
-                    Some(run_on_sync_pool(move || TrigramIndex::build_from_files(fresh_tri_entries)));
-            } else if let Some(mut tri) = old_trigrams
-                && fresh_tri_entries.len() < new_files.len() / 2
-            {
-                for id in removed_ids.into_iter().chain(changed_ids_for_tri) {
-                    tri.remove_file(id);
-                }
-                for (id, tris) in fresh_tri_entries {
-                    tri.upsert_file(id, tris);
-                }
-                final_trigrams = Some(tri);
-            } else {
-                // Majority changed: rebuild from cached text in parallel on the isolated pool.
-                let text_inputs: Vec<(u32, Arc<str>)> = new_files
-                    .iter()
-                    .filter_map(|f| Some((f.id, Arc::clone(f.text.as_ref()?))))
-                    .collect();
-                final_trigrams = Some(run_on_sync_pool(move || {
-                    let all_entries: Vec<(u32, Option<Vec<u32>>)> = text_inputs
-                        .par_iter()
-                        .map(|(id, text)| (*id, extract_unique_trigrams(text.as_bytes())))
-                        .collect();
-                    TrigramIndex::build_from_files(all_entries)
-                }));
-            }
         }
 
+        // Phase 2: single atomic write lock committing catalog, texts, lookups, and trigrams.
         let mut state = self.state.write();
-        let catalog_changed_by_len =
-            !prev_catalog_sig.is_empty() && prev_catalog_sig.len() != new_files.len();
+        let final_trigrams = if content_partial {
+            None
+        } else {
+            match trigram_plan {
+                TrigramPlan::None => None,
+                TrigramPlan::Built(tri) => Some(tri),
+                TrigramPlan::Incremental {
+                    remove_ids,
+                    upsert_entries,
+                } => {
+                    let tri = if let Some(mut existing) = state.trigrams.take() {
+                        for id in remove_ids {
+                            existing.remove_file(id);
+                        }
+                        for (id, tris) in upsert_entries {
+                            existing.upsert_file(id, tris);
+                        }
+                        existing
+                    } else {
+                        let all_entries: Vec<(u32, Option<Vec<u32>>)> = new_files
+                            .iter()
+                            .filter_map(|f| {
+                                let text = f.text.as_ref()?;
+                                Some((f.id, extract_unique_trigrams(text.as_bytes())))
+                            })
+                            .collect();
+                        TrigramIndex::build_from_files(all_entries)
+                    };
+                    if total_content_bytes.saturating_add(tri.approx_bytes())
+                        > self.max_content_bytes
+                    {
+                        content_partial = true;
+                        None
+                    } else {
+                        Some(tri)
+                    }
+                }
+            }
+        };
+
+        if content_partial {
+            for f in &mut new_files {
+                f.text = None;
+                f.decode_kind = IndexedDecodeKind::Unloaded;
+            }
+            total_content_bytes = 0;
+        }
+
+        let catalog_changed_by_len = was_initialized && prev_file_count != new_files.len();
         state.in_git_repo = in_git_repo;
         state.initialized = true;
         state.watcher_active = watcher_active;
@@ -263,10 +399,13 @@ impl RepoHandle {
     }
 
     /// Populates RAM text and `TrigramIndex` for an already-initialized catalog-only `RepoState`.
+    ///
+    /// Performs all disk reads and `TrigramIndex::build_from_files` outside `state.write()`,
+    /// then commits texts, `content_bytes`, flags, and `trigrams` atomically in one write lock.
     pub(super) fn populate_content_and_trigrams(&self) {
         let targets: Vec<(usize, u32, PathBuf, String, u64)> = {
             let state = self.state.read();
-            if state.content_loaded {
+            if state.content_loaded || state.content_partial {
                 return;
             }
             state
@@ -295,41 +434,80 @@ impl RepoHandle {
         });
 
         let mut total_bytes = 0usize;
+        let mut estimated_budget_bytes = 0usize;
         let mut partial = false;
+        let mut loaded_updates: Vec<(usize, u32, IndexedDecodeKind, Option<Arc<str>>)> =
+            Vec::with_capacity(loaded.len());
         let mut tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(loaded.len());
 
-        let mut state = self.state.write();
         for (idx, id, item) in loaded {
+            if item.decode_kind == IndexedDecodeKind::Unreadable {
+                if !partial {
+                    loaded_updates.push((idx, id, IndexedDecodeKind::Unreadable, None));
+                }
+                continue;
+            }
+            if let Some(text) = item.text {
+                if partial {
+                    continue;
+                }
+                let file_budget =
+                    estimate_file_index_bytes(text.len(), item.trigrams.as_ref().map(Vec::len));
+                if estimated_budget_bytes.saturating_add(file_budget) <= self.max_content_bytes {
+                    estimated_budget_bytes += file_budget;
+                    total_bytes += text.len();
+                    loaded_updates.push((idx, id, item.decode_kind, Some(text)));
+                    tri_entries.push((id, item.trigrams));
+                } else {
+                    partial = true;
+                    loaded_updates.clear();
+                    tri_entries.clear();
+                    total_bytes = 0;
+                }
+            } else if !partial {
+                loaded_updates.push((idx, id, item.decode_kind, None));
+            }
+        }
+
+        let built_trigrams = if partial {
+            None
+        } else {
+            let tri = run_on_sync_pool(move || TrigramIndex::build_from_files(tri_entries));
+            if total_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes {
+                partial = true;
+                loaded_updates.clear();
+                None
+            } else {
+                Some(tri)
+            }
+        };
+
+        let mut state = self.state.write();
+        if partial {
+            state.clear_content_for_partial();
+            return;
+        }
+        let mut applied_bytes = 0usize;
+        for (idx, id, decode_kind, text) in loaded_updates {
             let Some(file) = state.files.get_mut(idx) else {
                 continue;
             };
             if file.id != id {
                 continue;
             }
-            file.decode_kind = item.decode_kind;
-            if let Some(text) = item.text {
-                if total_bytes.saturating_add(text.len()) <= self.max_content_bytes {
-                    total_bytes += text.len();
-                    file.text = Some(text);
-                    tri_entries.push((id, item.trigrams));
-                } else {
-                    partial = true;
-                    file.text = None;
-                    file.decode_kind = IndexedDecodeKind::Unloaded;
-                }
+            if decode_kind == IndexedDecodeKind::Unreadable {
+                file.fingerprint = FileFingerprint::INVALID;
             }
+            file.decode_kind = decode_kind;
+            if let Some(ref t) = text {
+                applied_bytes += t.len();
+            }
+            file.text = text;
         }
-        state.content_bytes = total_bytes;
-        state.content_partial = partial;
-        state.content_loaded = !partial;
-        drop(state);
-
-        let built_trigrams = if partial {
-            None
-        } else {
-            Some(run_on_sync_pool(move || TrigramIndex::build_from_files(tri_entries)))
-        };
-        self.state.write().trigrams = built_trigrams;
+        state.content_bytes = applied_bytes;
+        state.content_partial = false;
+        state.content_loaded = true;
+        state.trigrams = built_trigrams;
     }
 
     /// Attempts to incrementally apply `dirty_paths`. Returns `true` if a full catalog diff is
@@ -352,13 +530,19 @@ impl RepoHandle {
 
         let mut state = self.state.write();
         let mut actions: Vec<DirtyAction> = Vec::with_capacity(dirty_paths.len());
+        let mut seen_keys: HashSet<PathBuf> = HashSet::with_capacity(dirty_paths.len());
+        let root_key = abs_lookup_key(&self.root);
 
         // Pass 1: classify all dirty paths without mutating `state.files` fingerprints.
         for raw_path in dirty_paths {
             let norm = normalize_event_path(raw_path, &self.root);
             self.ast_cache.invalidate_path(&norm);
+            let norm_key = abs_lookup_key(&norm);
+            if !seen_keys.insert(norm_key.clone()) {
+                continue;
+            }
 
-            let maybe_idx = state.abs_to_idx.get(&norm).copied();
+            let maybe_idx = state.lookup_abs_idx(&norm);
             match std::fs::metadata(&norm) {
                 Ok(meta) if meta.is_file() => {
                     if maybe_idx.is_none() {
@@ -372,14 +556,23 @@ impl RepoHandle {
                 }
                 Ok(meta) if meta.is_dir() => {
                     // New directory (e.g. from `CreateKind::Any`) must enter `state.dirs` + walk subtree.
-                    if norm != self.root && !state.dirs.iter().any(|d| d.abs_path == norm) {
+                    if norm_key != root_key
+                        && !state
+                            .dirs
+                            .iter()
+                            .any(|d| abs_lookup_key(&d.abs_path) == norm_key)
+                    {
                         return true;
                     }
                 }
                 _ => {
                     if maybe_idx.is_some() {
                         actions.push(DirtyAction::RemoveFile { norm });
-                    } else if state.dirs.iter().any(|d| d.abs_path == norm) {
+                    } else if state
+                        .dirs
+                        .iter()
+                        .any(|d| abs_lookup_key(&d.abs_path) == norm_key)
+                    {
                         // Deleted directory (e.g. from `RemoveKind::Any`) must purge `state.dirs` + subtree.
                         return true;
                     }
@@ -395,37 +588,59 @@ impl RepoHandle {
         for action in actions {
             match action {
                 DirtyAction::UpdateFile { norm, new_fp } => {
-                    let Some(idx) = state.abs_to_idx.get(&norm).copied() else {
+                    let Some(idx) = state.lookup_abs_idx(&norm) else {
                         continue;
                     };
                     let file_id = state.files[idx].id;
                     let rel_posix = state.files[idx].rel_posix.clone();
+                    let abs_path = state.files[idx].abs_path.clone();
                     let old_bytes = state.files[idx].text.as_ref().map_or(0, |t| t.len());
-                    state.files[idx].fingerprint = new_fp;
                     content_changed = true;
                     if is_manifest_rel_path(&rel_posix) {
                         manifest_changed = true;
                     }
 
                     if state.content_loaded {
-                        let loaded = read_and_decode_for_index(&norm, &rel_posix, new_fp.len);
+                        let loaded = read_and_decode_for_index(&abs_path, &rel_posix, new_fp.len);
                         state.content_bytes = state.content_bytes.saturating_sub(old_bytes);
+                        if loaded.decode_kind == IndexedDecodeKind::Unreadable {
+                            // Never commit `new_fp` on a transient read/lock failure so the next
+                            // sync retries reading the file once the lock clears.
+                            state.files[idx].fingerprint = FileFingerprint::INVALID;
+                            state.files[idx].decode_kind = IndexedDecodeKind::Unreadable;
+                            state.files[idx].text = None;
+                            if let Some(ref mut tri) = state.trigrams {
+                                tri.remove_file(file_id);
+                            }
+                            continue;
+                        }
+                        state.files[idx].fingerprint = new_fp;
                         state.files[idx].decode_kind = loaded.decode_kind;
                         if let Some(text) = loaded.text {
-                            if state.content_bytes.saturating_add(text.len())
+                            let file_tri_est =
+                                loaded.trigrams.as_ref().map_or(0, |v| v.len().saturating_mul(12));
+                            if state
+                                .content_bytes
+                                .saturating_add(text.len())
+                                .saturating_add(file_tri_est)
                                 <= self.max_content_bytes
                             {
-                                state.content_bytes += text.len();
-                                state.files[idx].text = Some(text);
-                                if let Some(ref mut tri) = state.trigrams {
+                                let next_content_bytes = state.content_bytes + text.len();
+                                let over_after_tri = if let Some(ref mut tri) = state.trigrams {
                                     tri.upsert_file(file_id, loaded.trigrams);
+                                    next_content_bytes.saturating_add(tri.approx_bytes())
+                                        > self.max_content_bytes
+                                } else {
+                                    false
+                                };
+                                if over_after_tri {
+                                    state.clear_content_for_partial();
+                                } else {
+                                    state.content_bytes = next_content_bytes;
+                                    state.files[idx].text = Some(text);
                                 }
                             } else {
-                                state.files[idx].text = None;
-                                state.files[idx].decode_kind = IndexedDecodeKind::Unloaded;
-                                state.content_partial = true;
-                                state.content_loaded = false;
-                                state.trigrams = None;
+                                state.clear_content_for_partial();
                             }
                         } else {
                             state.files[idx].text = None;
@@ -434,12 +649,13 @@ impl RepoHandle {
                             }
                         }
                     } else {
+                        state.files[idx].fingerprint = new_fp;
                         state.files[idx].text = None;
                         state.files[idx].decode_kind = IndexedDecodeKind::Unloaded;
                     }
                 }
                 DirtyAction::RemoveFile { norm } => {
-                    if let Some(idx) = state.abs_to_idx.get(&norm).copied() {
+                    if let Some(idx) = state.lookup_abs_idx(&norm) {
                         let removed = state.files.swap_remove(idx);
                         if let Some(ref t) = removed.text {
                             state.content_bytes = state.content_bytes.saturating_sub(t.len());
@@ -467,6 +683,9 @@ impl RepoHandle {
         if manifest_changed {
             state.manifest_generation += 1;
         }
+        if content_changed || removed_any {
+            self.incremental_sync_count.fetch_add(1, Ordering::Relaxed);
+        }
         false
     }
 }
@@ -493,7 +712,12 @@ fn read_and_decode_for_index(abs_path: &Path, rel_posix: &str, size_hint: u64) -
         };
     };
     let mut raw = Vec::with_capacity((size_hint as usize).min(256 * 1024));
-    if file.read_to_end(&mut raw).is_err() {
+    if file
+        .by_ref()
+        .take(MAX_INDEXED_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .is_err()
+    {
         return LoadedFileContent {
             decode_kind: IndexedDecodeKind::Unreadable,
             text: None,

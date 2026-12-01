@@ -104,6 +104,7 @@ pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
     if tris.len() > MAX_TRIGRAMS_PER_FILE {
         return None;
     }
+    tris.shrink_to_fit();
     Some(tris)
 }
 
@@ -199,6 +200,11 @@ impl TrigramIndex {
                 Err(pos) => self.overflow_files.insert(pos, file_id),
             },
         }
+    }
+
+    /// Returns the number of indexed unique trigrams currently stored for `file_id`.
+    pub(super) fn file_trigram_count(&self, file_id: u32) -> usize {
+        self.file_trigrams.get(&file_id).map_or(0, Vec::len)
     }
 
     /// Approximate memory footprint of the trigram index in bytes.

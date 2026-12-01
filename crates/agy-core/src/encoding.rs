@@ -363,6 +363,84 @@ pub fn decode_text_vec(
     decode_text_buffer(&buf, file_path, requested, fatal_non_utf8)
 }
 
+/// Decodes raw bytes with `Auto` GB18030 fallback matching `agy-search` and `workspace/sync`:
+/// under `RequestedEncoding::Auto`, honors UTF-16/UTF-8 BOMs first, rejects binary NUL buffers,
+/// tries strict UTF-8, then strict GB18030, and finally either returns an encoding error
+/// (`fatal_non_utf8 == true`) or falls back to lossy UTF-8 (`fatal_non_utf8 == false`).
+pub fn decode_text_vec_with_gb_fallback(
+    buf: Vec<u8>,
+    file_path: &str,
+    requested: RequestedEncoding,
+    fatal_non_utf8: bool,
+) -> Result<DecodedText, TextEncodingError> {
+    if requested != RequestedEncoding::Auto {
+        return decode_text_vec(buf, file_path, requested, fatal_non_utf8);
+    }
+
+    if detect_utf16_bom(&buf).is_some() {
+        return decode_text_buffer(&buf, file_path, RequestedEncoding::Auto, fatal_non_utf8);
+    }
+
+    if is_likely_binary(&buf) {
+        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+    }
+
+    if has_utf8_bom(&buf) {
+        if let Ok(s) = std::str::from_utf8(&buf[3..]) {
+            return Ok(DecodedText {
+                encoding: DetectedEncoding::Utf8,
+                has_bom: true,
+                raw_content: s.to_string(),
+            });
+        }
+        return match decode_text_buffer(&buf, file_path, RequestedEncoding::Gb18030, true) {
+            Ok(decoded) => Ok(decoded),
+            Err(TextEncodingError::BinaryFile(p)) => Err(TextEncodingError::BinaryFile(p)),
+            Err(_) => {
+                if fatal_non_utf8 {
+                    Err(TextEncodingError::Encoding(format!(
+                        "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
+                    )))
+                } else {
+                    Ok(DecodedText {
+                        encoding: DetectedEncoding::Utf8,
+                        has_bom: false,
+                        raw_content: String::from_utf8_lossy(&buf[3..]).into_owned(),
+                    })
+                }
+            }
+        };
+    }
+
+    match String::from_utf8(buf) {
+        Ok(raw_content) => Ok(DecodedText {
+            encoding: DetectedEncoding::Utf8,
+            has_bom: false,
+            raw_content,
+        }),
+        Err(err) => {
+            let raw = err.into_bytes();
+            match decode_text_buffer(&raw, file_path, RequestedEncoding::Gb18030, true) {
+                Ok(decoded) => Ok(decoded),
+                Err(TextEncodingError::BinaryFile(p)) => Err(TextEncodingError::BinaryFile(p)),
+                Err(_) => {
+                    if fatal_non_utf8 {
+                        Err(TextEncodingError::Encoding(format!(
+                            "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
+                        )))
+                    } else {
+                        Ok(DecodedText {
+                            encoding: DetectedEncoding::Utf8,
+                            has_bom: false,
+                            raw_content: String::from_utf8_lossy(&raw).into_owned(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn read_text_file(
     path: &Path,
     requested: RequestedEncoding,
@@ -375,6 +453,54 @@ pub fn read_text_file(
     decode_text_vec(buf, &path.display().to_string(), requested, fatal_non_utf8)
 }
 
+enum BoundedBytesRead {
+    Ok(Vec<u8>),
+    TooLarge(u64),
+    NotRegularFile,
+}
+
+fn read_file_bytes_bounded(path: &Path, max_bytes: u64) -> Result<BoundedBytesRead, TextEncodingError> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(source) => {
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory
+            ) && std::fs::metadata(path).is_ok_and(|m| !m.is_file())
+            {
+                return Ok(BoundedBytesRead::NotRegularFile);
+            }
+            return Err(TextEncodingError::Io {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|source| TextEncodingError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Ok(BoundedBytesRead::NotRegularFile);
+    }
+    let len = meta.len();
+    if len > max_bytes {
+        return Ok(BoundedBytesRead::TooLarge(len));
+    }
+    let mut buf = Vec::with_capacity((len as usize).min(256 * 1024).saturating_add(1));
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|source| TextEncodingError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Ok(BoundedBytesRead::TooLarge(buf.len() as u64));
+    }
+    Ok(BoundedBytesRead::Ok(buf))
+}
+
 /// Opens `path` once, checks regular-file type and byte limit on the open handle,
 /// and decodes without a separate `stat` round-trip.
 pub fn read_text_file_bounded(
@@ -383,32 +509,38 @@ pub fn read_text_file_bounded(
     requested: RequestedEncoding,
     fatal_non_utf8: bool,
 ) -> Result<BoundedTextRead, TextEncodingError> {
-    let mut file = std::fs::File::open(path).map_err(|source| TextEncodingError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let meta = file.metadata().map_err(|source| TextEncodingError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    if !meta.is_file() {
-        return Ok(BoundedTextRead::NotRegularFile);
+    match read_file_bytes_bounded(path, max_bytes)? {
+        BoundedBytesRead::Ok(buf) => {
+            let decoded =
+                decode_text_vec(buf, &path.display().to_string(), requested, fatal_non_utf8)?;
+            Ok(BoundedTextRead::Ok(decoded))
+        }
+        BoundedBytesRead::TooLarge(len) => Ok(BoundedTextRead::TooLarge(len)),
+        BoundedBytesRead::NotRegularFile => Ok(BoundedTextRead::NotRegularFile),
     }
-    let len = meta.len();
-    if len > max_bytes {
-        return Ok(BoundedTextRead::TooLarge(len));
+}
+
+/// Opens `path` once, checks regular-file type and byte limit on the open handle, and decodes
+/// with `RequestedEncoding::Auto` falling back from UTF-8 to strict GB18030 before lossy/error.
+pub fn read_text_file_bounded_auto_gb(
+    path: &Path,
+    max_bytes: u64,
+    requested: RequestedEncoding,
+    fatal_non_utf8: bool,
+) -> Result<BoundedTextRead, TextEncodingError> {
+    match read_file_bytes_bounded(path, max_bytes)? {
+        BoundedBytesRead::Ok(buf) => {
+            let decoded = decode_text_vec_with_gb_fallback(
+                buf,
+                &path.display().to_string(),
+                requested,
+                fatal_non_utf8,
+            )?;
+            Ok(BoundedTextRead::Ok(decoded))
+        }
+        BoundedBytesRead::TooLarge(len) => Ok(BoundedTextRead::TooLarge(len)),
+        BoundedBytesRead::NotRegularFile => Ok(BoundedTextRead::NotRegularFile),
     }
-    let mut buf = Vec::with_capacity((len as usize).saturating_add(1));
-    file.read_to_end(&mut buf)
-        .map_err(|source| TextEncodingError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-    if buf.len() as u64 > max_bytes {
-        return Ok(BoundedTextRead::TooLarge(buf.len() as u64));
-    }
-    let decoded = decode_text_vec(buf, &path.display().to_string(), requested, fatal_non_utf8)?;
-    Ok(BoundedTextRead::Ok(decoded))
 }
 
 pub fn detect_eol_info(raw_content: &str) -> EolInfo {
@@ -493,5 +625,93 @@ mod tests {
         assert_eq!(decoded_gbk.encoding, DetectedEncoding::Gb18030);
         assert!(!decoded_gbk.has_bom);
         assert_eq!(decoded_gbk.raw_content, "中文 GBK");
+    }
+
+    #[test]
+    fn auto_gb_fallback_decodes_gb18030_and_handles_invalid_and_bounded_reads() {
+        let gbk_bytes = encode_text_buffer("函数 中文注释", DetectedEncoding::Gb18030, false);
+        let decoded = decode_text_vec_with_gb_fallback(
+            gbk_bytes.clone(),
+            "legacy.c",
+            RequestedEncoding::Auto,
+            true,
+        )
+        .expect("auto mode should decode valid GB18030");
+        assert_eq!(decoded.encoding, DetectedEncoding::Gb18030);
+        assert!(!decoded.has_bom);
+        assert_eq!(decoded.raw_content, "函数 中文注释");
+
+        // Bytes invalid in both UTF-8 and GB18030 (lone 0xFF).
+        let bad_bytes = vec![b'a', 0xFF, b'b'];
+        assert!(matches!(
+            decode_text_vec_with_gb_fallback(
+                bad_bytes.clone(),
+                "broken.txt",
+                RequestedEncoding::Auto,
+                true
+            ),
+            Err(TextEncodingError::Encoding(_))
+        ));
+        let lossy = decode_text_vec_with_gb_fallback(
+            bad_bytes,
+            "broken.txt",
+            RequestedEncoding::Auto,
+            false,
+        )
+        .expect("lossy fallback when fatal_non_utf8 is false");
+        assert_eq!(lossy.encoding, DetectedEncoding::Utf8);
+        assert_eq!(lossy.raw_content, "a\u{FFFD}b");
+
+        // Explicit Utf8 still rejects GB18030 when fatal_non_utf8 is true.
+        assert!(matches!(
+            decode_text_vec_with_gb_fallback(
+                gbk_bytes.clone(),
+                "legacy.c",
+                RequestedEncoding::Utf8,
+                true
+            ),
+            Err(TextEncodingError::Encoding(_))
+        ));
+
+        // Binary NUL buffer is rejected under Auto.
+        assert!(matches!(
+            decode_text_vec_with_gb_fallback(
+                vec![b'a', 0, b'b'],
+                "bin.dat",
+                RequestedEncoding::Auto,
+                false
+            ),
+            Err(TextEncodingError::BinaryFile(_))
+        ));
+
+        // End-to-end bounded file read with Auto GB18030 fallback and size cap.
+        let dir = std::env::temp_dir().join(format!(
+            "agy-core-enc-auto-gb-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir enc test dir");
+        let file = dir.join("gb.txt");
+        std::fs::write(&file, &gbk_bytes).expect("write gb file");
+
+        let read_ok =
+            read_text_file_bounded_auto_gb(&file, 1024, RequestedEncoding::Auto, true)
+                .expect("bounded auto gb read");
+        assert_eq!(
+            read_ok,
+            BoundedTextRead::Ok(DecodedText {
+                encoding: DetectedEncoding::Gb18030,
+                has_bom: false,
+                raw_content: "函数 中文注释".to_string(),
+            })
+        );
+        let too_large =
+            read_text_file_bounded_auto_gb(&file, 2, RequestedEncoding::Auto, true)
+                .expect("too large check");
+        assert_eq!(too_large, BoundedTextRead::TooLarge(gbk_bytes.len() as u64));
+        let not_reg = read_text_file_bounded_auto_gb(&dir, 1024, RequestedEncoding::Auto, true)
+            .expect("directory is not regular file");
+        assert_eq!(not_reg, BoundedTextRead::NotRegularFile);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

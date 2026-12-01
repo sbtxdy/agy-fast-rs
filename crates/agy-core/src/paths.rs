@@ -342,6 +342,32 @@ pub fn resolve_path(target: &str, base_cwd: &Path) -> PathBuf {
     }
 }
 
+/// Validates and resolves `target` against `base_cwd`, rejecting empty paths, embedded control
+/// characters, and Windows drive-relative paths (e.g. `C:foo`, `\foo`, `/foo/bar`) before resolution.
+pub fn resolve_checked_path(target: &str, base_cwd: &Path) -> Result<PathBuf, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Error: path cannot be empty.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "Error: path contains invalid control characters: {trimmed:?}"
+        ));
+    }
+    let msys_norm = normalize_msys_path(trimmed);
+    if is_windows_drive_relative_path(&msys_norm) {
+        return Err(format!(
+            "Error: path cannot be a Windows drive-relative path ({trimmed:?}). Pass a relative path or a full drive-letter (e.g. C:\\path\\to\\repo or D:/path/to/repo) or UNC (e.g. \\\\server\\share) absolute path."
+        ));
+    }
+    let expanded = expand_tilde(&msys_norm);
+    if expanded.is_absolute() || is_full_abs_path(&msys_norm) {
+        Ok(normalize_lexical(&expanded))
+    } else {
+        Ok(normalize_lexical(&base_cwd.join(expanded)))
+    }
+}
+
 pub fn to_display_rel_path(base_cwd: &Path, abs_path: &Path) -> String {
     if let Some(rel) = rel_posix_under(base_cwd, abs_path).filter(|s| !s.is_empty()) {
         return rel;
@@ -385,9 +411,29 @@ pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 }
 
 pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .map(strip_windows_verbatim)
-        .unwrap_or_else(|_| normalize_lexical(path))
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_windows_verbatim(canon);
+    }
+    let normalized = normalize_lexical(path);
+    let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing_suffix.push(name.to_os_string());
+        if !parent.as_os_str().is_empty()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            let mut resolved = strip_windows_verbatim(canon_parent);
+            for seg in missing_suffix.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    normalized
 }
 
 pub fn is_same_dir(a: &Path, b: &Path) -> bool {
@@ -827,5 +873,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_checked_path_rejects_empty_control_and_windows_drive_relative() {
+        let base = if cfg!(windows) {
+            Path::new(r"D:\repo")
+        } else {
+            Path::new("/repo")
+        };
+
+        assert!(resolve_checked_path("", base).is_err());
+        assert!(resolve_checked_path("   \t\n  ", base).is_err());
+        assert!(resolve_checked_path("src/a\0b.rs", base).is_err());
+        assert!(resolve_checked_path("src/a\nb.rs", base).is_err());
+        assert!(resolve_checked_path("src/\x07bell.rs", base).is_err());
+
+        let rel = resolve_checked_path("src/../src/lib.rs", base).expect("valid relative path");
+        assert_eq!(rel, base.join("src").join("lib.rs"));
+
+        if cfg!(windows) {
+            for bad in ["C:foo", r"\foo", "/foo/bar"] {
+                let err = resolve_checked_path(bad, base)
+                    .expect_err("drive-relative path must be rejected on Windows");
+                assert!(
+                    err.contains("D:/path/to/repo"),
+                    "error must include full drive-letter example: {err}"
+                );
+            }
+            assert_eq!(
+                resolve_checked_path("/d/agy-fast-rs/src", base).expect("msys drive path"),
+                PathBuf::from(r"D:\agy-fast-rs\src")
+            );
+            assert_eq!(
+                resolve_checked_path("D:/path/to/repo/lib.rs", base).expect("full windows path"),
+                PathBuf::from(r"D:\path\to\repo\lib.rs")
+            );
+        } else {
+            assert_eq!(
+                resolve_checked_path("/abs/path/lib.rs", base).expect("unix absolute path"),
+                PathBuf::from("/abs/path/lib.rs")
+            );
+        }
     }
 }
