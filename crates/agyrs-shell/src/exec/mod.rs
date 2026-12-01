@@ -38,6 +38,8 @@ pub use runner::{
     run_with_foreground_budget,
 };
 pub use runtimes::Runtime;
-pub use wsl_process::{WslScopeControl, WslSpawnOptions, WslSpawnedProcess, WslStopResult, drain_wsl_guards};
+pub use wsl_process::{
+    WslScopeControl, WslSpawnOptions, WslSpawnedProcess, WslStopResult, drain_wsl_guards,
+};
 pub use wsl_session_guard::{drain_session_daemons_sync, probe_wsl_cwd_via_session_guard};
 pub use wsl_spawn::spawn_wsl_process;

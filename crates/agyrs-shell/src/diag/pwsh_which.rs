@@ -1,7 +1,9 @@
 //! Standalone PowerShell 7 `which` probe diagnostics and structured failure reporting.
 
 use super::doctor::{DoctorReport, WhichLookup, WhichShell};
-use super::doctor_probes::{ProbeRunError, ProbeRunOutput, check_post_probe_cwd_error, run_probe_process};
+use super::doctor_probes::{
+    ProbeRunError, ProbeRunOutput, check_post_probe_cwd_error, run_probe_process,
+};
 use super::system_checks::host_error_hint;
 use crate::audit::redact_text;
 use crate::env::{DetectError, build_child_env, detect_pwsh};
@@ -26,7 +28,11 @@ fn pwsh_probe_excerpt(text: &str) -> Option<String> {
     Some(clip_utf16(&redact_text(trimmed), PWSH_EXCERPT_MAX_CHARS).0)
 }
 
-fn build_pwsh_probe_failure(probe: &ProbeRunOutput, cwd: String, warnings: Vec<String>) -> DoctorReport {
+fn build_pwsh_probe_failure(
+    probe: &ProbeRunOutput,
+    cwd: String,
+    warnings: Vec<String>,
+) -> DoctorReport {
     let probe_stdout = pwsh_probe_excerpt(&probe.stdout);
     let probe_stderr = pwsh_probe_excerpt(&probe.stderr);
     let output = [probe_stdout.as_deref(), probe_stderr.as_deref()]
@@ -108,7 +114,11 @@ pub(super) async fn diagnose_pwsh_command(
     {
         Ok(p) => p,
         Err(DetectError::Cancelled) => {
-            return DoctorReport::cancelled(cwd_display, warnings, "PowerShell runtime lookup cancelled.");
+            return DoctorReport::cancelled(
+                cwd_display,
+                warnings,
+                "PowerShell runtime lookup cancelled.",
+            );
         }
         Err(DetectError::Timeout { .. }) => {
             return DoctorReport {
@@ -169,9 +179,14 @@ pub(super) async fn diagnose_pwsh_command(
             return DoctorReport::cancelled(cwd_display, warnings, PWSH_CANCEL_MSG);
         }
         Err(ProbeRunError::Launch(launch_err)) => {
-            if let Err(early) =
-                check_post_probe_cwd_error(cwd_path, &cwd_display, &mut warnings, cancel, PWSH_CANCEL_MSG)
-                    .await
+            if let Err(early) = check_post_probe_cwd_error(
+                cwd_path,
+                &cwd_display,
+                &mut warnings,
+                cancel,
+                PWSH_CANCEL_MSG,
+            )
+            .await
             {
                 return *early;
             }
@@ -188,8 +203,14 @@ pub(super) async fn diagnose_pwsh_command(
 
     if !probe.timed_out
         && probe.exit_code < 0
-        && let Err(early) =
-            check_post_probe_cwd_error(cwd_path, &cwd_display, &mut warnings, cancel, PWSH_CANCEL_MSG).await
+        && let Err(early) = check_post_probe_cwd_error(
+            cwd_path,
+            &cwd_display,
+            &mut warnings,
+            cancel,
+            PWSH_CANCEL_MSG,
+        )
+        .await
     {
         return *early;
     }
@@ -293,7 +314,10 @@ mod tests {
 
         // 2. Cmdlet (`Get-ChildItem`).
         let cmdlet = diagnose_pwsh_command("Get-ChildItem", &cwd, false, Vec::new(), &cancel).await;
-        assert!(cmdlet.ok, "expected Get-ChildItem cmdlet lookup ok: {cmdlet:?}");
+        assert!(
+            cmdlet.ok,
+            "expected Get-ChildItem cmdlet lookup ok: {cmdlet:?}"
+        );
         let cmdlet_lookup = cmdlet.which.expect("cmdlet lookup");
         assert_eq!(cmdlet_lookup.shell, WhichShell::Pwsh);
         assert_eq!(cmdlet_lookup.kind.as_deref(), Some("Cmdlet"));
@@ -309,13 +333,18 @@ mod tests {
         //    clean `ProgramNotFound` without wildcard errors or false matches.
         for literal in ["[nonexistent]", "*"] {
             let wild = diagnose_pwsh_command(literal, &cwd, false, Vec::new(), &cancel).await;
-            assert!(!wild.ok, "wildcard literal {literal:?} must not match: {wild:?}");
+            assert!(
+                !wild.ok,
+                "wildcard literal {literal:?} must not match: {wild:?}"
+            );
             assert_eq!(
                 wild.error_code,
                 Some(ErrorCode::ProgramNotFound),
                 "wildcard literal {literal:?} must not fail probe: {wild:?}"
             );
-            let lookup = wild.which.expect("wildcard literal should return WhichLookup");
+            let lookup = wild
+                .which
+                .expect("wildcard literal should return WhichLookup");
             assert_eq!(lookup.name, literal);
             assert_eq!(lookup.kind, None);
             assert_eq!(lookup.selected_path, None);

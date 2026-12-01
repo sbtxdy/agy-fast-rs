@@ -4,20 +4,21 @@
 mod parse;
 
 pub use parse::{
-    ParsedJobKill, parse_doctor_args, parse_exec_args, parse_exec_batch_args, parse_file_locks_args,
-    parse_job_kill_args, parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_log_read_args,
-    parse_port_listeners_args, parse_wsl_doctor_args,
+    ParsedJobKill, parse_doctor_args, parse_exec_args, parse_exec_batch_args,
+    parse_file_locks_args, parse_job_kill_args, parse_job_list_args, parse_job_start_args,
+    parse_job_wait_args, parse_log_read_args, parse_port_listeners_args, parse_wsl_doctor_args,
 };
 
 use crate::exec::{MAX_CONTEXT_LINES, MAX_TAIL_LINES};
 use crate::shared::limits::{
-    DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_ABORT_TEXT_ITEMS, MAX_BATCH_COMMANDS,
-    MAX_CONCURRENCY, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP, MAX_PATTERN_LENGTH, MAX_PORT,
-    MAX_RETAINED_JOBS, MAX_STDIN_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS,
-    RUNTIME_NAMES,
+    DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_ABORT_TEXT_ITEMS,
+    MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP,
+    MAX_PATTERN_LENGTH, MAX_PORT, MAX_RETAINED_JOBS, MAX_STDIN_BYTES, MAX_TIMEOUT_MS,
+    MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS, RUNTIME_NAMES,
 };
 use crate::shared::tools::{
-    MUTATING_ANNOTATIONS, MUTATING_OPEN_WORLD_ANNOTATIONS, READ_ONLY_ANNOTATIONS, ToolAnnotations, ToolFilter,
+    MUTATING_ANNOTATIONS, MUTATING_OPEN_WORLD_ANNOTATIONS, READ_ONLY_ANNOTATIONS, ToolAnnotations,
+    ToolFilter,
 };
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
@@ -117,16 +118,16 @@ impl Obj {
     }
 
     fn offsets(self) -> Self {
-        self.int_min("offset_bytes", 0, "Stdout/merged offset.").int_min(
-            "stderr_offset_bytes",
-            0,
-            "Stderr offset.",
-        )
+        self.int_min("offset_bytes", 0, "Stdout/merged offset.")
+            .int_min("stderr_offset_bytes", 0, "Stderr offset.")
     }
 
     fn offsets_bare(self) -> Self {
         self.p("offset_bytes", json!({ "type": "integer", "minimum": 0 }))
-            .p("stderr_offset_bytes", json!({ "type": "integer", "minimum": 0 }))
+            .p(
+                "stderr_offset_bytes",
+                json!({ "type": "integer", "minimum": 0 }),
+            )
     }
 
     fn timeout(self, desc: &str) -> Self {
@@ -203,9 +204,24 @@ fn exec_options_schema(compact_override: bool) -> Value {
         format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B).")
     };
     Obj::new()
-        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, pick("Tail bytes."))
-        .int("tail_lines", 1, MAX_TAIL_LINES as u64, pick(DESC_TAIL_LINES))
-        .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, pick(DESC_FILTER_REGEX))
+        .int(
+            "tail_bytes",
+            1,
+            OUTPUT_CAP_BYTES as u64,
+            pick("Tail bytes."),
+        )
+        .int(
+            "tail_lines",
+            1,
+            MAX_TAIL_LINES as u64,
+            pick(DESC_TAIL_LINES),
+        )
+        .str_len(
+            "filter_regex",
+            1,
+            MAX_PATTERN_LENGTH,
+            pick(DESC_FILTER_REGEX),
+        )
         .int(
             "context_lines",
             0,
@@ -236,9 +252,24 @@ fn job_start_options_schema() -> Value {
 fn log_options_schema(compact: bool) -> Value {
     let pick = |l: &'static str| if compact { "" } else { l };
     Obj::new()
-        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, pick("Tail/page bytes."))
-        .int("tail_lines", 1, MAX_TAIL_LINES as u64, pick(DESC_TAIL_LINES))
-        .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, pick(DESC_FILTER_REGEX))
+        .int(
+            "tail_bytes",
+            1,
+            OUTPUT_CAP_BYTES as u64,
+            pick("Tail/page bytes."),
+        )
+        .int(
+            "tail_lines",
+            1,
+            MAX_TAIL_LINES as u64,
+            pick(DESC_TAIL_LINES),
+        )
+        .str_len(
+            "filter_regex",
+            1,
+            MAX_PATTERN_LENGTH,
+            pick(DESC_FILTER_REGEX),
+        )
         .int(
             "context_lines",
             0,
@@ -306,13 +337,18 @@ fn tool_entry(
 
 /// Build base MCP `tools/list` definitions for all 11 tools (without `_meta`, applied per [`ToolFilter`]).
 fn build_base_tool_definitions() -> Vec<Value> {
-    let fg_timeout_desc = format!("Lifetime ms (default {DEFAULT_TIMEOUT_MS}, cleared on handoff).");
-    let wait_ms_desc = format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
+    let fg_timeout_desc =
+        format!("Lifetime ms (default {DEFAULT_TIMEOUT_MS}, cleared on handoff).");
+    let wait_ms_desc =
+        format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 
     let batch_item = Obj::new()
         .str_len("name", 1, 64, "Label.")
         .nonempty("command", "Source.")
-        .p("stdin", json!({ "type": "string", "maxLength": MAX_STDIN_BYTES }))
+        .p(
+            "stdin",
+            json!({ "type": "string", "maxLength": MAX_STDIN_BYTES }),
+        )
         .str("cwd", "")
         .enm("shell", &RUNTIME_NAMES, "")
         .timeout("")
@@ -382,7 +418,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
             Obj::new()
                 .exec_target("Lifetime ms (omit for unlimited).")
                 .p("options", job_start_options_schema())
-                .p("ready", readiness_schema(true, false, "Startup text/port wait."))
+                .p(
+                    "ready",
+                    readiness_schema(true, false, "Startup text/port wait."),
+                )
                 .compact()
                 .build_req(&["command"]),
         ),
@@ -410,7 +449,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
             Obj::new()
                 .nonempty("job_id", "Job ID.")
                 .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
-                .p("ready", readiness_schema(false, true, "Text/port readiness."))
+                .p(
+                    "ready",
+                    readiness_schema(false, true, "Text/port readiness."),
+                )
                 .bool("wait_for_output", "Wait for new bytes past cursors.")
                 .p(
                     "search_resume",
@@ -487,7 +529,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
             "Diagnose WSL 2",
             "Inspect WSL distro, Linux cwd, mount, systemd job control, and Linux tools.",
             READ_ONLY_ANNOTATIONS,
-            Obj::new().str("cwd", "Linux or Windows path.").compact().build(),
+            Obj::new()
+                .str("cwd", "Linux or Windows path.")
+                .compact()
+                .build(),
         ),
         tool_entry(
             "port_listeners",

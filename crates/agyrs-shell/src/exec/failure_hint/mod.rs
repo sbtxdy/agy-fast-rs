@@ -151,7 +151,8 @@ pub async fn describe_spawn_failure(
                     ),
                 ),
                 (Some(false), _) => (
-                    "\nThe bounded path check found that the working directory is not available.".to_string(),
+                    "\nThe bounded path check found that the working directory is not available."
+                        .to_string(),
                     format!(
                         "The command did not start because the working directory is no longer available or is not a directory: {cwd_disp}. Set cwd to an existing directory, then retry."
                     ),
@@ -199,7 +200,11 @@ async fn check_stat_kind(
         return None;
     }
     match shared_stat_info(path, budget, cancel).await {
-        Ok(Some(info)) => Some(if expect_dir { info.is_dir } else { info.is_file }),
+        Ok(Some(info)) => Some(if expect_dir {
+            info.is_dir
+        } else {
+            info.is_file
+        }),
         Ok(None)
         | Err(StatError::Io {
             kind: io::ErrorKind::NotFound | io::ErrorKind::NotADirectory,
@@ -303,16 +308,18 @@ pub fn diagnose_handle_failure_hint(
         true,
     );
     let effective_tail = tail_bytes.max(FAILURE_TAIL_BYTES);
-    let stdout_tail = if handle.merge_stderr() && handle.stdout().total_bytes() > OUTPUT_CAP_BYTES as u64 {
-        read_retained_tail_text(handle.stdout(), effective_tail, false)
-    } else {
-        None
-    };
-    let stderr_tail = if !handle.merge_stderr() && handle.stderr().total_bytes() > OUTPUT_CAP_BYTES as u64 {
-        read_retained_tail_text(handle.stderr(), effective_tail, false)
-    } else {
-        None
-    };
+    let stdout_tail =
+        if handle.merge_stderr() && handle.stdout().total_bytes() > OUTPUT_CAP_BYTES as u64 {
+            read_retained_tail_text(handle.stdout(), effective_tail, false)
+        } else {
+            None
+        };
+    let stderr_tail =
+        if !handle.merge_stderr() && handle.stderr().total_bytes() > OUTPUT_CAP_BYTES as u64 {
+            read_retained_tail_text(handle.stderr(), effective_tail, false)
+        } else {
+            None
+        };
     let ctx = FailureHintContext {
         exit_code,
         command,

@@ -81,7 +81,11 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
         match resolve_hunk_field_with_aliases(raw, canon, aliases) {
             Ok(Some(Value::String(s))) if !non_empty || !s.is_empty() => s.clone(),
             Ok(_) => {
-                let desc = if non_empty { "a non-empty string" } else { "a string" };
+                let desc = if non_empty {
+                    "a non-empty string"
+                } else {
+                    "a string"
+                };
                 errors.push(format!("'{canon}' must be {desc}"));
                 String::new()
             }
@@ -146,9 +150,7 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
         errors.push("'regexFlags' requires 'regex: true'".to_string());
     }
     if regex && ignore_indentation {
-        errors.push(
-            "'regex: true' cannot be combined with 'ignoreIndentation: true'".to_string(),
-        );
+        errors.push("'regex: true' cannot be combined with 'ignoreIndentation: true'".to_string());
     }
 
     if !errors.is_empty() {
@@ -254,8 +256,7 @@ pub(crate) fn parse_and_normalize_input_edits(
             continue;
         };
 
-        let mut entry_errors =
-            collect_unknown_key_errors(entry_obj, EDIT_ENTRY_KEYS, &[], &[], "");
+        let mut entry_errors = collect_unknown_key_errors(entry_obj, EDIT_ENTRY_KEYS, &[], &[], "");
         let mut normalized_hunks = Vec::new();
 
         let path = match entry_obj.get("path") {
@@ -332,8 +333,9 @@ pub(crate) fn parse_and_normalize_input_edits(
                         match normalize_edit_hunk(hunk_obj) {
                             Ok(hunk) => resolved.push(hunk),
                             Err(errs) => {
-                                entry_errors
-                                    .extend(errs.into_iter().map(|m| format!("hunk #{}: {m}", j + 1)));
+                                entry_errors.extend(
+                                    errs.into_iter().map(|m| format!("hunk #{}: {m}", j + 1)),
+                                );
                             }
                         }
                     }

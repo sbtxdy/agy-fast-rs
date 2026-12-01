@@ -82,7 +82,14 @@ fn read_channel_raw_page_with_fallback(
             reader.read_into(pos, len, &mut buf);
             buf
         };
-        dispatch_window_read(channel.encoding(), &mut read_fn, requested, readable, cap, &opts)
+        dispatch_window_read(
+            channel.encoding(),
+            &mut read_fn,
+            requested,
+            readable,
+            cap,
+            &opts,
+        )
     };
 
     if had_spill && !reader.has_spill() {
@@ -114,7 +121,8 @@ fn read_channel_raw_page_with_fallback(
     }
 
     let mut lost_spill = reader.into_error();
-    let past_head = !had_spill && offset.is_some_and(|o| o > readable) && channel.is_head_truncated();
+    let past_head =
+        !had_spill && offset.is_some_and(|o| o > readable) && channel.is_head_truncated();
     let log_truncated = channel.log_truncated() || lost_spill.is_some() || past_head;
     if past_head && lost_spill.is_none() {
         lost_spill = Some("requested offset is past the retained in-memory head".to_string());
@@ -155,7 +163,10 @@ pub(crate) fn ansi_state_at_with_fallback(
     target_offset: u64,
     fallback: &'static Encoding,
 ) -> AnsiState {
-    let Some(first_ansi) = channel.first_ansi_offset().filter(|&first| target_offset > first) else {
+    let Some(first_ansi) = channel
+        .first_ansi_offset()
+        .filter(|&first| target_offset > first)
+    else {
         return AnsiState::default();
     };
     let start = target_offset
@@ -302,9 +313,19 @@ pub(crate) fn read_retained_tail_raw(
         }
         Some(first) if page.offset > first => {
             // Spill is capped or lost behind the live tail: scan available ring prefix before `page.offset`.
-            let prefix_opts = WindowSliceOpts { tail: false, ..opts };
+            let prefix_opts = WindowSliceOpts {
+                tail: false,
+                ..opts
+            };
             scan_ansi_range(base.max(first), page.offset, |pos, chunk| {
-                dispatch_window_read(channel.encoding(), &mut read_fn, pos, total, chunk, &prefix_opts)
+                dispatch_window_read(
+                    channel.encoding(),
+                    &mut read_fn,
+                    pos,
+                    total,
+                    chunk,
+                    &prefix_opts,
+                )
             })
             .mode
         }

@@ -1,7 +1,7 @@
 //! JS/TS/Vue/Svelte import path resolution and JSONC `tsconfig.json` / `jsconfig.json` loading.
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, WildcardPattern, clean_specifier};
-use crate::common::read_bounded_text;
+use crate::workspace_io::read_bounded_text;
 use agyrs_core::paths::{
     canonicalize_best_effort, join_posix, normalize_rel_posix, parent_posix, rel_posix_under,
 };
@@ -46,11 +46,7 @@ fn is_dir_in_scope(config_dir: &str, source_rel: &str) -> bool {
 }
 
 fn push_unique_base_url(vec: &mut Vec<(String, String)>, config_dir: String, base_url: String) {
-    if !base_url.is_empty()
-        && !vec
-            .iter()
-            .any(|(c, b)| c == &config_dir && b == &base_url)
-    {
+    if !base_url.is_empty() && !vec.iter().any(|(c, b)| c == &config_dir && b == &base_url) {
         vec.push((config_dir, base_url));
     }
 }
@@ -398,8 +394,8 @@ fn load_tsconfig_body(
     let val: Value = serde_json::from_str(&strip_jsonc(&raw)).ok()?;
 
     let cfg_parent = canon_cfg.parent().unwrap_or(state.canon_root);
-    let own_config_dir =
-        rel_posix_under(state.canon_root, &canonicalize_best_effort(cfg_parent)).unwrap_or_default();
+    let own_config_dir = rel_posix_under(state.canon_root, &canonicalize_best_effort(cfg_parent))
+        .unwrap_or_default();
     let target_config_dir = concrete_config_dir.unwrap_or(&own_config_dir);
 
     let compiler_opts = val.get("compilerOptions").and_then(Value::as_object);

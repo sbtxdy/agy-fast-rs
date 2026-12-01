@@ -132,7 +132,9 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     .await;
     assert!(strict_fail.is_error);
     assert!(
-        strict_fail.text.contains("Syntax check failed (strict) [effects: none]:"),
+        strict_fail
+            .text
+            .contains("Syntax check failed (strict) [effects: none]:"),
         "expected strict header: {}",
         strict_fail.text
     );
@@ -156,7 +158,11 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     )
     .await;
     assert!(dry_fail.is_error);
-    assert!(dry_fail.text.contains("Syntax check failed (strict) [effects: none]:"));
+    assert!(
+        dry_fail
+            .text
+            .contains("Syntax check failed (strict) [effects: none]:")
+    );
 
     // 4. strict + bestEffort=true commits good.rs and skips bad.rs
     let partial = run_with_syntax(
@@ -243,9 +249,12 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
 
     // 1. Default mode with analyzer is Warn: writes to disk and appends Syntax warnings
     fs::write(&file, clean).expect("seed clean");
-    let warn_default =
-        run_with_syntax(json!({ "edits": warn_edits }), &dir, default_cfg()).await;
-    assert!(!warn_default.is_error, "unexpected err: {}", warn_default.text);
+    let warn_default = run_with_syntax(json!({ "edits": warn_edits }), &dir, default_cfg()).await;
+    assert!(
+        !warn_default.is_error,
+        "unexpected err: {}",
+        warn_default.text
+    );
     assert!(
         warn_default.text.starts_with("Applied edits to 1 file(s):"),
         "first line broken: {}",
@@ -258,7 +267,11 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
         "missing syntax warning block: {}",
         warn_default.text
     );
-    assert!(fs::read_to_string(&file).expect("read").contains("SYNTAX_ERR"));
+    assert!(
+        fs::read_to_string(&file)
+            .expect("read")
+            .contains("SYNTAX_ERR")
+    );
 
     // 2. Warn with showDiff + tight byte budget preserves first line and Syntax warnings
     fs::write(&file, clean).expect("reset clean");
@@ -295,7 +308,11 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
         verify_cfg,
     )
     .await;
-    assert!(!warn_verify.is_error, "warn_verify err: {}", warn_verify.text);
+    assert!(
+        !warn_verify.is_error,
+        "warn_verify err: {}",
+        warn_verify.text
+    );
     assert!(warn_verify.text.len() <= verify_cfg.inline_max_bytes);
     assert!(warn_verify.text.starts_with("Applied edits to 1 file(s):"));
     assert!(warn_verify.text.contains("Verify [PASS"));
@@ -380,7 +397,11 @@ async fn syntax_check_delta_avoids_false_positives_on_preexisting_errors() {
     )
     .await;
     assert!(dup_err.is_error);
-    assert!(dup_err.text.contains("Syntax check failed (strict) [effects: none]:"));
+    assert!(
+        dup_err
+            .text
+            .contains("Syntax check failed (strict) [effects: none]:")
+    );
     assert_eq!(
         dup_err.text.matches("[syntax_error]").count(),
         1,

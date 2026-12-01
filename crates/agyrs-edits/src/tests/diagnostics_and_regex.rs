@@ -123,7 +123,10 @@ async fn eof_missing_trailing_newline_reports_clear_diff_and_hint() {
         "expected clear EOF newline diagnostic, got: {}",
         miss.text
     );
-    assert_eq!(fs::read_to_string(&no_nl_file).expect("unchanged"), orig_no_nl);
+    assert_eq!(
+        fs::read_to_string(&no_nl_file).expect("unchanged"),
+        orig_no_nl
+    );
 
     // 2. Bounded range path (`Nearby lines`) also surfaces the EOF trailing newline diff & hint.
     let ranged_miss = run_apply_edits(
@@ -167,7 +170,10 @@ async fn eof_missing_trailing_newline_reports_clear_diff_and_hint() {
     )
     .await;
     assert!(!fixed.is_error, "fixed edit failed: {}", fixed.text);
-    assert_eq!(fs::read_to_string(&no_nl_file).expect("read"), "a = 1\nb = 3");
+    assert_eq!(
+        fs::read_to_string(&no_nl_file).expect("read"),
+        "a = 1\nb = 3"
+    );
 
     // 4. Extra trailing blank newline at EOF (`\n\n` vs `\n`) emits non-empty Diff + Hint.
     let with_nl_file = dir.path().join("with_nl.txt");
@@ -372,7 +378,8 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
 async fn multi_hunk_diagnostics_explain_original_content_matching_and_merge_advice() {
     let dir = TestDir::new("multi-hunk-orig-note");
     let file = dir.path().join("chain.rs");
-    let orig = "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let outside = 99;\n}\n";
+    let orig =
+        "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let outside = 99;\n}\n";
     fs::write(&file, orig).expect("seed chain.rs");
 
     // 1. Hunk #2 targets text introduced by Hunk #1's replacement -> explains non-sequential matching.
@@ -581,7 +588,9 @@ async fn tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic() {
     .await;
     assert!(width_mismatch.is_error);
     assert!(
-        width_mismatch.text.contains("Whitespace mismatch at L2-L4:")
+        width_mismatch
+            .text
+            .contains("Whitespace mismatch at L2-L4:")
             && width_mismatch
                 .text
                 .contains("indentation differs (target: 2 spaces, file: 4 spaces)")
@@ -614,7 +623,10 @@ async fn self_overlapping_targets_rejected_consistently_with_start_line_and_trai
         "self-overlapping target on startLine must be rejected: {}",
         primary_out.text
     );
-    assert_eq!(fs::read_to_string(&primary).expect("unchanged"), "aaa\naaa\n");
+    assert_eq!(
+        fs::read_to_string(&primary).expect("unchanged"),
+        "aaa\naaa\n"
+    );
 
     // 2. Trailing-whitespace fallback path: `startLine: 1` (no `endLine`) must reject self-overlapping target on L1.
     let tw = dir.path().join("trailing.txt");

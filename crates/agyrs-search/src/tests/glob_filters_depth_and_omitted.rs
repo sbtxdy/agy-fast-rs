@@ -51,10 +51,22 @@ async fn glob_trailing_slash_negation_excludes_dirs_and_subtrees() {
 
     for (label, section) in [("q1", q1), ("q2", q2)] {
         assert!(section.contains("crates/\n"), "{label}:\n{section}");
-        assert!(section.contains("crates/agyrs-edits/\n"), "{label}:\n{section}");
-        assert!(section.contains("crates/agyrs-edits/src/"), "{label}:\n{section}");
-        assert!(section.contains("crates/agyrs-search/src/"), "{label}:\n{section}");
-        assert!(!section.contains("\ntests/"), "{label} leaked tests/:\n{section}");
+        assert!(
+            section.contains("crates/agyrs-edits/\n"),
+            "{label}:\n{section}"
+        );
+        assert!(
+            section.contains("crates/agyrs-edits/src/"),
+            "{label}:\n{section}"
+        );
+        assert!(
+            section.contains("crates/agyrs-search/src/"),
+            "{label}:\n{section}"
+        );
+        assert!(
+            !section.contains("\ntests/"),
+            "{label} leaked tests/:\n{section}"
+        );
         assert!(
             !section.contains("tests/fixtures"),
             "{label} leaked tests/fixtures:\n{section}"
@@ -147,21 +159,42 @@ async fn glob_case_insensitive_and_file_type_support() {
     let q5 = &out.text[q5_start..q6_start];
     let q6 = &out.text[q6_start..];
 
-    assert!(q1.contains("README.md") && q1.contains("docs/SubReadme.MD"), "q1:\n{q1}");
+    assert!(
+        q1.contains("README.md") && q1.contains("docs/SubReadme.MD"),
+        "q1:\n{q1}"
+    );
     assert!(q2.contains("(no files matched)"), "q2:\n{q2}");
-    assert!(q3.contains("README.md") && q3.contains("docs/SubReadme.MD"), "q3:\n{q3}");
+    assert!(
+        q3.contains("README.md") && q3.contains("docs/SubReadme.MD"),
+        "q3:\n{q3}"
+    );
 
-    assert!(q4.contains("src/lib.rs") && q4.contains("src/nested/mod.rs"), "q4:\n{q4}");
-    assert!(!q4.contains("README.md") && !q4.contains("app.ts"), "q4:\n{q4}");
+    assert!(
+        q4.contains("src/lib.rs") && q4.contains("src/nested/mod.rs"),
+        "q4:\n{q4}"
+    );
+    assert!(
+        !q4.contains("README.md") && !q4.contains("app.ts"),
+        "q4:\n{q4}"
+    );
 
     assert!(
         q5.contains("docs/") && q5.contains("src/") && q5.contains("src/nested/"),
         "q5 should retain directories for kind=all:\n{q5}"
     );
-    assert!(q5.contains("src/lib.rs") && q5.contains("src/nested/mod.rs"), "q5:\n{q5}");
-    assert!(!q5.contains("README.md") && !q5.contains("app.ts"), "q5:\n{q5}");
+    assert!(
+        q5.contains("src/lib.rs") && q5.contains("src/nested/mod.rs"),
+        "q5:\n{q5}"
+    );
+    assert!(
+        !q5.contains("README.md") && !q5.contains("app.ts"),
+        "q5:\n{q5}"
+    );
 
-    assert!(q6.contains("README.md") && q6.contains("docs/SubReadme.MD"), "q6:\n{q6}");
+    assert!(
+        q6.contains("README.md") && q6.contains("docs/SubReadme.MD"),
+        "q6:\n{q6}"
+    );
 
     let errs = run_batch_search(
         json!({
@@ -176,14 +209,22 @@ async fn glob_case_insensitive_and_file_type_support() {
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
-    assert!(errs.is_error, "expected all validation queries to fail:\n{}", errs.text);
+    assert!(
+        errs.is_error,
+        "expected all validation queries to fail:\n{}",
+        errs.text
+    );
     assert!(
         errs.text
             .contains("fileType is not supported with kind: \"directory\""),
         "{}",
         errs.text
     );
-    assert!(errs.text.contains("fileType must be a string"), "{}", errs.text);
+    assert!(
+        errs.text.contains("fileType must be a string"),
+        "{}",
+        errs.text
+    );
     assert!(errs.text.contains("Unsupported fileType"), "{}", errs.text);
 
     let mut typed_bad = SearchQuery::new(SearchQueryType::Glob, "**/*");
@@ -314,15 +355,24 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
     let q4 = &out.text[q4_start..q5_start];
     let q5 = &out.text[q5_start..];
 
-    assert!(q1.contains("root.rs") && q1.contains("lvl1/") && q1.contains("other/"), "q1:\n{q1}");
+    assert!(
+        q1.contains("root.rs") && q1.contains("lvl1/") && q1.contains("other/"),
+        "q1:\n{q1}"
+    );
     assert!(
         !q1.contains("lvl1/a.rs") && !q1.contains("lvl1/lvl2") && !q1.contains("other/x.rs"),
         "q1 exceeded depth 1:\n{q1}"
     );
-    assert!(!q1.contains("[truncated"), "q1 falsely reported truncation:\n{q1}");
+    assert!(
+        !q1.contains("[truncated"),
+        "q1 falsely reported truncation:\n{q1}"
+    );
 
     assert!(q2.contains("lvl1/") && q2.contains("other/"), "q2:\n{q2}");
-    assert!(!q2.contains("lvl1/lvl2") && !q2.contains("root.rs"), "q2:\n{q2}");
+    assert!(
+        !q2.contains("lvl1/lvl2") && !q2.contains("root.rs"),
+        "q2:\n{q2}"
+    );
     assert!(!q2.contains("[truncated"), "q2:\n{q2}");
 
     assert!(
@@ -372,9 +422,25 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
-    assert!(bad_json.is_error, "expected all bad maxDepth queries to fail:\n{}", bad_json.text);
-    assert!(bad_json.text.contains("maxDepth must be between 1 and 32 (got 0)"), "{}", bad_json.text);
-    assert!(bad_json.text.contains("maxDepth must be between 1 and 32 (got 33)"), "{}", bad_json.text);
+    assert!(
+        bad_json.is_error,
+        "expected all bad maxDepth queries to fail:\n{}",
+        bad_json.text
+    );
+    assert!(
+        bad_json
+            .text
+            .contains("maxDepth must be between 1 and 32 (got 0)"),
+        "{}",
+        bad_json.text
+    );
+    assert!(
+        bad_json
+            .text
+            .contains("maxDepth must be between 1 and 32 (got 33)"),
+        "{}",
+        bad_json.text
+    );
     assert!(
         bad_json
             .text
@@ -399,7 +465,11 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
         analyzer,
     )
     .await;
-    assert!(typed_errs.is_error, "expected typed maxDepth errors:\n{}", typed_errs.text);
+    assert!(
+        typed_errs.is_error,
+        "expected typed maxDepth errors:\n{}",
+        typed_errs.text
+    );
     assert!(
         typed_errs
             .text

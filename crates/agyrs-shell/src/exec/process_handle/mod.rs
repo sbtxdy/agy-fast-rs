@@ -301,7 +301,9 @@ impl ProcessHandle {
             let stderr_handle = Arc::clone(&handle);
             std::thread::Builder::new()
                 .name(format!("gitbash-err-{}", handle.pid))
-                .spawn(move || pump_pipe_to_channel(err_file, &stderr_handle.stderr, &stderr_handle))
+                .spawn(move || {
+                    pump_pipe_to_channel(err_file, &stderr_handle.stderr, &stderr_handle)
+                })
                 .map_err(&abort_child)?;
         }
 
@@ -375,11 +377,18 @@ impl ProcessHandle {
     }
 
     pub fn is_exited(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).direct_exited
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .direct_exited
     }
 
     pub fn is_settled(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).lifecycle == LifecycleState::Settled
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lifecycle
+            == LifecycleState::Settled
     }
 
     pub fn requested_timeout_ms(&self) -> u64 {
@@ -461,7 +470,9 @@ impl ProcessHandle {
             // nor let a cleared default timer kill a handed-off process.
             let should_stop = {
                 let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.timeout_gen == my_gen && st.lifecycle != LifecycleState::Settled && !st.direct_exited
+                st.timeout_gen == my_gen
+                    && st.lifecycle != LifecycleState::Settled
+                    && !st.direct_exited
             };
             if should_stop {
                 tokio::spawn(async move {
@@ -488,7 +499,11 @@ impl ProcessHandle {
 
     /// Remove any temporary command script file owned by this process.
     pub fn cleanup_temp_script(&self) {
-        let path = self.temp_script.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let path = self
+            .temp_script
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(script) = path {
             let _ = std::fs::remove_file(&script);
         }

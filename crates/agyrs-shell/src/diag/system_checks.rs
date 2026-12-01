@@ -24,11 +24,13 @@ const NETSH_TIMEOUT: Duration = Duration::from_millis(4_000);
 const MAX_PID_SUMMARY: usize = 16;
 
 static WIN_ABS_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)").expect("valid Windows absolute path regex")
+    Regex::new(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)")
+        .expect("valid Windows absolute path regex")
 });
 
-static NETSH_HEADER_SEP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*-{3,}\s+-{3,}\s*$").expect("valid netsh header separator regex"));
+static NETSH_HEADER_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*-{3,}\s+-{3,}\s*$").expect("valid netsh header separator regex")
+});
 
 static NETSH_RANGE_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(\d+)\s+(\d+)[ \t]*(\*)?[ \t]*$").expect("valid netsh range row regex")
@@ -37,13 +39,15 @@ static NETSH_RANGE_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Canonical actionable repair hint for host diagnostic error codes.
 pub const fn host_error_hint(code: ErrorCode) -> Option<&'static str> {
     match code {
-        ErrorCode::InvalidCwd => Some("Set cwd to an existing, accessible directory and retry the lookup."),
+        ErrorCode::InvalidCwd => {
+            Some("Set cwd to an existing, accessible directory and retry the lookup.")
+        }
         ErrorCode::BashDetectionTimeout => {
             Some("Check that the Git installation and PATH directories are accessible, then retry.")
         }
-        ErrorCode::BashNotFound => {
-            Some("Install Git for Windows or set AGYRS_SHELL_BASH to an installed Git Bash executable.")
-        }
+        ErrorCode::BashNotFound => Some(
+            "Install Git for Windows or set AGYRS_SHELL_BASH to an installed Git Bash executable.",
+        ),
         ErrorCode::BashProbeFailed => {
             Some("Check bash_path and set AGYRS_SHELL_BASH to a working Git for Windows bash.exe.")
         }
@@ -242,7 +246,10 @@ pub struct PidSummary {
 }
 
 /// Build a deduplicated PID summary (up to 16 PIDs) preserving discovery order.
-pub fn build_pid_summary(pids: impl IntoIterator<Item = u32>, total_override: Option<usize>) -> PidSummary {
+pub fn build_pid_summary(
+    pids: impl IntoIterator<Item = u32>,
+    total_override: Option<usize>,
+) -> PidSummary {
     let mut seen = HashSet::new();
     let mut unique = Vec::new();
     for pid in pids {
@@ -252,7 +259,10 @@ pub fn build_pid_summary(pids: impl IntoIterator<Item = u32>, total_override: Op
     }
     let total = total_override.unwrap_or(unique.len());
     unique.truncate(MAX_PID_SUMMARY);
-    PidSummary { total, pids: unique }
+    PidSummary {
+        total,
+        pids: unique,
+    }
 }
 
 /// Parse `netsh interface <ipv4|ipv6> show excludedportrange protocol=tcp` output (English,
@@ -295,12 +305,13 @@ async fn query_tcp_listeners(
     port: u16,
     cancel: &CancellationToken,
 ) -> Result<Result<Vec<PortListenerEntry>, String>, ()> {
-    let raw_rows = match run_blocking_cancellable(cancel, None, move || enumerate_tcp_listeners(port)).await {
-        BlockingOutcome::Done(Ok(Ok(rows))) => rows,
-        BlockingOutcome::Done(Ok(Err(err))) => return Ok(Err(err.to_string())),
-        BlockingOutcome::Done(Err(join_err)) => return Ok(Err(join_err.to_string())),
-        BlockingOutcome::Cancelled | BlockingOutcome::TimedOut => return Err(()),
-    };
+    let raw_rows =
+        match run_blocking_cancellable(cancel, None, move || enumerate_tcp_listeners(port)).await {
+            BlockingOutcome::Done(Ok(Ok(rows))) => rows,
+            BlockingOutcome::Done(Ok(Err(err))) => return Ok(Err(err.to_string())),
+            BlockingOutcome::Done(Err(join_err)) => return Ok(Err(join_err.to_string())),
+            BlockingOutcome::Cancelled | BlockingOutcome::TimedOut => return Err(()),
+        };
     let listeners = raw_rows
         .into_iter()
         .filter(|row| row.pid > 0)
@@ -337,12 +348,18 @@ async fn query_netsh_excluded(
     };
 
     let mut cmd = Command::new(system_tool(&["netsh.exe"]));
-    cmd.args(["interface", family, "show", "excludedportrange", "protocol=tcp"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "interface",
+        family,
+        "show",
+        "excludedportrange",
+        "protocol=tcp",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true)
+    .creation_flags(CREATE_NO_WINDOW);
 
     let child = match cmd.spawn() {
         Ok(c) => c,
@@ -493,7 +510,12 @@ pub async fn diagnose_port_listeners(
         .as_ref()
         .is_none_or(|rows| rows.iter().all(|row| row.available));
     let ok = listeners_available && exclusions_ok;
-    let mut report = format_port_report(port, listeners_available, &listeners, excluded_ranges.as_deref());
+    let mut report = format_port_report(
+        port,
+        listeners_available,
+        &listeners,
+        excluded_ranges.as_deref(),
+    );
     if !errors.is_empty() {
         report.push('\n');
         report.push_str(&errors.join("\n"));
@@ -522,7 +544,11 @@ pub async fn diagnose_port_listeners(
 pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> FileLocksDiagnosis {
     let display_path = path.to_string_lossy().into_owned();
     let query_path = path.to_path_buf();
-    let detail = match run_blocking_cancellable(&cancel, None, move || query_file_locks(&query_path)).await {
+    let detail = match run_blocking_cancellable(&cancel, None, move || {
+        query_file_locks(&query_path)
+    })
+    .await
+    {
         BlockingOutcome::Cancelled | BlockingOutcome::TimedOut => {
             return FileLocksDiagnosis::cancelled(display_path);
         }
@@ -533,7 +559,10 @@ pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> File
                 .map(|o| FileLockOwnerEntry {
                     pid: o.pid,
                     process_name: (!o.name.is_empty()).then_some(o.name),
-                    command_line: sanitize_command_line(&o.command_line, FILE_LOCK_COMMAND_LINE_MAX_CHARS),
+                    command_line: sanitize_command_line(
+                        &o.command_line,
+                        FILE_LOCK_COMMAND_LINE_MAX_CHARS,
+                    ),
                 })
                 .collect();
             let mut report_lines = Vec::with_capacity(owners.len() + 2);

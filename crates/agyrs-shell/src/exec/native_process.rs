@@ -1,7 +1,9 @@
 //! Native Windows runtime preparation for PowerShell 7 (`pwsh.exe`) and Python (`python.exe`).
 
 use crate::env::COMMAND_SCRIPT_ENV;
-use crate::exec::bash_process::{PreparedCommand, reject_nul_byte, with_env_var, write_temp_command_script};
+use crate::exec::bash_process::{
+    PreparedCommand, reject_nul_byte, with_env_var, write_temp_command_script,
+};
 use crate::win32::SpawnSpec;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -31,8 +33,9 @@ pub fn build_pwsh_source(command: &str, has_stdin: bool) -> String {
         r#"if ($gitbashFinalExit -and ![object]::ReferenceEquals($gitbashPreviousExit, $gitbashFinalExit)) { $gitbashFinalExit } else { 1 } }"#,
     );
     let encoded_body = BASE64_STANDARD.encode(command.as_bytes());
-    let decode_line =
-        format!("  $body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_body}'))");
+    let decode_line = format!(
+        "  $body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_body}'))"
+    );
     let finally_line = format!("    }} else {{ ' }} finally {{ {status} }}' }}");
 
     let mut lines: Vec<&str> = vec![
@@ -221,7 +224,9 @@ mod tests {
         let pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
         let cwd = std::env::temp_dir();
 
-        let short = prepare_pwsh_spawn(pwsh, "Write-Output 'hello'", &cwd, Vec::new(), false, false).unwrap();
+        let short =
+            prepare_pwsh_spawn(pwsh, "Write-Output 'hello'", &cwd, Vec::new(), false, false)
+                .unwrap();
         assert!(short.temp_script.is_none());
         assert_eq!(
             &short.spec.args[..5],
@@ -254,7 +259,9 @@ mod tests {
         // Long command spills to .ps1
         let long_cmd = format!("Write-Output '{}'", "x".repeat(9_000));
         let long = prepare_pwsh_spawn(pwsh, &long_cmd, &cwd, Vec::new(), false, false).unwrap();
-        let script = long.temp_script.expect("long pwsh command must spill to .ps1");
+        let script = long
+            .temp_script
+            .expect("long pwsh command must spill to .ps1");
         assert!(script.exists());
         assert_eq!(long.spec.args[5], "-File");
         assert_eq!(long.spec.args[6], script.to_string_lossy());
@@ -266,20 +273,30 @@ mod tests {
         let py = Path::new(r"C:\Python312\python.exe");
         let cwd = std::env::temp_dir();
 
-        let short = prepare_python_spawn(py, "print(1 + 1)", &cwd, Vec::new(), false, false).unwrap();
+        let short =
+            prepare_python_spawn(py, "print(1 + 1)", &cwd, Vec::new(), false, false).unwrap();
         assert!(short.temp_script.is_none());
-        assert_eq!(short.spec.args, vec!["-X", "utf8", "-u", "-c", "print(1 + 1)"]);
+        assert_eq!(
+            short.spec.args,
+            vec!["-X", "utf8", "-u", "-c", "print(1 + 1)"]
+        );
 
-        let long_src = format!("s = '{}'\nprint(len(s))", "y".repeat(PYTHON_DIRECT_LIMIT + 100));
+        let long_src = format!(
+            "s = '{}'\nprint(len(s))",
+            "y".repeat(PYTHON_DIRECT_LIMIT + 100)
+        );
         let long = prepare_python_spawn(py, &long_src, &cwd, Vec::new(), false, false).unwrap();
-        let script = long.temp_script.expect("long python source must spill to .py");
+        let script = long
+            .temp_script
+            .expect("long python source must spill to .py");
         assert!(script.exists());
         assert!(long.spec.args[4].contains("compile(_gitbash_file.read(), '<string>', 'exec')"));
         assert!(
             long.spec
                 .env
                 .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(COMMAND_SCRIPT_ENV) && v == &script.to_string_lossy())
+                .any(|(k, v)| k.eq_ignore_ascii_case(COMMAND_SCRIPT_ENV)
+                    && v == &script.to_string_lossy())
         );
         let _ = std::fs::remove_file(&script);
     }

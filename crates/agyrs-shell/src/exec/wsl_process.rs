@@ -2,7 +2,9 @@
 //! graceful SIGTERM drain signaling, cgroup verification and session-close guard draining.
 
 use crate::env::{decode_wsl_output, windows_root};
-use crate::exec::wsl_session_guard::{SessionWslGuard, drain_session_daemons, stop_session_bound_scope};
+use crate::exec::wsl_session_guard::{
+    SessionWslGuard, drain_session_daemons, stop_session_bound_scope,
+};
 #[cfg(test)]
 use crate::shared::WSL_COMMAND_PY;
 use crate::shared::limits::MAX_GRACEFUL_MS;
@@ -65,7 +67,8 @@ pub struct WslSpawnedProcess {
 
 type SessionGuardMap = HashMap<u64, HashMap<String, Arc<WslScopeControl>>>;
 
-static WSL_SESSION_GUARDS: LazyLock<Mutex<SessionGuardMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static WSL_SESSION_GUARDS: LazyLock<Mutex<SessionGuardMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(super) fn register_session_guard(session_id: u64, control: &Arc<WslScopeControl>) {
     let mut map = WSL_SESSION_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -165,7 +168,11 @@ impl WslScopeControl {
             .is_some_and(CancellationToken::is_cancelled)
     }
 
-    pub(super) fn finish_session_stop(&self, did_stop: bool, stopped_gracefully: bool) -> WslStopResult {
+    pub(super) fn finish_session_stop(
+        &self,
+        did_stop: bool,
+        stopped_gracefully: bool,
+    ) -> WslStopResult {
         self.retained.store(false, Ordering::Release);
         self.confirmed_stopped.store(true, Ordering::Release);
         let method = if !did_stop {
@@ -180,7 +187,10 @@ impl WslScopeControl {
             method,
         };
         if did_stop {
-            *self.last_stop_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            *self
+                .last_stop_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result);
         }
         result
     }
@@ -198,7 +208,11 @@ impl WslScopeControl {
 
     pub(super) fn close_guard(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        let guard_in = self.guard_stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let guard_in = self
+            .guard_stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         drop(guard_in);
         self.close_pending_child_stdin_if_unopened();
     }
@@ -276,9 +290,17 @@ impl WslScopeControl {
     }
 
     /// Stop this WSL scope with explicit knowledge of whether the direct shell has already exited.
-    pub async fn stop_wsl_scope_with_exit(&self, grace_ms: u64, shell_exited: bool) -> WslStopResult {
+    pub async fn stop_wsl_scope_with_exit(
+        &self,
+        grace_ms: u64,
+        shell_exited: bool,
+    ) -> WslStopResult {
         let _serial = self.stop_lock.lock().await;
-        if let Some(prev) = *self.last_stop_result.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(prev) = *self
+            .last_stop_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
             return prev;
         }
         let shell_exited = shell_exited || self.shell_exited.load(Ordering::Acquire);
@@ -369,7 +391,9 @@ impl WslScopeControl {
 
         if initial.as_deref() != Some("inactive") && !stopped_gracefully {
             let stop_args = ["/usr/bin/systemctl", "--user", "stop", &self.scope_unit];
-            let _ = self.run_guest_capture(&stop_args, WSL_CONTROL_TIMEOUT).await;
+            let _ = self
+                .run_guest_capture(&stop_args, WSL_CONTROL_TIMEOUT)
+                .await;
         }
 
         let final_state = self.query_active_state(WSL_CONTROL_TIMEOUT).await;
@@ -395,7 +419,10 @@ impl WslScopeControl {
             method,
         };
         if did_stop {
-            *self.last_stop_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            *self
+                .last_stop_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result);
         }
         result
     }
@@ -436,7 +463,11 @@ impl WslScopeControl {
             .args(guest_args)
             .current_dir(windows_root())
             .env_clear()
-            .envs(self.launcher_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(
+                self.launcher_env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

@@ -102,7 +102,8 @@ fn has_strict_iso_syntax(b: &[u8]) -> bool {
 /// - Naive timestamp without offset (e.g. `2026-10-01T12:30:00`): interpreted as UTC.
 /// - Full RFC3339 / ISO timestamp with `Z` or `±HH:MM` / `±HHMM`: converted to UTC.
 pub fn parse_iso_bound(raw: &str, is_until: bool) -> Result<DateTime<Utc>, String> {
-    let err = || format!("invalid ISO date/timestamp '{raw}': expected YYYY-MM-DD or RFC3339 timestamp");
+    let err =
+        || format!("invalid ISO date/timestamp '{raw}': expected YYYY-MM-DD or RFC3339 timestamp");
     let trimmed = raw.trim();
     let b = trimmed.as_bytes();
     if !has_strict_iso_syntax(b) {
@@ -408,7 +409,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_query_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gitbash-query-{tag}-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("gitbash-query-{tag}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -622,7 +624,10 @@ mod tests {
             },
         )
         .unwrap();
-        let last_ids: Vec<&str> = last_two.iter().filter_map(|r| r.audit_id.as_deref()).collect();
+        let last_ids: Vec<&str> = last_two
+            .iter()
+            .filter_map(|r| r.audit_id.as_deref())
+            .collect();
         assert_eq!(last_ids, ["id-3", "id-4"]);
 
         // 5. Filter by job_id and phase.
@@ -693,8 +698,14 @@ mod tests {
             },
         )
         .unwrap();
-        let recent_ids: Vec<&str> = recent.iter().filter_map(|r| r.audit_id.as_deref()).collect();
-        assert_eq!(recent_ids, ["cur-446", "cur-447", "cur-448", "cur-449", "u-exec"]);
+        let recent_ids: Vec<&str> = recent
+            .iter()
+            .filter_map(|r| r.audit_id.as_deref())
+            .collect();
+        assert_eq!(
+            recent_ids,
+            ["cur-446", "cur-447", "cur-448", "cur-449", "u-exec"]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

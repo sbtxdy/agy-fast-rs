@@ -1,8 +1,8 @@
 //! PowerShell 7 and Python discovery, WindowsApps alias inspection and caching.
 
 use super::{
-    DetectError, EnvSnapshot, PathLookupFilter, ProbeResult, PythonAliasStatus, RuntimeCache, RuntimeKind,
-    clean_configured_path, expand_path_candidates, lookup_path_async, probe_path,
+    DetectError, EnvSnapshot, PathLookupFilter, ProbeResult, PythonAliasStatus, RuntimeCache,
+    RuntimeKind, clean_configured_path, expand_path_candidates, lookup_path_async, probe_path,
 };
 use crate::env::path_stat::is_network_path;
 use crate::win32::CREATE_NO_WINDOW;
@@ -188,7 +188,15 @@ pub async fn detect_pwsh(
     cancel: CancellationToken,
 ) -> Result<PathBuf, DetectError> {
     let snapshot = EnvSnapshot::from_process();
-    detect_native_with_snapshot(RuntimeKind::Pwsh, &snapshot, force_refresh, timeout, cancel, true).await
+    detect_native_with_snapshot(
+        RuntimeKind::Pwsh,
+        &snapshot,
+        force_refresh,
+        timeout,
+        cancel,
+        true,
+    )
+    .await
 }
 
 /// Detect a real `python.exe` from host `PATH`, skipping Microsoft Store WindowsApps placeholders
@@ -260,10 +268,11 @@ pub(super) async fn detect_native_with_snapshot(
     // verified official Python runtime or pymanager.exe installation (never executing Store stubs).
     if found.is_none() && kind == RuntimeKind::Python {
         let (path_env, pathext) = snapshot.path_and_ext();
-        let alias_candidates: Vec<PathBuf> = expand_path_candidates("python.exe", path_env, pathext, true)
-            .into_iter()
-            .filter(|p| is_windowsapps_dir(p))
-            .collect();
+        let alias_candidates: Vec<PathBuf> =
+            expand_path_candidates("python.exe", path_env, pathext, true)
+                .into_iter()
+                .filter(|p| is_windowsapps_dir(p))
+                .collect();
         for alias in alias_candidates {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

@@ -125,7 +125,10 @@ impl fmt::Debug for JobRecord {
                 "retained_descendants",
                 &self.retained_descendants.load(Ordering::Acquire),
             )
-            .field("evicted_control", &self.evicted_control.load(Ordering::Acquire))
+            .field(
+                "evicted_control",
+                &self.evicted_control.load(Ordering::Acquire),
+            )
             .finish()
     }
 }
@@ -185,11 +188,17 @@ impl JobRecord {
     }
 
     pub fn exit_code(&self) -> Option<i32> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).exit_code
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit_code
     }
 
     pub fn killed_by(&self) -> Option<KillReason> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).killed_by
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .killed_by
     }
 
     /// Returns whether tree termination failed, inspecting the live handle before settlement.
@@ -231,7 +240,8 @@ impl JobRecord {
 
     pub fn state_snapshot(&self) -> JobStateSnapshot {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let kill_failed = st.kill_failed || (st.status == JobStatus::Running && self.handle.kill_failed());
+        let kill_failed =
+            st.kill_failed || (st.status == JobStatus::Running && self.handle.kill_failed());
         JobStateSnapshot {
             status: st.status,
             exit_code: st.exit_code,

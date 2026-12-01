@@ -5,7 +5,8 @@ use crate::exec::{ProcessHandle, Runtime};
 use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
 use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
 use crate::output::{
-    OutputChannel, probe_silence, read_retained_tail_text, read_window, screen_page_bytes_for_channels,
+    OutputChannel, probe_silence, read_retained_tail_text, read_window,
+    screen_page_bytes_for_channels,
 };
 use crate::shared::limits::{COMPACT_SCREEN_BYTES, FAILURE_TAIL_BYTES};
 use crate::shared::settings::{configured_preview_bytes, is_strip_ansi_default};
@@ -16,8 +17,7 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-pub(crate) const UNKNOWN_JOB_HINT: &str =
-    "unknown job id. Job ids live only in this server process: call job_list to see the jobs it is running.";
+pub(crate) const UNKNOWN_JOB_HINT: &str = "unknown job id. Job ids live only in this server process: call job_list to see the jobs it is running.";
 
 /// Output stream filter used across `log_read`, `job_wait`, and readiness specs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -207,7 +207,9 @@ pub(crate) fn job_payload_with_snapshot(
         command: opts.include_command.then_some(job.command.as_str()),
         cwd: &job.cwd,
         pid: job.pid(),
-        started_at: job.started_at().to_rfc3339_opts(SecondsFormat::Millis, true),
+        started_at: job
+            .started_at()
+            .to_rfc3339_opts(SecondsFormat::Millis, true),
         ended_at: snap
             .ended_at
             .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true)),
@@ -245,8 +247,12 @@ fn channel_payload_inner(
     opts: &PayloadRenderOptions,
     pages: Option<&SelectedPages>,
 ) -> Map<String, Value> {
-    let stdout_log = stdout.spill_path().map(|p| p.to_string_lossy().into_owned());
-    let stderr_log = stderr.spill_path().map(|p| p.to_string_lossy().into_owned());
+    let stdout_log = stdout
+        .spill_path()
+        .map(|p| p.to_string_lossy().into_owned());
+    let stderr_log = stderr
+        .spill_path()
+        .map(|p| p.to_string_lossy().into_owned());
 
     let mut result = Map::new();
     result.insert("log_truncated".to_string(), json!(false));
@@ -298,7 +304,8 @@ fn channel_payload_inner(
                         selection_truncated.insert(stream_name.to_string(), json!(true));
                     }
                     if pre.long_lines_skipped > 0 {
-                        long_lines_skipped.insert(stream_name.to_string(), json!(pre.long_lines_skipped));
+                        long_lines_skipped
+                            .insert(stream_name.to_string(), json!(pre.long_lines_skipped));
                     }
                     (
                         Cow::Borrowed(pre.text.as_str()),
@@ -348,7 +355,11 @@ fn channel_payload_inner(
             }
         }
 
-        let probed = if opts.summary && !opts.skip_spill_stat && !running && channel.spill_path().is_some() {
+        let probed = if opts.summary
+            && !opts.skip_spill_stat
+            && !running
+            && channel.spill_path().is_some()
+        {
             match channel.probe_readable_bytes() {
                 Ok(r) => (Some(r), None),
                 Err(err) => (Some(channel.head_bytes() as u64), Some(err)),
@@ -363,12 +374,20 @@ fn channel_payload_inner(
             .or(probed.0)
             .unwrap_or_else(|| channel.readable_bytes());
         let missing_bytes = !running && readable_bytes < bytes_total;
-        let stream_truncated =
-            missing_bytes || page_log_truncated || channel.log_truncated() || stream_error.is_some();
+        let stream_truncated = missing_bytes
+            || page_log_truncated
+            || channel.log_truncated()
+            || stream_error.is_some();
 
         result.insert(format!("{stream_name}_bytes"), json!(bytes_total));
-        result.insert(format!("{stream_name}_readable_bytes"), json!(readable_bytes));
-        result.insert(format!("{stream_name}_log_truncated"), json!(stream_truncated));
+        result.insert(
+            format!("{stream_name}_readable_bytes"),
+            json!(readable_bytes),
+        );
+        result.insert(
+            format!("{stream_name}_log_truncated"),
+            json!(stream_truncated),
+        );
         any_log_truncated |= stream_truncated;
 
         if let Some(err) = stream_error {
@@ -436,7 +455,11 @@ pub(crate) fn build_target_payload(
 }
 
 pub(crate) fn attach_silence_report(map: &mut Map<String, Value>, handle: &ProcessHandle) {
-    let (age_ms, diag) = probe_silence(handle.stdout(), Some(handle.stderr()), handle.merge_stderr());
+    let (age_ms, diag) = probe_silence(
+        handle.stdout(),
+        Some(handle.stderr()),
+        handle.merge_stderr(),
+    );
     if let Some(age) = age_ms {
         map.insert("last_output_age_ms".to_string(), json!(age));
     }

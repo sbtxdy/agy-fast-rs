@@ -3,8 +3,8 @@
 use crate::jobs::AuditTarget;
 use crate::output::RawByteTap;
 use crate::session::{
-    ExecuteRequest, ExecutionService, ExecutionServiceConfig, OneShotExecInput, StaticWorkspaceProvider,
-    base_result_map, validate_execute_request,
+    ExecuteRequest, ExecutionService, ExecutionServiceConfig, OneShotExecInput,
+    StaticWorkspaceProvider, base_result_map, validate_execute_request,
 };
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_CLI_REQUEST_BYTES;
@@ -130,10 +130,10 @@ fn parse_request_bytes(bytes: &[u8]) -> Result<ExecuteRequest, String> {
         return Err("The JSON request exceeds 16 MiB.".to_string());
     }
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text =
-        std::str::from_utf8(body).map_err(|_| "Expected one UTF-8 JSON object on stdin.".to_string())?;
-    let raw_val: Value =
-        serde_json::from_str(text).map_err(|_| "Expected one UTF-8 JSON object on stdin.".to_string())?;
+    let text = std::str::from_utf8(body)
+        .map_err(|_| "Expected one UTF-8 JSON object on stdin.".to_string())?;
+    let raw_val: Value = serde_json::from_str(text)
+        .map_err(|_| "Expected one UTF-8 JSON object on stdin.".to_string())?;
     if !raw_val.is_object() {
         return Err("Expected one UTF-8 JSON object on stdin.".to_string());
     }
@@ -199,11 +199,17 @@ fn format_ordered_cli_outcome(
     if let Some(log_files) = logs {
         map.insert("output_files".to_string(), log_files.output_files_json());
         if !log_files.errors.is_empty() {
-            map.insert("log_error".to_string(), Value::Object(log_files.errors.clone()));
+            map.insert(
+                "log_error".to_string(),
+                Value::Object(log_files.errors.clone()),
+            );
         }
     }
 
-    let kill_failed = map.get("kill_failed").and_then(Value::as_bool).unwrap_or(false);
+    let kill_failed = map
+        .get("kill_failed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(sig) = interrupted
         && !kill_failed
     {
@@ -216,7 +222,10 @@ fn format_ordered_cli_outcome(
                 )),
             );
         } else {
-            map.insert("error_code".to_string(), json!(ErrorCode::ExecCancelled.as_str()));
+            map.insert(
+                "error_code".to_string(),
+                json!(ErrorCode::ExecCancelled.as_str()),
+            );
             map.insert(
                 "hint".to_string(),
                 json!(format!(
@@ -265,8 +274,9 @@ fn format_ordered_cli_outcome(
     ordered.extend(map);
     push_fields(&mut ordered, tail);
 
-    let json_text = serde_json::to_string(&Value::Object(ordered))
-        .unwrap_or_else(|_| r#"{"ok":false,"error":"failed to serialize exec result"}"#.to_string());
+    let json_text = serde_json::to_string(&Value::Object(ordered)).unwrap_or_else(|_| {
+        r#"{"ok":false,"error":"failed to serialize exec result"}"#.to_string()
+    });
     (json_text, exit_code_cli)
 }
 

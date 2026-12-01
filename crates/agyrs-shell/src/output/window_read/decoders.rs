@@ -2,9 +2,9 @@
 
 use super::RawWindowPage;
 use crate::output::encoding::{
-    StreamEncoding, complete_utf8_end, complete_utf16_end, decode_bytes_with_fallback, decode_gb_page,
-    decode_legacy_fragment_with, decode_utf16, gb_char_width, is_gb_encoding, is_single_byte_encoding,
-    starts_with_utf8_bom, starts_with_utf16_bom,
+    StreamEncoding, complete_utf8_end, complete_utf16_end, decode_bytes_with_fallback,
+    decode_gb_page, decode_legacy_fragment_with, decode_utf16, gb_char_width, is_gb_encoding,
+    is_single_byte_encoding, starts_with_utf8_bom, starts_with_utf16_bom,
 };
 use crate::shared::limits::OUTPUT_CAP_BYTES;
 use encoding_rs::{Encoding, UTF_8};
@@ -46,7 +46,9 @@ where
     if requested >= total {
         return RawWindowPage::empty(requested);
     }
-    let base = requested.saturating_sub((requested % 2) + 6).max(opts.min_offset);
+    let base = requested
+        .saturating_sub((requested % 2) + 6)
+        .max(opts.min_offset);
     let read_end = total.min(requested.saturating_add(cap as u64).saturating_add(6));
     let view = read_at(base, read_end.saturating_sub(base) as usize);
     let limit = if opts.is_final && base + view.len() as u64 == total {
@@ -290,7 +292,13 @@ fn multibyte_line_boundary(
     (limit, limit)
 }
 
-fn decode_window_lines(view: &[u8], ctx: &SplitContext, limit: usize, start: usize, end: usize) -> String {
+fn decode_window_lines(
+    view: &[u8],
+    ctx: &SplitContext,
+    limit: usize,
+    start: usize,
+    end: usize,
+) -> String {
     let decode_edge = |from: usize, to: usize| -> String {
         if from >= to {
             return String::new();
@@ -350,8 +358,9 @@ struct SplitContext {
 }
 
 fn split_at_boundary(view: &[u8], ctx: &SplitContext) -> SplitOutcome {
-    let is_utf8 =
-        |from: usize, to: usize| -> bool { from >= to || std::str::from_utf8(&view[from..to]).is_ok() };
+    let is_utf8 = |from: usize, to: usize| -> bool {
+        from >= to || std::str::from_utf8(&view[from..to]).is_ok()
+    };
 
     let mut effective_head = ctx.head;
     if !is_utf8(ctx.head, ctx.complete_end) {
@@ -373,7 +382,11 @@ fn split_at_boundary(view: &[u8], ctx: &SplitContext) -> SplitOutcome {
                 .map_or(ctx.head, |r| ctx.head + r + 1);
             let utf8_tail = (last_line > ctx.head || ctx.complete_end == view.len())
                 && is_utf8(last_line, ctx.complete_end);
-            let mut limit = if utf8_tail { ctx.complete_end } else { view.len() };
+            let mut limit = if utf8_tail {
+                ctx.complete_end
+            } else {
+                view.len()
+            };
             if use_multibyte && !utf8_tail && !ctx.at_eof {
                 let (ls, _) = line_bounds(view, ctx.head, limit, limit);
                 limit = multibyte_line_boundary(view, ls, limit, limit, ctx.fallback, false).0;
@@ -398,7 +411,11 @@ fn split_at_boundary(view: &[u8], ctx: &SplitContext) -> SplitOutcome {
                     ctx.fallback,
                     sl_end < limit || ctx.at_eof,
                 );
-                start = if ctx.tail && ceil < limit { ceil } else { floor };
+                start = if ctx.tail && ceil < limit {
+                    ceil
+                } else {
+                    floor
+                };
             }
             if ctx.tail && start >= limit && limit > ctx.head {
                 let prev = limit - 1;
@@ -406,7 +423,15 @@ fn split_at_boundary(view: &[u8], ctx: &SplitContext) -> SplitOutcome {
                 start = if is_utf8(ls, le) {
                     utf8_floor(view, ls, prev)
                 } else if use_multibyte && prev < le {
-                    multibyte_line_boundary(view, ls, prev, le, ctx.fallback, le < limit || ctx.at_eof).0
+                    multibyte_line_boundary(
+                        view,
+                        ls,
+                        prev,
+                        le,
+                        ctx.fallback,
+                        le < limit || ctx.at_eof,
+                    )
+                    .0
                 } else {
                     prev
                 };
@@ -542,7 +567,12 @@ where
     }
 
     let mut head = bom;
-    while !anchored && probe_start > 0 && head < 3 && head < view.len() && (view[head] & 0xC0) == 0x80 {
+    while !anchored
+        && probe_start > 0
+        && head < 3
+        && head < view.len()
+        && (view[head] & 0xC0) == 0x80
+    {
         head += 1;
     }
     let at_eof = opts.is_final && probe_start + view.len() as u64 == total;
@@ -569,7 +599,11 @@ where
     };
     let split = split_at_boundary(&view, &split_ctx);
 
-    let raw_start = if from_bom && !opts.tail { 0 } else { split.start };
+    let raw_start = if from_bom && !opts.tail {
+        0
+    } else {
+        split.start
+    };
     let text = match split.mixed_limit {
         Some(limit) => decode_window_lines(&view, &split_ctx, limit, split.start, split.end),
         None => decode_bytes_with_fallback(

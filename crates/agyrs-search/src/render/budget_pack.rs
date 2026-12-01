@@ -1,18 +1,18 @@
 //! File-coverage-first content section packer with round-robin match expansion and locator demotion.
 
 use super::format::{
-    ContentCapFooterParams, TruncatedNoticeParams, build_content_cap_footer, build_truncated_notice,
-    file_omission_marker, fit_shrunk_match_line, format_annotated_line,
+    ContentCapFooterParams, TruncatedNoticeParams, build_content_cap_footer,
+    build_truncated_notice, file_omission_marker, fit_shrunk_match_line, format_annotated_line,
+};
+use super::locator::{
+    DemotableFile, MAX_LOCATOR_LINES_PER_FILE, fits_budget, format_demoted_locators,
+    format_file_locator,
 };
 use super::summary::{
     format_incomplete_scan_banner, resolve_base_display, resolve_skip_note_suffix,
     summarize_omitted_dirs_for_base,
 };
 use crate::parse::types::{ContentSectionData, SearchLine, TextCost, measure_cost};
-use crate::scan::locator::{
-    DemotableFile, MAX_LOCATOR_LINES_PER_FILE, fits_budget, format_demoted_locators,
-    format_file_locator,
-};
 
 struct BudgetedLineEntry {
     line_number: usize,
@@ -224,8 +224,9 @@ impl<'a> BudgetPack<'a> {
                     continue;
                 }
                 let entry_cost = st.match_entries[st.shown_matches].cost;
-                let prev_marker =
-                    measure_cost(&file_omission_marker(st.match_entries.len() - st.shown_matches));
+                let prev_marker = measure_cost(&file_omission_marker(
+                    st.match_entries.len() - st.shown_matches,
+                ));
                 let next_marker = measure_cost(&file_omission_marker(
                     st.match_entries.len() - (st.shown_matches + 1),
                 ));
@@ -266,9 +267,11 @@ pub fn format_budgeted_content_section(
     let resolved = resolve_base_display(&raw_paths, res.external_base.as_deref());
 
     let mut effective_header = header.to_string();
-    if let Some(banner) =
-        format_incomplete_scan_banner(res.budget_exceeded, res.discovery_truncated, &res.skip_notes)
-    {
+    if let Some(banner) = format_incomplete_scan_banner(
+        res.budget_exceeded,
+        res.discovery_truncated,
+        &res.skip_notes,
+    ) {
         effective_header.push('\n');
         effective_header.push_str(&banner);
     }
@@ -376,9 +379,17 @@ pub fn format_budgeted_content_section(
         let first_lines: Vec<usize> = first.match_entries.iter().map(|m| m.line_number).collect();
         let first_loc = format_file_locator(first.file, &first_lines, 1);
         let rest = total_known_files.saturating_sub(1);
-        let plus = if res.total_matched_files_lower_bound { "+" } else { "" };
+        let plus = if res.total_matched_files_lower_bound {
+            "+"
+        } else {
+            ""
+        };
         let more = if rest > 0 || res.total_matched_files_lower_bound {
-            let noun = if rest == 1 && plus.is_empty() { "file" } else { "files" };
+            let noun = if rest == 1 && plus.is_empty() {
+                "file"
+            } else {
+                "files"
+            };
             format!(" (+{rest}{plus} more {noun})")
         } else {
             String::new()
@@ -410,8 +421,9 @@ pub fn format_budgeted_content_section(
         }
     }
 
-    let omitted_context_only =
-        pack.shown_files == total_files && pack.shown_matches == pack.actual_total_matches && has_any_context;
+    let omitted_context_only = pack.shown_files == total_files
+        && pack.shown_matches == pack.actual_total_matches
+        && has_any_context;
     let body_so_far = parts.concat();
     let body_cost = measure_cost(&body_so_far);
     let mut all_omitted_refs: Vec<&str> = pack.states[pack.shown_files..]

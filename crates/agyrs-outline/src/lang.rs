@@ -69,7 +69,11 @@ fn dispatch_lightweight_symbols(lang: FileLang, lines: &[&str]) -> Vec<OutlineSy
     }
 }
 
-fn dispatch_ts_symbols(lang: FileLang, clean: &str, total_lines: usize) -> Option<Vec<OutlineSymbol>> {
+fn dispatch_ts_symbols(
+    lang: FileLang,
+    clean: &str,
+    total_lines: usize,
+) -> Option<Vec<OutlineSymbol>> {
     match lang {
         FileLang::TypeScript
         | FileLang::Tsx

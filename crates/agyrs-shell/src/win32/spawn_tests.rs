@@ -6,7 +6,10 @@ fn quote_win32_arg_preserves_msys2_triggers_and_backslash_rules() {
     assert_eq!(quote_win32_arg("plain"), "plain");
     assert_eq!(quote_win32_arg(r"C:\Program\bin"), r"C:\Program\bin");
     assert_eq!(quote_win32_arg("hello world"), r#""hello world""#);
-    assert_eq!(quote_win32_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+    assert_eq!(
+        quote_win32_arg(r"C:\dir with space\"),
+        r#""C:\dir with space\\""#
+    );
     assert_eq!(quote_win32_arg(r#"a\"b"#), r#""a\\\"b""#);
     assert_eq!(quote_win32_arg(r#"""#), r#""\"""#);
 
@@ -98,7 +101,12 @@ fn spawn_process_captures_stdout_stderr_and_stdin() {
     let mut out = String::new();
     let mut err = String::new();
     spawned.stdout.read_to_string(&mut out).unwrap();
-    spawned.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    spawned
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
     let code = wait_process_handle(&spawned.process_handle).unwrap();
     assert_eq!(code, 0);
     assert!(out.contains("hello-out"), "stdout was: {out:?}");
@@ -213,7 +221,10 @@ fn spawn_process_concurrent_mixed_outcomes_do_not_leak_pipe_handles() {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let findstr = PathBuf::from(&root).join("System32").join("findstr.exe");
     let temp = std::env::temp_dir();
-    let missing_exe = temp.join(format!("gitbash-concurrent-missing-{}.exe", uuid::Uuid::new_v4()));
+    let missing_exe = temp.join(format!(
+        "gitbash-concurrent-missing-{}.exe",
+        uuid::Uuid::new_v4()
+    ));
 
     const WORKERS: usize = 4;
     const ROUNDS: usize = 2;

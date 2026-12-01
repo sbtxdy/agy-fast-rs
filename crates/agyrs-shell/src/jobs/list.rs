@@ -3,7 +3,9 @@
 
 use crate::exec::Runtime;
 use crate::jobs::registry::{JobRecord, JobRegistry, JobStatus, RetainedLogRecord};
-use crate::jobs::service::{PayloadRenderOptions, attach_silence_report, directory_key, job_payload};
+use crate::jobs::service::{
+    PayloadRenderOptions, attach_silence_report, directory_key, job_payload,
+};
 use crate::shared::limits::{MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_RETAINED_JOBS};
 use crate::shared::present::exceeds_screen_budget;
 use crate::shared::preview::clip_utf16;
@@ -139,9 +141,15 @@ pub fn list_job_summaries(
         }
         page.insert("running_total".to_string(), json!(snap.running_total));
         page.insert("active_total".to_string(), json!(snap.active_total));
-        page.insert("running_background".to_string(), json!(snap.running_background));
+        page.insert(
+            "running_background".to_string(),
+            json!(snap.running_background),
+        );
         page.insert("limit".to_string(), json!(MAX_BACKGROUND_JOBS));
-        page.insert("active_process_limit".to_string(), json!(MAX_ACTIVE_PROCESSES));
+        page.insert(
+            "active_process_limit".to_string(),
+            json!(MAX_ACTIVE_PROCESSES),
+        );
         page.insert("jobs".to_string(), Value::Array(jobs.to_vec()));
         if let Some(logs) = logs {
             page.insert("logs".to_string(), Value::Array(logs.to_vec()));
@@ -161,7 +169,11 @@ pub fn list_job_summaries(
         .clamp(1, MAX_RETAINED_JOBS);
 
     let mut job_rows: Vec<Value> = Vec::new();
-    let mut log_rows: Option<Vec<Value>> = if req.include_logs { Some(Vec::new()) } else { None };
+    let mut log_rows: Option<Vec<Value>> = if req.include_logs {
+        Some(Vec::new())
+    } else {
+        None
+    };
     let mut last_seq = req.cursor;
 
     for entry in entries {
@@ -178,7 +190,8 @@ pub fn list_job_summaries(
         }
         if let Some(ref target_cwd) = req.cwd
             && entry.cwd() != target_cwd.as_str()
-            && directory_key(entry.cwd(), entry.runtime()) != directory_key(target_cwd, entry.runtime())
+            && directory_key(entry.cwd(), entry.runtime())
+                != directory_key(target_cwd, entry.runtime())
         {
             continue;
         }
@@ -395,7 +408,9 @@ mod tests {
             None,
         );
         assert_eq!(p1["jobs"].as_array().unwrap().len(), 1);
-        let cur1 = p1["next_cursor"].as_u64().expect("page 1 must have next_cursor");
+        let cur1 = p1["next_cursor"]
+            .as_u64()
+            .expect("page 1 must have next_cursor");
 
         let p2 = list_job_summaries(
             &reg,
@@ -409,7 +424,9 @@ mod tests {
         );
         assert_eq!(p2["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(p2["jobs"][0]["job_id"], j2.job_id);
-        let cur2 = p2["next_cursor"].as_u64().expect("page 2 must have next_cursor");
+        let cur2 = p2["next_cursor"]
+            .as_u64()
+            .expect("page 2 must have next_cursor");
 
         let p3 = list_job_summaries(
             &reg,

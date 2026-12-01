@@ -9,7 +9,11 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
         commands: vec![],
         ..BatchRequest::default()
     };
-    assert!(prepare_batch_items(&empty).unwrap_err().contains("commands"));
+    assert!(
+        prepare_batch_items(&empty)
+            .unwrap_err()
+            .contains("commands")
+    );
 
     let bad_conc = BatchRequest {
         commands: vec![BatchCommandItem {
@@ -79,7 +83,10 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
 #[test]
 fn eight_maximal_failure_summaries_fit_inside_4kib_screen() {
     let long_name = "测试命令名称".repeat(20);
-    let long_diag = format!("\x1b[31merror line 1\n\x07{}\x1b[0m", "错误详情\"\\".repeat(30));
+    let long_diag = format!(
+        "\x1b[31merror line 1\n\x07{}\x1b[0m",
+        "错误详情\"\\".repeat(30)
+    );
 
     let summaries: Vec<Value> = (0..MAX_BATCH_COMMANDS)
         .map(|idx| {

@@ -8,7 +8,10 @@ fn validates_program_names_and_includes_field_in_errors() {
     );
     assert_eq!(check_program_name("git", "doctor --which").unwrap(), "git");
     let max_len = "a".repeat(255);
-    assert_eq!(check_program_name(&max_len, "doctor.which").unwrap(), max_len);
+    assert_eq!(
+        check_program_name(&max_len, "doctor.which").unwrap(),
+        max_len
+    );
 
     let too_long = "a".repeat(256);
     for bad in [
@@ -187,11 +190,9 @@ async fn diagnoses_real_local_tcp_listener_with_current_pid() {
     assert_eq!(families[0].family, "ipv4");
     assert_eq!(families[1].family, "ipv6");
     assert!(families.iter().all(|f| f.available));
-    let hit = diag
-        .port_listeners
-        .listeners
-        .iter()
-        .find(|entry| entry.pid == self_pid && entry.protocol == "tcp4" && entry.address == "127.0.0.1");
+    let hit = diag.port_listeners.listeners.iter().find(|entry| {
+        entry.pid == self_pid && entry.protocol == "tcp4" && entry.address == "127.0.0.1"
+    });
     assert!(
         hit.is_some(),
         "expected current PID {self_pid} in listeners: {:?}",
@@ -225,10 +226,14 @@ async fn diagnoses_real_file_locks_for_open_and_missing_files() {
     assert!(diag.total.is_some());
     assert!(diag.owners.is_some());
 
-    let missing = std::env::temp_dir().join(format!("gitbash-diag-missing-{}.tmp", uuid::Uuid::new_v4()));
+    let missing =
+        std::env::temp_dir().join(format!("gitbash-diag-missing-{}.tmp", uuid::Uuid::new_v4()));
     let missing_diag = diagnose_file_locks(&missing, CancellationToken::new()).await;
     assert!(!missing_diag.ok);
-    assert_eq!(missing_diag.error_code, Some(ErrorCode::FileLockQueryFailed));
+    assert_eq!(
+        missing_diag.error_code,
+        Some(ErrorCode::FileLockQueryFailed)
+    );
     assert!(missing_diag.hint.is_some());
 }
 

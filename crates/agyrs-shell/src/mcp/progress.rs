@@ -140,12 +140,21 @@ mod tests {
         let sink: NotificationSink = Arc::new(|_, _| {});
         let cancel = CancellationToken::new();
         assert!(McpHeartbeat::from_token(None, Arc::clone(&sink), cancel.clone()).is_none());
-        assert!(McpHeartbeat::from_token(Some(Value::Null), Arc::clone(&sink), cancel.clone()).is_none());
         assert!(
-            McpHeartbeat::from_token(Some(Value::Bool(true)), Arc::clone(&sink), cancel.clone()).is_none()
+            McpHeartbeat::from_token(Some(Value::Null), Arc::clone(&sink), cancel.clone())
+                .is_none()
         );
-        assert!(McpHeartbeat::from_token(Some(json!({})), Arc::clone(&sink), cancel.clone()).is_none());
-        assert!(McpHeartbeat::from_token(Some(json!("tok-1")), Arc::clone(&sink), cancel.clone()).is_some());
+        assert!(
+            McpHeartbeat::from_token(Some(Value::Bool(true)), Arc::clone(&sink), cancel.clone())
+                .is_none()
+        );
+        assert!(
+            McpHeartbeat::from_token(Some(json!({})), Arc::clone(&sink), cancel.clone()).is_none()
+        );
+        assert!(
+            McpHeartbeat::from_token(Some(json!("tok-1")), Arc::clone(&sink), cancel.clone())
+                .is_some()
+        );
         assert!(McpHeartbeat::from_token(Some(json!(42)), sink, cancel).is_some());
     }
 
@@ -154,7 +163,10 @@ mod tests {
         let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let sent_clone = Arc::clone(&sent);
         let sink: NotificationSink = Arc::new(move |method, params| {
-            sent_clone.lock().unwrap().push((method.to_string(), params));
+            sent_clone
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params));
         });
         let cancel = CancellationToken::new();
         let hb = McpHeartbeat::with_interval(json!("p1"), sink, cancel, Duration::from_secs(60));

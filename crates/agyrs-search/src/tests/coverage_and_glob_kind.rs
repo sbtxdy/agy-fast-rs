@@ -46,8 +46,14 @@ async fn oversized_file_reports_incomplete_scan_banner_and_skip_note() {
         q1.contains("skipped 1 oversized file (>2 MiB): big/huge.txt"),
         "missing oversized skip note in q1:\n{q1}"
     );
-    assert!(q1.contains("50 MiB cap"), "missing 50 MiB hint in q1:\n{q1}");
-    assert!(q1.contains("(no matches)"), "missing no matches in q1:\n{q1}");
+    assert!(
+        q1.contains("50 MiB cap"),
+        "missing 50 MiB hint in q1:\n{q1}"
+    );
+    assert!(
+        q1.contains("(no matches)"),
+        "missing no matches in q1:\n{q1}"
+    );
 
     assert!(
         q2.contains("  1: OVERSIZED_NEEDLE"),
@@ -163,8 +169,9 @@ async fn max_results_truncation_does_not_report_incomplete_scan() {
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     assert!(
-        out.text
-            .contains("[truncated at 2 matches; 5 files total (4 omitted); omitted dirs: src/ (4)]"),
+        out.text.contains(
+            "[truncated at 2 matches; 5 files total (4 omitted); omitted dirs: src/ (4)]"
+        ),
         "expected normal content truncation with total files and omitted dirs:\n{}",
         out.text
     );
@@ -234,7 +241,10 @@ async fn glob_kind_directory_all_and_validation() {
     assert!(q1.contains("packages/empty_dir/"), "q1:\n{q1}");
     assert!(q1.contains("packages/beta/sub/"), "q1:\n{q1}");
     assert!(!q1.contains("index.ts"), "q1 must exclude files:\n{q1}");
-    assert!(!q1.contains("node_modules"), "q1 must skip ignored dirs:\n{q1}");
+    assert!(
+        !q1.contains("node_modules"),
+        "q1 must skip ignored dirs:\n{q1}"
+    );
 
     assert!(q2.contains("packages/alpha/ (dir)"), "q2:\n{q2}");
     assert!(q2.contains("packages/beta/ (dir)"), "q2:\n{q2}");
@@ -245,7 +255,10 @@ async fn glob_kind_directory_all_and_validation() {
     );
 
     assert!(q3.contains("packages/empty_dir/ (dir)"), "q3:\n{q3}");
-    assert!(q3.contains("packages/alpha/index.ts (1 line, "), "q3:\n{q3}");
+    assert!(
+        q3.contains("packages/alpha/index.ts (1 line, "),
+        "q3:\n{q3}"
+    );
     assert!(!q3.contains("node_modules"), "q3:\n{q3}");
 
     assert!(q4.contains("(no directories matched)"), "q4:\n{q4}");
@@ -267,7 +280,11 @@ async fn glob_kind_directory_all_and_validation() {
         analyzer,
     )
     .await;
-    assert!(typed_out.is_error, "expected typed kind rejection:\n{}", typed_out.text);
+    assert!(
+        typed_out.is_error,
+        "expected typed kind rejection:\n{}",
+        typed_out.text
+    );
     assert!(
         typed_out
             .text
@@ -339,7 +356,10 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
     for name in names {
         ws.write_file(
             &format!("{prefix}/{name}"),
-            &format!("fn handle_{}() {{ BASE_TOKEN }}\nlet done = true;\n", name.trim_end_matches(".rs")),
+            &format!(
+                "fn handle_{}() {{ BASE_TOKEN }}\nlet done = true;\n",
+                name.trim_end_matches(".rs")
+            ),
         );
     }
 
@@ -428,7 +448,11 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
     )
     .await;
 
-    assert!(!budget_out.is_error, "unexpected error: {}", budget_out.text);
+    assert!(
+        !budget_out.is_error,
+        "unexpected error: {}",
+        budget_out.text
+    );
     assert!(
         budget_out.text.len() <= budget_cfg.inline_max_bytes,
         "budget output {}B exceeded {}B",

@@ -6,12 +6,11 @@ use std::collections::HashSet;
 use std::path::Path;
 use tree_sitter::Node;
 
-use super::analysis::{
-    MAX_AST_ANALYSIS_BYTES, WalkControl, has_interpolation_child, walk_tree_preorder,
-};
 use super::extract::{parse_tree_for_lang, strip_quotes};
 use super::js_exports::unwrap_js_parens;
-use crate::lightweight::markup::extract_sfc_script_blocks;
+use super::noise::has_interpolation_child;
+use super::walk::{MAX_AST_ANALYSIS_BYTES, WalkControl, walk_tree_preorder};
+use crate::sfc::extract_sfc_script_blocks;
 
 pub(crate) fn collect_imports_from_root(
     lang: FileLang,
@@ -120,7 +119,7 @@ fn static_string_specifier(node: Node<'_>, src: &[u8], lang: FileLang) -> Option
 
 // ---------- TS / TSX / JS ----------
 
-pub(super) fn collect_ts_js_imports(
+pub(crate) fn collect_ts_js_imports(
     root: Node<'_>,
     src: &[u8],
     lang: FileLang,
@@ -233,7 +232,11 @@ fn expand_rust_use_tree(root: Node<'_>, src: &[u8]) -> Vec<String> {
                     format!("{base}::*")
                 });
             }
-            "self" => out.push(if prefix.is_empty() { "self".to_string() } else { prefix }),
+            "self" => out.push(if prefix.is_empty() {
+                "self".to_string()
+            } else {
+                prefix
+            }),
             "identifier" | "crate" | "super" | "metavariable" | "scoped_identifier" => {
                 let full = join_rust_path(&prefix, &clean_path_whitespace(node_text(node, src)));
                 if !full.is_empty() {
@@ -389,9 +392,10 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
             WalkControl::SkipChildren
         }
         "scoped_identifier" | "scoped_type_identifier" => {
-            if !node.parent().is_some_and(|p| {
-                matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier")
-            }) && is_pure_rust_scoped_path(node)
+            if !node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
+                && is_pure_rust_scoped_path(node)
             {
                 let raw = clean_path_whitespace(node_text(node, src));
                 if is_valid_rust_qualified_path(&raw)
@@ -461,7 +465,14 @@ fn collect_python_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModu
                     } else {
                         let sep = if needs_dot_sep { "." } else { "" };
                         for item in imported_names {
-                            push_import(out, format!("{base}{sep}{item}"), "import", node, 0, false);
+                            push_import(
+                                out,
+                                format!("{base}{sep}{item}"),
+                                "import",
+                                node,
+                                0,
+                                false,
+                            );
                         }
                     }
                 }

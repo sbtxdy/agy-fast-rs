@@ -493,7 +493,11 @@ pub(crate) fn plan_hunks_for_content(
         let beyond_eof = hunk.start_line.is_some_and(|s| s > actual_line_count)
             || hunk.end_line.is_some_and(|e| e > actual_line_count);
         let eof_note = if beyond_eof {
-            let line_word = if actual_line_count == 1 { "line" } else { "lines" };
+            let line_word = if actual_line_count == 1 {
+                "line"
+            } else {
+                "lines"
+            };
             format!(" (file has {actual_line_count} {line_word})")
         } else {
             String::new()
@@ -650,12 +654,20 @@ fn detect_local_span_eol(
     }
     for (i, &b) in bytes.iter().enumerate().skip(raw_end) {
         if b == b'\n' {
-            return if i > 0 && bytes[i - 1] == b'\r' { "\r\n" } else { "\n" };
+            return if i > 0 && bytes[i - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            };
         }
     }
     for i in (0..raw_start).rev() {
         if bytes[i] == b'\n' {
-            return if i > 0 && bytes[i - 1] == b'\r' { "\r\n" } else { "\n" };
+            return if i > 0 && bytes[i - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            };
         }
     }
     fallback_eol

@@ -5,7 +5,7 @@ mod format;
 pub(crate) mod graph;
 pub(crate) mod resolve;
 
-use crate::common::{
+use crate::workspace_io::{
     read_bounded_text, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::args::{
@@ -135,7 +135,12 @@ fn has_package_json_workspaces(dir: &Path) -> bool {
     read_bounded_text(&dir.join("package.json"), MAX_ROOT_PROBE_BYTES).is_some_and(|content| {
         serde_json::from_str::<Value>(&content)
             .ok()
-            .is_some_and(|v| matches!(v.get("workspaces"), Some(Value::Array(_) | Value::Object(_))))
+            .is_some_and(|v| {
+                matches!(
+                    v.get("workspaces"),
+                    Some(Value::Array(_) | Value::Object(_))
+                )
+            })
     })
 }
 
@@ -323,9 +328,7 @@ pub(crate) fn detect_dep_graph_root(start_cwd: &Path, resolved_targets: &[PathBu
                 workspace_candidate = Some(dir.to_path_buf());
                 break;
             }
-        } else if nearest_manifest.is_none()
-            && has_project_manifest(dir)
-            && all_targets_under(dir)
+        } else if nearest_manifest.is_none() && has_project_manifest(dir) && all_targets_under(dir)
         {
             nearest_manifest = Some(dir.to_path_buf());
         }
@@ -381,7 +384,6 @@ fn is_dep_graph_source_path(path: &Path, ast_analyzer: &dyn AstAnalyzer) -> bool
 }
 
 fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>) -> ToolOutput {
-
     // Step 1: Collect repository file index (filenames only — fast metadata pass).
     let walked = walk_repo_files(
         &opts.root,

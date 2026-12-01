@@ -101,7 +101,8 @@ impl ToolFilter {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     return Err(
-                        "--eager-tools requires at least one enabled tool name or `none`.".to_string()
+                        "--eager-tools requires at least one enabled tool name or `none`."
+                            .to_string(),
                     );
                 }
                 if trimmed.eq_ignore_ascii_case("none") {
@@ -230,7 +231,8 @@ mod tests {
         assert!(body.starts_with("# agyrs-shell"));
         assert!(!body.contains("\nname: agyrs-shell"));
 
-        let crlf_sample = "---\r\nname: agyrs-shell\r\ndescription: demo\r\n---\r\n\r\n# agyrs-shell\r\nbody\r\n";
+        let crlf_sample =
+            "---\r\nname: agyrs-shell\r\ndescription: demo\r\n---\r\n\r\n# agyrs-shell\r\nbody\r\n";
         assert_eq!(strip_frontmatter(crlf_sample), "# agyrs-shell\r\nbody");
     }
 
@@ -251,8 +253,11 @@ mod tests {
         assert_eq!(default.enabled_tools(), TOOL_NAMES);
         assert_eq!(default.eager_tools(), EAGER_TOOLS);
 
-        let diag_only =
-            ToolFilter::parse(Some("file_locks, port_listeners, doctor, doctor"), Some("NONE")).unwrap();
+        let diag_only = ToolFilter::parse(
+            Some("file_locks, port_listeners, doctor, doctor"),
+            Some("NONE"),
+        )
+        .unwrap();
         assert_eq!(
             diag_only.enabled_tools(),
             &["doctor", "port_listeners", "file_locks"]

@@ -111,7 +111,10 @@ mod tests {
         assert!(!Runtime::Python.supports_login());
 
         assert_eq!(Runtime::Bash.doctor_command(false), "doctor");
-        assert_eq!(Runtime::Bash.doctor_command(true), "agyrs-shell doctor --json");
+        assert_eq!(
+            Runtime::Bash.doctor_command(true),
+            "agyrs-shell doctor --json"
+        );
         assert_eq!(Runtime::Wsl.doctor_command(false), "wsl_doctor");
         assert_eq!(
             Runtime::Wsl.doctor_command(true),

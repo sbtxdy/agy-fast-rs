@@ -106,7 +106,13 @@ fn pack_tail_indices(
     (chosen_rev, text)
 }
 
-fn head_tail_fold_with_joiner(line: &str, avail: usize, joiner: &str, min_head: usize, min_tail: usize) -> String {
+fn head_tail_fold_with_joiner(
+    line: &str,
+    avail: usize,
+    joiner: &str,
+    min_head: usize,
+    min_tail: usize,
+) -> String {
     let content_avail = avail.saturating_sub(joiner.chars().count());
     let head_chars = ((content_avail * 28) / 100).max(min_head);
     let tail_chars = content_avail.saturating_sub(head_chars).max(min_tail);
@@ -137,14 +143,22 @@ fn compact_single_oversized_error_line(line: &str, line_idx: usize, limit_chars:
     if avail >= max_folded_marker.chars().count() + 24 {
         let content_avail = avail - max_folded_marker.chars().count();
         let head = slice_safe_chars(line, ((content_avail * 28) / 100).max(8));
-        let tail = slice_safe_chars_tail(line, content_avail.saturating_sub(head.chars().count()).max(16));
-        let omitted = line_chars.saturating_sub(head.chars().count() + tail.chars().count()).max(1);
+        let tail = slice_safe_chars_tail(
+            line,
+            content_avail.saturating_sub(head.chars().count()).max(16),
+        );
+        let omitted = line_chars
+            .saturating_sub(head.chars().count() + tail.chars().count())
+            .max(1);
         return format!("{prefix}{head} ... [truncated: folded {omitted} chars] ... {tail}");
     }
     if avail <= 7 {
         return format!("{prefix}{}", slice_safe_chars_tail(line, avail));
     }
-    format!("{prefix}{}", head_tail_fold_with_joiner(line, avail, " ... ", 1, 1))
+    format!(
+        "{prefix}{}",
+        head_tail_fold_with_joiner(line, avail, " ... ", 1, 1)
+    )
 }
 
 fn join_head_and_tail_clamped(
@@ -393,7 +407,11 @@ fn summarize_passing_output(combined: &str) -> String {
     }
 
     if cargo_targets > 0 {
-        let target_word = if cargo_targets == 1 { "target" } else { "targets" };
+        let target_word = if cargo_targets == 1 {
+            "target"
+        } else {
+            "targets"
+        };
         let mut agg = format!(
             "{cargo_targets} {target_word}: {cargo_passed} passed, {cargo_failed} failed, {cargo_ignored} ignored"
         );
@@ -404,8 +422,14 @@ fn summarize_passing_output(combined: &str) -> String {
             let _ = write!(agg, ", {cargo_filtered} filtered out");
         }
         let mut out = vec![agg];
-        let tail_start = other_summaries.len().saturating_sub(MAX_CARGO_EXTRA_SUMMARY_LINES);
-        out.extend(other_summaries[tail_start..].iter().map(ToString::to_string));
+        let tail_start = other_summaries
+            .len()
+            .saturating_sub(MAX_CARGO_EXTRA_SUMMARY_LINES);
+        out.extend(
+            other_summaries[tail_start..]
+                .iter()
+                .map(ToString::to_string),
+        );
         return out.join("\n");
     }
 
@@ -675,7 +699,11 @@ mod tests {
         lines.push("error: FINAL_SUMMARY_TOKEN".to_string());
 
         let compacted = compact_long_failure_lines(&lines, 600);
-        assert!(compacted.chars().count() <= 600, "len={}", compacted.chars().count());
+        assert!(
+            compacted.chars().count() <= 600,
+            "len={}",
+            compacted.chars().count()
+        );
         assert!(
             compacted.contains("FIRST_ROOT_CAUSE_TOKEN"),
             "lost first root cause:\n{compacted}"
@@ -714,7 +742,11 @@ mod tests {
 
         let tight = render_prepared_to_bytes(&prepared, 160, 160);
         assert!(tight.len() <= 160, "bytes={}", tight.len());
-        assert!(tight.chars().count() <= 160, "chars={}", tight.chars().count());
+        assert!(
+            tight.chars().count() <= 160,
+            "chars={}",
+            tight.chars().count()
+        );
     }
 
     #[test]
@@ -777,8 +809,14 @@ mod tests {
         let prepared = prepare_compact_command_output(&vitest, "", Some(0), false, None);
         assert_eq!(prepared.kind, PreparedKind::PassSummary);
         let rendered = render_prepared_to_bytes(&prepared, 4_000, 9_600);
-        assert!(rendered.chars().count() > 320, "clamped at 320:\n{rendered}");
-        assert!(rendered.contains("Test Files  25 passed (25)"), "{rendered}");
+        assert!(
+            rendered.chars().count() > 320,
+            "clamped at 320:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Test Files  25 passed (25)"),
+            "{rendered}"
+        );
         assert!(rendered.contains("Tests  150 passed (150)"), "{rendered}");
         assert!(rendered.contains("Duration  1.45s"), "{rendered}");
         assert!(!rendered.contains("module_0.test.ts"), "{rendered}");
@@ -837,8 +875,16 @@ mod tests {
         node_test.push_str("ℹ tests 25\nℹ suites 4\nℹ pass 25\nℹ fail 0\nℹ duration_ms 142.5\n");
         let node_prep = prepare_compact_command_output(&node_test, "", Some(0), false, None);
         assert_eq!(node_prep.kind, PreparedKind::PassSummary);
-        assert!(node_prep.body_text.contains("ℹ pass 25"), "{}", node_prep.body_text);
-        assert!(node_prep.body_text.contains("ℹ fail 0"), "{}", node_prep.body_text);
+        assert!(
+            node_prep.body_text.contains("ℹ pass 25"),
+            "{}",
+            node_prep.body_text
+        );
+        assert!(
+            node_prep.body_text.contains("ℹ fail 0"),
+            "{}",
+            node_prep.body_text
+        );
         assert!(
             node_prep.body_text.contains("ℹ duration_ms 142.5"),
             "{}",

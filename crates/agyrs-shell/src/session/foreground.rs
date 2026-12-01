@@ -3,7 +3,8 @@
 //! completion or handoff settlement.
 
 use crate::exec::{
-    ExitSnapshot, ForegroundOutcome, Heartbeat, KillReason, ProcessHandle, launch, run_with_foreground_budget,
+    ExitSnapshot, ForegroundOutcome, Heartbeat, KillReason, ProcessHandle, launch,
+    run_with_foreground_budget,
 };
 use crate::jobs::JobMode;
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
@@ -110,7 +111,8 @@ impl TrackedHandles {
             let mut st = self.lock();
             st.in_flight.remove(&key);
             if let Some(handle) = live_descendant {
-                st.foreground_descendants.retain(|_, h| h.has_live_descendants());
+                st.foreground_descendants
+                    .retain(|_, h| h.has_live_descendants());
                 if st.closed {
                     Some(handle)
                 } else {
@@ -185,7 +187,13 @@ impl ExecutionService {
         fg_opts: ForegroundRunOpts,
     ) -> (Value, bool, Option<DeferredScreenLog>) {
         let slot = match self
-            .acquire_foreground_slot(req, admitted, &call.cancel, call.heartbeat, fg_opts.one_shot)
+            .acquire_foreground_slot(
+                req,
+                admitted,
+                &call.cancel,
+                call.heartbeat,
+                fg_opts.one_shot,
+            )
             .await
         {
             Ok(slot) => slot,
@@ -215,15 +223,25 @@ impl ExecutionService {
             ForegroundOutcome::Completed(snapshot) => {
                 self.settle_foreground_completed(req, admitted, active, snapshot, &fg_opts)
             }
-            ForegroundOutcome::HandedOff { .. } if fg_opts.one_shot || self.shutdown.is_cancelled() => {
-                self.settle_aborted_handoff(req, admitted, active, &fg_opts).await
+            ForegroundOutcome::HandedOff { .. }
+                if fg_opts.one_shot || self.shutdown.is_cancelled() =>
+            {
+                self.settle_aborted_handoff(req, admitted, active, &fg_opts)
+                    .await
             }
             ForegroundOutcome::HandedOff {
                 timed_out,
                 kill_failed,
             } => {
-                self.settle_foreground_handoff(req, admitted, active, &fg_opts, timed_out, kill_failed)
-                    .await
+                self.settle_foreground_handoff(
+                    req,
+                    admitted,
+                    active,
+                    &fg_opts,
+                    timed_out,
+                    kill_failed,
+                )
+                .await
             }
         }
     }
@@ -349,7 +367,11 @@ impl ExecutionService {
             },
         );
         self.emit_foreground_finish_audit(admitted, req, &handle, &snapshot, &assembly.payload);
-        (assembly.payload, assembly.clean_success, assembly.deferred_log)
+        (
+            assembly.payload,
+            assembly.clean_success,
+            assembly.deferred_log,
+        )
     }
 
     async fn settle_foreground_handoff(
@@ -414,8 +436,10 @@ impl ExecutionService {
             sf_rec.status = Some("running".to_string());
             sf_rec.job_id = Some(job.job_id.clone());
             sf_rec.pid = Some(job.pid());
-            sf_rec.reason =
-                Some("Process tree stop failed before handoff; process may still be running.".to_string());
+            sf_rec.reason = Some(
+                "Process tree stop failed before handoff; process may still be running."
+                    .to_string(),
+            );
             spawn_session_audit(&self.audit_target, sf_rec);
         }
 
@@ -554,7 +578,9 @@ mod tests {
     use super::*;
     use crate::env::detect_bash;
     use crate::exec::{ExecOptions, LaunchRequest, Runtime};
-    use crate::jobs::{AuditTarget, JobListRequest, JobRegistry, RegistryLimits, list_job_summaries};
+    use crate::jobs::{
+        AuditTarget, JobListRequest, JobRegistry, RegistryLimits, list_job_summaries,
+    };
     use crate::session::admission::StaticWorkspaceProvider;
     use crate::session::service::ExecutionServiceConfig;
     use std::path::Path;
@@ -583,7 +609,8 @@ mod tests {
 
     #[tokio::test]
     async fn tracked_handles_after_drain_for_close_rejects_new_in_flight_and_descendants() {
-        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await else {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
+        else {
             return;
         };
         let cwd = std::env::temp_dir();
@@ -632,8 +659,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settle_foreground_handoff_during_close_stops_process_discards_job_and_returns_server_closed() {
-        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await else {
+    async fn settle_foreground_handoff_during_close_stops_process_discards_job_and_returns_server_closed()
+     {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
+        else {
             return;
         };
         let cwd = std::env::temp_dir();

@@ -149,7 +149,13 @@ fn flatten_ast_symbols(
         });
 
         if has_children {
-            flatten_ast_symbols(&sym.children, lines, lang, Some(qualified_name.as_str()), out);
+            flatten_ast_symbols(
+                &sym.children,
+                lines,
+                lang,
+                Some(qualified_name.as_str()),
+                out,
+            );
         }
     }
 }

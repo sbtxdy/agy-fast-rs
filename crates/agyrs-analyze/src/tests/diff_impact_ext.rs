@@ -1,9 +1,7 @@
 use super::{TempDirGuard, run_git_sync};
 use crate::diff_impact::diff_parse::FileDiffStatus;
 use crate::diff_impact::format::{DiffImpactRenderInput, format_diff_impact_output};
-use crate::diff_impact::git::{
-    BaseRefSpec, build_diff_pathspec_args, validate_git_base_ref,
-};
+use crate::diff_impact::git::{BaseRefSpec, build_diff_pathspec_args, validate_git_base_ref};
 use crate::diff_impact::signature::{
     extract_signature_fingerprint, extract_signature_fingerprint_with_lang,
 };
@@ -91,7 +89,10 @@ fn signature_fingerprint_handles_rust_lifetimes_char_literals_long_sigs_and_mult
         extract_signature_fingerprint_with_lang(&long_sig_a, 1, 15, Some(FileLang::Rust));
     let (long_b, long_end_b) =
         extract_signature_fingerprint_with_lang(&long_sig_b, 1, 15, Some(FileLang::Rust));
-    assert_ne!(long_a, long_b, "param change on line 8 must change signature");
+    assert_ne!(
+        long_a, long_b,
+        "param change on line 8 must change signature"
+    );
     assert!(long_a.contains("where T: Clone + 'a, U: Send + 'a"));
     assert_eq!((long_end_a, long_end_b), (13, 13));
 
@@ -121,7 +122,7 @@ fn signature_fingerprint_handles_rust_lifetimes_char_literals_long_sigs_and_mult
 
 #[tokio::test]
 async fn diff_impact_rust_lifetime_body_edit_is_not_sig_changed_and_python_multiline_decorator_works()
-{
+ {
     let dir = TempDirGuard::new("diff-impact-b6-sig");
     run_git_sync(dir.path(), &["init"]);
 
@@ -190,7 +191,9 @@ def handle_order(order_id: int, dry_run: bool = False) -> str:
     );
     assert!(
         out.text.contains("handle_order [SIG CHANGED]")
-            && out.text.contains("before: def handle_order(order_id: int) -> str:")
+            && out
+                .text
+                .contains("before: def handle_order(order_id: int) -> str:")
             && out
                 .text
                 .contains("after:  def handle_order(order_id: int, dry_run: bool = False) -> str:"),
@@ -274,7 +277,9 @@ async fn diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_
     let mut initial_api = String::new();
     let mut updated_api = String::new();
     for i in 0..15 {
-        initial_api.push_str(&format!("pub fn breaking_sym_{i:02}(x: i32) -> i32 {{ x }}\n"));
+        initial_api.push_str(&format!(
+            "pub fn breaking_sym_{i:02}(x: i32) -> i32 {{ x }}\n"
+        ));
         updated_api.push_str(&format!(
             "pub fn breaking_sym_{i:02}(x: i32, y: i32) -> i32 {{ x + y }}\n"
         ));
@@ -322,10 +327,19 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
     let dir = TempDirGuard::new("diff-impact-f2-worktree");
     run_git_sync(dir.path(), &["init"]);
 
-    dir.write("src/upstream.rs", "pub fn upstream_fn(a: i32) -> i32 { a }\n");
-    dir.write("src/committed.rs", "pub fn committed_fn(a: i32) -> i32 { a }\n");
+    dir.write(
+        "src/upstream.rs",
+        "pub fn upstream_fn(a: i32) -> i32 { a }\n",
+    );
+    dir.write(
+        "src/committed.rs",
+        "pub fn committed_fn(a: i32) -> i32 { a }\n",
+    );
     dir.write("src/staged.rs", "pub fn staged_fn(a: i32) -> i32 { a }\n");
-    dir.write("src/unstaged.rs", "pub fn unstaged_fn(a: i32) -> i32 { a }\n");
+    dir.write(
+        "src/unstaged.rs",
+        "pub fn unstaged_fn(a: i32) -> i32 { a }\n",
+    );
     run_git_sync(dir.path(), &["add", "."]);
     run_git_sync(dir.path(), &["commit", "-m", "base"]);
     run_git_sync(dir.path(), &["branch", "-M", "main"]);
@@ -400,7 +414,10 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
         analyzer.clone(),
     )
     .await;
-    assert!(staged_err.is_error, "expected error for ...WORKTREE + staged");
+    assert!(
+        staged_err.is_error,
+        "expected error for ...WORKTREE + staged"
+    );
 
     let missing_ref = run_diff_impact(
         json!({ "base": "no-such-branch...WORKTREE" }),
@@ -462,7 +479,11 @@ async fn diff_impact_ranks_confirmed_importer_usage_above_unrelated_files_and_pu
         .lines()
         .filter(|l| l.starts_with("- src/"))
         .collect();
-    assert_eq!(hit_lines.len(), 3, "expected 3 top-ranked callers:\n{callers}");
+    assert_eq!(
+        hit_lines.len(),
+        3,
+        "expected 3 top-ranked callers:\n{callers}"
+    );
     assert!(
         hit_lines[0].contains("src/zzz_real_caller.ts:3: return computeTax(250);"),
         "expected confirmed importer actual usage to rank #1 ahead of alphabetical aaa_noise files and pure imports:\n{callers}"

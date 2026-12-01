@@ -10,14 +10,14 @@ mod wsl_doctor;
 
 pub use doctor::{
     DOCTOR_TOOLS, DoctorQuery, DoctorReport, HomeEncodingCheck, JobObjectCheck, PathConversionInfo,
-    SearchPathInfo, WhichLookup, WhichShell, WindowsHostChecks, available_tool_names, compact_doctor_value,
-    diagnose_host,
+    SearchPathInfo, WhichLookup, WhichShell, WindowsHostChecks, available_tool_names,
+    compact_doctor_value, diagnose_host,
 };
 pub use system_checks::{
     ExcludedPortFamily, ExcludedPortRange, FileLockOwnerEntry, FileLocksDiagnosis, PidSummary,
-    PortListenerEntry, PortListenersDiagnosis, PortListenersTable, build_pid_summary, check_file_lock_path,
-    check_program_name, diagnose_file_locks, diagnose_port_listeners, host_error_hint,
-    parse_netsh_excluded_ranges,
+    PortListenerEntry, PortListenersDiagnosis, PortListenersTable, build_pid_summary,
+    check_file_lock_path, check_program_name, diagnose_file_locks, diagnose_port_listeners,
+    host_error_hint, parse_netsh_excluded_ranges,
 };
 pub use tracker::DiagnosticsTracker;
 pub use wsl_doctor::{WslDoctorDetails, WslDoctorReport, diagnose_wsl};

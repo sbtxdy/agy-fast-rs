@@ -297,6 +297,10 @@ fn ast_filter_preserves_matches_when_supported_source_is_unreadable() {
     let filter = AstBatchFilter::new(&query, &analyzer, &caches);
     let (_f_noise, _f_defs, f_refs) = filter.filter_file_lines(&missing_rs, &mut lines);
 
-    assert_eq!(lines.len(), 1, "unreadable AST source must not drop matches");
+    assert_eq!(
+        lines.len(),
+        1,
+        "unreadable AST source must not drop matches"
+    );
     assert_eq!(f_refs, 0);
 }

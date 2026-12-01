@@ -4,7 +4,9 @@
 
 use crate::env::shared_stat_info;
 use crate::session::{WorkspaceDefault, WorkspaceError, WorkspaceFuture, WorkspaceProvider};
-use crate::shared::limits::{ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS};
+use crate::shared::limits::{
+    ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
+};
 use crate::shared::settings::{configured_default_cwd, is_cwd_required};
 use crate::shared::win_path::{has_drive_root_prefix, is_bare_drive, is_network_path};
 use std::future::Future;
@@ -20,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 pub type RootsFetcherFuture = Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send>>;
 
 /// Async callback fetching workspace root URIs from the connected MCP client.
-pub type RootsFetcher = Arc<dyn Fn(Duration, CancellationToken) -> RootsFetcherFuture + Send + Sync>;
+pub type RootsFetcher =
+    Arc<dyn Fn(Duration, CancellationToken) -> RootsFetcherFuture + Send + Sync>;
 
 #[derive(Debug, Clone)]
 struct WorkspaceOutcome {
@@ -156,7 +159,12 @@ impl McpWorkspaceResolver {
     }
 
     /// Deduplicate session-level fallback warnings by `(path, fallback_reason, configured)`.
-    pub fn should_warn_fallback(&self, path: &Path, fallback_reason: &str, configured: bool) -> bool {
+    pub fn should_warn_fallback(
+        &self,
+        path: &Path,
+        fallback_reason: &str,
+        configured: bool,
+    ) -> bool {
         let key = format!("{}|{}|{}", path.display(), fallback_reason, configured);
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.warned_fallback.as_deref() == Some(key.as_str()) {
@@ -222,7 +230,12 @@ impl McpWorkspaceResolver {
                 return Err(WorkspaceError::Cancelled);
             }
             if !self.inner.supports_roots.load(Ordering::Acquire) {
-                let is_closed = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+                let is_closed = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .closed;
                 if is_closed {
                     return Err(WorkspaceError::Closed);
                 }
@@ -343,10 +356,11 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
                     let (tx, rx) = oneshot::channel();
                     let check_cancel = lookup.cancel.clone();
                     tokio::spawn(async move {
-                        let verified = match shared_stat_info(path.clone(), stat_budget, check_cancel).await {
-                            Ok(Some(info)) if info.is_dir => Some(path),
-                            _ => None,
-                        };
+                        let verified =
+                            match shared_stat_info(path.clone(), stat_budget, check_cancel).await {
+                                Ok(Some(info)) if info.is_dir => Some(path),
+                                _ => None,
+                            };
                         let _ = tx.send(verified);
                     });
                     rx
@@ -367,7 +381,11 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
         } else if st.generation != lookup.generation {
             LookupSignal::Superseded
         } else {
-            if st.inflight.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &lookup)) {
+            if st
+                .inflight
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &lookup))
+            {
                 st.inflight = None;
             }
             if outcome.fallback_reason.is_none() {
@@ -699,7 +717,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_changed_extends_verified_ttl_invalidates_immediately_and_keeps_short_fallback_ttl() {
+    async fn list_changed_extends_verified_ttl_invalidates_immediately_and_keeps_short_fallback_ttl()
+     {
         let dir_a = std::env::temp_dir().join(format!("gbm-ws-lc-a-{}", uuid::Uuid::new_v4()));
         let dir_b = std::env::temp_dir().join(format!("gbm-ws-lc-b-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir_a).unwrap();

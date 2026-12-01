@@ -71,8 +71,14 @@ mod tests {
             }),
             PathBuf::from(r"E:\Windir")
         );
-        assert_eq!(windows_root_from(|_| None::<&str>), PathBuf::from(r"C:\Windows"));
-        assert_eq!(windows_root_from(|_| Some("   ")), PathBuf::from(r"C:\Windows"));
+        assert_eq!(
+            windows_root_from(|_| None::<&str>),
+            PathBuf::from(r"C:\Windows")
+        );
+        assert_eq!(
+            windows_root_from(|_| Some("   ")),
+            PathBuf::from(r"C:\Windows")
+        );
     }
 
     #[test]
@@ -81,7 +87,9 @@ mod tests {
         assert_eq!(sys32, PathBuf::from(r"C:\Windows").join("System32"));
         assert_eq!(
             cmd_executable_from(|_| Some(r"C:\Windows")),
-            PathBuf::from(r"C:\Windows").join("System32").join("cmd.exe")
+            PathBuf::from(r"C:\Windows")
+                .join("System32")
+                .join("cmd.exe")
         );
         assert!(wsl_executable().ends_with("wsl.exe"));
     }

@@ -25,11 +25,13 @@ pub use proc_info::{ProcessMetadata, query_process_metadata};
 pub use registry::{RegistryPathSnapshot, read_registry_paths};
 pub use reparse::read_link_or_app_exec_target;
 pub use spawn::{
-    SpawnSpec, SpawnedProcess, is_process_alive, quote_win32_arg, resolve_working_directory, spawn_process,
-    spawn_process_no_console, terminate_process_handle, wait_process_handle, wait_process_handle_timeout,
+    SpawnSpec, SpawnedProcess, is_process_alive, quote_win32_arg, resolve_working_directory,
+    spawn_process, spawn_process_no_console, terminate_process_handle, wait_process_handle,
+    wait_process_handle_timeout,
 };
 pub use tcp::{
-    PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, lookup_port_owner, probe_loopback_port_owners,
+    PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, lookup_port_owner,
+    probe_loopback_port_owners,
 };
 
 pub use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -123,6 +125,9 @@ mod tests {
         assert!(is_pid_alive(self_pid));
         let started = process_start_ms(self_pid).expect("self process start time should be Some");
         // Must be a plausible Unix epoch ms after 2020-01-01.
-        assert!(started > 1_577_836_800_000, "unexpected start_ms: {started}");
+        assert!(
+            started > 1_577_836_800_000,
+            "unexpected start_ms: {started}"
+        );
     }
 }

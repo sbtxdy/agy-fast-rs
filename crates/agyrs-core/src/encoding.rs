@@ -459,7 +459,10 @@ enum BoundedBytesRead {
     NotRegularFile,
 }
 
-fn read_file_bytes_bounded(path: &Path, max_bytes: u64) -> Result<BoundedBytesRead, TextEncodingError> {
+fn read_file_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<BoundedBytesRead, TextEncodingError> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(source) => {
@@ -685,17 +688,14 @@ mod tests {
         ));
 
         // End-to-end bounded file read with Auto GB18030 fallback and size cap.
-        let dir = std::env::temp_dir().join(format!(
-            "agyrs-core-enc-auto-gb-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-core-enc-auto-gb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir enc test dir");
         let file = dir.join("gb.txt");
         std::fs::write(&file, &gbk_bytes).expect("write gb file");
 
-        let read_ok =
-            read_text_file_bounded_auto_gb(&file, 1024, RequestedEncoding::Auto, true)
-                .expect("bounded auto gb read");
+        let read_ok = read_text_file_bounded_auto_gb(&file, 1024, RequestedEncoding::Auto, true)
+            .expect("bounded auto gb read");
         assert_eq!(
             read_ok,
             BoundedTextRead::Ok(DecodedText {
@@ -704,9 +704,8 @@ mod tests {
                 raw_content: "函数 中文注释".to_string(),
             })
         );
-        let too_large =
-            read_text_file_bounded_auto_gb(&file, 2, RequestedEncoding::Auto, true)
-                .expect("too large check");
+        let too_large = read_text_file_bounded_auto_gb(&file, 2, RequestedEncoding::Auto, true)
+            .expect("too large check");
         assert_eq!(too_large, BoundedTextRead::TooLarge(gbk_bytes.len() as u64));
         let not_reg = read_text_file_bounded_auto_gb(&dir, 1024, RequestedEncoding::Auto, true)
             .expect("directory is not regular file");

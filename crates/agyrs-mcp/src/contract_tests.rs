@@ -109,7 +109,10 @@ fn registry_tools_filter_and_cli_help_stay_aligned() {
 #[test]
 fn mcp_schema_bounds_match_domain_ssot_constants() {
     let search = registered_schema_by_name("batch_search");
-    assert_eq!(search["properties"]["queries"]["maxItems"], MAX_QUERIES_PER_CALL);
+    assert_eq!(
+        search["properties"]["queries"]["maxItems"],
+        MAX_QUERIES_PER_CALL
+    );
     let q_props = &search["properties"]["queries"]["items"]["properties"];
     assert_eq!(q_props["contextLines"]["maximum"], MAX_CONTEXT_LINES);
     assert_eq!(q_props["maxResults"]["minimum"], MIN_MAX_RESULTS);
@@ -121,7 +124,10 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
 
     let edits = registered_schema_by_name("apply_edits");
     assert_eq!(edits["properties"]["edits"]["maxItems"], MAX_EDITS_PER_CALL);
-    assert_eq!(edits["properties"]["verifyTimeoutSec"]["maximum"], MCP_CALL_BUDGET_SEC);
+    assert_eq!(
+        edits["properties"]["verifyTimeoutSec"]["maximum"],
+        MCP_CALL_BUDGET_SEC
+    );
     let verify_obj = apply_edits_verify_object_schema(&edits);
     assert_eq!(verify_obj["properties"]["timeoutSec"]["minimum"], 1);
     assert_eq!(
@@ -147,9 +153,18 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
     );
 
     let dep_graph = registered_schema_by_name("dep_graph");
-    assert_eq!(dep_graph["properties"]["paths"]["maxItems"], MAX_DEP_GRAPH_PATHS);
-    assert_eq!(dep_graph["properties"]["depth"]["minimum"], MIN_DEP_GRAPH_DEPTH);
-    assert_eq!(dep_graph["properties"]["depth"]["maximum"], MAX_DEP_GRAPH_DEPTH);
+    assert_eq!(
+        dep_graph["properties"]["paths"]["maxItems"],
+        MAX_DEP_GRAPH_PATHS
+    );
+    assert_eq!(
+        dep_graph["properties"]["depth"]["minimum"],
+        MIN_DEP_GRAPH_DEPTH
+    );
+    assert_eq!(
+        dep_graph["properties"]["depth"]["maximum"],
+        MAX_DEP_GRAPH_DEPTH
+    );
 
     for spec in TOOL_SPECS {
         let def = (spec.build_definition)(DEFAULT_INLINE_MAX_BYTES);
@@ -438,7 +453,6 @@ fn mcp_schema_byte_budgets_stay_bounded() {
     );
 }
 
-
 #[test]
 fn apply_edits_cwd_inference_ignores_null_rename_to() {
     use agyrs_core::paths::resolve_tool_cwd;
@@ -598,8 +612,9 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
         "apply_edits edit entry schema properties drifted from EDIT_ENTRY_KEYS"
     );
 
-    let hunk_schema_keys =
-        collect_props(&apply_schema["properties"]["edits"]["items"]["properties"]["hunks"]["items"]);
+    let hunk_schema_keys = collect_props(
+        &apply_schema["properties"]["edits"]["items"]["properties"]["hunks"]["items"],
+    );
     let hunk_whitelist: BTreeSet<&str> = agyrs_edits::HUNK_KEYS.iter().copied().collect();
     assert_eq!(
         hunk_schema_keys, hunk_whitelist,
@@ -638,8 +653,8 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             "{rel} must be UTF-8 without BOM"
         );
         let len = raw.len();
-        let text = String::from_utf8(raw)
-            .unwrap_or_else(|e| panic!("{rel} must be valid UTF-8: {e}"));
+        let text =
+            String::from_utf8(raw).unwrap_or_else(|e| panic!("{rel} must be valid UTF-8: {e}"));
         (text, len)
     };
 
@@ -706,8 +721,9 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str())
         })
         .collect();
-    let expected_eager: BTreeSet<&str> =
-        ["apply_edits", "batch_search", "quick_outline"].into_iter().collect();
+    let expected_eager: BTreeSet<&str> = ["apply_edits", "batch_search", "quick_outline"]
+        .into_iter()
+        .collect();
     assert_eq!(
         eager_tools, expected_eager,
         "plugin/mcp_config.template.json eager tool set drifted"
@@ -755,7 +771,13 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             "plugin/rules/AGENTS.windows.md missing expected routing token '{required}'"
         );
     }
-    for removed in ["compact_mode", "request_status", "request_id", "agy-fast", "gitbash-mcp"] {
+    for removed in [
+        "compact_mode",
+        "request_status",
+        "request_id",
+        "agy-fast",
+        "gitbash-mcp",
+    ] {
         assert!(
             !win_rule.contains(removed),
             "plugin/rules/AGENTS.windows.md must not reference removed/legacy token '{removed}'"
@@ -777,7 +799,12 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             skill_names.insert(name);
         }
     }
-    for expected_skill in ["agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell"] {
+    for expected_skill in [
+        "agyrs-recon",
+        "agyrs-atomic-refactor",
+        "agyrs-cli",
+        "agyrs-shell",
+    ] {
         assert!(
             skill_names.contains(expected_skill),
             "expected skill directory skills/{expected_skill} missing (found: {skill_names:?})"

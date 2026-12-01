@@ -9,8 +9,8 @@ use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
 };
-use ignore::{WalkBuilder, WalkState};
 use ignore::gitignore::GitignoreBuilder;
+use ignore::{WalkBuilder, WalkState};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -60,7 +60,6 @@ pub struct WalkResult {
     pub skipped_errors: usize,
     pub skipped_samples: Vec<String>,
 }
-
 
 pub(crate) fn path_ignored_by_ancestor_gitignore(search_root: &Path, base_cwd: &Path) -> bool {
     let git_root = find_git_root(search_root);
@@ -159,10 +158,7 @@ where
         };
     let in_git_repo = find_git_root(opts.search_root).is_some();
 
-    let effective_depth = opts
-        .max_depth
-        .unwrap_or(MAX_WALK_DEPTH)
-        .min(MAX_WALK_DEPTH);
+    let effective_depth = opts.max_depth.unwrap_or(MAX_WALK_DEPTH).min(MAX_WALK_DEPTH);
     let mut builder = WalkBuilder::new(opts.search_root);
     builder
         .max_depth(Some(effective_depth))
@@ -272,9 +268,10 @@ where
                 let display_rel = filter_rel_prefix
                     .as_deref()
                     .map(|prefix| format!("{prefix}/{clean_rel}"));
-                if filter_exclude_filters.iter().any(|gf| {
-                    gf.excludes_dir(clean_rel, display_rel.as_deref(), filter_files_only)
-                }) {
+                if filter_exclude_filters
+                    .iter()
+                    .any(|gf| gf.excludes_dir(clean_rel, display_rel.as_deref(), filter_files_only))
+                {
                     return false;
                 }
             }

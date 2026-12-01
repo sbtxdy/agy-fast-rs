@@ -115,11 +115,18 @@ fn inspect_rename_source(
             )]);
         }
         Err(err) => {
-            return Err(vec![format!("{}: {}", item.rel_path, format_io_error(&err))]);
+            return Err(vec![format!(
+                "{}: {}",
+                item.rel_path,
+                format_io_error(&err)
+            )]);
         }
     };
     if src_lst.is_dir() {
-        return Err(vec![format!("{}: refusing to rename a directory", item.rel_path)]);
+        return Err(vec![format!(
+            "{}: refusing to rename a directory",
+            item.rel_path
+        )]);
     }
 
     let is_symlink = src_lst.file_type().is_symlink();
@@ -270,12 +277,18 @@ fn plan_same_key_rename(
                 return;
             }
             Ok(lst) if !lst.is_file() && !lst.file_type().is_symlink() => {
-                errors.push(format!("{}: not a regular file (cannot rename)", item.rel_path));
+                errors.push(format!(
+                    "{}: not a regular file (cannot rename)",
+                    item.rel_path
+                ));
                 return;
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                errors.push(format!("{}: file does not exist (cannot rename)", item.rel_path));
+                errors.push(format!(
+                    "{}: file does not exist (cannot rename)",
+                    item.rel_path
+                ));
                 return;
             }
             Err(err) => {

@@ -59,7 +59,10 @@ pub(crate) fn read_and_plan_text_hunks(
             if e.kind() == io::ErrorKind::PermissionDenied
                 && fs::metadata(src_path).is_ok_and(|m| m.is_dir())
             {
-                return Err(vec![format!("{}: target path is a directory", item.rel_path)]);
+                return Err(vec![format!(
+                    "{}: target path is a directory",
+                    item.rel_path
+                )]);
             }
             return Err(vec![format!("{}: {}", item.rel_path, format_io_error(&e))]);
         }
@@ -68,7 +71,10 @@ pub(crate) fn read_and_plan_text_hunks(
         .metadata()
         .map_err(|e| vec![format!("{}: {}", item.rel_path, format_io_error(&e))])?;
     if meta.is_dir() {
-        return Err(vec![format!("{}: target path is a directory", item.rel_path)]);
+        return Err(vec![format!(
+            "{}: target path is a directory",
+            item.rel_path
+        )]);
     }
     check_max_edit_file_size(&item.rel_path, meta.len()).map_err(|e| vec![e])?;
     let mut raw_bytes = Vec::with_capacity((meta.len() as usize).saturating_add(1));
@@ -90,7 +96,10 @@ pub(crate) fn read_and_plan_text_hunks(
                 } else {
                     "hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true"
                 };
-                return Err(vec![format!("{}: file is not valid UTF-8 ({detail})", item.rel_path)]);
+                return Err(vec![format!(
+                    "{}: file is not valid UTF-8 ({detail})",
+                    item.rel_path
+                )]);
             }
             return Err(vec![format!("{}: {msg}", item.rel_path)]);
         }
@@ -137,7 +146,11 @@ pub(crate) fn read_and_plan_text_hunks(
         is_no_op,
         applied_matches: planned.applied_matches,
         line_delta,
-        match_notes: if is_no_op { Vec::new() } else { planned.match_notes },
+        match_notes: if is_no_op {
+            Vec::new()
+        } else {
+            planned.match_notes
+        },
         normalized_original,
         new_normalized: planned.new_normalized,
     })
@@ -185,7 +198,10 @@ pub(crate) fn plan_delete_entry(
     let lst = match fs::symlink_metadata(&actual_path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            errors.push(format!("{}: file does not exist (cannot delete)", item.rel_path));
+            errors.push(format!(
+                "{}: file does not exist (cannot delete)",
+                item.rel_path
+            ));
             return;
         }
         Err(err) => {
@@ -282,7 +298,11 @@ fn inspect_existing_create_target(
             Err(err) => return Err(format!("{}: {}", item.rel_path, format_io_error(&err))),
         }
         if !item.overwrite {
-            let kind = if is_dangling { "dangling symlink" } else { "symlink" };
+            let kind = if is_dangling {
+                "dangling symlink"
+            } else {
+                "symlink"
+            };
             return Err(format!(
                 "{}: {kind} already exists (set overwrite: true to replace it)",
                 item.rel_path
@@ -332,7 +352,8 @@ pub(crate) fn plan_create_entry(
     } else {
         match inspect_existing_create_target(item, confirmed_vacated_keys) {
             Ok(info) => {
-                if info.exists && let Some(actual) = resolve_actual_disk_path(&item.write_target_path)
+                if info.exists
+                    && let Some(actual) = resolve_actual_disk_path(&item.write_target_path)
                 {
                     write_target_path = actual;
                 }
@@ -401,7 +422,12 @@ pub(crate) fn plan_batch_entries(
         plan_delete_entry(item, &mut plans, &mut confirmed_vacated_keys, &mut errors);
     }
     if !renames.is_empty() {
-        plan_rename_batch(&renames, &mut plans, &mut confirmed_vacated_keys, &mut errors);
+        plan_rename_batch(
+            &renames,
+            &mut plans,
+            &mut confirmed_vacated_keys,
+            &mut errors,
+        );
     }
     if hunks.len() >= 2 {
         let planned_hunks: Vec<Result<PlannedWrite, Vec<String>>> = hunks

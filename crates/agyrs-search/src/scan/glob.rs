@@ -57,9 +57,7 @@ fn format_glob_walk_result(
     budget: &QueryBudget,
 ) -> String {
     let rel_prefix = relative_prefix(base_cwd, search_root);
-    let external_base = rel_prefix
-        .is_none()
-        .then(|| abs_posix_display(search_root));
+    let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
     let mut sorted_files = walked.files.clone();
     sorted_files.sort();
     if query.sort_by == SortBy::Mtime {
@@ -80,7 +78,11 @@ fn format_glob_walk_result(
     let resolved = resolve_base_display(&display_refs, external_base.as_deref());
     let base_line = format_base_header(resolved.base_label.as_deref());
     let stripped_sub = resolved.stripped_sub;
-    let short_displays: Vec<String> = resolved.display_paths.into_iter().map(str::to_string).collect();
+    let short_displays: Vec<String> = resolved
+        .display_paths
+        .into_iter()
+        .map(str::to_string)
+        .collect();
 
     let raw_items: Vec<StatItem> = full_displays
         .into_iter()

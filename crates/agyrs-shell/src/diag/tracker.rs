@@ -122,8 +122,10 @@ impl DiagnosticsTracker {
         default_cwd: Option<PathBuf>,
         request_cancel: CancellationToken,
     ) -> DoctorReport {
-        self.run_tracked(request_cancel, |cancel| diagnose_host(query, default_cwd, cancel))
-            .await
+        self.run_tracked(request_cancel, |cancel| {
+            diagnose_host(query, default_cwd, cancel)
+        })
+        .await
     }
 
     /// Run `wsl_doctor` under session tracking.
@@ -133,8 +135,10 @@ impl DiagnosticsTracker {
         default_cwd: Option<&Path>,
         request_cancel: CancellationToken,
     ) -> WslDoctorReport {
-        self.run_tracked(request_cancel, |cancel| diagnose_wsl(cwd, default_cwd, cancel))
-            .await
+        self.run_tracked(request_cancel, |cancel| {
+            diagnose_wsl(cwd, default_cwd, cancel)
+        })
+        .await
     }
 
     /// Run `port_listeners` under session tracking.
@@ -171,7 +175,11 @@ impl DiagnosticsTracker {
             tokio::pin!(notified);
             // Register waiter before reading active count so a concurrent drop cannot slip past.
             notified.as_mut().enable();
-            let remaining = self.inner.lock().unwrap_or_else(|e| e.into_inner()).active_count;
+            let remaining = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_count;
             if remaining == 0 {
                 return;
             }

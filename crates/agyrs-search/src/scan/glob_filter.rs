@@ -412,8 +412,7 @@ pub fn parse_glob_filter_for_kind(
             } else {
                 None
             };
-            let dir_prune_matcher = if negated
-                && let Some(dir_prefix) = pattern.strip_suffix("/**")
+            let dir_prune_matcher = if negated && let Some(dir_prefix) = pattern.strip_suffix("/**")
             {
                 let dir_prefix = dir_prefix.trim_end_matches('/');
                 if dir_prefix.is_empty() {
@@ -515,10 +514,7 @@ fn path_prefixes_overlap(a: &str, b: &str) -> bool {
     let b_segs: Vec<&str> = b.split('/').filter(|s| !s.is_empty()).collect();
     !a_segs.is_empty()
         && !b_segs.is_empty()
-        && a_segs
-            .iter()
-            .zip(b_segs.iter())
-            .all(|(sa, sb)| eq(sa, sb))
+        && a_segs.iter().zip(b_segs.iter()).all(|(sa, sb)| eq(sa, sb))
 }
 
 pub fn build_glob_path_mismatch_hint(

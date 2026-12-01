@@ -7,7 +7,9 @@ use crate::diag::PidSummary;
 use crate::jobs::StreamSelection;
 use crate::shared::limits::COMPACT_SCREEN_BYTES;
 use crate::shared::present::{PresentOptions, present_to_json_string, present_value};
-use crate::shared::settings::{configured_preview_bytes, is_structured_content_enabled, use_compact};
+use crate::shared::settings::{
+    configured_preview_bytes, is_structured_content_enabled, use_compact,
+};
 use serde_json::{Map, Value, json};
 
 /// Returns `Some(4096)` when the active connection is in 4 KiB compact text-only mode
@@ -40,13 +42,25 @@ pub(crate) fn present_mcp_payload(
 ) -> Value {
     present_value(
         payload,
-        PresentOptions::new(compact, omit_unselected_cursors, stream_name(selected_stream)),
+        PresentOptions::new(
+            compact,
+            omit_unselected_cursors,
+            stream_name(selected_stream),
+        ),
     )
 }
 
-fn wrap_presented_text(text: String, presented: Value, is_error: bool, include_structured: bool) -> Value {
+fn wrap_presented_text(
+    text: String,
+    presented: Value,
+    is_error: bool,
+    include_structured: bool,
+) -> Value {
     let mut out = Map::new();
-    out.insert("content".to_string(), json!([{ "type": "text", "text": text }]));
+    out.insert(
+        "content".to_string(),
+        json!([{ "type": "text", "text": text }]),
+    );
     if is_error {
         out.insert("isError".to_string(), Value::Bool(true));
     } else if include_structured {
@@ -156,7 +170,8 @@ mod tests {
         let err = tool_error_json(json!({ "ok": false, "hint": "timed out" }), Some(true));
         assert_eq!(err["isError"], Value::Bool(true));
         assert!(err.get("structuredContent").is_none());
-        let body: Value = serde_json::from_str(err["content"][0]["text"].as_str().unwrap()).unwrap();
+        let body: Value =
+            serde_json::from_str(err["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["ok"], Value::Bool(false));
         assert_eq!(body["hint"], Value::String("timed out".to_string()));
         assert!(body.get("error_code").is_none());

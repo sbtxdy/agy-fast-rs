@@ -37,7 +37,11 @@ fn redacts_url_credentials_across_common_schemes() {
             redacted.contains("://[REDACTED]@"),
             "failed to mask URL: {url} -> {redacted}"
         );
-        assert!(!redacted.contains("pass") && !redacted.contains("s3cr3t") && !redacted.contains("mysecret"));
+        assert!(
+            !redacted.contains("pass")
+                && !redacted.contains("s3cr3t")
+                && !redacted.contains("mysecret")
+        );
     }
 
     // Password containing `@`
@@ -96,10 +100,14 @@ fn redacts_bearer_basic_api_tokens_jwt_and_pem_keys() {
     for (cmd, secret) in samples {
         let out = redact_command(cmd, "bash");
         assert!(!out.contains(secret), "secret leaked in {cmd} -> {out}");
-        assert!(out.contains("[REDACTED]"), "missing mask for {cmd} -> {out}");
+        assert!(
+            out.contains("[REDACTED]"),
+            "missing mask for {cmd} -> {out}"
+        );
     }
 
-    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----";
+    let pem =
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----";
     assert_eq!(redact_command(pem, "bash"), "[REDACTED]");
 }
 
@@ -127,13 +135,21 @@ fn redacts_assignments_options_and_ambiguous_cli_operands() {
             "mytool --auth [REDACTED]",
             "bash",
         ),
-        (format!("curl --user reader:{marker}"), "curl [REDACTED]", "bash"),
+        (
+            format!("curl --user reader:{marker}"),
+            "curl [REDACTED]",
+            "bash",
+        ),
         (
             format!("curl -u reader:{marker} https://example.test"),
             "curl [REDACTED]",
             "bash",
         ),
-        (format!("redis-cli -a {marker}"), "redis-cli [REDACTED]", "bash"),
+        (
+            format!("redis-cli -a {marker}"),
+            "redis-cli [REDACTED]",
+            "bash",
+        ),
         (
             format!("echo {marker} | docker login --password-stdin"),
             "[REDACTED]",
@@ -185,7 +201,9 @@ fn redacts_assignments_options_and_ambiguous_cli_operands() {
             "pwsh",
         ),
         (
-            format!("\"C:\\Program Files\\node.exe\" worker.cjs \"first\nlast\" --password {marker}"),
+            format!(
+                "\"C:\\Program Files\\node.exe\" worker.cjs \"first\nlast\" --password {marker}"
+            ),
             "\"C:\\Program Files\\node.exe\" worker.cjs \"first\nlast\" --password [REDACTED]",
             "bash",
         ),
@@ -197,7 +215,10 @@ fn redacts_assignments_options_and_ambiguous_cli_operands() {
     }
 
     let ambiguous = [
-        ("bash", format!("echo {marker} | gh auth login --with-token")),
+        (
+            "bash",
+            format!("echo {marker} | gh auth login --with-token"),
+        ),
         ("bash", format!("az keyvault secret set --value={marker}")),
         (
             "bash",
@@ -219,7 +240,10 @@ fn preserves_ordinary_commands_paths_sql_and_public_config_values() {
         ("git status --short", "bash"),
         ("docker ps -a", "bash"),
         ("curl https://example.test/status", "bash"),
-        ("curl -H \"Accept: application/json\" https://example.com", "bash"),
+        (
+            "curl -H \"Accept: application/json\" https://example.com",
+            "bash",
+        ),
         ("curl --user-agent ua https://example.com", "bash"),
         ("npm config get cache", "bash"),
         ("aws s3 ls", "bash"),
@@ -247,12 +271,18 @@ fn preserves_ordinary_commands_paths_sql_and_public_config_values() {
         (r"dir C:\Users\demo\Documents\project", "bash"),
     ];
     for (cmd, shell) in safe_cases {
-        assert_eq!(redact_command(cmd, shell), cmd, "should not alter safe command");
+        assert_eq!(
+            redact_command(cmd, shell),
+            cmd,
+            "should not alter safe command"
+        );
     }
 
     // Mixed public and secret values on the same line: public survives, secret is masked.
     assert_eq!(
-        redact_text("TOKEN_EXPIRES_IN=3600 TOKEN_TYPE=Bearer AWS_DEFAULT_OUTPUT=json TOKEN=secret-val"),
+        redact_text(
+            "TOKEN_EXPIRES_IN=3600 TOKEN_TYPE=Bearer AWS_DEFAULT_OUTPUT=json TOKEN=secret-val"
+        ),
         "TOKEN_EXPIRES_IN=3600 TOKEN_TYPE=Bearer AWS_DEFAULT_OUTPUT=json TOKEN=[REDACTED]"
     );
 }
@@ -351,8 +381,16 @@ fn redacts_escaped_quotes_outer_quoted_assignments_and_unspaced_separators() {
             "cd app;MY_SECRET=hunter2 ./run",
             "cd app;MY_SECRET=[REDACTED] ./run",
         ),
-        ("bash", "echo ok&&API_KEY=hunter2", "echo ok&&API_KEY=[REDACTED]"),
-        ("bash", "echo ok||API_KEY=hunter2", "echo ok||API_KEY=[REDACTED]"),
+        (
+            "bash",
+            "echo ok&&API_KEY=hunter2",
+            "echo ok&&API_KEY=[REDACTED]",
+        ),
+        (
+            "bash",
+            "echo ok||API_KEY=hunter2",
+            "echo ok||API_KEY=[REDACTED]",
+        ),
         (
             "bash",
             "echo ok|API_KEY=hunter2 ./run",
@@ -378,7 +416,10 @@ fn redacts_escaped_quotes_outer_quoted_assignments_and_unspaced_separators() {
     for (shell, cmd, expected) in cases {
         let actual = redact_command(cmd, shell);
         assert_eq!(actual, expected, "for command: {cmd}");
-        assert!(!actual.contains(secret), "secret leaked in {cmd} -> {actual}");
+        assert!(
+            !actual.contains(secret),
+            "secret leaked in {cmd} -> {actual}"
+        );
     }
 
     // Reverse guard check on exact prompt example and empty assignment before separator.
@@ -386,7 +427,10 @@ fn redacts_escaped_quotes_outer_quoted_assignments_and_unspaced_separators() {
         redact_command(r#"API_KEY="abc\"def" && cargo test --release"#, "bash"),
         "API_KEY=[REDACTED] && cargo test --release"
     );
-    assert_eq!(redact_command("API_KEY=;echo ok", "bash"), "API_KEY=;echo ok");
+    assert_eq!(
+        redact_command("API_KEY=;echo ok", "bash"),
+        "API_KEY=;echo ok"
+    );
 
     // Backticks inside double quotes are NOT escape characters in bash/wsl or generic text
     // (only in PowerShell): command substitution and SQL backticks must not swallow trailing secrets.

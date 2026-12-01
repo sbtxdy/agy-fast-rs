@@ -41,7 +41,9 @@ impl FileFingerprint {
     }
 
     pub fn from_path(path: &Path) -> Option<Self> {
-        std::fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| Self::from_metadata(&m))
     }
 }
 
@@ -443,22 +445,46 @@ mod tests {
         let path_b = PathBuf::from("/virtual/lru/b.rs");
         let path_c = PathBuf::from("/virtual/lru/c.rs");
 
-        cache.put_outline(&path_a, fp, Arc::clone(&payload), Arc::new(vec![sample_symbol("a")]));
-        cache.put_outline(&path_b, fp, Arc::clone(&payload), Arc::new(vec![sample_symbol("b")]));
+        cache.put_outline(
+            &path_a,
+            fp,
+            Arc::clone(&payload),
+            Arc::new(vec![sample_symbol("a")]),
+        );
+        cache.put_outline(
+            &path_b,
+            fp,
+            Arc::clone(&payload),
+            Arc::new(vec![sample_symbol("b")]),
+        );
         // Touch A so B becomes the least-recently-used entry.
         assert!(cache.get_outline(&path_a, fp).is_some());
 
         // Inserting C pushes total bytes over budget; LRU eviction must drop B while keeping A & C.
-        cache.put_outline(&path_c, fp, Arc::clone(&payload), Arc::new(vec![sample_symbol("c")]));
+        cache.put_outline(
+            &path_c,
+            fp,
+            Arc::clone(&payload),
+            Arc::new(vec![sample_symbol("c")]),
+        );
 
         assert!(
             cache.approx_bytes() <= 2_400,
             "cache bytes {} must stay within budget",
             cache.approx_bytes()
         );
-        assert!(cache.get_outline(&path_b, fp).is_none(), "oldest entry B must be evicted");
-        assert!(cache.get_outline(&path_a, fp).is_some(), "recently touched A must remain");
-        assert!(cache.get_outline(&path_c, fp).is_some(), "newest entry C must remain");
+        assert!(
+            cache.get_outline(&path_b, fp).is_none(),
+            "oldest entry B must be evicted"
+        );
+        assert!(
+            cache.get_outline(&path_a, fp).is_some(),
+            "recently touched A must remain"
+        );
+        assert!(
+            cache.get_outline(&path_c, fp).is_some(),
+            "newest entry C must remain"
+        );
     }
 
     #[test]
@@ -476,7 +502,12 @@ mod tests {
         };
 
         // Populate outline with fp1.
-        cache.put_outline(&path, fp1, Arc::from("fn v1() {}"), Arc::new(vec![sample_symbol("v1")]));
+        cache.put_outline(
+            &path,
+            fp1,
+            Arc::from("fn v1() {}"),
+            Arc::new(vec![sample_symbol("v1")]),
+        );
         assert!(cache.get_outline(&path, fp1).is_some());
         assert!(cache.get_outline(&path, fp2).is_none());
 
@@ -583,7 +614,11 @@ mod tests {
         // Delete file first, then invalidate via alternate/non-canonical path: must still evict!
         std::fs::remove_file(&file).expect("remove file");
         let invalidate_arg = if cfg!(windows) {
-            PathBuf::from(file.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+            PathBuf::from(
+                file.to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase(),
+            )
         } else {
             messy_path
         };

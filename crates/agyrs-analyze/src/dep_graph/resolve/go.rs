@@ -1,7 +1,7 @@
 //! Go package import resolution and multi-module `go.mod` discovery.
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, clean_specifier};
-use crate::common::read_bounded_text;
+use crate::workspace_io::read_bounded_text;
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -141,7 +141,12 @@ impl ImportResolver {
                 .filter_map(|entry| {
                     let dir = match_go_module_dir(entry, &cleaned)?;
                     let enclosing = is_in_mod_dir(&entry.mod_dir, source_rel);
-                    Some((entry.module_prefix.len(), enclosing, entry.mod_dir.len(), dir))
+                    Some((
+                        entry.module_prefix.len(),
+                        enclosing,
+                        entry.mod_dir.len(),
+                        dir,
+                    ))
                 })
                 .collect();
             candidates.sort_by(|a, b| {

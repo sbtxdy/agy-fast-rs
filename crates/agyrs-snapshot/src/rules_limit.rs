@@ -137,7 +137,10 @@ pub(crate) fn format_rule_limit_notice(
         .map(|f| format!("{} ({} B)", f.rel_path, format_u64_commas(f.bytes)))
         .collect();
     if oversized.len() > MAX_DISPLAYED_OVERSIZED {
-        items.push(format!("+{} more", oversized.len() - MAX_DISPLAYED_OVERSIZED));
+        items.push(format!(
+            "+{} more",
+            oversized.len() - MAX_DISPLAYED_OVERSIZED
+        ));
     }
     Some(format!(
         "Warning: rule file exceeds {} B Antigravity truncation cap: {} — split or trim to prevent silent truncation",

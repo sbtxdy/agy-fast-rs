@@ -6,8 +6,8 @@ use super::callers_ctor::{
     target_regex_pattern,
 };
 use super::symbols::{FileImpactSummary, SymbolChangeKind};
-use crate::common::{read_bounded_text, walk_repo_files};
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
+use crate::workspace_io::{read_bounded_text, walk_repo_files};
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{detect_file_lang, is_code_file_for_callers};
@@ -254,7 +254,6 @@ fn line_calls_symbol(line: &str, symbol: &str) -> bool {
     }
     false
 }
-
 
 fn is_python_class_def_at(line: &str, match_start: usize) -> bool {
     let Some(before_kw) = line[..match_start].trim_end().strip_suffix("class") else {
@@ -659,5 +658,8 @@ pub(crate) fn scan_callers(
         })
         .collect();
 
-    (reports, walked_truncated || deadline_hit.load(Ordering::Relaxed))
+    (
+        reports,
+        walked_truncated || deadline_hit.load(Ordering::Relaxed),
+    )
 }

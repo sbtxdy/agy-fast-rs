@@ -75,7 +75,11 @@ pub fn detect_watch_mode_hint(command: &str) -> Option<&'static str> {
     None
 }
 
-pub async fn execute_verify_shell(command: &str, cwd: &Path, timeout_ms: u64) -> (ExecOutput, u128) {
+pub async fn execute_verify_shell(
+    command: &str,
+    cwd: &Path,
+    timeout_ms: u64,
+) -> (ExecOutput, u128) {
     let started = Instant::now();
     let mut env_pairs: Vec<(&str, &str)> = Vec::new();
     if !has_env_ci("CI") {

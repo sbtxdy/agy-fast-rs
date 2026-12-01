@@ -1,6 +1,5 @@
 //! Shared per-batch directory walk cache and fused single-pass multi-query text/regex scanner.
 
-use super::decode::{DecodeSkip, decode_bytes_for_search};
 use super::discover::{
     DIR_DISCOVERY_MAX_FILES, TargetFile, build_walk_options, map_walked_display_path,
 };
@@ -16,6 +15,7 @@ use super::glob_filter::{
 use super::matcher::{CompiledMatcher, FileTypeMatcher, compile_matcher};
 use super::walk::{WalkOptions, WalkResult, walk_files};
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches, annotate_enclosing_postpass};
+use crate::decode::{DecodeSkip, decode_bytes_for_search};
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, GlobKind, OutputMode,
     QueryBudget, SearchQuery, SkipTracker, SortBy, abs_posix_display, relative_prefix,
@@ -171,7 +171,8 @@ fn run_single_fallback(
     }) {
         Ok((mut res, mut ast_stats)) => {
             if !item.query.has_ast_filters() {
-                ast_stats = annotate_enclosing_postpass(&item.query, &mut res, ast_analyzer, ast_caches);
+                ast_stats =
+                    annotate_enclosing_postpass(&item.query, &mut res, ast_analyzer, ast_caches);
             }
             let suffix = ast_stats.format_header_suffix();
             let header = if suffix.is_empty() {
@@ -449,8 +450,10 @@ pub(crate) fn run_fused_text_group(
     let mut probe_deadlines: Vec<Option<Instant>> = vec![None; query_count];
     let mut timed_out_in_chunk = vec![false; query_count];
 
-    let indexed_files: Vec<(&TargetFile, u32)> =
-        target_files.iter().zip(file_masks.iter().copied()).collect();
+    let indexed_files: Vec<(&TargetFile, u32)> = target_files
+        .iter()
+        .zip(file_masks.iter().copied())
+        .collect();
 
     for chunk in indexed_files.chunks(SCAN_BATCH_SIZE) {
         if (active_mask | probe_mask) == 0 {
@@ -602,11 +605,10 @@ pub(crate) fn run_fused_text_group(
                         continue;
                     }
                     let ctx = &probe_ctxs[q];
-                    let outcome = with_pooled_searcher(
-                        0,
-                        OutputMode::FilesWithMatches,
-                        |searcher| scan_decoded_content(target, &content, ctx, searcher),
-                    );
+                    let outcome =
+                        with_pooled_searcher(0, OutputMode::FilesWithMatches, |searcher| {
+                            scan_decoded_content(target, &content, ctx, searcher)
+                        });
                     if !matches!(outcome, FileScanOutcome::NoMatch) {
                         out.push((q, true, outcome));
                     }
@@ -688,8 +690,9 @@ pub(crate) fn run_fused_text_group(
                     accumulators[q].probe_incomplete = true;
                     probe_mask &= !bit;
                 } else if probe_remaining[q] == 0 {
-                    let remaining_for_q = per_query_totals[q]
-                        .saturating_sub(accumulators[q].next_unscanned_offset + CONTENT_OMITTED_PROBE_MAX_FILES);
+                    let remaining_for_q = per_query_totals[q].saturating_sub(
+                        accumulators[q].next_unscanned_offset + CONTENT_OMITTED_PROBE_MAX_FILES,
+                    );
                     if remaining_for_q > 0 {
                         accumulators[q].probe_incomplete = true;
                     }

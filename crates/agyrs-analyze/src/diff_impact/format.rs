@@ -3,7 +3,7 @@
 use super::callers::{CallerReport, MAX_CALLER_SCAN_SYMBOLS};
 use super::diff_parse::FileDiffStatus;
 use super::symbols::{FileImpactSummary, SymbolChange, SymbolChangeKind};
-use crate::common::{DualBudget, format_preview_list, pack_lines_with_footer};
+use crate::workspace_io::{DualBudget, format_preview_list, pack_lines_with_footer};
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::paths::extract_common_base_dir;
 use std::fmt::Write as _;
@@ -55,7 +55,10 @@ fn format_symbol_change_line(c: &SymbolChange, include_sig_diff: bool) -> String
             c.kind, c.qualified_name
         ),
         SymbolChangeKind::SignatureChanged { .. } => {
-            format!("- ~ {} {} [SIG CHANGED] ({line_span})\n", c.kind, c.qualified_name)
+            format!(
+                "- ~ {} {} [SIG CHANGED] ({line_span})\n",
+                c.kind, c.qualified_name
+            )
         }
         SymbolChangeKind::BodyChanged => {
             format!("- ~ {} {} [body] ({line_span})\n", c.kind, c.qualified_name)
@@ -131,7 +134,11 @@ fn format_file_summary_oneline(s: &FileImpactSummary, header_path: &str) -> Stri
     if parts.is_empty() {
         format!("- {header_path} ({})", format_file_tags(s))
     } else {
-        format!("- {header_path} ({}): {}", format_file_tags(s), parts.join(", "))
+        format!(
+            "- {header_path} ({}): {}",
+            format_file_tags(s),
+            parts.join(", ")
+        )
     }
 }
 
@@ -230,7 +237,10 @@ fn format_callers_section_budgeted(
     );
 
     if shown_with_hits == with_hits.len() && !zero_hits.is_empty() {
-        let zero_line = format!("\n- (0 callers found: {})", format_preview_list(&zero_hits, 8));
+        let zero_line = format!(
+            "\n- (0 callers found: {})",
+            format_preview_list(&zero_hits, 8)
+        );
         if budget.sub(&out).fits(&zero_line) {
             out.push_str(&zero_line);
         }
@@ -271,7 +281,10 @@ fn format_changed_symbols_full(
     }
     out.push('\n');
     for (idx, s) in summaries.iter().enumerate() {
-        out.push_str(&format_file_summary_full(s, header_path_for(summaries, base_compact, idx)));
+        out.push_str(&format_file_summary_full(
+            s,
+            header_path_for(summaries, base_compact, idx),
+        ));
     }
     out.trim_end().to_string()
 }
@@ -286,8 +299,8 @@ fn format_changed_symbols_budgeted(
         return full;
     }
 
-    let (breaking_indices, other_indices): (Vec<usize>, Vec<usize>) = (0..summaries.len())
-        .partition(|&i| summaries[i].changes.iter().any(is_breaking_change));
+    let (breaking_indices, other_indices): (Vec<usize>, Vec<usize>) =
+        (0..summaries.len()).partition(|&i| summaries[i].changes.iter().any(is_breaking_change));
 
     let mut out = String::from("## Changed Symbols");
     if let Some((base_prefix, _)) = base_compact {
@@ -429,10 +442,13 @@ pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> St
     let has_rename_display = summaries
         .iter()
         .any(|s| s.status == FileDiffStatus::Renamed && s.display_path.contains(" -> "));
-    let base_compact = (!has_rename_display).then(|| {
-        let display_paths: Vec<&str> = summaries.iter().map(|s| s.display_path.as_str()).collect();
-        extract_common_base_dir(&display_paths)
-    }).flatten();
+    let base_compact = (!has_rename_display)
+        .then(|| {
+            let display_paths: Vec<&str> =
+                summaries.iter().map(|s| s.display_path.as_str()).collect();
+            extract_common_base_dir(&display_paths)
+        })
+        .flatten();
 
     let sep = "\n\n";
     let full_changed = format_changed_symbols_full(summaries, base_compact.as_ref());

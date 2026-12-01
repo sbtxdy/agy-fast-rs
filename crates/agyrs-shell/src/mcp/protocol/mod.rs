@@ -23,7 +23,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// MCP protocol versions negotiated during `initialize`.
-pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Fallback MCP protocol version echoed when the client advertises an unknown revision.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -82,7 +83,10 @@ impl RpcError {
         Self::new(JSONRPC_INVALID_REQUEST, msg)
     }
     pub fn method_not_found(method: &str) -> Self {
-        Self::new(JSONRPC_METHOD_NOT_FOUND, format!("Method not found: {method}"))
+        Self::new(
+            JSONRPC_METHOD_NOT_FOUND,
+            format!("Method not found: {method}"),
+        )
     }
     pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self::new(JSONRPC_INVALID_PARAMS, msg)
@@ -234,7 +238,10 @@ impl PeerHandle {
         let (resp_tx, resp_rx) = oneshot::channel();
 
         {
-            let mut pending = self.pending_outbound.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self
+                .pending_outbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if self.shutdown.is_cancelled() {
                 return Err(RpcClientError::Closed);
             }
@@ -326,10 +333,13 @@ enum InboundFrame {
     Response(Map<String, Value>),
 }
 
-fn parse_inbound_frame(buf: &[u8], first_line: &mut bool) -> Result<Option<InboundFrame>, (Value, RpcError)> {
+fn parse_inbound_frame(
+    buf: &[u8],
+    first_line: &mut bool,
+) -> Result<Option<InboundFrame>, (Value, RpcError)> {
     let is_first = std::mem::replace(first_line, false);
-    let raw =
-        std::str::from_utf8(buf).map_err(|_| (Value::Null, RpcError::parse_error("Invalid UTF-8 frame.")))?;
+    let raw = std::str::from_utf8(buf)
+        .map_err(|_| (Value::Null, RpcError::parse_error("Invalid UTF-8 frame.")))?;
     let raw = if is_first {
         raw.strip_prefix('\u{feff}').unwrap_or(raw)
     } else {
@@ -352,7 +362,10 @@ fn parse_inbound_frame(buf: &[u8], first_line: &mut bool) -> Result<Option<Inbou
     if let Some(method_val) = obj.remove("method") {
         let Value::String(method) = method_val else {
             let id = obj.remove("id").unwrap_or(Value::Null);
-            return Err((id, RpcError::invalid_request("JSON-RPC method must be a string.")));
+            return Err((
+                id,
+                RpcError::invalid_request("JSON-RPC method must be a string."),
+            ));
         };
         let params = obj.remove("params");
         if let Some(id) = obj.remove("id") {
@@ -377,7 +390,10 @@ fn parse_inbound_frame(buf: &[u8], first_line: &mut bool) -> Result<Option<Inbou
     }
 
     let id = obj.remove("id").unwrap_or(Value::Null);
-    Err((id, RpcError::invalid_request("Unrecognized JSON-RPC message.")))
+    Err((
+        id,
+        RpcError::invalid_request("Unrecognized JSON-RPC message."),
+    ))
 }
 
 impl PeerDriver {
@@ -505,7 +521,12 @@ impl PeerDriver {
                         });
                     }
                     Ok(Some(InboundFrame::Notification { method, params })) => {
-                        handle_client_notification(handler.as_ref(), &in_flight, &method, params.as_ref());
+                        handle_client_notification(
+                            handler.as_ref(),
+                            &in_flight,
+                            &method,
+                            params.as_ref(),
+                        );
                     }
                     Ok(Some(InboundFrame::Response(obj))) => {
                         route_client_response(&peer.pending_outbound, &obj);
@@ -522,7 +543,10 @@ impl PeerDriver {
         // Transport ended: cancelling `shutdown` automatically cancels every child `req_cancel` token.
         peer.shutdown.cancel();
         {
-            let mut pending = peer.pending_outbound.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = peer
+                .pending_outbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             pending.clear();
         }
 
@@ -749,7 +773,8 @@ mod tests {
     #[tokio::test]
     async fn in_flight_guard_reusing_same_id_does_not_evict_newer_request() {
         // 1. Direct guard invariant: dropping an older seq guard must not remove a newer seq entry.
-        let map: Arc<Mutex<HashMap<RequestIdKey, InFlightEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+        let map: Arc<Mutex<HashMap<RequestIdKey, InFlightEntry>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let key = RequestIdKey::String("dup-id".to_string());
         {
             let mut m = map.lock().unwrap();
@@ -837,7 +862,10 @@ mod tests {
         handler.release_first.notify_one();
         let first_resp = read_json_line(&mut client_reader).await;
         assert_eq!(first_resp["id"], json!("same-id"));
-        assert_eq!(first_resp["result"]["content"][0]["text"], json!("first-done"));
+        assert_eq!(
+            first_resp["result"]["content"][0]["text"],
+            json!("first-done")
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         // Cancelling "same-id" must still reach the newer request.

@@ -3,13 +3,14 @@
 use crate::diag::{DoctorQuery, WhichShell, check_file_lock_path, check_program_name};
 use crate::exec::{ExecOptions, Runtime};
 use crate::jobs::{
-    JobListRequest, JobListStatus, ReadJobRequest, ReadOptions, ReadySpec, StopJobRequest, StopJobsRequest,
-    StreamSelection,
+    JobListRequest, JobListStatus, ReadJobRequest, ReadOptions, ReadySpec, StopJobRequest,
+    StopJobsRequest, StreamSelection,
 };
 use crate::output::StreamEncoding;
 use crate::session::{BatchRequest, ExecuteRequest, JobStartReady};
 use crate::shared::limits::{
-    DEFAULT_JOB_WAIT_MS, MAX_BATCH_COMMANDS, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS, MAX_PORT, MAX_RETAINED_JOBS,
+    DEFAULT_JOB_WAIT_MS, MAX_BATCH_COMMANDS, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS, MAX_PORT,
+    MAX_RETAINED_JOBS,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -299,7 +300,9 @@ pub fn parse_job_wait_args(args: Value) -> Result<(ReadJobRequest, Option<bool>)
         ));
     }
     if parsed.search_resume.is_some()
-        && (parsed.ready.is_none() || parsed.offset_bytes.is_some() || parsed.stderr_offset_bytes.is_some())
+        && (parsed.ready.is_none()
+            || parsed.offset_bytes.is_some()
+            || parsed.stderr_offset_bytes.is_some())
     {
         return Err("Use search_resume with ready, in place of top-level offsets.".to_string());
     }
@@ -334,7 +337,9 @@ pub fn parse_job_list_args(args: Value) -> Result<(JobListRequest, Option<bool>)
     if let Some(ps) = parsed.page_size
         && (ps == 0 || ps > MAX_RETAINED_JOBS)
     {
-        return Err(format!("page_size must be between 1 and {MAX_RETAINED_JOBS}."));
+        return Err(format!(
+            "page_size must be between 1 and {MAX_RETAINED_JOBS}."
+        ));
     }
     let req = JobListRequest {
         status: parsed.status,
@@ -359,7 +364,9 @@ pub fn parse_job_kill_args(
     }
     let graceful_ms = parsed.graceful_ms.unwrap_or(0);
     if graceful_ms > MAX_GRACEFUL_MS {
-        return Err(format!("graceful_ms must be between 0 and {MAX_GRACEFUL_MS}."));
+        return Err(format!(
+            "graceful_ms must be between 0 and {MAX_GRACEFUL_MS}."
+        ));
     }
     let compact = parsed.compact;
     let include_command = Some(include_command_from_compact(compact));

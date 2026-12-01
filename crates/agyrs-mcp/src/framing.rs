@@ -399,17 +399,21 @@ mod framing_tests {
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo_root","arguments":{}}}"#,
             "\n"
         );
-        in_writer.write_all(pipelined.as_bytes()).await.expect("write");
+        in_writer
+            .write_all(pipelined.as_bytes())
+            .await
+            .expect("write");
 
         // Server MUST emit initialize response AND roots/list request (not race past initialize).
         let mut collected = String::new();
         let mut buf = [0u8; 2048];
         let mut saw_roots_req = false;
         for _ in 0..10 {
-            let n = tokio::time::timeout(std::time::Duration::from_secs(2), out_reader.read(&mut buf))
-                .await
-                .expect("timeout")
-                .expect("read");
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(2), out_reader.read(&mut buf))
+                    .await
+                    .expect("timeout")
+                    .expect("read");
             if n == 0 {
                 break;
             }
@@ -422,13 +426,18 @@ mod framing_tests {
                     let dir = std::env::temp_dir();
                     let uri = format!(
                         "file:///{}",
-                        dir.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+                        dir.to_string_lossy()
+                            .replace('\\', "/")
+                            .trim_start_matches('/')
                     );
                     let resp = format!(
                         "{}\n",
                         json!({"jsonrpc": "2.0", "id": req_id, "result": {"roots": [{"uri": uri}]}})
                     );
-                    in_writer.write_all(resp.as_bytes()).await.expect("write roots resp");
+                    in_writer
+                        .write_all(resp.as_bytes())
+                        .await
+                        .expect("write roots resp");
                     saw_roots_req = true;
                     break;
                 }
@@ -437,7 +446,10 @@ mod framing_tests {
                 break;
             }
         }
-        assert!(saw_roots_req, "expected roots/list request, got: {collected}");
+        assert!(
+            saw_roots_req,
+            "expected roots/list request, got: {collected}"
+        );
         drop(in_writer);
         let mut rest = Vec::new();
         out_reader.read_to_end(&mut rest).await.expect("read rest");
@@ -449,16 +461,20 @@ mod framing_tests {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .find(|v| v.get("id") == Some(&json!(2)))
             .expect("tool response");
-        let text = tool_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
-        assert_ne!(text, "none", "pipelined tools/call should have observed roots from initialize");
+        let text = tool_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert_ne!(
+            text, "none",
+            "pipelined tools/call should have observed roots from initialize"
+        );
     }
 
     #[tokio::test]
     async fn ndjson_skips_whitespace_only_lines_without_stalling_buffered_frames() {
         use serde_json::json;
 
-        let mut buf =
-            b"\n\r\n   \n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+        let mut buf = b"\n\r\n   \n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
         match try_extract_frame(&mut buf) {
             ParsedFrame::Payload {
                 bytes,
@@ -501,7 +517,11 @@ mod framing_tests {
             .lines()
             .map(|l| serde_json::from_str(l).expect("json"))
             .collect();
-        assert_eq!(frames.len(), 2, "expected 2 ping responses, got: {frames:?}");
+        assert_eq!(
+            frames.len(),
+            2,
+            "expected 2 ping responses, got: {frames:?}"
+        );
         assert!(frames.iter().any(|f| f["id"] == json!(1)));
         assert!(frames.iter().any(|f| f["id"] == json!(2)));
     }

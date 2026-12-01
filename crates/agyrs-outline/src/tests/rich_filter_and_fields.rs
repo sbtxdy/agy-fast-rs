@@ -54,10 +54,18 @@ macro_rules! local_mac {
     assert!(out.text.contains("[trait] Store"));
     assert!(out.text.contains("[type] Item"));
     assert!(out.text.contains("[fn] load"));
-    assert!(out.text.contains("[impl] Cache"), "must retain Cache container for pub fn open:\n{}", out.text);
+    assert!(
+        out.text.contains("[impl] Cache"),
+        "must retain Cache container for pub fn open:\n{}",
+        out.text
+    );
     assert!(out.text.contains("[fn] open"));
     assert!(!out.text.contains("private_clear"));
-    assert!(!out.text.contains("PrivateOnly"), "private-only impl must be hidden:\n{}", out.text);
+    assert!(
+        !out.text.contains("PrivateOnly"),
+        "private-only impl must be hidden:\n{}",
+        out.text
+    );
     assert!(!out.text.contains("hidden_method"));
     assert!(out.text.contains("[macro] exported_mac"));
     assert!(!out.text.contains("local_mac"));
@@ -209,30 +217,71 @@ pub fn thirty_params(
     assert!(!res.is_error, "unexpected error: {}", res.text);
 
     // TS inline braces & long JSDoc summary
-    assert!(res.text.contains("Authenticates a caller session"), "long JSDoc head dropped:\n{}", res.text);
-    assert!(res.text.contains(" * ..."), "long JSDoc must emit ellipsis:\n{}", res.text);
-    assert!(res.text.contains("@returns Session payload"), "long JSDoc @returns dropped:\n{}", res.text);
+    assert!(
+        res.text.contains("Authenticates a caller session"),
+        "long JSDoc head dropped:\n{}",
+        res.text
+    );
+    assert!(
+        res.text.contains(" * ..."),
+        "long JSDoc must emit ellipsis:\n{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("@returns Session payload"),
+        "long JSDoc @returns dropped:\n{}",
+        res.text
+    );
     assert!(res.text.contains("pickUser<T extends { id: string }>("));
-    assert!(res.text.contains("): Promise<{ id: string; name: string }>"));
-    assert!(res.text.contains("export function inlineReturn(x: number): {"));
+    assert!(
+        res.text
+            .contains("): Promise<{ id: string; name: string }>")
+    );
+    assert!(
+        res.text
+            .contains("export function inlineReturn(x: number): {")
+    );
     assert!(res.text.contains("value: number;"));
-    assert!(res.text.contains("export const makePoint = (x: number): { x: number } =>"));
+    assert!(
+        res.text
+            .contains("export const makePoint = (x: number): { x: number } =>")
+    );
     assert!(!res.text.contains("hidden_ts_body"));
     assert!(!res.text.contains("hidden_inline_body"));
     assert!(!res.text.contains("hidden_arrow_body"));
 
     // Go inline struct{} / interface{}
-    assert!(res.text.contains("func DoneChan() <-chan struct{}"), "{}", res.text);
-    assert!(res.text.contains("func BuildSet() map[string]struct{}"), "{}", res.text);
-    assert!(res.text.contains("func AnyVal() interface{}"), "{}", res.text);
+    assert!(
+        res.text.contains("func DoneChan() <-chan struct{}"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("func BuildSet() map[string]struct{}"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("func AnyVal() interface{}"),
+        "{}",
+        res.text
+    );
     assert!(!res.text.contains("hidden_go_body"));
 
     // Rust 12-param return type preserved + 30-param marked truncated + long /// doc summarized
     assert!(res.text.contains("Multi-line Rust doc summary line 1."));
     assert!(res.text.contains("/// ..."));
     assert!(res.text.contains("Returns: computed checksum value."));
-    assert!(res.text.contains(") -> Result<i32, String>"), "12-param return type dropped:\n{}", res.text);
-    assert!(res.text.contains("a23: i32, ..."), "30-param truncated signature must end with '...':\n{}", res.text);
+    assert!(
+        res.text.contains(") -> Result<i32, String>"),
+        "12-param return type dropped:\n{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("a23: i32, ..."),
+        "30-param truncated signature must end with '...':\n{}",
+        res.text
+    );
 }
 
 #[test]
@@ -243,12 +292,28 @@ fn b7_trailing_newline_does_not_inflate_symbol_end_line_or_emit_ghost_body_line(
 
     let cfg = OutlineRuntimeConfig::default();
 
-    let md_out = block_on(run_quick_outline(json!({ "paths": ["README.md"] }), &ws.dir, cfg));
+    let md_out = block_on(run_quick_outline(
+        json!({ "paths": ["README.md"] }),
+        &ws.dir,
+        cfg,
+    ));
     assert!(!md_out.is_error, "{}", md_out.text);
-    assert!(md_out.text.contains("## Outline: README.md (4 lines)"), "{}", md_out.text);
+    assert!(
+        md_out.text.contains("## Outline: README.md (4 lines)"),
+        "{}",
+        md_out.text
+    );
     assert!(md_out.text.contains("L1-L4 [h1] Title"), "{}", md_out.text);
-    assert!(md_out.text.contains("L3-L4 [h2] Details"), "{}", md_out.text);
-    assert!(!md_out.text.contains("L5"), "must not have phantom L5:\n{}", md_out.text);
+    assert!(
+        md_out.text.contains("L3-L4 [h2] Details"),
+        "{}",
+        md_out.text
+    );
+    assert!(
+        !md_out.text.contains("L5"),
+        "must not have phantom L5:\n{}",
+        md_out.text
+    );
 
     let md_body = block_on(run_quick_outline(
         json!({ "paths": ["README.md"], "includeBody": true }),
@@ -257,13 +322,29 @@ fn b7_trailing_newline_does_not_inflate_symbol_end_line_or_emit_ghost_body_line(
     ));
     assert!(!md_body.is_error, "{}", md_body.text);
     assert!(md_body.text.contains("L4: Body line"));
-    assert!(!md_body.text.contains("L5:"), "must not emit ghost L5 line:\n{}", md_body.text);
+    assert!(
+        !md_body.text.contains("L5:"),
+        "must not emit ghost L5 line:\n{}",
+        md_body.text
+    );
 
-    let csv_out = block_on(run_quick_outline(json!({ "paths": ["items.csv"] }), &ws.dir, cfg));
+    let csv_out = block_on(run_quick_outline(
+        json!({ "paths": ["items.csv"] }),
+        &ws.dir,
+        cfg,
+    ));
     assert!(!csv_out.is_error, "{}", csv_out.text);
-    assert!(csv_out.text.contains("## Outline: items.csv (3 lines)"), "{}", csv_out.text);
+    assert!(
+        csv_out.text.contains("## Outline: items.csv (3 lines)"),
+        "{}",
+        csv_out.text
+    );
     assert!(csv_out.text.contains("L1-L3 [csv]"), "{}", csv_out.text);
-    assert!(!csv_out.text.contains("L4"), "must not have phantom L4:\n{}", csv_out.text);
+    assert!(
+        !csv_out.text.contains("L4"),
+        "must not have phantom L4:\n{}",
+        csv_out.text
+    );
 }
 
 #[test]
@@ -350,8 +431,16 @@ namespace Outer {
         cfg,
     ));
     assert!(!plain_filter.is_error, "{}", plain_filter.text);
-    assert!(plain_filter.text.contains("[impl] Parser"), "missing ancestor container:\n{}", plain_filter.text);
-    assert!(plain_filter.text.contains("  L7-L10 [fn] helper"), "{}", plain_filter.text);
+    assert!(
+        plain_filter.text.contains("[impl] Parser"),
+        "missing ancestor container:\n{}",
+        plain_filter.text
+    );
+    assert!(
+        plain_filter.text.contains("  L7-L10 [fn] helper"),
+        "{}",
+        plain_filter.text
+    );
 
     // F3 exact Parent.member avoids collision with validateToken / ExtendedAuthService / BillingService
     let auth_outline = block_on(run_quick_outline(
@@ -362,9 +451,21 @@ namespace Outer {
     assert!(!auth_outline.is_error, "{}", auth_outline.text);
     assert!(auth_outline.text.contains("[class] AuthService"));
     assert!(auth_outline.text.contains("[method] validate"));
-    assert!(!auth_outline.text.contains("validateToken"), "{}", auth_outline.text);
-    assert!(!auth_outline.text.contains("ExtendedAuthService"), "{}", auth_outline.text);
-    assert!(!auth_outline.text.contains("BillingService"), "{}", auth_outline.text);
+    assert!(
+        !auth_outline.text.contains("validateToken"),
+        "{}",
+        auth_outline.text
+    );
+    assert!(
+        !auth_outline.text.contains("ExtendedAuthService"),
+        "{}",
+        auth_outline.text
+    );
+    assert!(
+        !auth_outline.text.contains("BillingService"),
+        "{}",
+        auth_outline.text
+    );
 
     // F3 + includeBody MUST extract ONLY AuthService.validate body, NOT the whole class
     let auth_body = block_on(run_quick_outline(
@@ -373,11 +474,31 @@ namespace Outer {
         cfg,
     ));
     assert!(!auth_body.is_error, "{}", auth_body.text);
-    assert!(auth_body.text.contains("auth_validate_marker"), "{}", auth_body.text);
-    assert!(!auth_body.text.contains("huge_unrelated_marker"), "leaked enclosing class:\n{}", auth_body.text);
-    assert!(!auth_body.text.contains("auth_validate_token_marker"), "{}", auth_body.text);
-    assert!(!auth_body.text.contains("extended_validate_marker"), "{}", auth_body.text);
-    assert!(!auth_body.text.contains("billing_validate_marker"), "{}", auth_body.text);
+    assert!(
+        auth_body.text.contains("auth_validate_marker"),
+        "{}",
+        auth_body.text
+    );
+    assert!(
+        !auth_body.text.contains("huge_unrelated_marker"),
+        "leaked enclosing class:\n{}",
+        auth_body.text
+    );
+    assert!(
+        !auth_body.text.contains("auth_validate_token_marker"),
+        "{}",
+        auth_body.text
+    );
+    assert!(
+        !auth_body.text.contains("extended_validate_marker"),
+        "{}",
+        auth_body.text
+    );
+    assert!(
+        !auth_body.text.contains("billing_validate_marker"),
+        "{}",
+        auth_body.text
+    );
 
     // F3 Rust Parser::parse + includeBody
     let rust_body = block_on(run_quick_outline(
@@ -386,9 +507,21 @@ namespace Outer {
         cfg,
     ));
     assert!(!rust_body.is_error, "{}", rust_body.text);
-    assert!(rust_body.text.contains("parser_parse_marker"), "{}", rust_body.text);
-    assert!(!rust_body.text.contains("parser_helper_marker"), "leaked impl block:\n{}", rust_body.text);
-    assert!(!rust_body.text.contains("lexer_parse_marker"), "collided with Lexer::parse:\n{}", rust_body.text);
+    assert!(
+        rust_body.text.contains("parser_parse_marker"),
+        "{}",
+        rust_body.text
+    );
+    assert!(
+        !rust_body.text.contains("parser_helper_marker"),
+        "leaked impl block:\n{}",
+        rust_body.text
+    );
+    assert!(
+        !rust_body.text.contains("lexer_parse_marker"),
+        "collided with Lexer::parse:\n{}",
+        rust_body.text
+    );
 
     // F3 multi-level Outer::Inner::run + includeBody
     let cs_outline = block_on(run_quick_outline(
@@ -409,7 +542,11 @@ namespace Outer {
     ));
     assert!(!cs_body.is_error, "{}", cs_body.text);
     assert!(cs_body.text.contains("nested_run_marker"));
-    assert!(!cs_body.text.contains("nested_other_marker"), "leaked enclosing class:\n{}", cs_body.text);
+    assert!(
+        !cs_body.text.contains("nested_other_marker"),
+        "leaked enclosing class:\n{}",
+        cs_body.text
+    );
 
     // U4-3 dedup: impl Parser without extra generics/fields must not repeat `impl Parser` line
     let parser_sigs = block_on(run_quick_outline(
@@ -538,24 +675,71 @@ enum Axis {
         "missing TS interface 6-field fold:\n{}",
         res.text
     );
-    assert!(res.text.contains("export enum Status { Active, Pending, Closed }"), "{}", res.text);
-    assert!(res.text.contains("export type ServerConfig = { host: string, port: number, tls?: boolean }"), "{}", res.text);
+    assert!(
+        res.text
+            .contains("export enum Status { Active, Pending, Closed }"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text
+            .contains("export type ServerConfig = { host: string, port: number, tls?: boolean }"),
+        "{}",
+        res.text
+    );
 
     // Rust struct + enum
-    assert!(res.text.contains("pub struct Engine { pub host: String, pub port: u16 }"), "{}", res.text);
-    assert!(res.text.contains("pub enum State { Idle, Running(usize), Failed { ... } }"), "{}", res.text);
+    assert!(
+        res.text
+            .contains("pub struct Engine { pub host: String, pub port: u16 }"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text
+            .contains("pub enum State { Idle, Running(usize), Failed { ... } }"),
+        "{}",
+        res.text
+    );
 
     // Go struct (tag stripped) + interface
-    assert!(res.text.contains("type Options struct { Host string, Port int }"), "{}", res.text);
-    assert!(res.text.contains("type Runner interface { Run() error, Close() error }"), "{}", res.text);
+    assert!(
+        res.text
+            .contains("type Options struct { Host string, Port int }"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text
+            .contains("type Runner interface { Run() error, Close() error }"),
+        "{}",
+        res.text
+    );
 
     // Python @dataclass (without leaking method-local annotations)
-    assert!(res.text.contains("class Account: { id: int, name: str, active: bool }"), "{}", res.text);
-    assert!(!res.text.contains("local_tmp"), "leaked method local into dataclass fields:\n{}", res.text);
+    assert!(
+        res.text
+            .contains("class Account: { id: int, name: str, active: bool }"),
+        "{}",
+        res.text
+    );
+    assert!(
+        !res.text.contains("local_tmp"),
+        "leaked method local into dataclass fields:\n{}",
+        res.text
+    );
 
     // C header struct + enum inside #ifndef
-    assert!(res.text.contains("struct Vec2 { double x, double y }"), "{}", res.text);
-    assert!(res.text.contains("enum Axis { AXIS_X, AXIS_Y }"), "{}", res.text);
+    assert!(
+        res.text.contains("struct Vec2 { double x, double y }"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("enum Axis { AXIS_X, AXIS_Y }"),
+        "{}",
+        res.text
+    );
 
     // Budget ladder test: F4 fields drop FIRST before function doc comments & signatures,
     // and bare outline degradation emits explicit `[signatures omitted due to budget]`.
@@ -609,13 +793,22 @@ export function runPipeline(
     ));
     assert!(!mid.is_error, "{}", mid.text);
     assert!(mid.text.len() <= mid_cap);
-    assert!(!mid.text.contains("alphaField"), "F4 fields should fold first under tight budget:\n{}", mid.text);
     assert!(
-        mid.text.contains("Important public entry point.") && mid.text.contains("): Promise<boolean>"),
+        !mid.text.contains("alphaField"),
+        "F4 fields should fold first under tight budget:\n{}",
+        mid.text
+    );
+    assert!(
+        mid.text.contains("Important public entry point.")
+            && mid.text.contains("): Promise<boolean>"),
         "fn doc & multiline signature should remain intact when F4 fields fold:\n{}",
         mid.text
     );
-    assert!(!mid.text.contains("[signatures omitted due to budget]"), "{}", mid.text);
+    assert!(
+        !mid.text.contains("[signatures omitted due to budget]"),
+        "{}",
+        mid.text
+    );
 
     // Very tight budget: drops all the way to bare outline and MUST emit explicit notice
     let bare_cap = 220usize;
@@ -625,7 +818,11 @@ export function runPipeline(
         OutlineRuntimeConfig::with_inline_max_bytes(bare_cap),
     ));
     assert!(!bare.is_error, "{}", bare.text);
-    assert!(bare.text.len() <= bare_cap, "exceeded bare_cap: {} > {bare_cap}", bare.text.len());
+    assert!(
+        bare.text.len() <= bare_cap,
+        "exceeded bare_cap: {} > {bare_cap}",
+        bare.text.len()
+    );
     assert!(
         bare.text.contains("[signatures omitted due to budget]"),
         "expected explicit bare-outline degradation notice:\n{}",
@@ -665,7 +862,8 @@ class Account:
     ));
     assert!(!out.is_error, "{}", out.text);
     assert!(
-        out.text.contains("def handle_req(req: str, limit: int = 10) -> bool:"),
+        out.text
+            .contains("def handle_req(req: str, limit: int = 10) -> bool:"),
         "multiline decorator lambda colon truncated fn signature:\n{}",
         out.text
     );

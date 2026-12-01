@@ -61,7 +61,10 @@ async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
             "expected drive-relative error for renameTo {bad_ren:?}, got: {}",
             out.text
         );
-        assert!(existing.exists(), "source must remain after rejected rename");
+        assert!(
+            existing.exists(),
+            "source must remain after rejected rename"
+        );
     }
 
     // 3. Drive-relative `verify.cwd` rejected without writing edits.
@@ -98,7 +101,11 @@ async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
             default_cfg(),
         )
         .await;
-        assert!(!msys_out.is_error, "MSYS path must succeed: {}", msys_out.text);
+        assert!(
+            !msys_out.is_error,
+            "MSYS path must succeed: {}",
+            msys_out.text
+        );
         assert_eq!(fs::read_to_string(&existing).expect("read"), "hello = 2\n");
     }
 }
@@ -146,7 +153,10 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
         rel_escape.text
     );
     assert_eq!(fs::read_to_string(&in_file).expect("read in"), "in = 1\n");
-    assert_eq!(fs::read_to_string(&out_file).expect("read out"), "secret = 1\n");
+    assert_eq!(
+        fs::read_to_string(&out_file).expect("read out"),
+        "secret = 1\n"
+    );
 
     // 2. Absolute out-of-workspace path rejected.
     let abs_escape = run_apply_edits_with_outside_cwd(
@@ -163,7 +173,10 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
         "expected abs outside-cwd rejection, got: {}",
         abs_escape.text
     );
-    assert_eq!(fs::read_to_string(&out_file).expect("read out"), "secret = 1\n");
+    assert_eq!(
+        fs::read_to_string(&out_file).expect("read out"),
+        "secret = 1\n"
+    );
 
     // 3. `renameTo` escaping cwd rejected.
     let rename_escape = run_apply_edits_with_outside_cwd(
@@ -196,7 +209,9 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
     .await;
     assert!(
         verify_escape.is_error
-            && verify_escape.text.contains("'verify.cwd' cannot escape workspace cwd")
+            && verify_escape
+                .text
+                .contains("'verify.cwd' cannot escape workspace cwd")
             && verify_escape.text.contains("[effects: none]"),
         "expected verify.cwd escape rejection, got: {}",
         verify_escape.text
@@ -225,17 +240,15 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
 
     // 6. Symlink checks (run whenever OS allows symlink creation in this environment).
     #[cfg(unix)]
-    let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
-        std::os::unix::fs::symlink(orig, link)
-    };
+    let mk_file_link =
+        |orig: &std::path::Path, link: &std::path::Path| std::os::unix::fs::symlink(orig, link);
     #[cfg(windows)]
     let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
         std::os::windows::fs::symlink_file(orig, link)
     };
     #[cfg(unix)]
-    let mk_dir_link = |orig: &std::path::Path, link: &std::path::Path| {
-        std::os::unix::fs::symlink(orig, link)
-    };
+    let mk_dir_link =
+        |orig: &std::path::Path, link: &std::path::Path| std::os::unix::fs::symlink(orig, link);
     #[cfg(windows)]
     let mk_dir_link = |orig: &std::path::Path, link: &std::path::Path| {
         std::os::windows::fs::symlink_dir(orig, link)
@@ -275,7 +288,10 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
             "file symlink escape must be rejected: {}",
             sym_escape.text
         );
-        assert_eq!(fs::read_to_string(&out_file).expect("unchanged out"), "secret = 1\n");
+        assert_eq!(
+            fs::read_to_string(&out_file).expect("unchanged out"),
+            "secret = 1\n"
+        );
     }
 
     let dir_link = workspace.join("out_dir_link");
@@ -371,11 +387,31 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     )
     .await;
     assert!(!out.is_error, "sibling edit failed: {}", out.text);
-    assert!(out.text.contains("- src/index.ts:"), "workspace path drifted: {}", out.text);
-    assert!(out.text.contains("- ../pkg-a/index.ts:"), "pkg-a display collided: {}", out.text);
-    assert!(out.text.contains("- ../pkg-b/index.ts:"), "pkg-b display collided: {}", out.text);
-    assert!(out.text.contains("a/../pkg-a/index.ts"), "pkg-a diff header missing: {}", out.text);
-    assert!(out.text.contains("a/../pkg-b/index.ts"), "pkg-b diff header missing: {}", out.text);
+    assert!(
+        out.text.contains("- src/index.ts:"),
+        "workspace path drifted: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("- ../pkg-a/index.ts:"),
+        "pkg-a display collided: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("- ../pkg-b/index.ts:"),
+        "pkg-b display collided: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("a/../pkg-a/index.ts"),
+        "pkg-a diff header missing: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("a/../pkg-b/index.ts"),
+        "pkg-b diff header missing: {}",
+        out.text
+    );
 
     // 2. bestEffort distinguishes failed external sibling from applied external sibling.
     let partial = run_apply_edits_with_outside_cwd(
@@ -394,8 +430,14 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     assert!(partial.is_error);
     assert!(partial.text.contains("../pkg-a/index.ts"));
     assert!(partial.text.contains("../pkg-b/index.ts"));
-    assert_eq!(fs::read_to_string(&file_a).expect("read a"), "export const a = 3;\n");
-    assert_eq!(fs::read_to_string(&file_b).expect("read b"), "export const b = 2;\n");
+    assert_eq!(
+        fs::read_to_string(&file_a).expect("read a"),
+        "export const a = 3;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&file_b).expect("read b"),
+        "export const b = 2;\n"
+    );
 
     // 3. CAS conflicts on both sibling external files report BOTH distinct paths (not deduped to `index.ts`).
     let args = json!({
@@ -404,8 +446,8 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
             { "path": "../pkg-b/index.ts", "hunks": [{ "target": "b = 2", "replacement": "b = 3" }] }
         ]
     });
-    let batch =
-        prepare_batch_entries_with_outside_cwd(&args, &workspace, default_cfg(), true).expect("prepare");
+    let batch = prepare_batch_entries_with_outside_cwd(&args, &workspace, default_cfg(), true)
+        .expect("prepare");
     let (plans, errs) = plan_batch_entries(&batch.all_entries);
     assert!(errs.is_empty(), "plan errs: {errs:?}");
     fs::write(&file_a, "export const a = 99;\n").expect("mutate a");
@@ -413,7 +455,12 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
 
     let cas = verify_plans_unchanged_on_disk(plans);
     assert_eq!(cas.stale_count, 2);
-    assert_eq!(cas.errors.len(), 2, "both sibling CAS conflicts must be kept: {:?}", cas.errors);
+    assert_eq!(
+        cas.errors.len(),
+        2,
+        "both sibling CAS conflicts must be kept: {:?}",
+        cas.errors
+    );
     assert!(cas.errors.iter().any(|e| e.contains("../pkg-a/index.ts")));
     assert!(cas.errors.iter().any(|e| e.contains("../pkg-b/index.ts")));
 }
@@ -453,12 +500,18 @@ async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_fi
     })
     .expect_err("expected injected failure");
     assert!(err.rollback_failures.is_empty(), "rollback failed: {err}");
-    assert!(config_path.is_file(), "original config must be restored as regular file");
+    assert!(
+        config_path.is_file(),
+        "original config must be restored as regular file"
+    );
     assert_eq!(
         fs::read_to_string(&config_path).expect("read restored config"),
         "original-config-file\n"
     );
-    assert_eq!(fs::read_to_string(&fail_path).expect("read fail"), "orig-fail\n");
+    assert_eq!(
+        fs::read_to_string(&fail_path).expect("read fail"),
+        "orig-fail\n"
+    );
 
     // 2. End-to-end `rollbackOnVerifyFail: true` also removes `config/` dir before restoring `config` file.
     let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
@@ -479,13 +532,22 @@ async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_fi
         default_cfg(),
     )
     .await;
-    assert!(rb_out.is_error, "expected verify rollback error: {}", rb_out.text);
     assert!(
-        rb_out.text.contains("rolled back 2 file(s) to pre-edit state. [effects: none]"),
+        rb_out.is_error,
+        "expected verify rollback error: {}",
+        rb_out.text
+    );
+    assert!(
+        rb_out
+            .text
+            .contains("rolled back 2 file(s) to pre-edit state. [effects: none]"),
         "expected clean rollback summary: {}",
         rb_out.text
     );
-    assert!(config_path.is_file(), "config file must be restored after verify rollback");
+    assert!(
+        config_path.is_file(),
+        "config file must be restored after verify rollback"
+    );
     assert_eq!(
         fs::read_to_string(&config_path).expect("read restored config after verify"),
         "original-config-file\n"
@@ -534,7 +596,11 @@ async fn regex_replacement_preserves_windows_paths_and_unc_ips() {
         default_cfg(),
     )
     .await;
-    assert!(!out.is_error, "regex path preservation failed: {}", out.text);
+    assert!(
+        !out.is_error,
+        "regex path preservation failed: {}",
+        out.text
+    );
     assert_eq!(
         fs::read_to_string(&file).expect("read paths.ts"),
         "const dataDir = \"C:\\\\2026\\\\data\";\n\
@@ -573,7 +639,11 @@ async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_b
     )
     .await;
     assert!(!py_out.is_error, "endTarget reindent err: {}", py_out.text);
-    assert!(py_out.text.contains("indent-adjusted"), "missing note: {}", py_out.text);
+    assert!(
+        py_out.text.contains("indent-adjusted"),
+        "missing note: {}",
+        py_out.text
+    );
     assert_eq!(
         fs::read_to_string(&py).expect("read worker.py"),
         "class Worker:\n    def run(self, flag):\n        if flag:\n            new_a()\n            if nested:\n                new_b()\n        return True\n"
@@ -664,7 +734,11 @@ async fn windows_case_only_rename_without_hunks_rejects_readonly_file() {
 
     assert!(out.is_error, "case-only rename of read-only file must fail");
     assert!(still_ro, "read-only attribute must remain intact");
-    assert!(out.text.contains("[effects: none]"), "unexpected err: {}", out.text);
+    assert!(
+        out.text.contains("[effects: none]"),
+        "unexpected err: {}",
+        out.text
+    );
     for entry in fs::read_dir(dir.path()).expect("read_dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         assert!(
@@ -692,7 +766,9 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         )
         .await;
         assert!(
-            top.is_error && top.text.contains("verifyTimeoutSec") && top.text.contains("[effects: none]"),
+            top.is_error
+                && top.text.contains("verifyTimeoutSec")
+                && top.text.contains("[effects: none]"),
             "expected invalid verifyTimeoutSec for {bad_timeout}: {}",
             top.text
         );
@@ -707,7 +783,9 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         )
         .await;
         assert!(
-            nested.is_error && nested.text.contains("verify.timeoutSec") && nested.text.contains("[effects: none]"),
+            nested.is_error
+                && nested.text.contains("verify.timeoutSec")
+                && nested.text.contains("[effects: none]"),
             "expected invalid verify.timeoutSec for {bad_timeout}: {}",
             nested.text
         );
@@ -749,7 +827,9 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
     .await;
     assert!(
         bad_flags_json.is_error
-            && bad_flags_json.text.contains("'regexFlags' requires 'regex: true'"),
+            && bad_flags_json
+                .text
+                .contains("'regexFlags' requires 'regex: true'"),
         "unexpected regexFlags error: {}",
         bad_flags_json.text
     );
@@ -776,7 +856,9 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
     .await;
     assert!(
         bad_flags_typed.is_error
-            && bad_flags_typed.text.contains("'regexFlags' requires 'regex: true'"),
+            && bad_flags_typed
+                .text
+                .contains("'regexFlags' requires 'regex: true'"),
         "unexpected typed regexFlags error: {}",
         bad_flags_typed.text
     );
@@ -793,7 +875,9 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         )
         .await;
         assert!(
-            blank.is_error && blank.text.contains("'verify'") && blank.text.contains("[effects: none]"),
+            blank.is_error
+                && blank.text.contains("'verify'")
+                && blank.text.contains("[effects: none]"),
             "expected blank verify rejection for {blank_verify:?}: {}",
             blank.text
         );
@@ -812,7 +896,11 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         default_cfg(),
     )
     .await;
-    assert!(!null_verify.is_error, "null verify/regexFlags must succeed: {}", null_verify.text);
+    assert!(
+        !null_verify.is_error,
+        "null verify/regexFlags must succeed: {}",
+        null_verify.text
+    );
     assert_eq!(fs::read_to_string(&file).expect("updated"), "hello = 2\n");
 }
 
@@ -847,7 +935,11 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
         Some(Arc::clone(&analyzer)),
     )
     .await;
-    assert!(!ok.is_error, "valid rust edit failed strict check: {}", ok.text);
+    assert!(
+        !ok.is_error,
+        "valid rust edit failed strict check: {}",
+        ok.text
+    );
     assert!(!ok.text.contains("Syntax warnings"));
 
     // 2. Broken TypeScript edit is blocked under `strict` without touching disk.
@@ -866,7 +958,9 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
     .await;
     assert!(strict_err.is_error, "broken TS must fail strict mode");
     assert!(
-        strict_err.text.contains("Syntax check failed (strict) [effects: none]:")
+        strict_err
+            .text
+            .contains("Syntax check failed (strict) [effects: none]:")
             && strict_err.text.contains("mod.ts:"),
         "unexpected strict Tree-sitter output: {}",
         strict_err.text
@@ -887,7 +981,11 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
         Some(Arc::clone(&analyzer)),
     )
     .await;
-    assert!(!warn_out.is_error, "warn mode must still apply: {}", warn_out.text);
+    assert!(
+        !warn_out.is_error,
+        "warn mode must still apply: {}",
+        warn_out.text
+    );
     assert!(
         warn_out.text.contains("Syntax warnings (") && warn_out.text.contains("lib.rs:"),
         "expected real Tree-sitter warning: {}",
@@ -896,8 +994,11 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
 
     // 4. Delta filtering with real Tree-sitter ignores pre-existing syntax error on unrelated edit.
     let legacy = dir.path().join("legacy.rs");
-    fs::write(&legacy, "pub fn ok() -> i32 { 1 }\npub fn broken() { let y = ; }\n")
-        .expect("seed legacy.rs");
+    fs::write(
+        &legacy,
+        "pub fn ok() -> i32 { 1 }\npub fn broken() { let y = ; }\n",
+    )
+    .expect("seed legacy.rs");
     let delta_ok = run_apply_edits_with_provider(
         json!({
             "syntaxCheck": "strict",

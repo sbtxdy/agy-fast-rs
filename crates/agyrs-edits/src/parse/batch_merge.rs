@@ -93,7 +93,8 @@ fn check_outside_cwd_boundary(
     verb: &str,
 ) -> Result<(), String> {
     let chosen_ok = is_path_within_dir(chosen, boundary.canon);
-    let extra_ok = extra_target_to_check.is_none_or(|other| is_path_within_dir(other, boundary.canon));
+    let extra_ok =
+        extra_target_to_check.is_none_or(|other| is_path_within_dir(other, boundary.canon));
     let lexical_ok = crate::commit::fs_ops::is_lexical_boundary_ok(
         abs_path,
         boundary.norm,
@@ -127,8 +128,7 @@ fn resolve_safe_paths(
             "{rel_path}: refusing to {dev_verb} Windows reserved device name path"
         ));
     }
-    let is_leaf_symlink =
-        fs::symlink_metadata(abs_path).is_ok_and(|m| m.file_type().is_symlink());
+    let is_leaf_symlink = fs::symlink_metadata(abs_path).is_ok_and(|m| m.file_type().is_symlink());
     let (chosen, extra_check) = if is_leaf_symlink {
         let link_path = canonicalize_link_path(abs_path);
         let real_path = canonicalize_target_path(abs_path);
@@ -287,10 +287,11 @@ pub(crate) fn merge_and_validate_entries(
             match resolve_checked_path(raw_ren, effective_base) {
                 Ok(p) => Some(p),
                 Err(err) => {
-                    let detail = err
-                        .strip_prefix("Error: ")
-                        .unwrap_or(&err)
-                        .replacen("path ", "'renameTo' ", 1);
+                    let detail = err.strip_prefix("Error: ").unwrap_or(&err).replacen(
+                        "path ",
+                        "'renameTo' ",
+                        1,
+                    );
                     errors.push(format!("{rel_path}: {detail}"));
                     continue;
                 }

@@ -1,8 +1,8 @@
 //! High-level static code analysis tools (`diff_impact` and `dep_graph`).
 
-mod common;
 mod dep_graph;
 mod diff_impact;
+mod workspace_io;
 
 #[cfg(test)]
 mod tests;

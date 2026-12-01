@@ -56,11 +56,20 @@ impl DualBudget {
         }
     }
 
-    pub(crate) fn secondary_slice(self, pct: usize, floor: usize, primary_full: &str, sep_len: usize) -> Self {
+    pub(crate) fn secondary_slice(
+        self,
+        pct: usize,
+        floor: usize,
+        primary_full: &str,
+        sep_len: usize,
+    ) -> Self {
         Self {
             chars: ((self.chars * pct) / 100)
                 .max(floor)
-                .max(self.chars.saturating_sub(primary_full.chars().count() + sep_len))
+                .max(
+                    self.chars
+                        .saturating_sub(primary_full.chars().count() + sep_len),
+                )
                 .min(self.chars),
             bytes: ((self.bytes * pct) / 100)
                 .max(floor)

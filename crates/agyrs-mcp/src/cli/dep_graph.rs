@@ -1,10 +1,10 @@
 //! `agyrs dep-graph` CLI subcommand adapter.
 
-use super::common::{
+use super::help::subcommand_help_text;
+use super::options::{
     CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag, resolve_cli_cwd, split_flag,
     take_value, unknown_option_error,
 };
-use super::help::subcommand_help_text;
 use agyrs_analyze::{
     DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH,
     MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph_request,

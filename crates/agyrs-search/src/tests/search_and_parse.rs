@@ -124,7 +124,10 @@ async fn encoding_utf16_bom_and_gb18030() {
     let q4 = &out.text[q4_start..q5_start];
     let q5 = &out.text[q5_start..];
 
-    assert!(q1.contains("docs/utf16.txt") && q1.contains("你好 UTF16LE 命中"), "q1:\n{q1}");
+    assert!(
+        q1.contains("docs/utf16.txt") && q1.contains("你好 UTF16LE 命中"),
+        "q1:\n{q1}"
+    );
     assert!(
         !q1.contains("skipped 1 non-UTF-8 file") && !q1.contains("[incomplete scan:"),
         "auto mode should decode GB18030 without skipping:\n{q1}"
@@ -224,7 +227,6 @@ async fn corrupted_args_and_stringified_queries() {
     assert!(!ok_stringified.is_error, "{}", ok_stringified.text);
     assert!(ok_stringified.text.contains("hello world"));
 }
-
 
 #[tokio::test]
 async fn typed_batch_search_request_executes_normalizes_and_clamps() {

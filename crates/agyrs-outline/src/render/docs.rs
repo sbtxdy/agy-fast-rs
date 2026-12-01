@@ -100,7 +100,11 @@ fn summarize_doc_lines(
         return out;
     }
 
-    let head_count = if is_block && meaningful.first() != Some(&0) { 2 } else { 3 };
+    let head_count = if is_block && meaningful.first() != Some(&0) {
+        2
+    } else {
+        3
+    };
     let head_indices: Vec<usize> = meaningful.iter().copied().take(head_count).collect();
     let last_head = head_indices.last().copied().unwrap_or(0);
     let remaining: Vec<usize> = meaningful

@@ -22,10 +22,13 @@ pub use encoding::{
     starts_with_utf8_bom, starts_with_utf16_bom,
 };
 pub use line_scan::{
-    RawReader, index_at_byte, newline_backward, newline_forward, rewind_to_line_start, strip_line_ending,
+    RawReader, index_at_byte, newline_backward, newline_forward, rewind_to_line_start,
+    strip_line_ending,
 };
 pub use log_lines::{LineSelectParams, compile_log_pattern, select_log_lines};
-pub use read_hint::{ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_channels};
+pub use read_hint::{
+    ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_channels,
+};
 pub use silence::{SilenceDiagnosis, probe_silence};
 pub use spill::{SpillCleanReport, clean_spill_dir, clean_spill_dir_at, write_command_script};
 pub(crate) use window_read::ansi_state_at_with_fallback;

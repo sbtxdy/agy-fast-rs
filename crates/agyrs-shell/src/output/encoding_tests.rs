@@ -7,7 +7,10 @@ fn resolved_name(configured: &str, code_page: u32) -> String {
 }
 
 fn complete_gb_end(bytes: &[u8]) -> usize {
-    let mut pos = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |idx| idx + 1);
+    let mut pos = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |idx| idx + 1);
     while pos < bytes.len() {
         let width = gb_char_width(bytes, pos);
         if width == 0 {
@@ -20,7 +23,10 @@ fn complete_gb_end(bytes: &[u8]) -> usize {
 
 #[test]
 fn serializes_and_deserializes_stream_encoding() {
-    assert_eq!(serde_json::to_string(&StreamEncoding::Auto).unwrap(), "\"auto\"");
+    assert_eq!(
+        serde_json::to_string(&StreamEncoding::Auto).unwrap(),
+        "\"auto\""
+    );
     assert_eq!(
         serde_json::to_string(&StreamEncoding::Utf16Le).unwrap(),
         "\"utf-16le\""
@@ -139,11 +145,25 @@ fn maps_decoded_offsets_back_to_raw_bytes() {
     let (gb, _, _) = GB18030.encode("你好世界");
     let text = decode_bytes(&gb, StreamEncoding::Gb18030, true);
     assert_eq!(
-        bytes_through_text_with_fallback(&gb, &text, "你好".len(), true, StreamEncoding::Gb18030, GB18030),
+        bytes_through_text_with_fallback(
+            &gb,
+            &text,
+            "你好".len(),
+            true,
+            StreamEncoding::Gb18030,
+            GB18030
+        ),
         4
     );
     assert_eq!(
-        bytes_through_text_with_fallback(&gb, &text, "你好".len(), true, StreamEncoding::Auto, GB18030),
+        bytes_through_text_with_fallback(
+            &gb,
+            &text,
+            "你好".len(),
+            true,
+            StreamEncoding::Auto,
+            GB18030
+        ),
         4
     );
 
@@ -166,7 +186,14 @@ fn maps_decoded_offsets_back_to_raw_bytes() {
     let lossy_text = decode_bytes_with_fallback(lossy_raw, StreamEncoding::Auto, true, UTF_8);
     assert_eq!(lossy_text, "a\u{FFFD}b");
     assert_eq!(
-        bytes_through_text_with_fallback(lossy_raw, &lossy_text, 1, true, StreamEncoding::Auto, UTF_8),
+        bytes_through_text_with_fallback(
+            lossy_raw,
+            &lossy_text,
+            1,
+            true,
+            StreamEncoding::Auto,
+            UTF_8
+        ),
         1
     );
     assert_eq!(
@@ -184,7 +211,8 @@ fn maps_decoded_offsets_back_to_raw_bytes() {
     // Non-GB multi-byte fallback (Shift_JIS): both pure and mixed UTF-8 + Shift_JIS lines.
     let (sjis, _, sjis_err) = encoding_rs::SHIFT_JIS.encode("日本語テスト");
     assert!(!sjis_err);
-    let sjis_text = decode_bytes_with_fallback(&sjis, StreamEncoding::Auto, true, encoding_rs::SHIFT_JIS);
+    let sjis_text =
+        decode_bytes_with_fallback(&sjis, StreamEncoding::Auto, true, encoding_rs::SHIFT_JIS);
     assert_eq!(sjis_text, "日本語テスト");
     assert_eq!(
         bytes_through_text_with_fallback(
@@ -202,8 +230,12 @@ fn maps_decoded_offsets_back_to_raw_bytes() {
     mixed_sjis.extend_from_slice("UTF8行: 中文\n".as_bytes());
     let sjis_line_offset = mixed_sjis.len();
     mixed_sjis.extend_from_slice(&sjis);
-    let mixed_text =
-        decode_bytes_with_fallback(&mixed_sjis, StreamEncoding::Auto, true, encoding_rs::SHIFT_JIS);
+    let mixed_text = decode_bytes_with_fallback(
+        &mixed_sjis,
+        StreamEncoding::Auto,
+        true,
+        encoding_rs::SHIFT_JIS,
+    );
     assert_eq!(mixed_text, "UTF8行: 中文\n日本語テスト");
     assert_eq!(
         bytes_through_text_with_fallback(

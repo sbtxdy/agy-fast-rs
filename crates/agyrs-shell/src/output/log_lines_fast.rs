@@ -1,16 +1,19 @@
 //! Block-level SIMD regex prefilter and zero-allocation preceding-context ring
 //! primitives used by `log_lines`.
 
-use crate::output::ansi::{AnsiState, VisibleText, has_ansi_introducer, visible_line_with_byte_map};
+use crate::output::ansi::{
+    AnsiState, VisibleText, has_ansi_introducer, visible_line_with_byte_map,
+};
 use crate::output::encoding::{
-    StreamEncoding, bytes_through_text_with_fallback, decode_bytes_with_fallback, starts_with_utf8_bom,
-    starts_with_utf16_bom,
+    StreamEncoding, bytes_through_text_with_fallback, decode_bytes_with_fallback,
+    starts_with_utf8_bom, starts_with_utf16_bom,
 };
 use crate::output::line_scan::{RawReader, index_at_byte, newline_backward};
 use crate::shared::limits::{MAX_PATTERN_LENGTH, MAX_REGEX_LINE};
 use encoding_rs::Encoding;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 pub(crate) const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
 const OVERLONG_STEP_BYTES: usize = MAX_REGEX_LINE / 2;
@@ -164,15 +167,17 @@ impl DecodedLine {
         } else {
             decode_bytes_with_fallback(raw_slice, encoding, start == 0, fallback)
         };
-        let visible = if strip_ansi_line && (!ansi_before.is_normal() || has_ansi_introducer(&raw_line)) {
-            let mut st = ansi_before;
-            visible_line_with_byte_map(&raw_line, &mut st)
-        } else {
-            VisibleText::identity(&raw_line)
-        };
+        let visible =
+            if strip_ansi_line && (!ansi_before.is_normal() || has_ansi_introducer(&raw_line)) {
+                let mut st = ansi_before;
+                visible_line_with_byte_map(&raw_line, &mut st)
+            } else {
+                VisibleText::identity(&raw_line)
+            };
         let signature = if start == 0 && wide && starts_with_utf16_bom(raw_slice) {
             2
-        } else if start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw_slice) {
+        } else if start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw_slice)
+        {
             3
         } else {
             0
@@ -221,7 +226,9 @@ impl DecodedLine {
     }
 
     pub fn index_at_byte(&self, target_offset: u64) -> usize {
-        index_at_byte(&self.raw_line, self.end, target_offset, &|idx| self.byte_at(idx))
+        index_at_byte(&self.raw_line, self.end, target_offset, &|idx| {
+            self.byte_at(idx)
+        })
     }
 }
 
@@ -277,7 +284,11 @@ impl BlockPrefilter {
         let ml_re = RegexBuilder::new(pat).multi_line(true).build().ok()?;
         let has_dollar = pat.contains('$');
         let crlf_re = if has_dollar && !pat.contains('.') {
-            RegexBuilder::new(pat).multi_line(true).crlf(true).build().ok()
+            RegexBuilder::new(pat)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .ok()
         } else {
             None
         };
@@ -358,7 +369,14 @@ impl PrecedingRing {
         (self.len > 0).then(|| &self.slots[self.head])
     }
 
-    pub fn push(&mut self, raw: &[u8], start: u64, end: u64, ansi_before: AnsiState, strip_ansi_line: bool) {
+    pub fn push(
+        &mut self,
+        raw: &[u8],
+        start: u64,
+        end: u64,
+        ansi_before: AnsiState,
+        strip_ansi_line: bool,
+    ) {
         let cap = self.slots.len();
         if cap == 0 {
             return;
@@ -422,5 +440,239 @@ pub(crate) fn push_tail_context_lines(
             AnsiState::default(),
             false,
         );
+    }
+}
+
+pub(super) struct RetainedLine {
+    pub(super) start: u64,
+    pub(super) size: usize,
+    pub(super) head_clipped: bool,
+}
+
+pub(super) struct SelectionState<'a> {
+    pub(super) params: &'a LineSelectParams,
+    pub(super) encoding: StreamEncoding,
+    pub(super) fallback: &'static Encoding,
+    pub(super) wide: bool,
+    pub(super) limit: usize,
+    pub(super) from_end: bool,
+    pub(super) context: usize,
+    pub(super) max_matches: usize,
+    pub(super) start: u64,
+    pub(super) aligned_start: u64,
+    pub(super) output: VecDeque<String>,
+    pub(super) retained: VecDeque<RetainedLine>,
+    pub(super) preceding: PrecedingRing,
+    pub(super) match_starts: VecDeque<u64>,
+    pub(super) bytes: usize,
+    pub(super) match_count: usize,
+    pub(super) trailing: usize,
+    pub(super) last_end: Option<u64>,
+    pub(super) clipped: bool,
+    pub(super) resume_at: Option<u64>,
+    pub(super) limited_match_start: Option<u64>,
+}
+
+impl<'a> SelectionState<'a> {
+    pub(super) fn discard_first(&mut self) {
+        if let Some(first) = self.retained.pop_front() {
+            self.bytes = self.bytes.saturating_sub(first.size);
+        }
+        self.output.pop_front();
+        self.clipped = true;
+    }
+
+    pub(super) fn should_stop_early(&self) -> bool {
+        !self.from_end
+            && (self.resume_at.is_some()
+                || (self.limited_match_start.is_some() && self.trailing == 0))
+    }
+
+    fn decode_spec(&self) -> DecodeSpec {
+        DecodeSpec {
+            encoding: self.encoding,
+            fallback: self.fallback,
+            wide: self.wide,
+        }
+    }
+
+    fn materialize_pending(&self, idx: usize) -> DecodedLine {
+        let p = self.preceding.get(idx);
+        let mut line = DecodedLine::from_raw(
+            &p.raw,
+            p.start,
+            p.end,
+            self.decode_spec(),
+            p.strip_ansi_line,
+            p.ansi_before,
+        );
+        line.align_to_start(self.start);
+        line
+    }
+
+    fn append_line(&mut self, line: &DecodedLine) -> bool {
+        if self.last_end.is_some_and(|le| line.end <= le) {
+            return false;
+        }
+        let mut from = line.from;
+        let mut begin = line.begin;
+
+        if self.from_end {
+            self.last_end = Some(line.end);
+            let mut head_clipped = false;
+            if line.end.saturating_sub(begin) > self.limit as u64 {
+                let wanted = line.end - self.limit as u64;
+                from = line.index_at_byte(wanted);
+                let next = next_char_index(&line.raw_line, from);
+                if line.byte_at(from) < wanted && next < line.raw_line.len() {
+                    from = next;
+                }
+                begin = if from > 0 {
+                    line.byte_at(from)
+                } else {
+                    line.start
+                };
+                if begin > line.begin {
+                    self.clipped = true;
+                    head_clipped = true;
+                }
+            }
+            let size = line.end.saturating_sub(begin) as usize;
+            while !self.retained.is_empty() && self.bytes + size > self.limit {
+                self.discard_first();
+            }
+            let vis_from = line.visible.visible_at_source(from);
+            self.output
+                .push_back(line.visible.text[vis_from..].to_string());
+            self.retained.push_back(RetainedLine {
+                start: line.start,
+                size,
+                head_clipped,
+            });
+            self.bytes += size;
+            return true;
+        }
+
+        if self.resume_at.is_some()
+            || (self.bytes > 0 && line.end.saturating_sub(begin) > (self.limit - self.bytes) as u64)
+        {
+            self.resume_at.get_or_insert(begin);
+            self.clipped = true;
+            return false;
+        }
+
+        self.last_end = Some(line.end);
+        let mut to = line.raw_line.len();
+        if line.end.saturating_sub(begin) > (self.limit - self.bytes) as u64 {
+            let target = begin + (self.limit - self.bytes) as u64;
+            to = next_char_index(&line.raw_line, from).max(line.index_at_byte(target));
+            if to < line.raw_line.len() {
+                self.resume_at.get_or_insert(line.byte_at(to));
+                self.clipped = true;
+            }
+        }
+        let vis_from = line.visible.visible_at_source(from);
+        let vis_to = line.visible.visible_at_source(to);
+        self.output
+            .push_back(line.visible.text[vis_from..vis_to].to_string());
+        self.bytes += line.byte_at(to).saturating_sub(begin) as usize;
+        true
+    }
+
+    fn flush_preceding(&mut self) {
+        for i in 0..self.preceding.len {
+            if self
+                .last_end
+                .is_some_and(|le| self.preceding.get(i).end <= le)
+            {
+                continue;
+            }
+            let prev = self.materialize_pending(i);
+            self.append_line(&prev);
+        }
+    }
+
+    pub(super) fn collect_raw(
+        &mut self,
+        raw_slice: &[u8],
+        l_start: u64,
+        l_end: u64,
+        matched: bool,
+        strip_ansi_line: bool,
+        ansi_before: AnsiState,
+    ) {
+        let crosses_start = l_start < self.start && l_end > self.start;
+        if !matched && self.trailing == 0 && !crosses_start {
+            if self.context > 0 {
+                self.preceding
+                    .push(raw_slice, l_start, l_end, ansi_before, strip_ansi_line);
+            }
+            return;
+        }
+
+        let mut line = DecodedLine::from_raw(
+            raw_slice,
+            l_start,
+            l_end,
+            self.decode_spec(),
+            strip_ansi_line,
+            ansi_before,
+        );
+        line.align_to_start(self.start);
+        if line.start <= self.start {
+            self.aligned_start = line.begin;
+        }
+
+        if matched {
+            if self.from_end {
+                self.match_count += 1;
+                if self.params.filter_regex.is_some() && self.max_matches < usize::MAX {
+                    let block_start = self.preceding.front().map_or(line.start, |p| p.start);
+                    self.match_starts.push_back(block_start);
+                    if self.match_starts.len() > self.max_matches {
+                        self.clipped = true;
+                        self.match_starts.pop_front();
+                        if let Some(&keep_from) = self.match_starts.front() {
+                            while self.retained.front().is_some_and(|r| r.start < keep_from) {
+                                self.discard_first();
+                            }
+                        }
+                    }
+                }
+                self.flush_preceding();
+                self.append_line(&line);
+                self.trailing = self.context;
+            } else if self.params.filter_regex.is_none() || self.match_count < self.max_matches {
+                self.flush_preceding();
+                if self.append_line(&line) {
+                    self.match_count += 1;
+                    self.trailing = self.context;
+                }
+            } else {
+                if self.limited_match_start.is_none() {
+                    let lim = if let Some(front) = self.preceding.front() {
+                        if front.start < self.start {
+                            self.materialize_pending(0).begin
+                        } else {
+                            front.start
+                        }
+                    } else {
+                        line.begin
+                    };
+                    self.limited_match_start = Some(lim);
+                }
+                self.clipped = true;
+                self.trailing = 0;
+                return;
+            }
+        } else if self.trailing > 0 {
+            self.append_line(&line);
+            self.trailing -= 1;
+        }
+
+        if self.context > 0 {
+            self.preceding
+                .push(raw_slice, l_start, l_end, ansi_before, strip_ansi_line);
+        }
     }
 }

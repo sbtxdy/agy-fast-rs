@@ -22,7 +22,10 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 13] = [
         "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES",
         "Default output preview per stream, 16384 bytes (1024-65536)",
     ),
-    ("AGYRS_SHELL_OUTPUT_ENCODING", "legacy output encoding fallback"),
+    (
+        "AGYRS_SHELL_OUTPUT_ENCODING",
+        "legacy output encoding fallback",
+    ),
     (
         "AGYRS_SHELL_COMPACT_DEFAULT",
         "1 or true enables compact JSON by default",
@@ -31,8 +34,14 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 13] = [
         "AGYRS_SHELL_STRUCTURED_CONTENT",
         "0 or false omits duplicate structuredContent",
     ),
-    ("AGYRS_SHELL_STRIP_ANSI", "0 or false preserves ANSI escapes"),
-    ("AGYRS_SHELL_PATHCONV", "1 or true enables MSYS path conversion"),
+    (
+        "AGYRS_SHELL_STRIP_ANSI",
+        "0 or false preserves ANSI escapes",
+    ),
+    (
+        "AGYRS_SHELL_PATHCONV",
+        "1 or true enables MSYS path conversion",
+    ),
     (
         "AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER",
         "1 or true keeps the host PATH order for WindowsApps",
@@ -112,7 +121,9 @@ fn read_trimmed_env(name: &str) -> String {
 }
 
 pub fn configured_bash_path() -> Option<String> {
-    std::env::var("AGYRS_SHELL_BASH").ok().filter(|v| !v.is_empty())
+    std::env::var("AGYRS_SHELL_BASH")
+        .ok()
+        .filter(|v| !v.is_empty())
 }
 
 pub fn configured_default_cwd() -> String {
@@ -121,7 +132,9 @@ pub fn configured_default_cwd() -> String {
 
 pub fn parse_preview_bytes(raw: &str) -> usize {
     match raw.trim().parse::<f64>() {
-        Ok(n) if n.is_finite() && n >= MIN_PREVIEW_BYTES as f64 => (n.floor() as usize).min(OUTPUT_CAP_BYTES),
+        Ok(n) if n.is_finite() && n >= MIN_PREVIEW_BYTES as f64 => {
+            (n.floor() as usize).min(OUTPUT_CAP_BYTES)
+        }
         _ => DEFAULT_PREVIEW_BYTES,
     }
 }
@@ -143,7 +156,12 @@ pub fn configured_wsl_distro() -> String {
 pub fn active_setting_names() -> Vec<&'static str> {
     SETTING_DESCRIPTIONS
         .iter()
-        .filter_map(|(name, _)| std::env::var(name).ok().filter(|v| !v.is_empty()).map(|_| *name))
+        .filter_map(|(name, _)| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|_| *name)
+        })
         .collect()
 }
 

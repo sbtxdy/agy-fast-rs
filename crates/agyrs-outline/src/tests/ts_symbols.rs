@@ -314,9 +314,22 @@ macro_rules! priv_mac {
         .iter()
         .find(|s| s.kind == "impl" && s.name == "MemStore")
         .expect("inherent impl MemStore");
-    assert!(!inherent.exported, "inherent impl must not be hardcoded exported=true");
-    assert!(inherent.children.iter().any(|c| c.name == "new" && c.exported));
-    assert!(inherent.children.iter().any(|c| c.name == "reset" && !c.exported));
+    assert!(
+        !inherent.exported,
+        "inherent impl must not be hardcoded exported=true"
+    );
+    assert!(
+        inherent
+            .children
+            .iter()
+            .any(|c| c.name == "new" && c.exported)
+    );
+    assert!(
+        inherent
+            .children
+            .iter()
+            .any(|c| c.name == "reset" && !c.exported)
+    );
 
     let priv_only = rs
         .iter()
@@ -329,13 +342,19 @@ macro_rules! priv_mac {
         .iter()
         .find(|s| s.kind == "macro" && s.name == "pub_mac")
         .expect("pub_mac");
-    assert!(pub_mac.exported, "#[macro_export] macro must be exported=true");
+    assert!(
+        pub_mac.exported,
+        "#[macro_export] macro must be exported=true"
+    );
 
     let priv_mac = rs
         .iter()
         .find(|s| s.kind == "macro" && s.name == "priv_mac")
         .expect("priv_mac");
-    assert!(!priv_mac.exported, "unexported macro must be exported=false");
+    assert!(
+        !priv_mac.exported,
+        "unexported macro must be exported=false"
+    );
 
     // Java interfaces: members default to public unless explicitly private/protected
     let java_src = "\
@@ -356,16 +375,43 @@ public class Outer {
     let java = extract("Greeter.java", java_src);
     let greeter = java.iter().find(|s| s.name == "Greeter").expect("Greeter");
     assert!(greeter.exported);
-    assert!(greeter.children.iter().any(|c| c.name == "greet" && c.exported));
-    assert!(greeter.children.iter().any(|c| c.name == "ping" && c.exported));
-    assert!(greeter.children.iter().any(|c| c.name == "helper" && !c.exported));
+    assert!(
+        greeter
+            .children
+            .iter()
+            .any(|c| c.name == "greet" && c.exported)
+    );
+    assert!(
+        greeter
+            .children
+            .iter()
+            .any(|c| c.name == "ping" && c.exported)
+    );
+    assert!(
+        greeter
+            .children
+            .iter()
+            .any(|c| c.name == "helper" && !c.exported)
+    );
 
-    let local_api = java.iter().find(|s| s.name == "LocalApi").expect("LocalApi");
+    let local_api = java
+        .iter()
+        .find(|s| s.name == "LocalApi")
+        .expect("LocalApi");
     assert!(local_api.exported);
-    assert!(local_api.children.iter().any(|c| c.name == "call" && c.exported));
+    assert!(
+        local_api
+            .children
+            .iter()
+            .any(|c| c.name == "call" && c.exported)
+    );
 
     let outer = java.iter().find(|s| s.name == "Outer").expect("Outer");
-    let hidden = outer.children.iter().find(|c| c.name == "Hidden").expect("Hidden");
+    let hidden = outer
+        .children
+        .iter()
+        .find(|c| c.name == "Hidden")
+        .expect("Hidden");
     assert!(!hidden.exported);
     assert!(hidden.children.iter().all(|c| !c.exported));
 
@@ -387,15 +433,40 @@ namespace Demo {
 ";
     let cs = extract("Repo.cs", cs_src);
     let ns = &cs[0];
-    let repo = ns.children.iter().find(|s| s.name == "IUserRepo").expect("IUserRepo");
+    let repo = ns
+        .children
+        .iter()
+        .find(|s| s.name == "IUserRepo")
+        .expect("IUserRepo");
     assert!(repo.exported);
-    assert!(repo.children.iter().any(|c| c.kind == "method" && c.name == "Get" && c.exported));
-    assert!(repo.children.iter().any(|c| c.kind == "property" && c.name == "Name" && c.exported));
-    assert!(repo.children.iter().any(|c| c.name == "Audit" && !c.exported));
+    assert!(
+        repo.children
+            .iter()
+            .any(|c| c.kind == "method" && c.name == "Get" && c.exported)
+    );
+    assert!(
+        repo.children
+            .iter()
+            .any(|c| c.kind == "property" && c.name == "Name" && c.exported)
+    );
+    assert!(
+        repo.children
+            .iter()
+            .any(|c| c.name == "Audit" && !c.exported)
+    );
 
-    let local_repo = ns.children.iter().find(|s| s.name == "ILocalRepo").expect("ILocalRepo");
+    let local_repo = ns
+        .children
+        .iter()
+        .find(|s| s.name == "ILocalRepo")
+        .expect("ILocalRepo");
     assert!(local_repo.exported);
-    assert!(local_repo.children.iter().any(|c| c.name == "Ping" && c.exported));
+    assert!(
+        local_repo
+            .children
+            .iter()
+            .any(|c| c.name == "Ping" && c.exported)
+    );
 
     let internal_repo = ns
         .children
@@ -435,19 +506,28 @@ def __module_helper__():
     assert!(session.exported);
     for pub_name in ["__init__", "__enter__", "__post_init__", "run"] {
         assert!(
-            session.children.iter().any(|c| c.name == pub_name && c.exported),
+            session
+                .children
+                .iter()
+                .any(|c| c.name == pub_name && c.exported),
             "expected Python method {pub_name} to be exported=true: {:?}",
             session.children
         );
     }
     for priv_name in ["_private", "__mangled", "____"] {
         assert!(
-            session.children.iter().any(|c| c.name == priv_name && !c.exported),
+            session
+                .children
+                .iter()
+                .any(|c| c.name == priv_name && !c.exported),
             "expected Python method {priv_name} to be exported=false: {:?}",
             session.children
         );
     }
-    let internal_cls = py.iter().find(|s| s.name == "_Internal").expect("_Internal");
+    let internal_cls = py
+        .iter()
+        .find(|s| s.name == "_Internal")
+        .expect("_Internal");
     assert!(!internal_cls.exported);
     assert!(internal_cls.children.iter().all(|c| !c.exported));
     let mod_helper = py
@@ -517,9 +597,24 @@ private:
         .iter()
         .find(|s| s.kind == "class" && s.name == "Engine")
         .expect("class Engine inside #ifndef");
-    assert!(engine.children.iter().any(|m| m.name == "start_fast" && m.exported));
-    assert!(engine.children.iter().any(|m| m.name == "start_safe" && m.exported));
-    assert!(engine.children.iter().any(|m| m.name == "secret" && !m.exported));
+    assert!(
+        engine
+            .children
+            .iter()
+            .any(|m| m.name == "start_fast" && m.exported)
+    );
+    assert!(
+        engine
+            .children
+            .iter()
+            .any(|m| m.name == "start_safe" && m.exported)
+    );
+    assert!(
+        engine
+            .children
+            .iter()
+            .any(|m| m.name == "secret" && !m.exported)
+    );
 }
 
 #[test]
@@ -546,13 +641,44 @@ private:
     assert_eq!(cpp.len(), 1);
     let ns_a = &cpp[0];
     assert_eq!((ns_a.kind.as_str(), ns_a.name.as_str()), ("namespace", "a"));
-    let ns_b = ns_a.children.iter().find(|s| s.name == "b").expect("namespace b");
-    let ns_c = ns_b.children.iter().find(|s| s.name == "c").expect("namespace c");
-    let engine = ns_c.children.iter().find(|s| s.kind == "class" && s.name == "Engine").expect("class Engine");
-    assert!(engine.children.iter().any(|m| m.kind == "method" && m.name == "start" && m.exported));
-    assert!(engine.children.iter().any(|m| m.kind == "method" && m.name == "secret" && !m.exported));
-    let inner = engine.children.iter().find(|s| s.kind == "class" && s.name == "Inner").expect("nested class Inner");
-    assert!(inner.children.iter().any(|m| m.kind == "method" && m.name == "ping" && m.exported));
+    let ns_b = ns_a
+        .children
+        .iter()
+        .find(|s| s.name == "b")
+        .expect("namespace b");
+    let ns_c = ns_b
+        .children
+        .iter()
+        .find(|s| s.name == "c")
+        .expect("namespace c");
+    let engine = ns_c
+        .children
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "Engine")
+        .expect("class Engine");
+    assert!(
+        engine
+            .children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "start" && m.exported)
+    );
+    assert!(
+        engine
+            .children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "secret" && !m.exported)
+    );
+    let inner = engine
+        .children
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "Inner")
+        .expect("nested class Inner");
+    assert!(
+        inner
+            .children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "ping" && m.exported)
+    );
 
     let java_src = "\
 public class L1 {
@@ -568,8 +694,16 @@ public class L1 {
     let l1 = java.iter().find(|s| s.name == "L1").expect("L1");
     let l2 = l1.children.iter().find(|s| s.name == "L2").expect("L2");
     let l3 = l2.children.iter().find(|s| s.name == "L3").expect("L3");
-    assert!(l3.children.iter().any(|m| m.kind == "method" && m.name == "run" && m.exported));
-    assert!(l3.children.iter().any(|m| m.kind == "method" && m.name == "hide" && !m.exported));
+    assert!(
+        l3.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "run" && m.exported)
+    );
+    assert!(
+        l3.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "hide" && !m.exported)
+    );
 
     let cs_src = "\
 namespace N1 {
@@ -590,5 +724,9 @@ namespace N1 {
     let c1 = n2.children.iter().find(|s| s.name == "C1").expect("C1");
     let c2 = c1.children.iter().find(|s| s.name == "C2").expect("C2");
     let c3 = c2.children.iter().find(|s| s.name == "C3").expect("C3");
-    assert!(c3.children.iter().any(|m| m.kind == "method" && m.name == "Execute" && m.exported));
+    assert!(
+        c3.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "Execute" && m.exported)
+    );
 }

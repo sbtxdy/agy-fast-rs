@@ -102,8 +102,14 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
     assert_eq!(files[0].new_path, "src/lib.rs");
     assert_eq!((files[0].added_lines, files[0].removed_lines), (3, 2));
     assert_eq!(files[0].old_ranges.len(), 1);
-    assert_eq!((files[0].old_ranges[0].start, files[0].old_ranges[0].end), (1, 2));
-    assert_eq!((files[0].new_ranges[0].start, files[0].new_ranges[0].end), (1, 3));
+    assert_eq!(
+        (files[0].old_ranges[0].start, files[0].old_ranges[0].end),
+        (1, 2)
+    );
+    assert_eq!(
+        (files[0].new_ranges[0].start, files[0].new_ranges[0].end),
+        (1, 3)
+    );
 
     assert_eq!(files[1].status, FileDiffStatus::Added);
     assert_eq!(files[1].new_path, "src/new_file.rs");
@@ -156,7 +162,10 @@ fn extracts_normalized_signature_fingerprints_across_languages() {
         "}",
     ];
     let (ts_sig, _) = extract_signature_fingerprint(&ts_destructured, 1, 3);
-    assert_eq!(ts_sig, "export function render({ title, count }: Props): string");
+    assert_eq!(
+        ts_sig,
+        "export function render({ title, count }: Props): string"
+    );
 
     let py_decorated = [
         "@staticmethod",
@@ -223,10 +232,18 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
         "src/caller.rs:7: calc(21)",
         "src/consumer.ts:4: return formatPrice(99);",
     ] {
-        assert!(out.text.contains(expected), "missing {expected:?} in:\n{}", out.text);
+        assert!(
+            out.text.contains(expected),
+            "missing {expected:?} in:\n{}",
+            out.text
+        );
     }
     for filtered in ["src/caller.rs:3:", "src/caller.rs:5:", "src/consumer.ts:2:"] {
-        assert!(!out.text.contains(filtered), "noise {filtered:?} leaked:\n{}", out.text);
+        assert!(
+            !out.text.contains(filtered),
+            "noise {filtered:?} leaked:\n{}",
+            out.text
+        );
     }
 
     // Stage only src/math.rs and verify `staged: true` scopes exclusively to staged changes.
@@ -278,7 +295,10 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
         "README.md",
         "# Demo\n\n## Usage Guide\nCall `compute_score` for scoring.\n",
     );
-    dir.write("src/core.rs", "pub fn compute_score(x: i32) -> i32 {\n    x * 2\n}\n");
+    dir.write(
+        "src/core.rs",
+        "pub fn compute_score(x: i32) -> i32 {\n    x * 2\n}\n",
+    );
     dir.write(
         "src/app.rs",
         "use crate::core::compute_score;\npub fn run() -> i32 {\n    compute_score(10)\n}\n",
@@ -341,7 +361,11 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
         explicit_lock.text
     );
 
-    let callers_section = out.text.split("## Impacted Callers").nth(1).unwrap_or_default();
+    let callers_section = out
+        .text
+        .split("## Impacted Callers")
+        .nth(1)
+        .unwrap_or_default();
     assert!(
         callers_section.contains("### compute_score (2 callers)")
             && callers_section.contains("src/app.rs:1: use crate::core::compute_score;")
@@ -349,8 +373,19 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
         "expected real code callers for compute_score, got:\n{}",
         out.text
     );
-    for noise in ["### package", "### name", "### dependencies", "### Guide", "README.md", "Cargo.lock"] {
-        assert!(!callers_section.contains(noise), "noise `{noise}` leaked:\n{}", out.text);
+    for noise in [
+        "### package",
+        "### name",
+        "### dependencies",
+        "### Guide",
+        "README.md",
+        "Cargo.lock",
+    ] {
+        assert!(
+            !callers_section.contains(noise),
+            "noise `{noise}` leaked:\n{}",
+            out.text
+        );
     }
 }
 
@@ -367,7 +402,10 @@ async fn diff_impact_request_enforces_constraints_and_runs_typed_request() {
 
     // Direct typed requests must enforce all security and limit boundaries without JSON parsing.
     let bad_base = run_diff_impact_request(
-        DiffImpactRequest { base: Some("--exec=calc".to_string()), ..Default::default() },
+        DiffImpactRequest {
+            base: Some("--exec=calc".to_string()),
+            ..Default::default()
+        },
         dir.path(),
         cfg,
         noop.clone(),
@@ -390,7 +428,9 @@ async fn diff_impact_request_enforces_constraints_and_runs_typed_request() {
 
     let too_many_paths = run_diff_impact_request(
         DiffImpactRequest {
-            paths: (0..=MAX_DIFF_IMPACT_PATHS).map(|i| format!("f{i}.rs")).collect(),
+            paths: (0..=MAX_DIFF_IMPACT_PATHS)
+                .map(|i| format!("f{i}.rs"))
+                .collect(),
             ..Default::default()
         },
         dir.path(),
@@ -730,14 +770,18 @@ async fn diff_impact_preserves_breaking_changes_and_callers_under_tight_budget()
         out.text
     );
     assert!(
-        out.text.contains("fn critical_api [SIG CHANGED]")
-            && out.text.contains("- fn removed_api"),
+        out.text.contains("fn critical_api [SIG CHANGED]") && out.text.contains("- fn removed_api"),
         "expected breaking changes prioritized above alphabetically earlier body files:\n{}",
         out.text
     );
-    let callers_part = out.text.split("## Impacted Callers").nth(1).unwrap_or_default();
+    let callers_part = out
+        .text
+        .split("## Impacted Callers")
+        .nth(1)
+        .unwrap_or_default();
     assert!(
-        callers_part.contains("critical_api") && callers_part.contains("src/z_consumer.rs:3: critical_api(42)"),
+        callers_part.contains("critical_api")
+            && callers_part.contains("src/z_consumer.rs:3: critical_api(42)"),
         "expected Impacted Callers preserved under tight budget:\n{}",
         out.text
     );

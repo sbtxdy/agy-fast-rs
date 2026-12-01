@@ -131,12 +131,18 @@ fn parse_opt_enum<T: FromStr>(
     default: T,
     supported: Option<&str>,
 ) -> Result<T, String> {
-    let suffix = supported.map(|s| format!(" (supported: {s})")).unwrap_or_default();
+    let suffix = supported
+        .map(|s| format!(" (supported: {s})"))
+        .unwrap_or_default();
     match raw.get(field) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) => s.parse::<T>().map_err(|_| {
             let msg = if supported.is_some() {
-                format!("Invalid {field} '{}'{}", s.trim().to_ascii_lowercase(), suffix)
+                format!(
+                    "Invalid {field} '{}'{}",
+                    s.trim().to_ascii_lowercase(),
+                    suffix
+                )
             } else {
                 format!("Invalid {field}")
             };
@@ -174,7 +180,11 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
     let glob = parse_opt_string(raw, "glob", "Query 'glob' must be a string")?;
     let file_type = parse_opt_string(raw, "fileType", "fileType must be a string")?;
 
-    let (encoding, encoding_label) = match parse_opt_string(raw, "encoding", "encoding must be a string")? {
+    let (encoding, encoding_label) = match parse_opt_string(
+        raw,
+        "encoding",
+        "encoding must be a string",
+    )? {
         None => (RequestedEncoding::Auto, None),
         Some(s) => {
             let normalized = normalize_requested_encoding(&s).ok_or_else(|| {

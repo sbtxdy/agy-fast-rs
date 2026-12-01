@@ -1,8 +1,8 @@
 //! Git ref validation, subprocess execution, and blob/worktree file loading for `diff_impact`.
 
-use agyrs_core::encoding::{RequestedEncoding, TextEncodingError, decode_text_buffer};
 #[cfg(test)]
 use agyrs_core::encoding::read_text_file;
+use agyrs_core::encoding::{RequestedEncoding, TextEncodingError, decode_text_buffer};
 use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV, exec_binary_async};
 use agyrs_core::lang::LOCKFILE_NAMES;
 use agyrs_core::paths::canonicalize_best_effort;
@@ -69,7 +69,11 @@ pub(crate) enum ContentSource {
     Worktree,
 }
 
-fn validate_range_endpoints(left: &str, right: &str, raw_full: &str) -> Result<(String, String), String> {
+fn validate_range_endpoints(
+    left: &str,
+    right: &str,
+    raw_full: &str,
+) -> Result<(String, String), String> {
     if left.is_empty() && right.is_empty() {
         return Err(format!("Error: invalid empty git range '{raw_full}'."));
     }
@@ -162,7 +166,10 @@ pub(super) async fn run_git(
 
 fn format_git_failure_body(context: &str, out: &agyrs_core::process::ExecOutput) -> String {
     if let Some(ref err) = out.error {
-        return format!("{context} failed: {}", err.lines().next().unwrap_or(err).trim());
+        return format!(
+            "{context} failed: {}",
+            err.lines().next().unwrap_or(err).trim()
+        );
     }
     if out.timed_out {
         return format!("{context} timed out");
@@ -330,7 +337,9 @@ pub(crate) async fn fetch_file_content(
                 Err(e) => Err(e.to_string()),
             }
         }
-        ContentSource::GitIndex => fetch_git_blob(repo_root, &format!(":{rel_path}"), deadline).await,
+        ContentSource::GitIndex => {
+            fetch_git_blob(repo_root, &format!(":{rel_path}"), deadline).await
+        }
         ContentSource::GitRef(git_ref) => {
             fetch_git_blob(repo_root, &format!("{git_ref}:{rel_path}"), deadline).await
         }

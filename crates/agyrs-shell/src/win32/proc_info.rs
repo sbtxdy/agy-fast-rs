@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::Path;
 
-use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessCommandLineInformation,
+};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, UNICODE_STRING};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -105,7 +107,12 @@ fn query_image_path(handle: &OwnedHandle) -> String {
     let mut len = buf.len() as u32;
     // SAFETY: `handle` is a valid process handle and `buf` is writable for `len` UTF-16 code units.
     let ok = unsafe {
-        QueryFullProcessImageNameW(handle.as_raw(), PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+        QueryFullProcessImageNameW(
+            handle.as_raw(),
+            PROCESS_NAME_WIN32,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
     };
     if ok == 0 {
         return String::new();
@@ -156,7 +163,11 @@ fn query_command_line(handle: &OwnedHandle) -> String {
     let Some(offset) = str_addr.checked_sub(base_addr) else {
         return String::new();
     };
-    if offset < header || offset.checked_add(byte_len).is_none_or(|end| end > returned) {
+    if offset < header
+        || offset
+            .checked_add(byte_len)
+            .is_none_or(|end| end > returned)
+    {
         return String::new();
     }
 
@@ -295,7 +306,8 @@ mod tests {
         // PID 4 (Windows System kernel process) normally denies unprivileged OpenProcess;
         // Toolhelp fallback must still supply its process name whenever PID 4 is present.
         if snap.contains_key(&4) {
-            let sys = query_process_metadata(4).expect("PID 4 should resolve via Toolhelp fallback");
+            let sys =
+                query_process_metadata(4).expect("PID 4 should resolve via Toolhelp fallback");
             assert_eq!(sys.pid, 4);
             assert!(!sys.name.is_empty());
         }

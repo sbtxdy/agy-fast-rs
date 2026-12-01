@@ -20,7 +20,8 @@ impl Heartbeat for CountingHeartbeat {
 #[cfg(windows)]
 #[tokio::test]
 async fn launch_reports_enoent_and_invalidates_missing_executable() {
-    let missing_exe = std::env::temp_dir().join(format!("gitbash-no-such-exe-{}.exe", uuid::Uuid::new_v4()));
+    let missing_exe =
+        std::env::temp_dir().join(format!("gitbash-no-such-exe-{}.exe", uuid::Uuid::new_v4()));
     let req = LaunchRequest {
         runtime: Runtime::Bash,
         executable: missing_exe,
@@ -217,8 +218,9 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
     let pipe_handle = launch(LaunchRequest {
         runtime: Runtime::Pwsh,
         executable: pwsh_path.clone(),
-        command: "param([Parameter(ValueFromPipeline=$true)][string]$Item)\nprocess { \"GOT:$Item\" }"
-            .to_string(),
+        command:
+            "param([Parameter(ValueFromPipeline=$true)][string]$Item)\nprocess { \"GOT:$Item\" }"
+                .to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
         env: env.clone(),
@@ -271,7 +273,8 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
     let raw_stdin_handle = launch(LaunchRequest {
         runtime: Runtime::Pwsh,
         executable: pwsh_path,
-        command: "$raw = [Console]::In.ReadToEnd(); Write-Output \"RAW:$($raw.Trim())\"".to_string(),
+        command: "$raw = [Console]::In.ReadToEnd(); Write-Output \"RAW:$($raw.Trim())\""
+            .to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
         env,

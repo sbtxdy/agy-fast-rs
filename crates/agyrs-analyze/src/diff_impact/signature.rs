@@ -39,8 +39,19 @@ fn single_quote_mode_for_lang(lang: Option<FileLang>) -> SingleQuoteMode {
 
 fn looks_like_char_only_decl(line: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "fn ", "pub ", "pub(", "async fn ", "const fn ", "unsafe ", "extern ", "impl ", "impl<",
-        "trait ", "struct ", "enum ", "union ",
+        "fn ",
+        "pub ",
+        "pub(",
+        "async fn ",
+        "const fn ",
+        "unsafe ",
+        "extern ",
+        "impl ",
+        "impl<",
+        "trait ",
+        "struct ",
+        "enum ",
+        "union ",
     ];
     let t = line.trim_start();
     PREFIXES.iter().any(|p| t.starts_with(p))
@@ -61,9 +72,7 @@ fn match_char_literal_str(line: &str, i: usize) -> Option<usize> {
 }
 
 fn is_digit_separator(bytes: &[u8], i: usize) -> bool {
-    i > 0
-        && bytes[i - 1].is_ascii_hexdigit()
-        && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+    i > 0 && bytes[i - 1].is_ascii_hexdigit() && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
 }
 
 fn is_rust_lifetime_at(bytes: &[u8], i: usize) -> bool {
@@ -576,7 +585,12 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
         scan_sig_line(raw_line, effective_sq_mode, |_, chunk, is_literal| {
             if is_literal {
                 line_buf.push_str(chunk);
-                if let Some(&b) = chunk.as_bytes().iter().rev().find(|b| !b.is_ascii_whitespace()) {
+                if let Some(&b) = chunk
+                    .as_bytes()
+                    .iter()
+                    .rev()
+                    .find(|b| !b.is_ascii_whitespace())
+                {
                     last_non_ws = Some(b);
                     last_was_type_arrow = false;
                 }

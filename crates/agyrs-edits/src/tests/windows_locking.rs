@@ -29,9 +29,7 @@ fn assert_no_temp_residue(dir: &Path) {
     for entry in fs::read_dir(dir).expect("read_dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         assert!(
-            !name.contains(".agy-tmp")
-                && !name.contains(".agy-bak")
-                && !name.contains(".agy-rb"),
+            !name.contains(".agy-tmp") && !name.contains(".agy-bak") && !name.contains(".agy-rb"),
             "unexpected temp/backup residue left behind: {name}"
         );
     }
@@ -237,9 +235,16 @@ async fn file_lock_contention_timeout_recovery_and_dry_run_bypass() {
         default_cfg(),
     )
     .await;
-    assert!(!dry.is_error, "dryRun must not block on write lock: {}", dry.text);
+    assert!(
+        !dry.is_error,
+        "dryRun must not block on write lock: {}",
+        dry.text
+    );
     assert!(dry.text.contains("Dry run validated 1 file(s)"));
-    assert_eq!(fs::read_to_string(&target_a).expect("read alpha"), "alpha = 1\n");
+    assert_eq!(
+        fs::read_to_string(&target_a).expect("read alpha"),
+        "alpha = 1\n"
+    );
 
     drop(guard);
 
@@ -259,8 +264,15 @@ async fn file_lock_contention_timeout_recovery_and_dry_run_bypass() {
         default_cfg(),
     )
     .await;
-    assert!(!live.is_error, "live edit after unlock failed: {}", live.text);
-    assert_eq!(fs::read_to_string(&target_a).expect("read alpha"), "alpha = 2\n");
+    assert!(
+        !live.is_error,
+        "live edit after unlock failed: {}",
+        live.text
+    );
+    assert_eq!(
+        fs::read_to_string(&target_a).expect("read alpha"),
+        "alpha = 2\n"
+    );
 }
 
 #[tokio::test]

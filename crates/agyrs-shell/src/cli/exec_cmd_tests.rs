@@ -171,7 +171,10 @@ async fn real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir() {
     assert_eq!(v_log["stdout"], "raw-beta\n");
     let stdout_log = v_log["output_files"]["stdout"].as_str().unwrap();
     let stderr_log = v_log["output_files"]["stderr"].as_str().unwrap();
-    assert_eq!(fs::read_to_string(stdout_log).unwrap(), "raw-alpha\nraw-beta\n");
+    assert_eq!(
+        fs::read_to_string(stdout_log).unwrap(),
+        "raw-alpha\nraw-beta\n"
+    );
     assert_eq!(fs::read_to_string(stderr_log).unwrap(), "raw-err\n");
 
     // 6. `--log-dir` streams >64 KiB raw output directly through ExecutionService without truncation.

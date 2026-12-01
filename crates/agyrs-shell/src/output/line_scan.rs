@@ -96,7 +96,8 @@ impl<'a> RawReader<'a> {
         let want = (self.readable - offset).min(max_len as u64) as usize;
         let end_req = offset.saturating_add(want as u64);
         if end_req <= self.mem_len || self.spill.is_none() {
-            self.channel.read_memory_head_into(offset as usize, want, buf);
+            self.channel
+                .read_memory_head_into(offset as usize, want, buf);
             return;
         }
         if let Some(ref mut reader) = self.spill {
@@ -167,7 +168,11 @@ pub fn strip_line_ending(s: &str) -> &str {
 
 /// Rewind `offset` back to the start of its enclosing line within `4 * MAX_REGEX_LINE + 8` bytes.
 /// Returns `(line_start, scan_cursor, skipping_overlong_line)`.
-pub fn rewind_to_line_start(reader: &mut RawReader<'_>, offset: u64, wide: bool) -> (u64, u64, bool) {
+pub fn rewind_to_line_start(
+    reader: &mut RawReader<'_>,
+    offset: u64,
+    wide: bool,
+) -> (u64, u64, bool) {
     let unit = if wide { 2u64 } else { 1u64 };
     let aligned = offset - if wide { offset % 2 } else { 0 };
     let max_lookback = (4 * MAX_REGEX_LINE + 8) as u64;

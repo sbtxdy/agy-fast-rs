@@ -221,7 +221,11 @@ fn format_skip_samples(samples: &[String], include_samples: bool) -> String {
 pub fn format_skip_notes(info: &SkipNotesInfo, include_samples: bool) -> String {
     let mut lines = Vec::new();
     if info.skipped_errors > 0 {
-        let noun = if info.skipped_errors == 1 { "path" } else { "paths" };
+        let noun = if info.skipped_errors == 1 {
+            "path"
+        } else {
+            "paths"
+        };
         let sample_part = format_skip_samples(&info.skipped_samples, include_samples);
         lines.push(format!(
             "[note: skipped {} unreadable {noun}{sample_part}]",
@@ -229,7 +233,11 @@ pub fn format_skip_notes(info: &SkipNotesInfo, include_samples: bool) -> String 
         ));
     }
     if info.encoding_skipped > 0 {
-        let noun = if info.encoding_skipped == 1 { "file" } else { "files" };
+        let noun = if info.encoding_skipped == 1 {
+            "file"
+        } else {
+            "files"
+        };
         let sample_part = format_skip_samples(&info.encoding_skipped_samples, include_samples);
         if let Some(enc) = info.encoding_skipped_for.as_deref() {
             lines.push(format!(
@@ -244,7 +252,11 @@ pub fn format_skip_notes(info: &SkipNotesInfo, include_samples: bool) -> String 
         }
     }
     if info.oversized_skipped > 0 {
-        let noun = if info.oversized_skipped == 1 { "file" } else { "files" };
+        let noun = if info.oversized_skipped == 1 {
+            "file"
+        } else {
+            "files"
+        };
         let sample_part = format_skip_samples(&info.oversized_samples, include_samples);
         lines.push(format!(
             "[note: skipped {} oversized {noun} (>2 MiB){sample_part} — search directly with path: \"<file>\" (50 MiB cap)]",

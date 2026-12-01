@@ -172,7 +172,8 @@ pub fn gb_char_width(bytes: &[u8], i: usize) -> usize {
 pub fn complete_utf8_end(bytes: &[u8]) -> usize {
     for trim in 1..=bytes.len().min(3) {
         let tail = &bytes[bytes.len() - trim..];
-        if std::str::from_utf8(tail).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none()) {
+        if std::str::from_utf8(tail).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+        {
             return bytes.len() - trim;
         }
     }
@@ -394,7 +395,14 @@ pub fn bytes_through_text_with_fallback(
         StreamEncoding::Gb18030 => advance_gb_chars(raw, &text[..end]),
         StreamEncoding::Auto => {
             if is_stream_start && starts_with_utf8_bom(raw) {
-                return 3 + bytes_through_text_with_fallback(&raw[3..], text, end, false, encoding, fallback);
+                return 3 + bytes_through_text_with_fallback(
+                    &raw[3..],
+                    text,
+                    end,
+                    false,
+                    encoding,
+                    fallback,
+                );
             }
             let gb_fallback = is_gb_encoding(fallback);
             let single_byte = is_single_byte_encoding(fallback);
@@ -441,7 +449,9 @@ pub fn bytes_through_text_with_fallback(
                 return byte_start + wanted;
             }
             if fallback != UTF_8 {
-                if (single_byte || gb_fallback) && decode_complete_fragment(fallback, raw_line) == line {
+                if (single_byte || gb_fallback)
+                    && decode_complete_fragment(fallback, raw_line) == line
+                {
                     let mapped = if single_byte {
                         line[..wanted].chars().count()
                     } else {

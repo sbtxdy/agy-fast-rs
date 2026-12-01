@@ -50,7 +50,9 @@ pub async fn run_stdio_server_with_filter(tool_filter: ToolFilter) -> io::Result
         .await
         .is_err()
     {
-        eprintln!("[{PACKAGE_NAME}] shutdown timed out after {SHUTDOWN_TIMEOUT_MS}ms; exiting cleanly");
+        eprintln!(
+            "[{PACKAGE_NAME}] shutdown timed out after {SHUTDOWN_TIMEOUT_MS}ms; exiting cleanly"
+        );
     }
 
     run_res

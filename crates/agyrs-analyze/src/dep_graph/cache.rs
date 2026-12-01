@@ -13,7 +13,7 @@ use super::resolve::{ImportResolver, ResolvedImport};
 use super::{
     DepDirection, DepGraphOpts, MAX_FOCUS_FILES, MAX_SCAN_FILES, is_dep_graph_source_path,
 };
-use crate::common::read_bounded_text;
+use crate::workspace_io::read_bounded_text;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agyrs_core::workspace::{FileFingerprint, RepoHandle, WorkspaceEngine};
@@ -243,7 +243,9 @@ pub(super) fn try_execute_dep_graph_cached(
         let meta = match std::fs::metadata(&abs) {
             Ok(m) => m,
             Err(_) => {
-                return Some(ToolOutput::err(format!("Error: path does not exist: {raw}")));
+                return Some(ToolOutput::err(format!(
+                    "Error: path does not exist: {raw}"
+                )));
             }
         };
         let canon = canonicalize_best_effort(&abs);

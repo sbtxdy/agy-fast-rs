@@ -164,7 +164,10 @@ fn for_each_tcp_rows<Row>(family: u16, mut on_row: impl FnMut(&Row)) -> io::Resu
 fn for_each_v4_listener(port: u16, mut on_match: impl FnMut(Ipv4Addr, u32)) -> io::Result<()> {
     for_each_tcp_rows::<MIB_TCPROW_OWNER_PID>(AF_INET, |row| {
         if decode_win32_port(row.dwLocalPort) == port && row.dwOwningPid != 0 {
-            on_match(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()), row.dwOwningPid);
+            on_match(
+                Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()),
+                row.dwOwningPid,
+            );
         }
     })
 }
@@ -330,8 +333,18 @@ pub fn probe_loopback_port_owners(
         push_unique_owner(classify_v4(addr), pid, &mut v4_exact, &mut v4_wildcard);
     })?;
     for_each_v6_listener(port, |addr, pid| {
-        push_unique_owner(classify_v6(addr, true), pid, &mut v4_exact, &mut v4_wildcard);
-        push_unique_owner(classify_v6(addr, false), pid, &mut v6_exact, &mut v6_wildcard);
+        push_unique_owner(
+            classify_v6(addr, true),
+            pid,
+            &mut v4_exact,
+            &mut v4_wildcard,
+        );
+        push_unique_owner(
+            classify_v6(addr, false),
+            pid,
+            &mut v6_exact,
+            &mut v6_wildcard,
+        );
     })?;
 
     Ok((
@@ -348,10 +361,19 @@ mod tests {
     fn classifies_loopback_wildcard_and_ipv4_mapped_addresses() {
         assert_eq!(classify_v4(Ipv4Addr::LOCALHOST), LoopbackMatch::Exact);
         assert_eq!(classify_v4(Ipv4Addr::UNSPECIFIED), LoopbackMatch::Wildcard);
-        assert_eq!(classify_v4(Ipv4Addr::new(192, 168, 1, 10)), LoopbackMatch::Other);
+        assert_eq!(
+            classify_v4(Ipv4Addr::new(192, 168, 1, 10)),
+            LoopbackMatch::Other
+        );
 
-        assert_eq!(classify_v6(Ipv6Addr::LOCALHOST, false), LoopbackMatch::Exact);
-        assert_eq!(classify_v6(Ipv6Addr::UNSPECIFIED, false), LoopbackMatch::Wildcard);
+        assert_eq!(
+            classify_v6(Ipv6Addr::LOCALHOST, false),
+            LoopbackMatch::Exact
+        );
+        assert_eq!(
+            classify_v6(Ipv6Addr::UNSPECIFIED, false),
+            LoopbackMatch::Wildcard
+        );
         assert_eq!(
             classify_v6(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), true),
             LoopbackMatch::Exact
@@ -360,7 +382,10 @@ mod tests {
             classify_v6(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), false),
             LoopbackMatch::Other
         );
-        assert_eq!(classify_v6(Ipv6Addr::UNSPECIFIED, true), LoopbackMatch::Wildcard);
+        assert_eq!(
+            classify_v6(Ipv6Addr::UNSPECIFIED, true),
+            LoopbackMatch::Wildcard
+        );
     }
 
     #[test]
@@ -377,15 +402,16 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let self_pid = std::process::id();
 
-        let listeners = enumerate_tcp_listeners(port).expect("enumerate_tcp_listeners should succeed");
-        let found = listeners
-            .iter()
-            .find(|row| row.pid == self_pid && row.protocol == "tcp4" && row.address == "127.0.0.1");
+        let listeners =
+            enumerate_tcp_listeners(port).expect("enumerate_tcp_listeners should succeed");
+        let found = listeners.iter().find(|row| {
+            row.pid == self_pid && row.protocol == "tcp4" && row.address == "127.0.0.1"
+        });
         assert!(found.is_some(), "expected self listener in {listeners:?}");
         assert!(!found.unwrap().name.is_empty());
 
-        let owner =
-            lookup_port_owner("127.0.0.1", port, self_pid, None).expect("lookup_port_owner should succeed");
+        let owner = lookup_port_owner("127.0.0.1", port, self_pid, None)
+            .expect("lookup_port_owner should succeed");
         assert_eq!(
             owner,
             PortOwnerInfo {
@@ -437,9 +463,13 @@ mod tests {
         assert_eq!(normal.name, "app.exe");
         assert_eq!(capture_calls.get(), 0);
 
-        let elevated =
-            resolve_listener_metadata(4320, DirectMetadataResult::AccessDenied, &mut snap, make_snap)
-                .expect("elevated service present in snapshot should resolve name");
+        let elevated = resolve_listener_metadata(
+            4320,
+            DirectMetadataResult::AccessDenied,
+            &mut snap,
+            make_snap,
+        )
+        .expect("elevated service present in snapshot should resolve name");
         assert_eq!(elevated.pid, 4320);
         assert_eq!(elevated.name, "AcerDIAgent.exe");
         assert!(elevated.image_path.is_empty());
@@ -447,8 +477,13 @@ mod tests {
         assert_eq!(capture_calls.get(), 1);
 
         assert!(
-            resolve_listener_metadata(9999, DirectMetadataResult::AccessDenied, &mut snap, make_snap)
-                .is_none()
+            resolve_listener_metadata(
+                9999,
+                DirectMetadataResult::AccessDenied,
+                &mut snap,
+                make_snap
+            )
+            .is_none()
         );
         assert_eq!(capture_calls.get(), 1);
 
@@ -468,7 +503,8 @@ mod tests {
         assert_eq!(capture_calls.get(), 1);
 
         assert!(
-            resolve_listener_metadata(1, DirectMetadataResult::Unavailable, &mut snap, make_snap).is_none()
+            resolve_listener_metadata(1, DirectMetadataResult::Unavailable, &mut snap, make_snap)
+                .is_none()
         );
     }
 }

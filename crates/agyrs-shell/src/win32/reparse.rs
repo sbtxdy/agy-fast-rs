@@ -141,7 +141,10 @@ mod tests {
     fn parses_v3_app_exec_link_payload() {
         let target = r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.0\AppInstallerPythonRedirector.exe";
         let buf = encode_app_exec_link_v3("Pkg", "Pkg!python", target);
-        assert_eq!(parse_app_exec_link_buffer(&buf), Some(PathBuf::from(target)));
+        assert_eq!(
+            parse_app_exec_link_buffer(&buf),
+            Some(PathBuf::from(target))
+        );
     }
 
     #[test]
@@ -162,7 +165,10 @@ mod tests {
                 let target = read_link_or_app_exec_target(&alias)
                     .expect("existing WindowsApps python.exe alias should resolve");
                 assert!(
-                    target.to_string_lossy().to_ascii_lowercase().ends_with(".exe"),
+                    target
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".exe"),
                     "unexpected alias target: {}",
                     target.display()
                 );

@@ -5,7 +5,9 @@
 //! annotations, and the embedded `agyrs-shell-guide` prompt.
 
 use agyrs_shell::mcp::{tool_definitions, tool_definitions_for};
-use agyrs_shell::shared::tools::{EAGER_TOOLS, INSTRUCTIONS, TOOL_NAMES, ToolFilter, shell_guide_body};
+use agyrs_shell::shared::tools::{
+    EAGER_TOOLS, INSTRUCTIONS, TOOL_NAMES, ToolFilter, shell_guide_body,
+};
 use serde_json::Value;
 
 const MAX_EAGER_SCHEMA_BYTES: usize = 8_500;
@@ -61,7 +63,10 @@ fn locks_public_11_tool_mcp_contract() {
             def["description"].as_str().is_some_and(|s| !s.is_empty()),
             "{name} missing description"
         );
-        assert!(def.get("outputSchema").is_none(), "{name} must omit outputSchema");
+        assert!(
+            def.get("outputSchema").is_none(),
+            "{name} must omit outputSchema"
+        );
         assert!(def["annotations"].is_object(), "{name} missing annotations");
 
         let is_always_load = def
@@ -121,7 +126,10 @@ fn locks_public_11_tool_mcp_contract() {
     // Verify subsetting and eager override via ToolFilter.
     let subset = ToolFilter::parse(Some("exec,log_read"), Some("none")).unwrap();
     let filtered = tool_definitions_for(&subset);
-    let filtered_names: Vec<&str> = filtered.iter().map(|d| d["name"].as_str().unwrap()).collect();
+    let filtered_names: Vec<&str> = filtered
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
     assert_eq!(filtered_names, vec!["exec", "log_read"]);
     assert!(
         filtered.iter().all(|d| d.get("_meta").is_none()),

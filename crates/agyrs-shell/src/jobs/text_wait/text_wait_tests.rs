@@ -320,7 +320,9 @@ async fn literal_timeout_search_resume_finds_split_marker_across_calls() {
     )
     .await;
     assert_eq!(first.wait_reason, "timeout");
-    let sr = first.search_resume.expect("timeout must include search_resume");
+    let sr = first
+        .search_resume
+        .expect("timeout must include search_resume");
     assert!(sr.offset_bytes.is_some());
     assert!(
         sr.stderr_offset_bytes.is_none(),
@@ -344,9 +346,15 @@ async fn literal_timeout_search_resume_finds_split_marker_across_calls() {
     )
     .await;
     assert_eq!(resumed.wait_reason, "matched");
-    let m = resumed.matched.expect("resumed search must find split match");
+    let m = resumed
+        .matched
+        .expect("resumed search must find split match");
     assert_eq!(m.text, "BOOT_OK");
-    assert!(m.line.ends_with("BOOT_OK!"), "unexpected line: {:?}", m.line);
+    assert!(
+        m.line.ends_with("BOOT_OK!"),
+        "unexpected line: {:?}",
+        m.line
+    );
     assert!(m.line_truncated, "mid-line resume must mark line_truncated");
     // Exact raw byte right after "OK" before "\x1b[0m!\n"
     assert_eq!(m.next_offset, b"starting \x1b[32mBOOT_OK".len() as u64);
@@ -561,7 +569,8 @@ async fn ready_and_abort_arbitration_same_stream_and_cross_stream() {
 
 #[tokio::test]
 async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() {
-    let spill_dir = std::env::temp_dir().join(format!("gitbash-tw-overlong-lit-{}", uuid::Uuid::new_v4()));
+    let spill_dir =
+        std::env::temp_dir().join(format!("gitbash-tw-overlong-lit-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&spill_dir).unwrap();
 
     // Test both >300 KiB (> MAX_REGEX_LINE) and >1.2 MiB (> max_raw_line = 4 * MAX_REGEX_LINE + 8)
@@ -729,7 +738,9 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
 #[tokio::test]
 async fn abort_on_text_aborts_live_job_wait() {
     use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
-    use crate::jobs::registry::{AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits};
+    use crate::jobs::registry::{
+        AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits,
+    };
     use crate::win32::{SpawnSpec, spawn_process};
     use std::path::PathBuf;
     use std::sync::Arc;

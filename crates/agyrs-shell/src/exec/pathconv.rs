@@ -21,7 +21,11 @@ pub fn check_windows_switch_warning(command: &str, path_conversion: bool) -> Opt
     let unquoted = raw_cmd
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| raw_cmd.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .or_else(|| {
+            raw_cmd
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
         .unwrap_or(raw_cmd);
     let base = unquoted.rsplit(['\\', '/']).next().unwrap_or(unquoted);
     if !base.eq_ignore_ascii_case("cmd") && !base.eq_ignore_ascii_case("cmd.exe") {
@@ -66,10 +70,12 @@ mod tests {
 
         // Path-qualified cmd aliases
         let abs_win =
-            check_windows_switch_warning(r"C:\Windows\System32\cmd.exe //c echo ok", false).unwrap();
+            check_windows_switch_warning(r"C:\Windows\System32\cmd.exe //c echo ok", false)
+                .unwrap();
         assert!(abs_win.contains("Use cmd /c"));
 
-        let abs_msys = check_windows_switch_warning("\"/c/Windows/System32/cmd.exe\" /c dir", true).unwrap();
+        let abs_msys =
+            check_windows_switch_warning("\"/c/Windows/System32/cmd.exe\" /c dir", true).unwrap();
         assert!(abs_msys.contains("Use cmd //c"));
 
         // Leading benign switch before /c
@@ -92,6 +98,9 @@ mod tests {
                 "unexpected warning for {script:?}"
             );
         }
-        assert_eq!(check_windows_switch_warning("cmd.exe //c echo ok", true), None);
+        assert_eq!(
+            check_windows_switch_warning("cmd.exe //c echo ok", true),
+            None
+        );
     }
 }

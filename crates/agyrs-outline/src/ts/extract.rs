@@ -6,11 +6,11 @@ use agyrs_core::lang::FileLang;
 use std::cell::RefCell;
 use tree_sitter::{Node, Parser, Tree};
 
-use super::analysis::tree_sitter_language;
 use super::fields::{
     extract_go_type_fields, extract_python_class_fields, extract_rust_enum_variants,
     extract_rust_struct_fields,
 };
+use super::walk::tree_sitter_language;
 use super::{c_oo, js};
 
 const TS_PARSER_SLOTS: usize = 18;
@@ -292,7 +292,10 @@ fn rust_attr_head(raw: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-fn rust_item_meta(node: Node<'_>, ctx: &TsCtx<'_>) -> ((usize, usize), usize, Option<String>, bool) {
+fn rust_item_meta(
+    node: Node<'_>,
+    ctx: &TsCtx<'_>,
+) -> ((usize, usize), usize, Option<String>, bool) {
     let (decl_line, end_line) = ctx.span(node);
     let mut start_line = decl_line;
     let mut attrs = Vec::new();
@@ -334,7 +337,12 @@ fn rust_item_meta(node: Node<'_>, ctx: &TsCtx<'_>) -> ((usize, usize), usize, Op
             tags.push(tag);
         }
     }
-    ((start_line, end_line), decl_line, summarize_tag_list(&tags), has_macro_export)
+    (
+        (start_line, end_line),
+        decl_line,
+        summarize_tag_list(&tags),
+        has_macro_export,
+    )
 }
 
 fn format_rust_use_argument(raw: &str, max_chars: usize) -> String {
@@ -443,7 +451,13 @@ fn collect_rust_items(
                 if depth < MAX_CONTAINER_DEPTH
                     && let Some(body) = node.child_by_field_name("body")
                 {
-                    collect_rust_items(body, ctx, depth + 1, is_trait_impl.then_some(true), &mut children);
+                    collect_rust_items(
+                        body,
+                        ctx,
+                        depth + 1,
+                        is_trait_impl.then_some(true),
+                        &mut children,
+                    );
                 }
                 make_symbol("impl", name, span, is_trait_impl, detail, children)
             }
@@ -467,10 +481,11 @@ fn collect_rust_items(
                 };
                 let exported = match other {
                     "macro_definition" => has_macro_export,
-                    "function_item" | "function_signature_item" | "type_item"
-                    | "associated_type" | "const_item" => {
-                        inherit_exported.unwrap_or_else(|| rust_is_pub(node))
-                    }
+                    "function_item"
+                    | "function_signature_item"
+                    | "type_item"
+                    | "associated_type"
+                    | "const_item" => inherit_exported.unwrap_or_else(|| rust_is_pub(node)),
                     _ => rust_is_pub(node),
                 };
                 let mut sym = make_symbol(kind_str, name, span, exported, detail, Vec::new());
@@ -570,7 +585,14 @@ fn try_emit_python_module_var(stmt: Node<'_>, ctx: &TsCtx<'_>, out: &mut Vec<Out
     }
     let kind = if is_all_caps { "const" } else { "var" };
     let exported = !name.starts_with('_');
-    out.push(make_symbol(kind, name, ctx.span(assign), exported, None, Vec::new()));
+    out.push(make_symbol(
+        kind,
+        name,
+        ctx.span(assign),
+        exported,
+        None,
+        Vec::new(),
+    ));
 }
 
 fn summarize_python_decorators(decorated: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
@@ -619,7 +641,11 @@ fn emit_python_def(
             sym
         }
         "function_definition" => {
-            let kind = if def_ctx.in_class { "method" } else { "function" };
+            let kind = if def_ctx.in_class {
+                "method"
+            } else {
+                "function"
+            };
             let is_dunder = def_ctx.in_class
                 && name.starts_with("__")
                 && name.ends_with("__")
@@ -647,7 +673,14 @@ fn extract_go_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
             "function_declaration" => {
                 if let Some(name) = ctx.field_text(node, "name") {
                     let exp = go_is_exported(&name);
-                    out.push(make_symbol("function", name, ctx.span(node), exp, None, Vec::new()));
+                    out.push(make_symbol(
+                        "function",
+                        name,
+                        ctx.span(node),
+                        exp,
+                        None,
+                        Vec::new(),
+                    ));
                 }
             }
             "method_declaration" => {
@@ -657,7 +690,14 @@ fn extract_go_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
                         Some(recv) => format!("{recv} {method_name}"),
                         None => method_name,
                     };
-                    out.push(make_symbol("method", display, ctx.span(node), exp, None, Vec::new()));
+                    out.push(make_symbol(
+                        "method",
+                        display,
+                        ctx.span(node),
+                        exp,
+                        None,
+                        Vec::new(),
+                    ));
                 }
             }
             "type_declaration" => {

@@ -23,16 +23,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::handle::{
-    OwnedHandle, ensure_no_interior_nul, ensure_os_str_no_interior_nul, last_error_code, last_os_error,
-    os_str_to_wide_null, to_wide_null,
+    OwnedHandle, ensure_no_interior_nul, ensure_os_str_no_interior_nul, last_error_code,
+    last_os_error, os_str_to_wide_null, to_wide_null,
 };
 use super::job::CommandJob;
 
@@ -56,7 +57,8 @@ struct CachedEnvBlock {
     block: Arc<Vec<u16>>,
 }
 
-static ENV_BLOCK_CACHE: LazyLock<Mutex<Vec<CachedEnvBlock>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static ENV_BLOCK_CACHE: LazyLock<Mutex<Vec<CachedEnvBlock>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Serializes the brief inherit-handle + `CreateProcessW` + close-child-ends window so concurrent
 /// spawns (e.g. `exec_batch`) can never accidentally inherit each other's pipe write handles.
@@ -133,7 +135,8 @@ pub fn resolve_working_directory(cwd: &Path) -> String {
     if needed > 0 {
         let mut buf = vec![0u16; needed as usize];
         // SAFETY: `buf` has capacity for `needed` UTF-16 code units including the NUL terminator.
-        let written = unsafe { GetShortPathNameW(wide_extended.as_ptr(), buf.as_mut_ptr(), needed) };
+        let written =
+            unsafe { GetShortPathNameW(wide_extended.as_ptr(), buf.as_mut_ptr(), needed) };
         if written > 0 && written < needed {
             let short_path = String::from_utf16_lossy(&buf[..written as usize]);
             if let Some(rest) = short_path.strip_prefix(r"\\?\UNC\") {
@@ -181,11 +184,18 @@ pub(crate) fn build_environment_block(env: &[(String, String)]) -> io::Result<Ve
 
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let estimated_units: usize = env.iter().map(|(k, v)| k.len() + v.len() + 2).sum::<usize>() + 2;
+    let estimated_units: usize = env
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 2)
+        .sum::<usize>()
+        + 2;
     let mut block = Vec::with_capacity(estimated_units);
     let mut iter = entries.iter().peekable();
     while let Some((sort_key, _, key, val)) = iter.next() {
-        if iter.peek().is_some_and(|(next_key, ..)| next_key == sort_key) {
+        if iter
+            .peek()
+            .is_some_and(|(next_key, ..)| next_key == sort_key)
+        {
             continue;
         }
         block.extend(key.encode_utf16());
@@ -529,11 +539,17 @@ fn spawn_process_inner(spec: &SpawnSpec, no_console: bool) -> io::Result<Spawned
             | CREATE_UNICODE_ENVIRONMENT
             | EXTENDED_STARTUPINFO_PRESENT;
 
-        let env_ptr = env_block.as_ref().map_or(ptr::null(), |b| b.as_ptr().cast());
+        let env_ptr = env_block
+            .as_ref()
+            .map_or(ptr::null(), |b| b.as_ptr().cast());
         let cwd_ptr = wide_cwd.as_ref().map_or(ptr::null(), |w| w.as_ptr());
 
         let (pi, spawn_err) = with_handle_list_attr(
-            &[child_stdin.as_raw(), child_stdout.as_raw(), child_stderr.as_raw()],
+            &[
+                child_stdin.as_raw(),
+                child_stdout.as_raw(),
+                child_stderr.as_raw(),
+            ],
             |attr_list| {
                 let startup_ex = STARTUPINFOEXW {
                     StartupInfo: STARTUPINFOW {
@@ -587,7 +603,9 @@ fn spawn_process_inner(spec: &SpawnSpec, no_console: bool) -> io::Result<Spawned
         // SAFETY: `pi.hThread` is the owned primary thread handle from `CreateProcessW`.
         let Some(thrd_handle) = (unsafe { OwnedHandle::from_raw(pi.hThread) }) else {
             let _ = terminate_process_handle(&proc_handle, 1);
-            return Err(io::Error::other("CreateProcessW returned null thread handle"));
+            return Err(io::Error::other(
+                "CreateProcessW returned null thread handle",
+            ));
         };
         (proc_handle, thrd_handle, pi.dwProcessId)
     };

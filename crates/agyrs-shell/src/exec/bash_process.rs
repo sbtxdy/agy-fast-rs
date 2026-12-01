@@ -104,49 +104,53 @@ pub fn prepare_bash_spawn(
     let quoted_bytes = bytes.saturating_add(escapes);
     let has_double_backslash = command.contains(r"\\");
 
-    let (args, final_env, temp_script) = if quoted_bytes <= MAX_DIRECT_COMMAND_BYTES && !has_double_backslash
-    {
-        (
-            vec![flag.to_string(), "--".to_string(), command.to_string()],
-            env,
-            None,
-        )
-    } else {
-        // Login profiles and BASH_ENV run before `-c` evaluates; keep `-p` loader isolation in those cases.
-        let profile_isolated = login || has_non_empty_env(&env, "BASH_ENV");
-        if !profile_isolated && bytes <= MAX_ENV_COMMAND_BYTES {
+    let (args, final_env, temp_script) =
+        if quoted_bytes <= MAX_DIRECT_COMMAND_BYTES && !has_double_backslash {
             (
-                vec![
-                    flag.to_string(),
-                    "--".to_string(),
-                    EVALUATE_ENV_SCRIPT.to_string(),
-                ],
-                with_env_var(env, COMMAND_SOURCE_ENV, command.to_string()),
+                vec![flag.to_string(), "--".to_string(), command.to_string()],
+                env,
                 None,
             )
         } else {
-            // Trailing `.` sentinel ensures Bash `$(<file)` command substitution preserves trailing newlines.
-            let mut payload = String::with_capacity(command.len() + 1);
-            payload.push_str(command);
-            payload.push('.');
-
-            let script_path = write_temp_command_script("sh", &payload)?;
-            let posix_script_path = script_path.to_string_lossy().replace('\\', "/");
-            let final_env = with_env_var(env, COMMAND_SCRIPT_ENV, posix_script_path);
-            let args = if !profile_isolated || bytes > MSYS_EXEC_ARGUMENT_BYTES {
-                vec![flag.to_string(), "--".to_string(), EVALUATE_SCRIPT.to_string()]
+            // Login profiles and BASH_ENV run before `-c` evaluates; keep `-p` loader isolation in those cases.
+            let profile_isolated = login || has_non_empty_env(&env, "BASH_ENV");
+            if !profile_isolated && bytes <= MAX_ENV_COMMAND_BYTES {
+                (
+                    vec![
+                        flag.to_string(),
+                        "--".to_string(),
+                        EVALUATE_ENV_SCRIPT.to_string(),
+                    ],
+                    with_env_var(env, COMMAND_SOURCE_ENV, command.to_string()),
+                    None,
+                )
             } else {
-                let loader = format!(
-                    "AGYRS_SHELL_COMMAND_SCRIPT=$(<\"$AGYRS_SHELL_COMMAND_SCRIPT\") || exit 1\n\
+                // Trailing `.` sentinel ensures Bash `$(<file)` command substitution preserves trailing newlines.
+                let mut payload = String::with_capacity(command.len() + 1);
+                payload.push_str(command);
+                payload.push('.');
+
+                let script_path = write_temp_command_script("sh", &payload)?;
+                let posix_script_path = script_path.to_string_lossy().replace('\\', "/");
+                let final_env = with_env_var(env, COMMAND_SCRIPT_ENV, posix_script_path);
+                let args = if !profile_isolated || bytes > MSYS_EXEC_ARGUMENT_BYTES {
+                    vec![
+                        flag.to_string(),
+                        "--".to_string(),
+                        EVALUATE_SCRIPT.to_string(),
+                    ]
+                } else {
+                    let loader = format!(
+                        "AGYRS_SHELL_COMMAND_SCRIPT=$(<\"$AGYRS_SHELL_COMMAND_SCRIPT\") || exit 1\n\
                          set -- \"$AGYRS_SHELL_COMMAND_SCRIPT\"\n\
                          unset AGYRS_SHELL_COMMAND_SCRIPT\n\
                          exec \"$BASH\" {flag} -- \"${{1%.}}\""
-                );
-                vec!["-p".to_string(), "-c".to_string(), loader]
-            };
-            (args, final_env, Some(script_path))
-        }
-    };
+                    );
+                    vec!["-p".to_string(), "-c".to_string(), loader]
+                };
+                (args, final_env, Some(script_path))
+            }
+        };
 
     Ok(PreparedCommand {
         spec: SpawnSpec {
@@ -172,7 +176,8 @@ mod tests {
         let cwd = std::env::temp_dir();
 
         // Direct short command
-        let direct = prepare_bash_spawn(bash, "echo hi", false, &cwd, Vec::new(), false, false).unwrap();
+        let direct =
+            prepare_bash_spawn(bash, "echo hi", false, &cwd, Vec::new(), false, false).unwrap();
         assert!(direct.temp_script.is_none());
         assert_eq!(direct.spec.args, vec!["-c", "--", "echo hi"]);
         assert!(direct.spec.use_job);
@@ -280,8 +285,11 @@ mod tests {
 
         // Over 1 MiB triggers top-level `builtin eval` even in login mode
         let huge = format!("echo {}", "a".repeat(MSYS_EXEC_ARGUMENT_BYTES + 16));
-        let eval_prep = prepare_bash_spawn(bash, &huge, true, &cwd, Vec::new(), false, false).unwrap();
-        let script = eval_prep.temp_script.expect("over-1MiB command needs script");
+        let eval_prep =
+            prepare_bash_spawn(bash, &huge, true, &cwd, Vec::new(), false, false).unwrap();
+        let script = eval_prep
+            .temp_script
+            .expect("over-1MiB command needs script");
         assert!(script.exists());
         assert_eq!(eval_prep.spec.args[0], "-lc");
         assert_eq!(eval_prep.spec.args[1], "--");

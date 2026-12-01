@@ -1,7 +1,9 @@
 //! Foreground head+tail previews with overlap tracking for compact formatting.
 
 use super::{read_head_preview_raw, read_retained_tail_raw};
-use crate::output::ansi::{AnsiMode, AnsiState, strip_ansi as strip_ansi_clean, strip_ansi_streaming};
+use crate::output::ansi::{
+    AnsiMode, AnsiState, strip_ansi as strip_ansi_clean, strip_ansi_streaming,
+};
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::legacy_fallback_encoding;
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES};
@@ -95,41 +97,42 @@ pub fn preview_head_and_tail_with_fallback(
     let tail_page = read_retained_tail_raw(channel, tail_limit, fallback);
 
     let mut preview_overlap = None;
-    let tail_text =
-        if tail_page.offset < head_page.next_offset && tail_page.offset <= channel.head_bytes() as u64 {
-            let mut ansi_state = AnsiState::default();
-            let from = if tail_page.offset == 0 {
-                0
-            } else {
-                let prefix = read_head_preview_raw(channel, tail_page.offset as usize, fallback);
-                if prefix.next_offset <= tail_page.offset {
-                    if strip_ansi {
-                        strip_ansi_streaming(&prefix.text, &mut ansi_state).len()
-                    } else {
-                        prefix.text.len()
-                    }
+    let tail_text = if tail_page.offset < head_page.next_offset
+        && tail_page.offset <= channel.head_bytes() as u64
+    {
+        let mut ansi_state = AnsiState::default();
+        let from = if tail_page.offset == 0 {
+            0
+        } else {
+            let prefix = read_head_preview_raw(channel, tail_page.offset as usize, fallback);
+            if prefix.next_offset <= tail_page.offset {
+                if strip_ansi {
+                    strip_ansi_streaming(&prefix.text, &mut ansi_state).len()
                 } else {
-                    0
+                    prefix.text.len()
                 }
-            };
-            let cleaned_tail = if strip_ansi {
-                strip_ansi_streaming(&tail_page.text, &mut ansi_state)
             } else {
-                tail_page.text
-            };
-            let to = head.len();
-            if from < to && head.is_char_boundary(from) {
-                preview_overlap = Some((from, to));
+                0
             }
-            cleaned_tail
-        } else if strip_ansi {
-            let mut state = AnsiState {
-                mode: tail_page.tail_ansi_mode.unwrap_or(AnsiMode::Normal),
-            };
-            strip_ansi_streaming(&tail_page.text, &mut state)
+        };
+        let cleaned_tail = if strip_ansi {
+            strip_ansi_streaming(&tail_page.text, &mut ansi_state)
         } else {
             tail_page.text
         };
+        let to = head.len();
+        if from < to && head.is_char_boundary(from) {
+            preview_overlap = Some((from, to));
+        }
+        cleaned_tail
+    } else if strip_ansi {
+        let mut state = AnsiState {
+            mode: tail_page.tail_ansi_mode.unwrap_or(AnsiMode::Normal),
+        };
+        strip_ansi_streaming(&tail_page.text, &mut state)
+    } else {
+        tail_page.text
+    };
 
     PreviewResult {
         head,

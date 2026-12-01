@@ -1,0 +1,838 @@
+#!/usr/bin/env node
+/**
+ * agyrs repository hygiene & architecture guard.
+ * Every failure prints: WHAT failed, WHERE it is, and HOW to fix it.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+const MAX_AGENTS_LINES = 150;
+const MAX_CRATE_README_LINES = 40;
+const MAX_RULE_BYTES = 24_000;
+const MAX_PROD_LINES = 1_000;
+const MAX_SRC_DEPTH = 3;
+
+const ALLOWED_PRELUDE_GLOBS = new Set(["rayon::prelude::*"]);
+const FORBIDDEN_ROOT_DOCS = ["HANDOFF.md", "TODO.md", "NOTES.md"];
+const FORBIDDEN_BUCKET_NAMES = new Set([
+  "utils.rs",
+  "helpers.rs",
+  "util.rs",
+  "helper.rs",
+  "common.rs",
+  "misc.rs",
+  "utils",
+  "helpers",
+  "common",
+  "misc",
+]);
+
+/**
+ * Explicit ratchet baseline for pre-existing items scheduled for removal.
+ * If an exempted item is fixed, this script fails and instructs you to delete the stale exemption.
+ */
+const BASELINE_EXEMPTIONS = {
+  badNames: [],
+  prodUnwrap: [],
+  intraCrateCycles: [],
+};
+
+const errors = [];
+const matchedExemptions = {
+  badNames: new Set(),
+  prodUnwrap: new Set(),
+  intraCrateCycles: new Set(),
+};
+
+function addError(rule, location, fix) {
+  errors.push(`[${rule}] ${location}\n  -> Fix: ${fix}`);
+}
+
+function toPosix(p) {
+  return path.relative(ROOT, p).split(path.sep).join("/");
+}
+
+function readUtf8(filePath) {
+  return fs.readFileSync(filePath, "utf8");
+}
+
+function splitFileLines(text) {
+  if (!text) return [];
+  return text.replace(/\r?\n$/, "").split(/\r?\n/);
+}
+
+function countLines(text) {
+  return splitFileLines(text).length;
+}
+
+function walkFiles(dir, predicate = () => true) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === "target" || ent.name === ".git" || ent.name === "node_modules") {
+          continue;
+        }
+        stack.push(full);
+      } else if (ent.isFile() && predicate(full, ent.name)) {
+        out.push(full);
+      }
+    }
+  }
+  out.sort();
+  return out;
+}
+
+function parseWorkspaceMembers(cargoToml) {
+  const m = cargoToml.match(/members\s*=\s*\[([\s\S]*?)\]/);
+  if (!m) return [];
+  return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+}
+
+function parseWorkspaceVersion(cargoToml) {
+  const sec = cargoToml.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/);
+  if (!sec) return null;
+  const vm = sec[1].match(/^\s*version\s*=\s*"([^"]+)"/m);
+  return vm ? vm[1] : null;
+}
+
+function parseCrateDependenciesSection(cargoToml) {
+  const sec = cargoToml.match(/^\[dependencies\]([\s\S]*?)(?:\n\[|$)/m);
+  if (!sec) return [];
+  return [...sec[1].matchAll(/^\s*([a-zA-Z0-9_-]+)\s*=/gm)].map((x) => x[1]);
+}
+
+function isTestOnlyRs(filePath, srcDir) {
+  const relParts = path.relative(srcDir, filePath).split(path.sep);
+  if (relParts.includes("tests")) return true;
+  const base = path.basename(filePath);
+  return (
+    base === "tests.rs" ||
+    base === "test_support.rs" ||
+    base === "test_helpers.rs" ||
+    base.endsWith("_tests.rs") ||
+    base.endsWith("_test.rs")
+  );
+}
+
+/**
+ * Strips Rust comments, strings, raw strings, and char literals while preserving
+ * exact line breaks so line numbers remain 1:1 with the source file.
+ */
+function stripRustCommentsAndStrings(src) {
+  const out = [];
+  const n = src.length;
+  let i = 0;
+
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : "";
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+
+    // Nested block comment
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === "/" && i + 1 < n && src[i + 1] === "*") {
+          depth++;
+          out.push(" ", " ");
+          i += 2;
+        } else if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") {
+          depth--;
+          out.push(" ", " ");
+          i += 2;
+        } else {
+          out.push(src[i] === "\n" ? "\n" : " ");
+          i++;
+        }
+      }
+      continue;
+    }
+
+    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    const isRawPrefix =
+      (ch === "r" ||
+        ((ch === "b" || ch === "c") && next === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]));
+    if (isRawPrefix) {
+      let j = ch === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (j < n && src[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (j < n && src[j] === '"') {
+        const prefixLen = j + 1 - i;
+        for (let k = 0; k < prefixLen; k++) out.push(" ");
+        i = j + 1;
+        while (i < n) {
+          if (src[i] === '"') {
+            let matched = 0;
+            while (matched < hashes && i + 1 + matched < n && src[i + 1 + matched] === "#") {
+              matched++;
+            }
+            if (matched === hashes) {
+              for (let k = 0; k < 1 + hashes; k++) out.push(" ");
+              i += 1 + hashes;
+              break;
+            }
+          }
+          out.push(src[i] === "\n" ? "\n" : " ");
+          i++;
+        }
+        continue;
+      }
+    }
+
+    // Normal or byte/c string literal
+    if (ch === '"') {
+      out.push(" ");
+      i++;
+      while (i < n) {
+        if (src[i] === "\\") {
+          out.push(" ");
+          i++;
+          if (i < n) {
+            out.push(src[i] === "\n" ? "\n" : " ");
+            i++;
+          }
+          continue;
+        }
+        if (src[i] === '"') {
+          out.push(" ");
+          i++;
+          break;
+        }
+        out.push(src[i] === "\n" ? "\n" : " ");
+        i++;
+      }
+      continue;
+    }
+
+    // Char literal ('a', '\n', '\u{...}') — avoid swallowing lifetimes ('a, 'static)
+    if (ch === "'") {
+      if (next === "\\") {
+        out.push(" ", " ");
+        i += 2;
+        while (i < n && src[i] !== "\n") {
+          const c = src[i];
+          out.push(" ");
+          i++;
+          if (c === "'") break;
+        }
+        continue;
+      }
+      if (i + 2 < n && src[i + 2] === "'" && next !== "\n") {
+        out.push(" ", " ", " ");
+        i += 3;
+        continue;
+      }
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return out.join("");
+}
+
+/**
+ * Extracts only production lines from a Rust source file, skipping every
+ * `#[cfg(test)]`-annotated item (whether a top-level `use`, helper `fn`, or
+ * trailing `mod tests { ... }`) without truncating production code that follows.
+ */
+function extractProdEntries(rawText) {
+  const rawLines = splitFileLines(rawText);
+  const codeLines = splitFileLines(stripRustCommentsAndStrings(rawText));
+  const entries = [];
+
+  let skipping = false;
+  let seenBrace = false;
+  let braceDepth = 0;
+  let pendingAttrBracketDepth = 0;
+
+  function scanItemText(segment) {
+    let idx = 0;
+    while (idx < segment.length && skipping) {
+      const ch = segment[idx];
+      if (!seenBrace && pendingAttrBracketDepth === 0 && ch === "#" && segment[idx + 1] === "[") {
+        pendingAttrBracketDepth = 1;
+        idx += 2;
+        continue;
+      }
+      if (pendingAttrBracketDepth > 0) {
+        if (ch === "[") pendingAttrBracketDepth++;
+        else if (ch === "]") pendingAttrBracketDepth--;
+        idx++;
+        continue;
+      }
+      if (ch === "{") {
+        seenBrace = true;
+        braceDepth++;
+      } else if (ch === "}") {
+        if (braceDepth > 0) braceDepth--;
+        if (seenBrace && braceDepth === 0) {
+          skipping = false;
+          seenBrace = false;
+        }
+      } else if (!seenBrace && ch === ";") {
+        skipping = false;
+      }
+      idx++;
+    }
+  }
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
+    const codeLine = codeLines[i] ?? "";
+
+    if (!skipping) {
+      const m = codeLine.match(/^\s*#\[cfg\(\s*test\s*\)\](.*)$/);
+      if (m) {
+        skipping = true;
+        seenBrace = false;
+        braceDepth = 0;
+        pendingAttrBracketDepth = 0;
+        if (m[1].trim().length > 0) {
+          scanItemText(m[1]);
+        }
+        continue;
+      }
+      entries.push({ lineNo: i + 1, rawLine, codeLine });
+    } else {
+      scanItemText(codeLine);
+    }
+  }
+
+  return entries;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Root constitution, rule size limits, forbidden shadow docs, version sync
+// ---------------------------------------------------------------------------
+function checkDocsAndManifests(members) {
+  const agentsPath = path.join(ROOT, "AGENTS.md");
+  if (!fs.existsSync(agentsPath)) {
+    addError(
+      "CONSTITUTION",
+      "AGENTS.md missing",
+      "Create root AGENTS.md (<= 150 lines) with navigation table and core rules."
+    );
+  } else {
+    const text = readUtf8(agentsPath);
+    const lineCount = countLines(text);
+    const byteSize = Buffer.byteLength(text, "utf8");
+    if (lineCount > MAX_AGENTS_LINES) {
+      addError(
+        "CONSTITUTION_LINES",
+        `AGENTS.md has ${lineCount} lines (limit ${MAX_AGENTS_LINES})`,
+        "Move detailed notes into docs/maintenance.md so AGENTS.md stays <= 150 lines."
+      );
+    }
+    if (byteSize >= MAX_RULE_BYTES) {
+      addError(
+        "RULE_SIZE_CAP",
+        `AGENTS.md is ${byteSize} bytes (limit < ${MAX_RULE_BYTES})`,
+        "Trim AGENTS.md below 24,000 bytes to prevent host truncation."
+      );
+    }
+  }
+
+  for (const forbidden of FORBIDDEN_ROOT_DOCS) {
+    if (fs.existsSync(path.join(ROOT, forbidden))) {
+      addError(
+        "SHADOW_DOC",
+        `Forbidden root file ${forbidden} exists`,
+        "Merge any active notes into AGENTS.md, specs/, or docs/, then delete this file."
+      );
+    }
+  }
+
+  for (const dirName of ["plugin", "skills"]) {
+    for (const md of walkFiles(path.join(ROOT, dirName), (_, name) => name.endsWith(".md"))) {
+      const sz = fs.statSync(md).size;
+      if (sz >= MAX_RULE_BYTES) {
+        addError(
+          "RULE_SIZE_CAP",
+          `${toPosix(md)} is ${sz} bytes (limit < ${MAX_RULE_BYTES})`,
+          "Shorten or split reference details so each rule/skill file stays under 24,000 bytes."
+        );
+      }
+    }
+  }
+
+  const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
+  const wsVersion = parseWorkspaceVersion(rootCargo);
+  const pluginJson = JSON.parse(readUtf8(path.join(ROOT, "plugin", "plugin.json")));
+  if (!wsVersion || wsVersion !== pluginJson.version) {
+    addError(
+      "VERSION_LOCKSTEP",
+      `Cargo.toml (${wsVersion}) != plugin/plugin.json (${pluginJson.version})`,
+      "Update [workspace.package].version in Cargo.toml and version in plugin/plugin.json to match."
+    );
+  }
+
+  for (const member of members) {
+    const readmePath = path.join(ROOT, member, "README.md");
+    if (!fs.existsSync(readmePath)) {
+      addError(
+        "CRATE_README_MISSING",
+        `${member}/README.md is missing`,
+        `Create ${member}/README.md (<= ${MAX_CRATE_README_LINES} lines) describing scope, public entrypoints, dependencies, and L1/L2 commands.`
+      );
+    } else {
+      const lineCount = countLines(readUtf8(readmePath));
+      if (lineCount > MAX_CRATE_README_LINES) {
+        addError(
+          "CRATE_README_LINES",
+          `${member}/README.md has ${lineCount} lines (limit ${MAX_CRATE_README_LINES})`,
+          `Trim ${member}/README.md to <= ${MAX_CRATE_README_LINES} lines; put long details in specs/ or docs/.`
+        );
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Relative markdown links & Spec 6-section + test anchor integrity
+// ---------------------------------------------------------------------------
+function checkMarkdownLinksAndSpecs(members) {
+  const mdFiles = [
+    path.join(ROOT, "AGENTS.md"),
+    ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
+    ...members
+      .map((m) => path.join(ROOT, m, "README.md"))
+      .filter((p) => fs.existsSync(p)),
+  ];
+
+  for (const md of mdFiles) {
+    if (!fs.existsSync(md)) continue;
+    const text = readUtf8(md);
+    const rel = toPosix(md);
+    for (const m of text.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
+      const href = m[1].split("#")[0].trim();
+      if (!href || /^(https?:|mailto:)/i.test(href)) continue;
+      const target = path.resolve(path.dirname(md), href);
+      if (!fs.existsSync(target)) {
+        addError(
+          "BROKEN_LINK",
+          `${rel} -> (${href})`,
+          `Update or remove the broken relative link in ${rel}.`
+        );
+      }
+    }
+  }
+
+  // Build crate function index for spec anchor checks (including generic functions).
+  const crateFns = new Map();
+  const allFns = new Set();
+  for (const member of members) {
+    const crateName = path.basename(member);
+    const fnSet = new Set();
+    for (const rs of walkFiles(path.join(ROOT, member), (_, n) => n.endsWith(".rs"))) {
+      const txt = readUtf8(rs);
+      for (const m of txt.matchAll(/\bfn\s+([a-zA-Z0-9_]+)\s*(?:<|\()/g)) {
+        fnSet.add(m[1]);
+        allFns.add(m[1]);
+      }
+    }
+    crateFns.set(crateName, fnSet);
+    crateFns.set(crateName.replaceAll("-", "_"), fnSet);
+  }
+
+  const knownNonTestPaths = new Set([
+    "tokio::spawn",
+    "std::process::exit",
+    "std::env::temp_dir",
+    "gix_odb::Store",
+    "agyrs_core::AstAnalyzer",
+    "agyrs_core::lang::is_lockfile_path",
+    "cli::run_cli",
+    "CliAction::ServeMcp",
+  ]);
+
+  for (const spec of walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md"))) {
+    const rel = toPosix(spec);
+    if (rel === "specs/changes/README.md") continue;
+    const txt = readUtf8(spec);
+    const h2 = [...txt.matchAll(/^##\s+(.+)$/gm)];
+    if (h2.length < 6) {
+      addError(
+        "SPEC_SECTIONS",
+        `${rel} has only ${h2.length} level-2 headings (requires 6)`,
+        "Include all 6 sections: Problem, Metrics, Scenarios, Acceptance Criteria, Non-Goals, Constraints."
+      );
+    }
+
+    for (const m of txt.matchAll(/`([a-z0-9_-]+(?:::[a-zA-Z0-9_]+)+)`/g)) {
+      const anchor = m[1];
+      if (knownNonTestPaths.has(anchor)) continue;
+      const parts = anchor.split("::");
+      const leaf = parts[parts.length - 1];
+      if (/^[A-Z]/.test(leaf)) continue;
+      const head = parts[0];
+      const exists = crateFns.has(head) ? crateFns.get(head).has(leaf) : allFns.has(leaf);
+      if (!exists) {
+        addError(
+          "DANGLING_SPEC_ANCHOR",
+          `${rel} references missing symbol \`${anchor}\``,
+          `Point ${rel} to a real test function name or mark it explicitly as [待补测试].`
+        );
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Crate dependency boundaries & Rust production code hygiene
+// ---------------------------------------------------------------------------
+function checkCratesAndRustHygiene(members) {
+  const noOutlineDeps = new Set(["agyrs-search", "agyrs-edits", "agyrs-analyze"]);
+
+  for (const member of members) {
+    const crateName = path.basename(member);
+    const crateDir = path.join(ROOT, member);
+    const cargoText = readUtf8(path.join(crateDir, "Cargo.toml"));
+    const deps = parseCrateDependenciesSection(cargoText);
+
+    if (crateName === "agyrs-core" && deps.some((d) => d.startsWith("tree-sitter"))) {
+      addError(
+        "CORE_NO_TREESITTER",
+        `${member}/Cargo.toml depends on tree-sitter`,
+        "Remove tree-sitter from agyrs-core; keep C grammars quarantined to agyrs-outline."
+      );
+    }
+    if (noOutlineDeps.has(crateName) && deps.includes("agyrs-outline")) {
+      addError(
+        "STAR_LAYER_VIOLATION",
+        `${member}/Cargo.toml directly depends on agyrs-outline`,
+        "Consume AST exclusively via Arc<dyn agyrs_core::AstAnalyzer>."
+      );
+    }
+
+    const srcDir = path.join(crateDir, "src");
+    if (!fs.existsSync(srcDir)) continue;
+
+    for (const rs of walkFiles(srcDir, (_, n) => n.endsWith(".rs"))) {
+      const rel = toPosix(rs);
+      const relInSrc = path.relative(srcDir, rs).split(path.sep);
+      const testOnly = isTestOnlyRs(rs, srcDir);
+
+      // Check forbidden bucket names (both files & dirs in src/)
+      if (relInSrc.some((seg) => FORBIDDEN_BUCKET_NAMES.has(seg.toLowerCase()))) {
+        if (BASELINE_EXEMPTIONS.badNames.includes(rel)) {
+          matchedExemptions.badNames.add(rel);
+        } else {
+          addError(
+            "FORBIDDEN_BUCKET_NAME",
+            rel,
+            "Rename this file/directory to a specific capability name (never utils/helpers/common/misc)."
+          );
+        }
+      }
+
+      if (testOnly) continue;
+
+      if (relInSrc.length > MAX_SRC_DEPTH) {
+        addError(
+          "SRC_DEPTH",
+          `${rel} has src/ depth ${relInSrc.length} (limit ${MAX_SRC_DEPTH})`,
+          "Flatten nested module directories so every production file stays within 3 levels under src/."
+        );
+      }
+
+      const rawText = readUtf8(rs);
+      const prodEntries = extractProdEntries(rawText);
+
+      if (prodEntries.length > MAX_PROD_LINES) {
+        addError(
+          "FILE_TOO_LONG",
+          `${rel} has ${prodEntries.length} production lines (limit ${MAX_PROD_LINES})`,
+          "Split this file along clear sub-usecases into cohesive sibling modules (target 400-600 lines)."
+        );
+      }
+
+      for (const { lineNo, rawLine, codeLine } of prodEntries) {
+        const trimmedCode = codeLine.trim();
+        if (!trimmedCode) continue;
+
+        if (/\bpub\s+use\s+[^;]*::\*/.test(trimmedCode)) {
+          addError(
+            "GLOB_REEXPORT",
+            `${rel}:${lineNo}: ${rawLine.trim()}`,
+            "Replace `pub use ...::*` with explicit named re-exports."
+          );
+        } else {
+          const gm = trimmedCode.match(/\buse\s+([^;]+::\*)/);
+          if (gm && !ALLOWED_PRELUDE_GLOBS.has(gm[1].trim())) {
+            addError(
+              "GLOB_IMPORT",
+              `${rel}:${lineNo}: ${rawLine.trim()}`,
+              "Replace wildcard import with explicit named imports (only rayon::prelude::* is allowed)."
+            );
+          }
+        }
+
+        if (/\.unwrap\(\)/.test(trimmedCode)) {
+          const key = `${rel}:${lineNo}`;
+          if (BASELINE_EXEMPTIONS.prodUnwrap.includes(key)) {
+            matchedExemptions.prodUnwrap.add(key);
+          } else {
+            addError(
+              "PROD_UNWRAP",
+              `${key}: ${rawLine.trim()}`,
+              "Avoid bare .unwrap() in production paths; handle None/Err via if-let, match, ?, or a documented invariant."
+            );
+          }
+        }
+      }
+
+      // Multi-line / multi-argument #[allow(..., clippy::...)] check on stripped production code
+      const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
+      for (const am of prodCodeJoined.matchAll(/#!?\[allow\([^)]*\bclippy::[a-zA-Z0-9_]+/g)) {
+        const entryIdx = prodCodeJoined.slice(0, am.index).split("\n").length - 1;
+        const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: am[0] };
+        addError(
+          "CLIPPY_ALLOW",
+          `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
+          "Remove #[allow(clippy::...)] and fix the underlying clippy finding cleanly."
+        );
+      }
+
+      // Check serde(deny_unknown_fields) combined with serde(flatten) on the same struct
+      for (const sm of prodCodeJoined.matchAll(
+        /#\[serde\([^\]]*deny_unknown_fields[^\]]*\)\][\s\S]{0,300}?struct\s+([A-Za-z0-9_]+)\s*\{([\s\S]*?)\n\}/g
+      )) {
+        if (/#\[serde\([^\]]*flatten[^\]]*\)\]/.test(sm[2])) {
+          addError(
+            "SERDE_FLATTEN_DENY",
+            `${rel} struct ${sm[1]} combines deny_unknown_fields with flatten`,
+            "Remove #[serde(deny_unknown_fields)] on flattened structs or perform manual strict field parsing."
+          );
+        }
+      }
+    }
+
+    // Intra-crate top-level module cycle check for code engine crates
+    // (agyrs-shell already enforces a stricter 7-tier DAG via tests/architecture.rs)
+    if (crateName !== "agyrs-shell") {
+      checkIntraCrateModuleCycles(crateName, srcDir);
+    }
+  }
+}
+
+function splitTopLevelCommas(body) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts;
+}
+
+function extractCrateTargets(prodCodeText) {
+  const targets = new Set();
+
+  // Direct crate::<module> references (use statements and qualified paths)
+  for (const m of prodCodeText.matchAll(/\bcrate::([a-zA-Z0-9_]+)/g)) {
+    targets.add(m[1]);
+  }
+
+  // Grouped imports: use crate::{a::b, c, d::{e, f}};
+  for (const m of prodCodeText.matchAll(/\buse\s+crate::\{([\s\S]*?)\}\s*;/g)) {
+    for (const part of splitTopLevelCommas(m[1])) {
+      const seg = part.trim().match(/^([a-zA-Z0-9_]+)/);
+      if (seg && seg[1] !== "self") {
+        targets.add(seg[1]);
+      }
+    }
+  }
+
+  return targets;
+}
+
+function tarjanScc(nodes, adj) {
+  let index = 0;
+  const indices = new Map();
+  const lowlink = new Map();
+  const onStack = new Set();
+  const stack = [];
+  const sccs = [];
+
+  function strongConnect(v) {
+    indices.set(v, index);
+    lowlink.set(v, index);
+    index++;
+    stack.push(v);
+    onStack.add(v);
+
+    for (const w of [...adj.get(v)].sort()) {
+      if (!indices.has(w)) {
+        strongConnect(w);
+        lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w)));
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v), indices.get(w)));
+      }
+    }
+
+    if (lowlink.get(v) === indices.get(v)) {
+      const comp = [];
+      while (true) {
+        const w = stack.pop();
+        onStack.delete(w);
+        comp.push(w);
+        if (w === v) break;
+      }
+      sccs.push(comp.sort());
+    }
+  }
+
+  for (const v of nodes) {
+    if (!indices.has(v)) {
+      strongConnect(v);
+    }
+  }
+  return sccs;
+}
+
+function findShortestCycleInScc(scc, adj) {
+  const members = new Set(scc);
+  const start = scc[0];
+  const queue = [[start, [start]]];
+  const visited = new Set([start]);
+
+  while (queue.length > 0) {
+    const [node, pathNodes] = queue.shift();
+    for (const next of [...adj.get(node)].sort()) {
+      if (!members.has(next)) continue;
+      if (next === start) {
+        return [...pathNodes, start];
+      }
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push([next, [...pathNodes, next]]);
+      }
+    }
+  }
+  return [...scc, start];
+}
+
+function checkIntraCrateModuleCycles(crateName, srcDir) {
+  const mods = new Set();
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (
+      ent.name === "lib.rs" ||
+      ent.name === "main.rs" ||
+      ent.name === "tests" ||
+      ent.name === "tests.rs" ||
+      ent.name.endsWith("_tests.rs")
+    ) {
+      continue;
+    }
+    if (ent.isDirectory()) mods.add(ent.name);
+    else if (ent.isFile() && ent.name.endsWith(".rs")) mods.add(ent.name.slice(0, -3));
+  }
+
+  const adj = new Map([...mods].map((m) => [m, new Set()]));
+  for (const m of mods) {
+    const dirPath = path.join(srcDir, m);
+    const files =
+      fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()
+        ? walkFiles(dirPath, (_, n) => n.endsWith(".rs"))
+        : [path.join(srcDir, `${m}.rs`)];
+    for (const f of files) {
+      if (!fs.existsSync(f) || isTestOnlyRs(f, srcDir)) continue;
+      const prodEntries = extractProdEntries(readUtf8(f));
+      const prodCode = prodEntries.map((e) => e.codeLine).join("\n");
+      for (const target of extractCrateTargets(prodCode)) {
+        if (mods.has(target) && target !== m) {
+          adj.get(m).add(target);
+        }
+      }
+    }
+  }
+
+  const sortedMods = [...mods].sort();
+  const sccs = tarjanScc(sortedMods, adj).filter((comp) => comp.length >= 2);
+  const canonicalCycles = sccs
+    .map((comp) => `${crateName}: ${findShortestCycleInScc(comp, adj).join(" -> ")}`)
+    .sort();
+
+  for (const cyc of canonicalCycles) {
+    if (BASELINE_EXEMPTIONS.intraCrateCycles.includes(cyc)) {
+      matchedExemptions.intraCrateCycles.add(cyc);
+    } else {
+      addError(
+        "INTRA_CRATE_CYCLE",
+        cyc,
+        "Break this mutual module import by extracting shared types/helpers into a lower-level module or moving orchestration upward."
+      );
+    }
+  }
+}
+
+function checkStaleExemptions() {
+  for (const [kind, list] of Object.entries(BASELINE_EXEMPTIONS)) {
+    for (const item of list) {
+      if (!matchedExemptions[kind].has(item)) {
+        addError(
+          "STALE_EXEMPTION",
+          `BASELINE_EXEMPTIONS.${kind} still lists fixed item "${item}"`,
+          `Delete "${item}" from BASELINE_EXEMPTIONS.${kind} in scripts/check-hygiene.mjs to lock in the ratchet.`
+        );
+      }
+    }
+  }
+}
+
+const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
+const members = parseWorkspaceMembers(rootCargo);
+checkDocsAndManifests(members);
+checkMarkdownLinksAndSpecs(members);
+checkCratesAndRustHygiene(members);
+checkStaleExemptions();
+
+if (errors.length > 0) {
+  console.error(`agyrs hygiene check FAILED (${errors.length} issue(s)):\n`);
+  for (const err of errors) {
+    console.error(err + "\n");
+  }
+  process.exit(1);
+}
+
+const activeExemptions = Object.values(BASELINE_EXEMPTIONS).reduce(
+  (sum, arr) => sum + arr.length,
+  0
+);
+console.log(
+  `agyrs hygiene check PASSED (crates=${members.length}, active_baseline_exemptions=${activeExemptions}).`
+);

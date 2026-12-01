@@ -108,7 +108,10 @@ pub(crate) fn posix_system_dir_hint(raw_cwd: Option<&str>) -> Option<&'static st
     let trimmed = raw_cwd?.trim();
     let rest = trimmed.strip_prefix('/')?;
     let first = rest.split('/').next()?;
-    if matches!(first, "usr" | "bin" | "etc" | "home" | "var" | "opt" | "dev") {
+    if matches!(
+        first,
+        "usr" | "bin" | "etc" | "home" | "var" | "opt" | "dev"
+    ) {
         Some(
             "Use cygpath -w inside Git Bash to find the Windows path for this POSIX directory, then use that path as cwd.",
         )
@@ -117,9 +120,15 @@ pub(crate) fn posix_system_dir_hint(raw_cwd: Option<&str>) -> Option<&'static st
     }
 }
 
-fn map_preflight_cwd_err(ctx: &AdmissionAuditCtx<'_>, raw: &str, err: PreflightError) -> AdmissionOutcome {
+fn map_preflight_cwd_err(
+    ctx: &AdmissionAuditCtx<'_>,
+    raw: &str,
+    err: PreflightError,
+) -> AdmissionOutcome {
     match err {
-        PreflightError::InvalidCwd { cwd, message, hint } => ctx.reject_invalid_cwd(&cwd, &message, &hint),
+        PreflightError::InvalidCwd { cwd, message, hint } => {
+            ctx.reject_invalid_cwd(&cwd, &message, &hint)
+        }
         other => ctx.reject_invalid_cwd(raw, &other.to_string(), other.hint()),
     }
 }
@@ -173,7 +182,9 @@ pub(super) async fn resolve_cwd_stage(
     {
         Ok(ws) => ws,
         Err(WorkspaceError::Closed) => {
-            return Err(ctx.reject_closed("The server session ended before this command could start."));
+            return Err(
+                ctx.reject_closed("The server session ended before this command could start.")
+            );
         }
         Err(WorkspaceError::Cancelled) => return Err(ctx.reject_cancelled()),
         Err(WorkspaceError::Timeout) => {

@@ -50,7 +50,12 @@ fn find_in_path_handles_quotes_pathext_and_deduplication() {
     std::fs::write(dir_a.join("demo.exe"), b"exe").unwrap();
     std::fs::write(dir_b.join("helper.cmd"), b"cmd").unwrap();
 
-    let path_env = format!("\"{}\";{};{}", dir_a.display(), dir_a.display(), dir_b.display());
+    let path_env = format!(
+        "\"{}\";{};{}",
+        dir_a.display(),
+        dir_a.display(),
+        dir_b.display()
+    );
     let demos = find_in_path("demo", &path_env, ".COM;.EXE;.BAT;.CMD");
     assert!(demos.len() >= 2);
     assert!(
@@ -75,9 +80,17 @@ fn find_in_path_handles_quotes_pathext_and_deduplication() {
 #[tokio::test]
 async fn detect_bash_respects_priority_companion_dirs_and_scoop() {
     let root = std::env::temp_dir().join(format!("gitbash-detect-bash-{}", uuid::Uuid::new_v4()));
-    let git_usr = root.join("ProgramFiles").join("Git").join("usr").join("bin");
+    let git_usr = root
+        .join("ProgramFiles")
+        .join("Git")
+        .join("usr")
+        .join("bin");
     let git_bin = root.join("ProgramFiles").join("Git").join("bin");
-    let git_ucrt = root.join("ProgramFiles").join("Git").join("ucrt64").join("bin");
+    let git_ucrt = root
+        .join("ProgramFiles")
+        .join("Git")
+        .join("ucrt64")
+        .join("bin");
     let scoop_usr = root
         .join("Scoop")
         .join("apps")
@@ -89,7 +102,11 @@ async fn detect_bash_respects_priority_companion_dirs_and_scoop() {
     std::fs::create_dir_all(&git_bin).unwrap();
     std::fs::create_dir_all(&git_ucrt).unwrap();
     std::fs::create_dir_all(&scoop_usr).unwrap();
-    std::fs::write(root.join("ProgramFiles").join("Git").join("git-bash.exe"), b"").unwrap();
+    std::fs::write(
+        root.join("ProgramFiles").join("Git").join("git-bash.exe"),
+        b"",
+    )
+    .unwrap();
     std::fs::write(git_usr.join("bash.exe"), b"usr").unwrap();
     std::fs::write(git_bin.join("bash.exe"), b"bin").unwrap();
     std::fs::write(scoop_usr.join("bash.exe"), b"scoop").unwrap();
@@ -108,7 +125,10 @@ async fn detect_bash_respects_priority_companion_dirs_and_scoop() {
     .unwrap();
     assert_eq!(found.path, git_usr.join("bash.exe"));
     assert!(found.is_git_install);
-    assert_eq!(found.companion_dirs, vec![git_usr.clone(), git_ucrt.clone()]);
+    assert_eq!(
+        found.companion_dirs,
+        vec![git_usr.clone(), git_ucrt.clone()]
+    );
 
     // Explicit quoted AGYRS_SHELL_BASH overrides standard installs.
     let quoted_override = format!(" \"{}\" ", scoop_usr.join("bash.exe").display());
@@ -231,7 +251,11 @@ async fn detect_bash_infers_install_root_from_subsequent_git_on_path() {
     let path_env = format!("{};{}", git_only.display(), git_full_cmd.display());
     let snap = snapshot_with(
         &root,
-        &[("PATH", &path_env), ("PATHEXT", ".EXE"), ("SystemDrive", "Z:")],
+        &[
+            ("PATH", &path_env),
+            ("PATHEXT", ".EXE"),
+            ("SystemDrive", "Z:"),
+        ],
     );
     let found = detect_bash_with_snapshot(
         &snap,
@@ -264,7 +288,10 @@ fn env_snapshot_merges_mixed_case_path_variants() {
 fn env_snapshot_appends_missing_registry_paths_without_reordering() {
     let mut snap = EnvSnapshot::from_pairs(
         PathBuf::from(r"C:\work"),
-        vec![("PATH".to_string(), r"C:\First;C:\Windows\System32".to_string())],
+        vec![(
+            "PATH".to_string(),
+            r"C:\First;C:\Windows\System32".to_string(),
+        )],
     );
     let before_bash_key = snap.bash_cache_key();
     let before_native_key = snap.native_cache_key();
@@ -294,7 +321,8 @@ fn env_snapshot_appends_missing_registry_paths_without_reordering() {
 
 #[tokio::test]
 async fn detect_bash_includes_companion_dirs_for_non_msys_layouts() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-niubash-{}", uuid::Uuid::new_v4()));
+    let root =
+        std::env::temp_dir().join(format!("gitbash-detect-niubash-{}", uuid::Uuid::new_v4()));
     let flat_dir = root.join("niubash");
     let bin_root = root.join("custom");
     let bin_dir = bin_root.join("bin");
@@ -368,7 +396,10 @@ async fn detect_bash_prefers_git_owning_subsystem_over_compat_shim() {
     std::fs::write(modern_mingw.join("git-credential-manager.exe"), b"shim").unwrap();
 
     let modern_pf = root.join("Modern").to_string_lossy().into_owned();
-    let snap_modern = snapshot_with(&root, &[("ProgramFiles", &modern_pf), ("SystemDrive", "Z:")]);
+    let snap_modern = snapshot_with(
+        &root,
+        &[("ProgramFiles", &modern_pf), ("SystemDrive", "Z:")],
+    );
     let found_modern = detect_bash_with_snapshot(
         &snap_modern,
         false,
@@ -397,7 +428,10 @@ async fn detect_bash_prefers_git_owning_subsystem_over_compat_shim() {
     std::fs::write(legacy_mingw.join("git.exe"), b"git").unwrap();
 
     let legacy_pf = root.join("Legacy").to_string_lossy().into_owned();
-    let snap_legacy = snapshot_with(&root, &[("ProgramFiles", &legacy_pf), ("SystemDrive", "Z:")]);
+    let snap_legacy = snapshot_with(
+        &root,
+        &[("ProgramFiles", &legacy_pf), ("SystemDrive", "Z:")],
+    );
     let found_legacy = detect_bash_with_snapshot(
         &snap_legacy,
         false,
@@ -492,7 +526,10 @@ async fn probe_candidates_isolates_slow_local_dir_records_skipped_and_finds_late
 
 #[tokio::test]
 async fn detect_bash_upgrades_scoop_shim_on_path_to_real_git_install() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-scoop-shim-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!(
+        "gitbash-detect-scoop-shim-{}",
+        uuid::Uuid::new_v4()
+    ));
     let scoop_root = root.join("Scoop");
     let scoop_shims = scoop_root.join("shims");
     let scoop_git = scoop_root.join("apps").join("git").join("current");
@@ -511,7 +548,11 @@ async fn detect_bash_upgrades_scoop_shim_on_path_to_real_git_install() {
     let scoop_str = scoop_root.to_string_lossy().into_owned();
     let snap = snapshot_with(
         &root,
-        &[("PATH", &shims_str), ("SCOOP", &scoop_str), ("SystemDrive", "Z:")],
+        &[
+            ("PATH", &shims_str),
+            ("SCOOP", &scoop_str),
+            ("SystemDrive", "Z:"),
+        ],
     );
     let found = detect_bash_with_snapshot(
         &snap,
@@ -524,7 +565,10 @@ async fn detect_bash_upgrades_scoop_shim_on_path_to_real_git_install() {
     .unwrap();
     assert_eq!(found.path, scoop_usr.join("bash.exe"));
     assert!(found.is_git_install);
-    assert_eq!(found.companion_dirs, vec![scoop_usr.clone(), scoop_ucrt.clone()]);
+    assert_eq!(
+        found.companion_dirs,
+        vec![scoop_usr.clone(), scoop_ucrt.clone()]
+    );
 
     // Even without SCOOP env var, `...\shims\bash.exe` on PATH upgrades via sibling `apps\git\current`.
     let snap_path_only = snapshot_with(&root, &[("PATH", &shims_str), ("SystemDrive", "Z:")]);
@@ -694,7 +738,11 @@ async fn detect_python_windowsapps_only_returns_timeout_when_budget_expired() {
 async fn detect_bash_force_refresh_candidate_scan_and_network_cache_policy() {
     let root = std::env::temp_dir().join(format!("gitbash-detect-cache-{}", uuid::Uuid::new_v4()));
     let override_dir = root.join("Override");
-    let pf_git_usr = root.join("ProgramFiles").join("Git").join("usr").join("bin");
+    let pf_git_usr = root
+        .join("ProgramFiles")
+        .join("Git")
+        .join("usr")
+        .join("bin");
     let path_bin = root.join("PathBin");
     std::fs::create_dir_all(&override_dir).unwrap();
     std::fs::create_dir_all(&pf_git_usr).unwrap();
@@ -757,7 +805,10 @@ async fn detect_bash_force_refresh_candidate_scan_and_network_cache_policy() {
 
     // 2. Local paths (including `\\?\C:\...`) reuse a fresh cache entry without re-probing until force_refresh.
     let local_cache: RuntimeCache<BashDetection> = RuntimeCache::new();
-    let only_env_snap = snapshot_with(&root, &[("AGYRS_SHELL_BASH", &override_str), ("SystemDrive", "Z:")]);
+    let only_env_snap = snapshot_with(
+        &root,
+        &[("AGYRS_SHELL_BASH", &override_str), ("SystemDrive", "Z:")],
+    );
     let initial = bash::detect_bash_with_cache(
         &only_env_snap,
         false,

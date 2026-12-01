@@ -19,7 +19,9 @@ pub(crate) fn validate_merged_readiness(ready: &ReadySpec) -> Result<(), String>
     if (ready.text.is_some() || ready.abort_on_text.is_some())
         && ready.stream == Some(StreamSelection::Stderr)
     {
-        return Err("stderr is merged into stdout. Use ready.stream \"stdout\" or \"both\".".to_string());
+        return Err(
+            "stderr is merged into stdout. Use ready.stream \"stdout\" or \"both\".".to_string(),
+        );
     }
     Ok(())
 }

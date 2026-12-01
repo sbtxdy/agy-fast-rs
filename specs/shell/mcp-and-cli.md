@@ -8,7 +8,7 @@
 
 ## 2. 可量化达标标准（Metrics）
 
-- **11 工具公开契约与精简字节预算**（由 `tests/contract_snapshot.rs` 锁定）：精确暴露 `11` 个工具，默认仅 `3` 个高频工具（`exec`、`exec_batch`、`log_read`）标记预加载；序列化 Schema 体积严格受 `MAX_EAGER_SCHEMA_BYTES = 8,500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16,500` 守卫。
+- **11 工具公开契约与精简字节预算**（由 `crates/agyrs-shell/tests/contract_snapshot.rs` 锁定）：精确暴露 `11` 个工具，默认仅 `3` 个高频工具（`exec`、`exec_batch`、`log_read`）标记预加载；序列化 Schema 体积严格受 `MAX_EAGER_SCHEMA_BYTES = 8,500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16,500` 守卫。
 - **按需裁剪与懒加载开关**：支持顶层启动参数 `--tools <csv>` 与 `--eager-tools <csv|none>`；未开启工具既不出现在 `tools/list`，调用时也在 `tools/call` 入口直接返回 `-32602` 拦截；`--eager-tools none` 可彻底移除所有 `_meta["anthropic/alwaysLoad"]`；非法工具名、空段或与 CLI 子命令混用均以退出码 `1` 报错退出。
 - **中立握手指引**：`INSTRUCTIONS` 仅客观说明 Windows 多运行时与诊断能力，不包含“覆盖/劫持客户端默认 shell”类指令，避免插件内多服务路由冲突。
 - **协议帧与一次性输入上限**：MCP 入站单条 NDJSON 帧与 CLI `exec --stdin-json` 输入硬上限均为 `16 MiB`；超限帧返回 JSON-RPC `-32600` 并无缝恢复解析下一帧，不崩溃断连。
@@ -68,4 +68,4 @@
 - 归属分层：`crates/agyrs-shell/src/mcp/` 与 `crates/agyrs-shell/src/cli/` 同属 Tier 6，**严格禁止同层互相依赖**（`cli::run_cli` 返回 `CliAction::ServeMcp(ToolFilter)` 交由 `crates/agyrs-shell/src/main.rs` 分派至 `mcp`），且不得被任何下层依赖（`cargo test -p agyrs-shell --test architecture`）。
 - `crates/agyrs-shell/src/main.rs` 必须在 Tokio 初始化前拦截自调用助手参数（`__win32-console-break`）并抑制 Windows 错误弹窗。
 - 严禁在含 `#[serde(flatten)]` 的结构体上叠加 `#[serde(deny_unknown_fields)]`。
-- 定向验证命令：`cargo test -p agyrs-shell mcp:: && cargo test -p agyrs-shell cli:: && cargo test --test contract_snapshot`。
+- 定向验证命令：`cargo test -p agyrs-shell mcp:: && cargo test -p agyrs-shell cli:: && cargo test -p agyrs-shell --test contract_snapshot`。

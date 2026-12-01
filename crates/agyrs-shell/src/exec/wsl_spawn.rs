@@ -127,7 +127,8 @@ pub fn spawn_wsl_process(
             merge_stderr: opts.merge_stderr,
             use_job: true,
         };
-        let spawned = spawn_process_no_console(&cmd_spec).inspect_err(|_| invalidate_wsl_probe_cache())?;
+        let spawned =
+            spawn_process_no_console(&cmd_spec).inspect_err(|_| invalidate_wsl_probe_cache())?;
         let mut framed_stdin = command_bytes;
         if let Some(extra) = user_stdin_bytes {
             framed_stdin.extend_from_slice(&extra);
@@ -177,7 +178,15 @@ pub fn spawn_wsl_process(
     guard_args.push(format!("--unit={service_unit}"));
     push_args(
         &mut guard_args,
-        &["--", "/bin/bash", "-p", "-c", GUARD_SCRIPT, "guard", &scope_unit],
+        &[
+            "--",
+            "/bin/bash",
+            "-p",
+            "-c",
+            GUARD_SCRIPT,
+            "guard",
+            &scope_unit,
+        ],
     );
 
     let guard_spec = SpawnSpec {
@@ -189,7 +198,8 @@ pub fn spawn_wsl_process(
         merge_stderr: false,
         use_job: false,
     };
-    let mut guard = spawn_process_no_console(&guard_spec).inspect_err(|_| invalidate_wsl_probe_cache())?;
+    let mut guard =
+        spawn_process_no_console(&guard_spec).inspect_err(|_| invalidate_wsl_probe_cache())?;
 
     let cmd_args = build_scope_cmd_args(ScopeArgs {
         distro: &context.distro,

@@ -2,9 +2,7 @@
 //! and byte-budgeted warning rendering.
 
 use crate::commit::fs_ops::normalize_path_key;
-use crate::render::format::pack_lines_within_bytes;
 use crate::types::{PlanKind, PlannedWrite, SyntaxCheckMode};
-use agyrs_core::budget::truncate_with_byte_notice;
 use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer};
 use agyrs_core::{AstAnalyzer, SyntaxIssue};
 use rayon::prelude::*;
@@ -57,9 +55,17 @@ fn filter_net_new_syntax_issues(
     net_new
 }
 
-fn format_issue_line(prefix: &str, rel_path: &str, issue: &SyntaxIssue, sep: &str) -> String {
+pub(crate) fn format_issue_line(
+    prefix: &str,
+    rel_path: &str,
+    issue: &SyntaxIssue,
+    sep: &str,
+) -> String {
     if issue.snippet.is_empty() {
-        format!("{prefix}{rel_path}:{}:{} [{}]", issue.line, issue.column, issue.kind)
+        format!(
+            "{prefix}{rel_path}:{}:{} [{}]",
+            issue.line, issue.column, issue.kind
+        )
     } else {
         format!(
             "{prefix}{rel_path}:{}:{} [{}]{sep}{}",
@@ -68,10 +74,7 @@ fn format_issue_line(prefix: &str, rel_path: &str, issue: &SyntaxIssue, sep: &st
     }
 }
 
-fn check_plan_net_new_issues(
-    plan: &PlannedWrite,
-    analyzer: &dyn AstAnalyzer,
-) -> Vec<SyntaxIssue> {
+fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) -> Vec<SyntaxIssue> {
     if plan.kind == PlanKind::Delete
         || plan.is_no_op
         || (plan.kind == PlanKind::Rename && plan.original_symlink_target.is_some())
@@ -114,7 +117,11 @@ fn check_plan_net_new_issues(
         };
         if let Some(old_src) = old_text {
             let old_report = analyzer.check_syntax(&plan.write_target_path, &old_src);
-            if old_report.supported { old_report.issues } else { Vec::new() }
+            if old_report.supported {
+                old_report.issues
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         }
@@ -154,7 +161,11 @@ pub(crate) fn run_syntax_preflight(
                 if net_new.is_empty() {
                     continue;
                 }
-                let rel_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path).to_string();
+                let rel_path = plan
+                    .rename_rel_path
+                    .as_deref()
+                    .unwrap_or(&plan.rel_path)
+                    .to_string();
                 let target_key = plan_target_key(plan);
                 for issue in net_new {
                     warnings.push(SyntaxWarningEntry {
@@ -261,26 +272,4 @@ pub(crate) fn retain_warnings_for_plans(
         .into_iter()
         .filter(|w| active_keys.contains(&w.target_key))
         .collect()
-}
-
-pub(crate) fn format_syntax_warnings_section(
-    warnings: &[SyntaxWarningEntry],
-    max_bytes: usize,
-) -> String {
-    if warnings.is_empty() || max_bytes == 0 {
-        return String::new();
-    }
-    let heading = format!("\n\nSyntax warnings ({} issue(s)):", warnings.len());
-    let bullets: Vec<String> = warnings
-        .iter()
-        .map(|w| format_issue_line("- ", &w.rel_path, &w.issue, ": "))
-        .collect();
-    let full = format!("{heading}\n{}", bullets.join("\n"));
-    if full.len() <= max_bytes {
-        return full;
-    }
-    pack_lines_within_bytes(&format!("{heading}\n"), &bullets, max_bytes, |rem| {
-        format!("\n... (+{rem} more syntax warning(s) omitted)")
-    })
-    .unwrap_or_else(|| truncate_with_byte_notice(&full, max_bytes))
 }

@@ -149,7 +149,9 @@ async fn stop_and_summarize(
             }
             result.insert(
                 "hint".to_string(),
-                json!("the whole process tree was killed; killed_by reports which signal stopped it."),
+                json!(
+                    "the whole process tree was killed; killed_by reports which signal stopped it."
+                ),
             );
             job.clear_retained_descendants();
             return Some(StopSummary {
@@ -164,7 +166,11 @@ async fn stop_and_summarize(
     // Shell already exited (or finished naturally during stop): verify / terminate any surviving descendants.
     let stop_res = job.handle.stop(KillReason::Kill, graceful_ms).await;
     if draining && job.is_running() {
-        let _ = tokio::time::timeout(Duration::from_millis(KILL_SETTLE_WAIT_MS), job.wait_finished()).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(KILL_SETTLE_WAIT_MS),
+            job.wait_finished(),
+        )
+        .await;
     }
 
     let (mut result, snap) = job_payload_with_snapshot(&job, &render_opts, None);
@@ -194,9 +200,9 @@ async fn stop_and_summarize(
         }
     } else {
         result.insert("kill_failed".to_string(), json!(true));
-        let hint = stop_res
-            .hint
-            .unwrap_or_else(|| "Could not confirm that the remaining descendants stopped.".to_string());
+        let hint = stop_res.hint.unwrap_or_else(|| {
+            "Could not confirm that the remaining descendants stopped.".to_string()
+        });
         result.insert("hint".to_string(), json!(hint));
     }
 
@@ -224,7 +230,8 @@ async fn stop_and_summarize(
 
 async fn stop_job_summary(req: &StopJobRequest, registry: &JobRegistry) -> StopSummary {
     let graceful_ms = req.graceful_ms.min(MAX_GRACEFUL_MS);
-    let Some(mut summary) = stop_and_summarize(registry, &req.job_id, graceful_ms, req.include_command).await
+    let Some(mut summary) =
+        stop_and_summarize(registry, &req.job_id, graceful_ms, req.include_command).await
     else {
         return StopSummary {
             payload: to_json_map(&MissingHandleOutcome::job_not_found(
@@ -241,7 +248,9 @@ async fn stop_job_summary(req: &StopJobRequest, registry: &JobRegistry) -> StopS
         let discarded = !summary.kill_failed
             && !summary.still_running
             && (registry.get_job(&req.job_id).is_none() || registry.discard_job(&req.job_id));
-        summary.payload.insert("discarded".to_string(), json!(discarded));
+        summary
+            .payload
+            .insert("discarded".to_string(), json!(discarded));
     }
 
     summary
@@ -370,7 +379,12 @@ mod tests {
         .await;
 
         assert_eq!(batch["ok"], false);
-        let keys: Vec<&str> = batch.as_object().unwrap().keys().map(String::as_str).collect();
+        let keys: Vec<&str> = batch
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(keys, vec!["ok", "failure_summary", "results"]);
 
         let summary = batch["failure_summary"].as_array().unwrap();

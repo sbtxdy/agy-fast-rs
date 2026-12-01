@@ -18,7 +18,10 @@ pub enum StatError {
     #[error("filesystem metadata probe cancelled")]
     Cancelled,
     #[error("filesystem metadata probe failed ({kind:?}): {message}")]
-    Io { kind: io::ErrorKind, message: String },
+    Io {
+        kind: io::ErrorKind,
+        message: String,
+    },
 }
 
 /// Lightweight cloneable summary of [`std::fs::Metadata`] shared across concurrent waiters.
@@ -79,19 +82,21 @@ pub fn filesystem_root(path: &str) -> String {
 
 fn extract_unc_root(normalized_backslash: &str) -> Option<String> {
     let rest = normalized_backslash.strip_prefix(r"\\")?;
-    let (prefix, after_prefix) =
-        if let Some(after_dev) = rest.strip_prefix(r"?\").or_else(|| rest.strip_prefix(r".\")) {
-            if after_dev.len() >= 4
-                && after_dev[..3].eq_ignore_ascii_case("UNC")
-                && after_dev.as_bytes()[3] == b'\\'
-            {
-                (format!(r"\\{}\UNC\", &rest[..1]), &after_dev[4..])
-            } else {
-                return None;
-            }
+    let (prefix, after_prefix) = if let Some(after_dev) = rest
+        .strip_prefix(r"?\")
+        .or_else(|| rest.strip_prefix(r".\"))
+    {
+        if after_dev.len() >= 4
+            && after_dev[..3].eq_ignore_ascii_case("UNC")
+            && after_dev.as_bytes()[3] == b'\\'
+        {
+            (format!(r"\\{}\UNC\", &rest[..1]), &after_dev[4..])
         } else {
-            (r"\\".to_string(), rest)
-        };
+            return None;
+        }
+    } else {
+        (r"\\".to_string(), rest)
+    };
     let mut segs = after_prefix.split('\\').filter(|s| !s.is_empty());
     let server = segs.next()?;
     let share = segs.next()?;
@@ -99,14 +104,19 @@ fn extract_unc_root(normalized_backslash: &str) -> Option<String> {
 }
 
 fn stat_key(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
 }
 
 #[derive(Debug)]
 enum RawStatOutcome {
     Found(PathKindInfo),
     NotFound,
-    Io { kind: io::ErrorKind, message: String },
+    Io {
+        kind: io::ErrorKind,
+        message: String,
+    },
 }
 
 type InFlightEntry = watch::Receiver<Option<Arc<RawStatOutcome>>>;
@@ -250,9 +260,13 @@ mod tests {
         assert!(info.is_file);
         assert_eq!(info.len, 5);
 
-        let missing = shared_stat_info(dir.join("missing.txt"), Duration::from_secs(2), cancel.clone())
-            .await
-            .unwrap();
+        let missing = shared_stat_info(
+            dir.join("missing.txt"),
+            Duration::from_secs(2),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
         assert!(missing.is_none());
 
         let pre_cancelled = CancellationToken::new();
@@ -281,12 +295,16 @@ mod tests {
         let entry_c = Arc::clone(&entry);
 
         let cancel_a_task = cancel_a.clone();
-        let waiter_a =
-            tokio::spawn(async move { wait_entry(&entry_a, Duration::from_secs(5), &cancel_a_task).await });
-        let waiter_b =
-            tokio::spawn(async move { wait_entry(&entry_b, Duration::from_millis(25), &cancel_b).await });
+        let waiter_a = tokio::spawn(async move {
+            wait_entry(&entry_a, Duration::from_secs(5), &cancel_a_task).await
+        });
+        let waiter_b = tokio::spawn(async move {
+            wait_entry(&entry_b, Duration::from_millis(25), &cancel_b).await
+        });
         let waiter_c =
-            tokio::spawn(async move { wait_entry(&entry_c, Duration::from_secs(5), &cancel_c).await });
+            tokio::spawn(
+                async move { wait_entry(&entry_c, Duration::from_secs(5), &cancel_c).await },
+            );
 
         // Cancel waiter A while B times out and C waits for completion.
         tokio::time::sleep(Duration::from_millis(5)).await;

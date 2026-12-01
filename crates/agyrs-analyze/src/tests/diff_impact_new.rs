@@ -178,11 +178,18 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
     repo_b.write("src/lib.rs", "pub fn calc(x: i32) -> i32 { x }\n");
     run_git_sync(repo_b.path(), &["add", "."]);
     run_git_sync(repo_b.path(), &["commit", "-m", "init b"]);
-    repo_b.write("src/lib.rs", "pub fn calc(x: i32, y: i32) -> i32 { x + y }\n");
+    repo_b.write(
+        "src/lib.rs",
+        "pub fn calc(x: i32, y: i32) -> i32 { x + y }\n",
+    );
 
     let non_git = TempDirGuard::new("diff-impact-b17-non-git");
 
-    let abs_a = repo_a.path().join("src/a.rs").to_string_lossy().into_owned();
+    let abs_a = repo_a
+        .path()
+        .join("src/a.rs")
+        .to_string_lossy()
+        .into_owned();
     let abs_b = repo_b
         .path()
         .join("src/lib.rs")

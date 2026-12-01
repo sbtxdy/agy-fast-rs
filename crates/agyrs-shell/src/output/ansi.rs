@@ -201,7 +201,9 @@ where
                 } else if is_esc && b == b']' {
                     mode = AnsiMode::Osc;
                     i += 1;
-                } else if (is_esc && (b'0'..=b'~').contains(&b)) || (!is_esc && (b'@'..=b'~').contains(&b)) {
+                } else if (is_esc && (b'0'..=b'~').contains(&b))
+                    || (!is_esc && (b'@'..=b'~').contains(&b))
+                {
                     mode = AnsiMode::Normal;
                     i += 1;
                 } else if (b' '..=b'?').contains(&b) {
@@ -318,7 +320,10 @@ mod tests {
         let mut state = AnsiState::default();
         assert_eq!(strip_ansi_streaming("hi \x1b[3", &mut state), "hi ");
         assert_eq!(state.mode, AnsiMode::Csi);
-        assert_eq!(strip_ansi_streaming("1mworld\x1b]0;ti", &mut state), "world");
+        assert_eq!(
+            strip_ansi_streaming("1mworld\x1b]0;ti", &mut state),
+            "world"
+        );
         assert_eq!(state.mode, AnsiMode::Osc);
         assert_eq!(strip_ansi_streaming("tle\x1b", &mut state), "");
         assert_eq!(state.mode, AnsiMode::OscEscape);

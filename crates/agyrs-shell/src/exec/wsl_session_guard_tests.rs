@@ -101,7 +101,8 @@ fn make_session_bound_control(
             ),
             (
                 "ComSpec".to_string(),
-                std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string()),
+                std::env::var("ComSpec")
+                    .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string()),
             ),
         ],
         session_id: Some(guard.key.0),
@@ -184,7 +185,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     assert_eq!(valid_cwd, Some(Ok("/real/target".to_string())));
 
     let missing_cwd =
-        probe_wsl_cwd_via_session_guard(session_id, distro, "/missing/dir", Duration::from_secs(3)).await;
+        probe_wsl_cwd_via_session_guard(session_id, distro, "/missing/dir", Duration::from_secs(3))
+            .await;
     assert_eq!(missing_cwd, Some(Err(())));
 
     // STATE / GRACE / STOP RPCs round-trip cleanly over the single pipe.
@@ -196,7 +198,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         Some("active")
     );
     assert_eq!(
-        guard.send_grace("agyrs-shell-u1", Duration::from_secs(3)).await,
+        guard
+            .send_grace("agyrs-shell-u1", Duration::from_secs(3))
+            .await,
         Some(true)
     );
     assert_eq!(
@@ -231,10 +235,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     assert_eq!(ctrl.has_live_wsl_members(), Some(false));
 
     drain_session_daemons(session_id).await;
-    monitor.join().expect("session guard monitor must exit cleanly");
+    monitor
+        .join()
+        .expect("session guard monitor must exit cleanly");
     assert!(!guard.is_alive());
     assert_eq!(
-        probe_wsl_cwd_via_session_guard(session_id, distro, "/valid/link", Duration::from_secs(1)).await,
+        probe_wsl_cwd_via_session_guard(session_id, distro, "/valid/link", Duration::from_secs(1))
+            .await,
         None,
         "drained daemon must be removed from registry"
     );
@@ -274,7 +281,8 @@ exit 9
     );
 
     // Fake `wsl.exe` batch wrapper simulating direct `systemctl --user show/stop` fallback.
-    let tmp_dir = std::env::temp_dir().join(format!("gbm-sguard-fallback-{}", Uuid::new_v4().simple()));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("gbm-sguard-fallback-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let flag_file = tmp_dir.join("stopped.flag");
     let fake_wsl = tmp_dir.join("fake_wsl.cmd");
@@ -302,8 +310,12 @@ exit 9
     // In-flight CWD RPC must unblock promptly as `None` (caller falls back to cold probe) when daemon crashes.
     let started = Instant::now();
     let rpc_res =
-        probe_wsl_cwd_via_session_guard(session_id, distro, "/any/dir", Duration::from_secs(10)).await;
-    assert_eq!(rpc_res, None, "crashed daemon must fail RPC cleanly as None");
+        probe_wsl_cwd_via_session_guard(session_id, distro, "/any/dir", Duration::from_secs(10))
+            .await;
+    assert_eq!(
+        rpc_res, None,
+        "crashed daemon must fail RPC cleanly as None"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "crashed daemon must unblock pending RPC immediately instead of hanging until timeout"
@@ -323,7 +335,8 @@ exit 9
 
     // Dead daemon is purged from registry so subsequent warm CWD probes return None immediately.
     assert_eq!(
-        probe_wsl_cwd_via_session_guard(session_id, distro, "/any/dir", Duration::from_secs(1)).await,
+        probe_wsl_cwd_via_session_guard(session_id, distro, "/any/dir", Duration::from_secs(1))
+            .await,
         None
     );
 

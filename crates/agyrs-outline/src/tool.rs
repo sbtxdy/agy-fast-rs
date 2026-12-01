@@ -32,8 +32,7 @@ use crate::render::filter::{FlatSymbol, SymbolFilter, count_symbols, filter_and_
 use crate::render::signatures::format_signature_item;
 
 pub const MAX_OUTLINES: usize = 40;
-pub const EXAMPLE_QUICK_OUTLINE: &str =
-    r#"{"cwd":"C:\\path\\to\\repo","paths":["src/index.ts"]}"#;
+pub const EXAMPLE_QUICK_OUTLINE: &str = r#"{"cwd":"C:\\path\\to\\repo","paths":["src/index.ts"]}"#;
 
 const FALLBACK_ADVICE: &str =
     "immediately fall back to parallel built-in read_file(StartLine, EndLine) calls.";
@@ -64,8 +63,7 @@ pub struct QuickOutlineRequest {
     pub max_chars: Option<usize>,
 }
 
-const INCLUDE_BODY_PRECEDENCE_NOTE: &str =
-    "[note: includeBody takes precedence over signatures]\n";
+const INCLUDE_BODY_PRECEDENCE_NOTE: &str = "[note: includeBody takes precedence over signatures]\n";
 
 struct OutlineExecutionOpts {
     base_cwd: PathBuf,
@@ -152,88 +150,92 @@ fn render_outline_section(
         None
     };
 
-    let (normalized_arc, symbols_arc): (Arc<str>, Arc<Vec<OutlineSymbol>>) =
-        if let Some(hit) = cached_hit {
-            (hit.source_text, hit.symbols)
-        } else {
-            let decoded = match read_text_file_bounded_auto_gb(
-                &abs_path,
-                MAX_OUTLINE_FILE_BYTES,
-                opts.encoding,
-                false,
-            ) {
-                Ok(BoundedTextRead::Ok(d)) => d,
-                Ok(BoundedTextRead::TooLarge(len)) => {
-                    return static_outcome(
-                        format!(
-                            "## Outline: {display_path}\n(file exceeds 10 MiB outline limit ({:.1} MiB); use read_file with StartLine/EndLine directly)",
-                            len as f64 / (1024.0 * 1024.0)
-                        ),
-                        false,
-                    );
-                }
-                Ok(BoundedTextRead::NotRegularFile) => {
-                    return static_outcome(
-                        format!(
-                            "## Outline: {display_path}\nERROR: Path is not a regular file: {}",
-                            abs_path.display()
-                        ),
-                        true,
-                    );
-                }
-                Err(e) => {
-                    return static_outcome(format!("## Outline: {display_path}\nERROR: {e}"), true);
-                }
-            };
-
-            let normalized_str: String = match normalize_crlf_cow(&decoded.raw_content) {
-                Cow::Borrowed(_) => decoded.raw_content,
-                Cow::Owned(s) => s,
-            };
-
-            if !supported {
-                let line_count = count_source_lines(&normalized_str);
-                let header = format!("## Outline: {display_path} ({line_count} lines)");
-                let type_label = abs_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| format!(".{}", e.to_ascii_lowercase()))
-                    .unwrap_or_else(|| {
-                        abs_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| display_path.into_owned())
-                    });
+    let (normalized_arc, symbols_arc): (Arc<str>, Arc<Vec<OutlineSymbol>>) = if let Some(hit) =
+        cached_hit
+    {
+        (hit.source_text, hit.symbols)
+    } else {
+        let decoded = match read_text_file_bounded_auto_gb(
+            &abs_path,
+            MAX_OUTLINE_FILE_BYTES,
+            opts.encoding,
+            false,
+        ) {
+            Ok(BoundedTextRead::Ok(d)) => d,
+            Ok(BoundedTextRead::TooLarge(len)) => {
                 return static_outcome(
                     format!(
-                        "{header}\n(unsupported file type '{type_label}' for outline; use read_file directly)"
+                        "## Outline: {display_path}\n(file exceeds 10 MiB outline limit ({:.1} MiB); use read_file with StartLine/EndLine directly)",
+                        len as f64 / (1024.0 * 1024.0)
                     ),
                     false,
                 );
             }
-
-            let symbols = Arc::new(analyzer.extract_symbols_from_str(&abs_path, &normalized_str));
-            let source_arc: Arc<str> = Arc::from(normalized_str);
-            if let Some(fp) = cached_fp
-                && let Some(engine) = opts.workspace_engine
-            {
-                engine.ast_cache().put_outline(
-                    &abs_path,
-                    fp,
-                    Arc::clone(&source_arc),
-                    Arc::clone(&symbols),
+            Ok(BoundedTextRead::NotRegularFile) => {
+                return static_outcome(
+                    format!(
+                        "## Outline: {display_path}\nERROR: Path is not a regular file: {}",
+                        abs_path.display()
+                    ),
+                    true,
                 );
             }
-            (source_arc, symbols)
+            Err(e) => {
+                return static_outcome(format!("## Outline: {display_path}\nERROR: {e}"), true);
+            }
         };
+
+        let normalized_str: String = match normalize_crlf_cow(&decoded.raw_content) {
+            Cow::Borrowed(_) => decoded.raw_content,
+            Cow::Owned(s) => s,
+        };
+
+        if !supported {
+            let line_count = count_source_lines(&normalized_str);
+            let header = format!("## Outline: {display_path} ({line_count} lines)");
+            let type_label = abs_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_else(|| {
+                    abs_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| display_path.into_owned())
+                });
+            return static_outcome(
+                format!(
+                    "{header}\n(unsupported file type '{type_label}' for outline; use read_file directly)"
+                ),
+                false,
+            );
+        }
+
+        let symbols = Arc::new(analyzer.extract_symbols_from_str(&abs_path, &normalized_str));
+        let source_arc: Arc<str> = Arc::from(normalized_str);
+        if let Some(fp) = cached_fp
+            && let Some(engine) = opts.workspace_engine
+        {
+            engine.ast_cache().put_outline(
+                &abs_path,
+                fp,
+                Arc::clone(&source_arc),
+                Arc::clone(&symbols),
+            );
+        }
+        (source_arc, symbols)
+    };
 
     let normalized: &str = &normalized_arc;
     let line_count = count_source_lines(normalized);
     let header = format!("## Outline: {display_path} ({line_count} lines)");
 
     let total_detected = count_symbols(&symbols_arc);
-    let flat =
-        filter_and_flatten_symbols(&symbols_arc, opts.exported_only, opts.filter_matcher.as_ref());
+    let flat = filter_and_flatten_symbols(
+        &symbols_arc,
+        opts.exported_only,
+        opts.filter_matcher.as_ref(),
+    );
 
     if flat.is_empty() {
         let empty_note = if total_detected > 0 && (opts.raw_filter.is_some() || opts.exported_only)
@@ -313,8 +315,7 @@ fn render_outline_section(
         }
         OutlineRenderMode::IncludeBody => {
             let lines = split_normalized_lines(normalized);
-            let body_targets: Vec<FlatSymbol> =
-                flat.into_iter().filter(|s| s.is_match).collect();
+            let body_targets: Vec<FlatSymbol> = flat.into_iter().filter(|s| s.is_match).collect();
             let blocks = build_body_blocks(&lines, &body_targets);
             let full_text = render_full_body_section(&header, &blocks);
             SectionOutcome {
@@ -387,12 +388,8 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         ),
         None => (rem_chars_after_note, rem_bytes_after_note),
     };
-    let body = assemble_budgeted_sections(
-        &sections,
-        opts.paths.len(),
-        body_max_chars,
-        body_max_bytes,
-    );
+    let body =
+        assemble_budgeted_sections(&sections, opts.paths.len(), body_max_chars, body_max_bytes);
     let emit_note = !note_line.is_empty() && !all_failed;
     let text = match (emit_note, base_compact) {
         (true, Some((base_line, _))) => format!("{note_line}{base_line}{body}"),

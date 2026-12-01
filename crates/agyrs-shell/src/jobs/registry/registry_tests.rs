@@ -44,7 +44,11 @@ fn spawn_cmd_handle(cmd_line: &str, spill_dir: Option<PathBuf>) -> Arc<ProcessHa
 fn spawn_ping_handle(seconds: u32) -> Arc<ProcessHandle> {
     let spec = SpawnSpec {
         executable: system_exe("ping.exe"),
-        args: vec!["-n".to_string(), seconds.to_string(), "127.0.0.1".to_string()],
+        args: vec![
+            "-n".to_string(),
+            seconds.to_string(),
+            "127.0.0.1".to_string(),
+        ],
         cwd: std::env::temp_dir(),
         env: Vec::new(),
         has_stdin: false,
@@ -460,7 +464,10 @@ async fn naturally_exited_wsl_jobs_do_not_leak_evicted_controls_or_exhaust_quota
     }
     assert_eq!(reg.evicted_control_count(), 3);
     let (h_blocked, _w_blocked, _t_blocked) = spawn_mock_wsl_handle("echo blocked", true);
-    assert_eq!(register_wsl(15, h_blocked).unwrap_err(), ErrorCode::TooManyJobs);
+    assert_eq!(
+        register_wsl(15, h_blocked).unwrap_err(),
+        ErrorCode::TooManyJobs
+    );
 
     for (_, wsl, tx) in &race_evicted {
         wsl.mark_confirmed_stopped_for_test();
@@ -479,7 +486,8 @@ async fn naturally_exited_wsl_jobs_do_not_leak_evicted_controls_or_exhaust_quota
     let mut pending_guards = Vec::new();
     for idx in 3..10 {
         let already_confirmed = idx % 2 == 1;
-        let (handle, wsl, tx) = spawn_mock_wsl_handle(&format!("echo wsl-{idx}"), already_confirmed);
+        let (handle, wsl, tx) =
+            spawn_mock_wsl_handle(&format!("echo wsl-{idx}"), already_confirmed);
         let job = register_wsl(idx, handle)
             .unwrap_or_else(|err| panic!("wsl job {idx} must not fail admission: {err:?}"));
         job.wait_finished().await;
@@ -499,7 +507,8 @@ async fn naturally_exited_wsl_jobs_do_not_leak_evicted_controls_or_exhaust_quota
 
     // Follow-up background job admission succeeds cleanly.
     let (h_next, wsl_next, tx_next) = spawn_mock_wsl_handle("echo final", true);
-    let next_job = register_wsl(99, h_next).expect("follow-up admission must not report TOO_MANY_JOBS");
+    let next_job =
+        register_wsl(99, h_next).expect("follow-up admission must not report TOO_MANY_JOBS");
     next_job.wait_finished().await;
     assert_eq!(reg.evicted_control_count(), 0);
     assert_eq!(reg.active_job_count(false), 0);

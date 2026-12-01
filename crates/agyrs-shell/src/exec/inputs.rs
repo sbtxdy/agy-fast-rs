@@ -222,7 +222,11 @@ mod tests {
 
     #[test]
     fn compiles_exec_filter_with_case_flag_and_length_bound() {
-        assert!(compile_exec_filter(&ExecOptions::default()).unwrap().is_none());
+        assert!(
+            compile_exec_filter(&ExecOptions::default())
+                .unwrap()
+                .is_none()
+        );
 
         let ci = ExecOptions {
             filter_regex: Some("error".to_string()),

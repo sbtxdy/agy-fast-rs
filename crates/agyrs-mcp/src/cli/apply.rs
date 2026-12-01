@@ -1,10 +1,10 @@
 //! `agyrs apply` CLI subcommand adapter.
 
-use super::common::{
+use super::help::subcommand_help_text;
+use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag,
     resolve_cli_cwd, split_flag, take_value, unknown_option_error,
 };
-use super::help::subcommand_help_text;
 use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS};
 use agyrs_edits::{
     SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json, run_apply_edits_request,
@@ -40,7 +40,11 @@ pub(crate) async fn run_apply_cli(
             "--show-diff" => show_diff = true,
             "--syntax-check" => {
                 let raw = take_value(args, &mut i, inline_val, "--syntax-check")?;
-                syntax_check = Some(parse_enum_flag(&raw, "--syntax-check", "off, warn, strict")?);
+                syntax_check = Some(parse_enum_flag(
+                    &raw,
+                    "--syntax-check",
+                    "off, warn, strict",
+                )?);
             }
             "--no-syntax-check" => syntax_check = Some(SyntaxCheckMode::Off),
             "--rollback-on-verify-fail" => rollback_on_verify_fail = true,
@@ -102,11 +106,10 @@ pub(crate) async fn run_apply_cli(
         .await?;
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
 
-    let mut request =
-        match parse_apply_edits_from_json(&Value::Object(payload), common.max_bytes) {
-            Ok(req) => req,
-            Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
-        };
+    let mut request = match parse_apply_edits_from_json(&Value::Object(payload), common.max_bytes) {
+        Ok(req) => req,
+        Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
+    };
 
     if dry_run {
         request.dry_run = true;

@@ -29,7 +29,9 @@ pub(super) fn normalize_path_dir_key(dir: &str) -> String {
 /// when `force_refresh` is `true`.
 pub fn cached_registry_paths(force_refresh: bool) -> RegistryPathSnapshot {
     if !force_refresh {
-        let guard = REGISTRY_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = REGISTRY_PATH_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((fetched_at, ref snap)) = *guard
             && fetched_at.elapsed() < REGISTRY_PATH_TTL
         {
@@ -37,7 +39,9 @@ pub fn cached_registry_paths(force_refresh: bool) -> RegistryPathSnapshot {
         }
     }
     let fresh = read_registry_paths();
-    let mut guard = REGISTRY_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = REGISTRY_PATH_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *guard = Some((Instant::now(), fresh.clone()));
     fresh
 }
@@ -62,9 +66,12 @@ pub fn missing_registry_path_entries(
     }
 
     let mut missing = Vec::new();
-    for reg_value in [snapshot.system_path.as_deref(), snapshot.user_path.as_deref()]
-        .into_iter()
-        .flatten()
+    for reg_value in [
+        snapshot.system_path.as_deref(),
+        snapshot.user_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         for raw_dir in reg_value.split(';') {
             let trimmed = raw_dir.trim();
@@ -153,8 +160,12 @@ mod tests {
             r#""D:\Custom\Bin""#.to_string(),
         ];
         let snap = RegistryPathSnapshot {
-            system_path: Some(r"C:\WINDOWS\system32\;C:\Program Files\LLVM\bin; ;C:\Shared\Bin".to_string()),
-            user_path: Some(r"c:\shared\bin\;D:\Custom\Bin;C:\Users\dev\.cargo\bin;C:\Tools\Bin".to_string()),
+            system_path: Some(
+                r"C:\WINDOWS\system32\;C:\Program Files\LLVM\bin; ;C:\Shared\Bin".to_string(),
+            ),
+            user_path: Some(
+                r"c:\shared\bin\;D:\Custom\Bin;C:\Users\dev\.cargo\bin;C:\Tools\Bin".to_string(),
+            ),
         };
         let missing = missing_registry_path_entries(&process_paths, &snap);
         assert_eq!(
@@ -179,7 +190,10 @@ mod tests {
         );
 
         let empty_snap = RegistryPathSnapshot::default();
-        assert!(missing_registry_path_entries(&[r"C:\Windows\System32".to_string()], &empty_snap).is_empty());
+        assert!(
+            missing_registry_path_entries(&[r"C:\Windows\System32".to_string()], &empty_snap)
+                .is_empty()
+        );
     }
 
     #[test]

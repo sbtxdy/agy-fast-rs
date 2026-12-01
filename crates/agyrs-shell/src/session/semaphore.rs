@@ -153,8 +153,14 @@ mod tests {
         let shutdown = CancellationToken::new();
         let far = Instant::now() + Duration::from_secs(10);
 
-        let p1 = sem.acquire(far, cancel.clone(), shutdown.clone()).await.unwrap();
-        let p2 = sem.acquire(far, cancel.clone(), shutdown.clone()).await.unwrap();
+        let p1 = sem
+            .acquire(far, cancel.clone(), shutdown.clone())
+            .await
+            .unwrap();
+        let p2 = sem
+            .acquire(far, cancel.clone(), shutdown.clone())
+            .await
+            .unwrap();
         assert_eq!(sem.active(), 2);
         assert_eq!(p1.queued_ms(), 0);
 

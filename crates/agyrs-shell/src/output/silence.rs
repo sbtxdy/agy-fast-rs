@@ -144,7 +144,10 @@ mod tests {
     fn matches_all_expected_interactive_prompt_patterns() {
         assert_eq!(prompt_kind("Proceed? [y/N] "), Some("confirm"));
         assert_eq!(prompt_kind("Continue [Y,N]?"), Some("confirm"));
-        assert_eq!(prompt_kind("Press any key to continue . . . "), Some("press_key"));
+        assert_eq!(
+            prompt_kind("Press any key to continue . . . "),
+            Some("press_key")
+        );
         assert_eq!(prompt_kind("请按任意键继续..."), Some("press_key"));
         assert_eq!(prompt_kind("[sudo] password for alice: "), Some("password"));
         assert_eq!(
@@ -175,7 +178,13 @@ mod tests {
 
         // At/above 4s threshold -> detects confirm from stderr (newer sequence)
         let after_threshold = Instant::now() + Duration::from_millis(PROMPT_SILENCE_MS + 50);
-        let (_, diag) = probe_silence_at(&stdout, Some(&stderr), false, after_threshold, PROMPT_SILENCE_MS);
+        let (_, diag) = probe_silence_at(
+            &stdout,
+            Some(&stderr),
+            false,
+            after_threshold,
+            PROMPT_SILENCE_MS,
+        );
         let diag = diag.expect("should detect confirm prompt on stderr");
         assert_eq!(diag.kind, "confirm");
         assert!(diag.last_output_age_ms >= PROMPT_SILENCE_MS);
@@ -183,9 +192,15 @@ mod tests {
 
         // Merged mode only inspects stdout
         assert!(
-            probe_silence_at(&stdout, Some(&stderr), true, after_threshold, PROMPT_SILENCE_MS)
-                .1
-                .is_none()
+            probe_silence_at(
+                &stdout,
+                Some(&stderr),
+                true,
+                after_threshold,
+                PROMPT_SILENCE_MS
+            )
+            .1
+            .is_none()
         );
 
         // Newer stdout output supersedes stderr prompt
@@ -203,9 +218,15 @@ mod tests {
         stderr.finish();
         let finished_now = Instant::now() + Duration::from_millis(PROMPT_SILENCE_MS + 500);
         assert!(
-            probe_silence_at(&stdout, Some(&stderr), false, finished_now, PROMPT_SILENCE_MS)
-                .1
-                .is_none()
+            probe_silence_at(
+                &stdout,
+                Some(&stderr),
+                false,
+                finished_now,
+                PROMPT_SILENCE_MS
+            )
+            .1
+            .is_none()
         );
     }
 }

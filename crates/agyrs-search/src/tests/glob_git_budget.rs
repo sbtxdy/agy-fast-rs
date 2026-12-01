@@ -49,8 +49,7 @@ async fn glob_negation_with_stats_fallback_and_ignored_penetration() {
     assert!(!q1_section.contains("src/alpha.test.ts"));
     assert!(out.text.contains("assets/logo.bin (binary, "));
     assert!(
-        out.text
-            .contains("try \"*proxy*\" for substring matches"),
+        out.text.contains("try \"*proxy*\" for substring matches"),
         "expected bare-word glob hint:\n{}",
         out.text
     );

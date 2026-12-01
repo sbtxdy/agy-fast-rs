@@ -1,8 +1,10 @@
 //! Hybrid Tree-sitter + lightweight symbol outline extractor.
 
+mod bundle;
 mod lang;
 mod lightweight;
 mod render;
+mod sfc;
 mod tool;
 mod ts;
 
@@ -48,19 +50,19 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
     }
 
     fn check_syntax(&self, path: &Path, source: &str) -> SyntaxCheckReport {
-        ts::analysis::check_syntax(path, source)
+        ts::syntax::check_syntax(path, source)
     }
 
     fn extract_noise_spans(&self, path: &Path, source: &str) -> Vec<NoiseSpan> {
-        ts::analysis::extract_noise_spans(path, source)
+        ts::noise::extract_noise_spans(path, source)
     }
 
     fn extract_imports(&self, path: &Path, source: &str) -> Vec<ImportedModule> {
-        ts::analysis::extract_imports(path, source)
+        ts::imports::extract_imports(path, source)
     }
 
     fn analyze_bundle(&self, path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
-        ts::analysis::analyze_bundle(path, source, req)
+        bundle::analyze_bundle(path, source, req)
     }
 }
 

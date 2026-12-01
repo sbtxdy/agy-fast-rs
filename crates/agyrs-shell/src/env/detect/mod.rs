@@ -5,7 +5,8 @@ mod native;
 
 pub use bash::{detect_bash, direct_git_bash, is_git_bin_bash_wrapper, is_wsl_bash_path};
 pub use native::{
-    detect_pwsh, detect_python, has_windowsapps_on_path, inspect_windowsapps_python_alias, is_windowsapps_dir,
+    detect_pwsh, detect_python, has_windowsapps_on_path, inspect_windowsapps_python_alias,
+    is_windowsapps_dir,
 };
 
 use super::path_stat::{PathKindInfo, StatError, is_network_path, shared_stat_info};
@@ -22,7 +23,14 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 pub const GIT_FOR_WINDOWS_URL: &str = "https://git-scm.com/download/win";
-pub const MSYS_SUBDIRS: [&str; 6] = ["usr", "ucrt64", "clangarm64", "clang64", "mingw64", "mingw32"];
+pub const MSYS_SUBDIRS: [&str; 6] = [
+    "usr",
+    "ucrt64",
+    "clangarm64",
+    "clang64",
+    "mingw64",
+    "mingw32",
+];
 
 const DISCOVERY_TTL: Duration = Duration::from_secs(30);
 const NETWORK_PROBE_CAP: Duration = Duration::from_millis(250);
@@ -248,7 +256,12 @@ fn resolve_absolute(path: &Path) -> PathBuf {
 }
 
 /// Generate deduplicated candidate executable paths from `PATH` and `PATHEXT` in priority order.
-fn expand_path_candidates(name: &str, path_env: &str, pathext: &str, native_only: bool) -> Vec<PathBuf> {
+fn expand_path_candidates(
+    name: &str,
+    path_env: &str,
+    pathext: &str,
+    native_only: bool,
+) -> Vec<PathBuf> {
     if name.trim().is_empty() {
         return Vec::new();
     }
@@ -264,7 +277,13 @@ fn expand_path_candidates(name: &str, path_env: &str, pathext: &str, native_only
             .split(';')
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| !e.is_empty())
-            .map(|e| if e.starts_with('.') { e } else { format!(".{e}") })
+            .map(|e| {
+                if e.starts_with('.') {
+                    e
+                } else {
+                    format!(".{e}")
+                }
+            })
             .collect();
         let mut ordered = Vec::new();
         let mut push_unique = |ext: &str| {
@@ -340,7 +359,10 @@ struct EnvSnapshot {
 
 impl EnvSnapshot {
     fn from_process() -> Self {
-        let mut snapshot = Self::from_pairs(std::env::current_dir().unwrap_or_default(), std::env::vars());
+        let mut snapshot = Self::from_pairs(
+            std::env::current_dir().unwrap_or_default(),
+            std::env::vars(),
+        );
         let reg_snapshot = cached_registry_paths(false);
         snapshot.append_registry_paths(&reg_snapshot);
         snapshot
@@ -446,7 +468,8 @@ async fn probe_path(
 }
 
 fn matches_stop_min(pr: ProbeResult, stop_min_file_len: Option<u64>) -> bool {
-    stop_min_file_len.is_some_and(|min| matches!(pr, ProbeResult::Present(i) if i.is_file && i.len >= min))
+    stop_min_file_len
+        .is_some_and(|min| matches!(pr, ProbeResult::Present(i) if i.is_file && i.len >= min))
 }
 
 fn probe_budget(rem: Duration, cap: Duration) -> Duration {
@@ -522,7 +545,15 @@ async fn probe_candidates_ordered(
     skipped_dirs: &mut HashSet<String>,
     stop_min: Option<u64>,
 ) -> Result<Vec<ProbeResult>, DetectError> {
-    probe_ordered_with(paths, deadline, cancel, skipped_dirs, stop_min, stat_local_sync).await
+    probe_ordered_with(
+        paths,
+        deadline,
+        cancel,
+        skipped_dirs,
+        stop_min,
+        stat_local_sync,
+    )
+    .await
 }
 
 async fn probe_ordered_with(
@@ -560,14 +591,20 @@ async fn probe_ordered_with(
             } else {
                 let chunk = paths[start..idx].to_vec();
                 let budget = probe_budget(remaining, LOCAL_PROBE_CAP);
-                let probed = probe_local_chunk(chunk, stop_min, budget, cancel, stat_local.clone()).await?;
-                if !dir_key.is_empty() && probed.iter().any(|pr| matches!(pr, ProbeResult::Unchecked)) {
+                let probed =
+                    probe_local_chunk(chunk, stop_min, budget, cancel, stat_local.clone()).await?;
+                if !dir_key.is_empty()
+                    && probed.iter().any(|pr| matches!(pr, ProbeResult::Unchecked))
+                {
                     skipped_dirs.insert(dir_key);
                 }
                 probed
             }
         } else {
-            while idx < paths.len() && idx - start < 4 && is_network_path(&paths[idx].to_string_lossy()) {
+            while idx < paths.len()
+                && idx - start < 4
+                && is_network_path(&paths[idx].to_string_lossy())
+            {
                 idx += 1;
             }
             let mut batch = vec![ProbeResult::Unchecked; idx - start];
@@ -633,13 +670,16 @@ async fn lookup_path_async(
 
     let min_len = u64::from(filter_mode == PathLookupFilter::PythonNonWindowsApps);
     let stop = first_only.then_some(min_len);
-    let results = probe_candidates_ordered(&candidates, deadline, cancel, skipped_dirs, stop).await?;
+    let results =
+        probe_candidates_ordered(&candidates, deadline, cancel, skipped_dirs, stop).await?;
     let mut paths = Vec::new();
     let mut incomplete = false;
     for (candidate, pr) in candidates.into_iter().zip(results) {
         match pr {
             ProbeResult::Unchecked => incomplete = true,
-            ProbeResult::Present(info) if info.is_file && info.len >= min_len => paths.push(candidate),
+            ProbeResult::Present(info) if info.is_file && info.len >= min_len => {
+                paths.push(candidate)
+            }
             _ => {}
         }
     }

@@ -2,6 +2,8 @@
 //! fingerprint-verified AST cache, and bounded verified-result cache (256 MiB ceiling).
 
 pub mod ast_cache;
+mod catalog;
+mod dirty;
 pub mod repo;
 mod sync;
 pub mod trigram;
@@ -117,7 +119,9 @@ impl WorkspaceEngine {
     /// Creates a `WorkspaceEngine` with a custom total memory budget in bytes.
     pub fn with_max_memory_bytes(total_max_bytes: usize) -> Self {
         let ast_budget = (total_max_bytes / 4).min(AST_CACHE_BUDGET_BYTES);
-        let repo_budget = total_max_bytes.saturating_sub(ast_budget).max(8 * 1024 * 1024);
+        let repo_budget = total_max_bytes
+            .saturating_sub(ast_budget)
+            .max(8 * 1024 * 1024);
         Self {
             ast_cache: Arc::new(FileAstCache::new(ast_budget)),
             registry: Arc::new(RepoRegistry::new(repo_budget)),
@@ -733,7 +737,9 @@ mod tests {
         let make_body = |tag: &str| {
             let mut s = format!("pub fn repo_marker_{tag}() -> usize {{ 1 }}\n");
             for _ in 0..400 {
-                s.push_str("// repeated padding line for predictable memory footprint 0123456789\n");
+                s.push_str(
+                    "// repeated padding line for predictable memory footprint 0123456789\n",
+                );
             }
             s
         };
@@ -763,7 +769,10 @@ mod tests {
         );
         assert_eq!(repo_a.read_state().content_bytes, 0);
         assert!(repo_a.read_state().trigrams.is_none());
-        assert!(repo_c.read_state().content_loaded, "newest repo C must stay loaded");
+        assert!(
+            repo_c.read_state().content_loaded,
+            "newest repo C must stay loaded"
+        );
 
         let total_mem = repo_a.approx_memory_bytes()
             + repo_b.approx_memory_bytes()
@@ -998,7 +1007,11 @@ mod tests {
         // 2) Atomic rename overwrite of beta.rs via transient temp file (matching `apply_edits`).
         std::thread::sleep(std::time::Duration::from_millis(30));
         let tmp_beta = base_dir.join(".beta.rs.agy-tmp-watcher-test");
-        fs::write(&tmp_beta, "pub fn watcher_atomic_rename_v3() -> u32 { 333 }\n").unwrap();
+        fs::write(
+            &tmp_beta,
+            "pub fn watcher_atomic_rename_v3() -> u32 { 333 }\n",
+        )
+        .unwrap();
         fs::rename(&tmp_beta, &beta).unwrap();
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

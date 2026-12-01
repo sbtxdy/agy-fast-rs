@@ -2,7 +2,7 @@
 
 use super::resolve::{ImportResolver, ResolvedImport};
 use super::{DepDirection, DepGraphOpts, MAX_SCAN_FILES};
-use crate::common::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
+use crate::workspace_io::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
 use agyrs_core::AstAnalyzer;
 use agyrs_core::paths::parent_posix;
 use rayon::prelude::*;
@@ -143,7 +143,11 @@ pub(super) fn build_dependency_graph(
     if opts.direction == DepDirection::Deps {
         let mut parsed: HashSet<String> = HashSet::new();
         let mut frontier: Vec<String> = focus_files.to_vec();
-        let max_hops = if opts.detect_cycles { usize::MAX } else { opts.depth };
+        let max_hops = if opts.detect_cycles {
+            usize::MAX
+        } else {
+            opts.depth
+        };
 
         for _ in 0..max_hops {
             if frontier.is_empty() {
@@ -470,7 +474,10 @@ fn shortest_cycle_from(
                 rev_path.push(seed);
                 rev_path.reverse();
                 if rev_path.len() == 2
-                    && is_rust_structural_parent_child_pair(&nodes[rev_path[0]], &nodes[rev_path[1]])
+                    && is_rust_structural_parent_child_pair(
+                        &nodes[rev_path[0]],
+                        &nodes[rev_path[1]],
+                    )
                 {
                     continue;
                 }

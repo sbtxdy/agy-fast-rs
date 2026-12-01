@@ -147,7 +147,11 @@ fn line_prefix(line: &SearchLine) -> String {
 }
 
 pub fn format_annotated_line(line: &SearchLine, max_line_chars: usize) -> String {
-    format!("{}{}", line_prefix(line), format_line_snippet(line, max_line_chars))
+    format!(
+        "{}{}",
+        line_prefix(line),
+        format_line_snippet(line, max_line_chars)
+    )
 }
 
 pub fn file_omission_marker(omitted: usize) -> String {
@@ -179,7 +183,10 @@ pub fn build_truncated_notice(p: &TruncatedNoticeParams<'_>) -> String {
     };
     let files_plus = if p.total_files_lower_bound { "+" } else { "" };
     let files_label = if p.shown_files < p.total_files || p.total_files_lower_bound {
-        format!("across {} of {}{files_plus} files", p.shown_files, p.total_files)
+        format!(
+            "across {} of {}{files_plus} files",
+            p.shown_files, p.total_files
+        )
     } else if p.total_files == 1 {
         "in 1 file".to_string()
     } else {
@@ -192,7 +199,11 @@ pub fn build_truncated_notice(p: &TruncatedNoticeParams<'_>) -> String {
         ""
     };
     if p.omitted_context_only {
-        let noun = if p.shown_matches == 1 { "match" } else { "matches" };
+        let noun = if p.shown_matches == 1 {
+            "match"
+        } else {
+            "matches"
+        };
         let cap_part = if p.max_results_truncated {
             format!("; capped at {} matches", p.total_matches)
         } else {
@@ -226,9 +237,16 @@ pub fn build_content_cap_footer(p: &ContentCapFooterParams<'_>) -> String {
         .total_matched_files
         .unwrap_or(p.shown_files + p.omitted_count)
         .max(p.shown_files + p.omitted_count);
-    let plus = if p.total_matched_files_lower_bound { "+" } else { "" };
+    let plus = if p.total_matched_files_lower_bound {
+        "+"
+    } else {
+        ""
+    };
     let files_part = if p.omitted_count > 0 {
-        format!("; {total_files}{plus} files total ({}{plus} omitted)", p.omitted_count)
+        format!(
+            "; {total_files}{plus} files total ({}{plus} omitted)",
+            p.omitted_count
+        )
     } else if p.total_matched_files_lower_bound {
         format!("; {total_files}+ files total")
     } else {
@@ -256,10 +274,16 @@ pub fn fit_shrunk_match_line(
     let win_chars = max_line_chars.min(avail_chars.saturating_sub(6)).max(16);
     let mut snippet = format_line_snippet(line, win_chars);
     if snippet.len() > avail_bytes {
-        snippet = format!("{}...", slice_utf8_bytes(&snippet, avail_bytes.saturating_sub(3)));
+        snippet = format!(
+            "{}...",
+            slice_utf8_bytes(&snippet, avail_bytes.saturating_sub(3))
+        );
     }
     if snippet.chars().count() > avail_chars {
-        snippet = format!("{}...", slice_safe_chars(&snippet, avail_chars.saturating_sub(3)));
+        snippet = format!(
+            "{}...",
+            slice_safe_chars(&snippet, avail_chars.saturating_sub(3))
+        );
     }
     let full = format!("{prefix}{snippet}");
     (full.chars().count() <= max_chars && full.len() <= max_bytes).then_some(full)
@@ -375,7 +399,11 @@ pub fn format_text_or_regex_section(
                 .zip(resolved.display_paths)
                 .map(|(fm, display_file)| {
                     if query.output_mode == OutputMode::Count {
-                        let unit = if query.multiline { "matches" } else { "matching lines" };
+                        let unit = if query.multiline {
+                            "matches"
+                        } else {
+                            "matching lines"
+                        };
                         let sym_suffix = if query.enclosing {
                             format_count_enclosing_summary(&fm.lines).unwrap_or_default()
                         } else {
@@ -395,7 +423,11 @@ pub fn format_text_or_regex_section(
             let total_files_count = res.total_matched_files.map(|t| t.max(res.files.len()));
             let showing_part = match total_files_count {
                 Some(total) if total > res.files.len() || res.total_matched_files_lower_bound => {
-                    let plus = if res.total_matched_files_lower_bound { "+" } else { "" };
+                    let plus = if res.total_matched_files_lower_bound {
+                        "+"
+                    } else {
+                        ""
+                    };
                     format!("showing {} of {total}{plus} files", res.files.len())
                 }
                 _ => format!("showing {} files", res.files.len()),

@@ -171,7 +171,10 @@ async fn guard_clean_exit_zero_after_finished_marks_confirmed_stopped() {
     );
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control.opened.load(Ordering::Acquire)).await,
+        wait_for_condition(Duration::from_secs(8), || control
+            .opened
+            .load(Ordering::Acquire))
+        .await,
         "mock guard must emit ready\\n and open the launch gate"
     );
     assert!(!control.is_confirmed_stopped());
@@ -216,7 +219,10 @@ async fn guard_retained_signal_reports_live_members_and_never_confirms_stopped()
     );
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control.opened.load(Ordering::Acquire)).await,
+        wait_for_condition(Duration::from_secs(8), || control
+            .opened
+            .load(Ordering::Acquire))
+        .await,
         "mock guard must open gate"
     );
     control.notify_shell_exited();
@@ -266,7 +272,10 @@ async fn guard_retained_then_natural_exit_zero_marks_confirmed_stopped() {
     );
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control.opened.load(Ordering::Acquire)).await,
+        wait_for_condition(Duration::from_secs(8), || control
+            .opened
+            .load(Ordering::Acquire))
+        .await,
         "mock guard must open gate"
     );
     control.notify_shell_exited();
@@ -308,7 +317,10 @@ async fn guard_nonzero_exit_remains_unconfirmed_with_unknown_members() {
     );
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control.opened.load(Ordering::Acquire)).await,
+        wait_for_condition(Duration::from_secs(8), || control
+            .opened
+            .load(Ordering::Acquire))
+        .await,
         "mock guard must open gate"
     );
     control.notify_shell_exited();

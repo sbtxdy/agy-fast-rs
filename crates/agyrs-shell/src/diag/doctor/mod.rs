@@ -6,9 +6,9 @@ pub use super::doctor_probes::available_tool_names;
 
 use super::ServerIdentity;
 use super::doctor_probes::{
-    BashDetectOutcome, BashProbeOutcome, BashProbeRunRequest, PostProbeChecks, PreparedChildEnvInfo,
-    detect_bash_outcome, finalize_post_probe_checks, prepare_child_env, run_bash_probe,
-    run_independent_host_checks,
+    BashDetectOutcome, BashProbeOutcome, BashProbeRunRequest, PostProbeChecks,
+    PreparedChildEnvInfo, detect_bash_outcome, finalize_post_probe_checks, prepare_child_env,
+    run_bash_probe, run_independent_host_checks,
 };
 use super::pwsh_which::diagnose_pwsh_command;
 use super::system_checks::host_error_hint;
@@ -277,16 +277,19 @@ async fn resolve_host_cwd(
             PreflightError::Cancelled => {
                 DoctorReport::cancelled(fallback, Vec::new(), "Bash diagnosis cancelled.")
             }
-            PreflightError::InvalidCwd { cwd, message, hint } => {
-                DoctorReport::minimal_error(Some(ErrorCode::InvalidCwd), Some(hint), cwd, Vec::new(), message)
-            }
+            PreflightError::InvalidCwd { cwd, message, hint } => DoctorReport::minimal_error(
+                Some(ErrorCode::InvalidCwd),
+                Some(hint),
+                cwd,
+                Vec::new(),
+                message,
+            ),
         })
     };
     let candidate = match query.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
         None => fallback_cwd,
-        Some(raw) => {
-            normalize_windows_cwd(raw, default_cwd).map_err(|e| map_preflight(e, raw.to_string()))?
-        }
+        Some(raw) => normalize_windows_cwd(raw, default_cwd)
+            .map_err(|e| map_preflight(e, raw.to_string()))?,
     };
     let candidate_display = candidate.to_string_lossy().into_owned();
     check_windows_cwd(
@@ -307,7 +310,10 @@ fn assemble_host_report(
     warnings: Vec<String>,
 ) -> DoctorReport {
     let fallback_encoding = legacy_fallback_encoding_name();
-    let active_settings: Vec<String> = active_setting_names().into_iter().map(str::to_string).collect();
+    let active_settings: Vec<String> = active_setting_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let audit_log_path = audit_file_path().to_string_lossy().into_owned();
     let verified = probe.bash_version.is_some();
     let has_bash = detect.bash_path().is_some();
@@ -384,9 +390,10 @@ fn assemble_host_report(
             env_value: env_value.as_deref(),
             env_valid,
             env_directory,
-            probe_output: probe
-                .probe_ran
-                .then_some((probe.probe_remaining_stdout.as_str(), probe.probe_stderr.as_str())),
+            probe_output: probe.probe_ran.then_some((
+                probe.probe_remaining_stdout.as_str(),
+                probe.probe_stderr.as_str(),
+            )),
         },
     );
     doc
@@ -439,11 +446,14 @@ async fn diagnose_host_pipeline(
 
     if query.which_shell == Some(WhichShell::Pwsh) {
         let which_name = query.which.as_deref().unwrap_or("");
-        return Ok(diagnose_pwsh_command(which_name, &cwd_path, query.one_shot, warnings, &cancel).await);
+        return Ok(
+            diagnose_pwsh_command(which_name, &cwd_path, query.one_shot, warnings, &cancel).await,
+        );
     }
 
     let detect = detect_bash_outcome(&cwd_display, &cancel).await?;
-    let child_env = prepare_child_env(&detect, &missing_registry_paths, &cwd_display, &cancel).await?;
+    let child_env =
+        prepare_child_env(&detect, &missing_registry_paths, &cwd_display, &cancel).await?;
     let git_path = detect.detection().and_then(|d| d.git_path.as_deref());
     let (probe_res, independent_res) = tokio::join!(
         run_bash_probe(

@@ -59,8 +59,14 @@ git.core.autocrlf=false\r\n";
     );
     assert_eq!(parsed.home_encoding.directory_exists, Some(true));
     assert_eq!(parsed.home_encoding.matches_userprofile, Some(false));
-    assert_eq!(git_config.get("core.longpaths"), Some(&Some("true".to_string())));
-    assert_eq!(git_config.get("core.autocrlf"), Some(&Some("false".to_string())));
+    assert_eq!(
+        git_config.get("core.longpaths"),
+        Some(&Some("true".to_string()))
+    );
+    assert_eq!(
+        git_config.get("core.autocrlf"),
+        Some(&Some("false".to_string()))
+    );
     assert_eq!(
         native_tools.get("git").map(String::as_str),
         Some("C:/Program Files/Git/cmd/git.exe")
@@ -68,14 +74,25 @@ git.core.autocrlf=false\r\n";
     let which = lookup.unwrap();
     assert_eq!(which.kind.as_deref(), Some("file"));
     assert_eq!(which.paths, vec!["C:/Program Files/Git/cmd/git.exe"]);
-    assert!(warnings.iter().any(|w| w.contains("find resolves to System32")));
-    assert!(warnings.iter().any(|w| w.contains("does not match USERPROFILE")));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("find resolves to System32"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("does not match USERPROFILE"))
+    );
 }
 
 #[tokio::test]
 async fn available_tool_names_strips_exe_and_filters_system32_find_sort() {
     let mut native_tools = BTreeMap::new();
-    native_tools.insert("git".to_string(), "C:/Program Files/Git/cmd/git.exe".to_string());
+    native_tools.insert(
+        "git".to_string(),
+        "C:/Program Files/Git/cmd/git.exe".to_string(),
+    );
     native_tools.insert(
         "pwsh.exe".to_string(),
         "C:/Program Files/PowerShell/7/pwsh.exe".to_string(),
@@ -84,7 +101,10 @@ async fn available_tool_names_strips_exe_and_filters_system32_find_sort() {
         "powershell.exe".to_string(),
         "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe".to_string(),
     );
-    native_tools.insert("find".to_string(), "C:/Windows/System32/find.exe".to_string());
+    native_tools.insert(
+        "find".to_string(),
+        "C:/Windows/System32/find.exe".to_string(),
+    );
     native_tools.insert(
         "sort".to_string(),
         "C:/Program Files/Git/usr/bin/sort.exe".to_string(),

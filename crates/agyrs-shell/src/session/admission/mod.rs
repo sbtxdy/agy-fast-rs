@@ -11,18 +11,20 @@ pub use workspace::{
 
 use crate::audit::{AuditRecord, flush_audit, spawn_audit_append};
 use crate::env::{
-    DetectError, WslContext, WslError, WslProbeResult, build_child_env, cached_wsl_distro_info, detect_bash,
-    detect_pwsh, detect_python, effective_process_path, has_windowsapps_on_path, probe_wsl,
-    translate_wsl_cwd_candidate,
+    DetectError, WslContext, WslError, WslProbeResult, build_child_env, cached_wsl_distro_info,
+    detect_bash, detect_pwsh, detect_python, effective_process_path, has_windowsapps_on_path,
+    probe_wsl, translate_wsl_cwd_candidate,
 };
 use crate::exec::{
-    PreflightError, Runtime, check_windows_cwd, check_windows_switch_warning, probe_wsl_cwd_via_session_guard,
+    PreflightError, Runtime, check_windows_cwd, check_windows_switch_warning,
+    probe_wsl_cwd_via_session_guard,
 };
 use crate::jobs::AuditTarget;
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    CWD_PROBE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, QUEUE_FLOOR_MS,
+    CWD_PROBE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    QUEUE_FLOOR_MS,
 };
 use serde_json::Value;
 use std::future::Future;
@@ -125,7 +127,11 @@ pub(crate) fn build_exec_audit(
 }
 
 pub(crate) fn preflight_timeout_hint(budget_ms: u64, background: bool) -> String {
-    let scope = if background { "preflight" } else { "foreground" };
+    let scope = if background {
+        "preflight"
+    } else {
+        "foreground"
+    };
     format!(
         "the working directory check did not finish within the {budget_ms}ms {scope} budget, so nothing was started. A network or offline working directory is the usual cause; verify the path or re-run with a local cwd."
     )
@@ -148,7 +154,8 @@ pub(crate) fn finalize_failure_outcome(
     {
         let normal_dl = call_start + Duration::from_millis(requested_timeout_ms.min(FOREGROUND_MS));
         if batch_dl <= normal_dl
-            && batch_dl.saturating_duration_since(Instant::now()) <= Duration::from_millis(QUEUE_FLOOR_MS)
+            && batch_dl.saturating_duration_since(Instant::now())
+                <= Duration::from_millis(QUEUE_FLOOR_MS)
         {
             outcome.status = Some("not_started".to_string());
         }
@@ -256,7 +263,12 @@ impl<'a> AdmissionAuditCtx<'a> {
     }
 
     pub(super) fn reject_cwd_required(&self) -> AdmissionOutcome {
-        let supplied = self.req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let supplied = self
+            .req
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let stderr = match supplied {
             Some(s) => format!("The supplied cwd requires a workspace base: {s}"),
             None => {
@@ -277,12 +289,21 @@ impl<'a> AdmissionAuditCtx<'a> {
         self.record_failure(out, "preflight-cwd-required")
     }
 
-    pub(super) fn reject_invalid_cwd(&self, cwd: &str, message: &str, hint: &str) -> AdmissionOutcome {
+    pub(super) fn reject_invalid_cwd(
+        &self,
+        cwd: &str,
+        message: &str,
+        hint: &str,
+    ) -> AdmissionOutcome {
         let out = ExecOutcome::invalid_cwd(&self.req.audit_id, cwd, message, hint);
         self.record_failure(out, "error")
     }
 
-    pub(super) fn reject_preflight_timeout(&self, budget_ms: u64, duration_ms: u64) -> AdmissionOutcome {
+    pub(super) fn reject_preflight_timeout(
+        &self,
+        budget_ms: u64,
+        duration_ms: u64,
+    ) -> AdmissionOutcome {
         let timeout_ms = if self.req.run_in_background && self.req.timeout_ms.is_none() {
             0
         } else {
@@ -311,7 +332,11 @@ impl<'a> AdmissionAuditCtx<'a> {
         self.record_failure(out, "preflight-timeout")
     }
 
-    fn reject_host_detect_timeout(&self, detect_start: Instant, detect_ms: u64) -> AdmissionOutcome {
+    fn reject_host_detect_timeout(
+        &self,
+        detect_start: Instant,
+        detect_ms: u64,
+    ) -> AdmissionOutcome {
         let code = match self.req.runtime {
             Runtime::Bash => ErrorCode::BashDetectionTimeout,
             Runtime::Pwsh => ErrorCode::PwshDetectionTimeout,
@@ -352,7 +377,8 @@ impl<'a> AdmissionAuditCtx<'a> {
                         Runtime::Bash.doctor_command(self.req.one_shot)
                     ));
                 }
-                let out = ExecOutcome::failure(err.error_code(), hint).with_audit_id(&self.req.audit_id);
+                let out =
+                    ExecOutcome::failure(err.error_code(), hint).with_audit_id(&self.req.audit_id);
                 self.record_failure(out, "error")
             }
         }
@@ -431,7 +457,9 @@ async fn resolve_runtime_stage(
         })
         .await;
         return match probe_res {
-            Err(StopCause::Closed) => Err(ctx.reject_closed("The session ended during WSL detection.")),
+            Err(StopCause::Closed) => {
+                Err(ctx.reject_closed("The session ended during WSL detection."))
+            }
             Err(StopCause::Cancelled) => Err(ctx.reject_cancelled()),
             Ok(Ok(probe)) => {
                 *cwd_display = probe.context.linux_cwd.clone();
@@ -479,10 +507,11 @@ async fn resolve_runtime_stage(
 
     let (executable, bash_det, known_python_dir) = match ctx.req.runtime {
         Runtime::Bash => {
-            let det = detect_host_runtime(ctx, detect_start, detect_budget, cancel, shutdown, |tok| {
-                detect_bash(false, detect_budget, tok)
-            })
-            .await?;
+            let det =
+                detect_host_runtime(ctx, detect_start, detect_budget, cancel, shutdown, |tok| {
+                    detect_bash(false, detect_budget, tok)
+                })
+                .await?;
             // Opportunistically demote WindowsApps placeholder ahead of a real Python install.
             let py_dir = probe_real_python_dir_for_env(
                 ctx.remaining_budget().min(Duration::from_millis(500)),
@@ -494,24 +523,30 @@ async fn resolve_runtime_stage(
             (exe, Some(det), py_dir)
         }
         Runtime::Pwsh => {
-            let exe = detect_host_runtime(ctx, detect_start, detect_budget, cancel, shutdown, |tok| {
-                detect_pwsh(false, detect_budget, tok)
-            })
-            .await?;
+            let exe =
+                detect_host_runtime(ctx, detect_start, detect_budget, cancel, shutdown, |tok| {
+                    detect_pwsh(false, detect_budget, tok)
+                })
+                .await?;
             (exe, None, None)
         }
         Runtime::Python => {
-            let exe = detect_host_runtime(ctx, detect_start, detect_budget, cancel, shutdown, |tok| {
-                detect_python(false, detect_budget, tok)
-            })
-            .await?;
+            let exe =
+                detect_host_runtime(ctx, detect_start, detect_budget, cancel, shutdown, |tok| {
+                    detect_python(false, detect_budget, tok)
+                })
+                .await?;
             let py_dir = exe.parent().map(Path::to_path_buf);
             (exe, None, py_dir)
         }
         Runtime::Wsl => unreachable!("handled above"),
     };
 
-    let built = build_child_env(bash_det.as_ref(), known_python_dir.as_deref(), bash_det.is_some());
+    let built = build_child_env(
+        bash_det.as_ref(),
+        known_python_dir.as_deref(),
+        bash_det.is_some(),
+    );
     if bash_det.is_some()
         && let Some(advice) = check_windows_switch_warning(&ctx.req.command, built.path_conversion)
     {
@@ -623,9 +658,12 @@ pub async fn admit_execution(
         .await;
         match check {
             Err(StopCause::Closed) => {
-                return ctx.reject_closed("The server session ended before this command could start.");
+                return ctx
+                    .reject_closed("The server session ended before this command could start.");
             }
-            Err(StopCause::Cancelled) | Ok(Err(PreflightError::Cancelled)) => return ctx.reject_cancelled(),
+            Err(StopCause::Cancelled) | Ok(Err(PreflightError::Cancelled)) => {
+                return ctx.reject_cancelled();
+            }
             Ok(Ok(_)) => cwd_verified = true,
             Ok(Err(PreflightError::Timeout)) => {
                 return ctx.reject_preflight_timeout(budget_ms, elapsed_ms_since(dir_start));

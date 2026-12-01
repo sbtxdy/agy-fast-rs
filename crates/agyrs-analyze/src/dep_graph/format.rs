@@ -2,7 +2,7 @@
 
 use super::graph::{DepGraphView, DetectedCycle, bfs_layers};
 use super::{DepDirection, DepGraphOpts};
-use crate::common::{DualBudget, pack_lines_with_footer};
+use crate::workspace_io::{DualBudget, pack_lines_with_footer};
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::paths::extract_common_base_dir;
 use std::collections::BTreeSet;
@@ -73,11 +73,23 @@ fn format_focus_node(
     let mut out = format!("### {display_name}\n");
     if opts.direction.include_deps() {
         let dep_layers = bfs_layers(focus, graph.forward_edges, opts.depth);
-        format_layer_list(&mut out, "Upstream (deps)", &dep_layers, opts.depth, collapse_deep_hops);
+        format_layer_list(
+            &mut out,
+            "Upstream (deps)",
+            &dep_layers,
+            opts.depth,
+            collapse_deep_hops,
+        );
     }
     if opts.direction.include_rdeps() {
         let rdep_layers = bfs_layers(focus, graph.reverse_edges, opts.depth);
-        format_layer_list(&mut out, "Downstream (rdeps)", &rdep_layers, opts.depth, collapse_deep_hops);
+        format_layer_list(
+            &mut out,
+            "Downstream (rdeps)",
+            &rdep_layers,
+            opts.depth,
+            collapse_deep_hops,
+        );
     }
     if opts.include_external {
         match graph.external_edges.get(focus) {
@@ -137,9 +149,15 @@ fn format_layer_line_budgeted(label: &str, layers: &[Vec<String>], budget: DualB
         let omitted_d1 = direct.len().saturating_sub(shown);
         if deeper > 0 {
             if omitted_d1 > 0 && shown > 0 {
-                format!(", ... (+{omitted_d1} more at d1, +{deeper} transitive at d2..d{})\n", layers.len())
+                format!(
+                    ", ... (+{omitted_d1} more at d1, +{deeper} transitive at d2..d{})\n",
+                    layers.len()
+                )
             } else if omitted_d1 > 0 {
-                format!("... (+{omitted_d1} at d1, +{deeper} transitive at d2..d{})\n", layers.len())
+                format!(
+                    "... (+{omitted_d1} at d1, +{deeper} transitive at d2..d{})\n",
+                    layers.len()
+                )
             } else {
                 format!(" (+{deeper} transitive at d2..d{})\n", layers.len())
             }
@@ -162,16 +180,21 @@ fn format_external_line_budgeted(exts: Option<&BTreeSet<String>>, budget: DualBu
     if budget.fits(&full) {
         return full;
     }
-    pack_comma_line(format!("- External ({}): ", items.len()), &items, budget, |shown| {
-        let omitted = items.len().saturating_sub(shown);
-        if omitted > 0 && shown > 0 {
-            format!(", ... (+{omitted} more)\n")
-        } else if omitted > 0 {
-            format!("... (+{omitted} more)\n")
-        } else {
-            "\n".to_string()
-        }
-    })
+    pack_comma_line(
+        format!("- External ({}): ", items.len()),
+        &items,
+        budget,
+        |shown| {
+            let omitted = items.len().saturating_sub(shown);
+            if omitted > 0 && shown > 0 {
+                format!(", ... (+{omitted} more)\n")
+            } else if omitted > 0 {
+                format!("... (+{omitted} more)\n")
+            } else {
+                "\n".to_string()
+            }
+        },
+    )
 }
 
 enum FocusSubSection<'a> {
@@ -244,7 +267,9 @@ fn format_focus_node_budgeted(
         }
         let share = DualBudget::new(rem.chars / unfilled.max(1), rem.bytes / unfilled.max(1));
         let capped = match sec {
-            FocusSubSection::Layers { label, layers } => format_layer_line_budgeted(label, layers, share),
+            FocusSubSection::Layers { label, layers } => {
+                format_layer_line_budgeted(label, layers, share)
+            }
             FocusSubSection::External(exts) => format_external_line_budgeted(*exts, share),
         };
         rem = rem.sub(&capped);
@@ -437,7 +462,8 @@ pub(super) fn format_dep_graph_output(
     let base_compact = extract_common_base_dir(&focus_refs);
     let sep = "\n\n";
 
-    let full_focus = render_focus_nodes_full(focus_files, base_compact.as_ref(), opts, graph, false);
+    let full_focus =
+        render_focus_nodes_full(focus_files, base_compact.as_ref(), opts, graph, false);
     let full_cycles = opts
         .detect_cycles
         .then(|| format_cycles_section(cycles, DualBudget::new(usize::MAX, usize::MAX)));
@@ -454,7 +480,10 @@ pub(super) fn format_dep_graph_output(
         if cycles.is_empty() {
             "Cycles: none".to_string()
         } else {
-            format_cycles_section(cycles, avail.secondary_slice(30, 200, &full_focus, sep.len()))
+            format_cycles_section(
+                cycles,
+                avail.secondary_slice(30, 200, &full_focus, sep.len()),
+            )
         }
     });
 
@@ -462,8 +491,13 @@ pub(super) fn format_dep_graph_output(
         Some(cs) => avail.sub(cs).sub(sep),
         None => avail,
     };
-    let focus_section =
-        pack_focus_nodes_section(focus_files, base_compact.as_ref(), opts, graph, focus_budget);
+    let focus_section = pack_focus_nodes_section(
+        focus_files,
+        base_compact.as_ref(),
+        opts,
+        graph,
+        focus_budget,
+    );
 
     let combined = match cycles_section {
         Some(cs) => format!("{header}{sep}{focus_section}{sep}{cs}"),
