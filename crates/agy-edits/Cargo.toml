@@ -1,0 +1,24 @@
+[package]
+name = "agy-edits"
+description = "Two-phase atomic CAS multi-file editing transaction engine with Tree-sitter syntax gates and rollback for agy-fast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agy-core.workspace = true
+agy-verify.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+agy-outline.workspace = true

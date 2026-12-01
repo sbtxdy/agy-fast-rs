@@ -1,0 +1,17 @@
+//! Bounded shell verification and noise-compacted build/test log extractor.
+//!
+//! Shared by standalone `agy-fast verify` and `agy-edits` inline post-commit verification.
+
+pub mod compactor;
+pub mod log_rules;
+pub mod runner;
+
+pub use compactor::{
+    PreparedCommandOutput, PreparedKind, compact_long_failure_lines, describe_fatal_exit_code,
+    format_exit_failure_label, prepare_compact_command_output, render_prepared_to_bytes,
+};
+pub use runner::{
+    ExecutedVerify, StandaloneVerifyConfig, VERIFY_MAX_CAPTURE_BYTES, cap_verify_command_display,
+    detect_watch_mode_hint, execute_and_prepare_verify, execute_verify_shell, format_status_badge,
+    run_standalone_verify,
+};

@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for dry-run packaging (e.g. v0.4.0)"
+        required: false
+        default: "v0.4.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset_suffix }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_suffix: windows-x86_64
+            bin_name: agy-fast.exe
+            archive_ext: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_suffix: linux-x86_64
+            bin_name: agy-fast
+            archive_ext: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_suffix: macos-aarch64
+            bin_name: agy-fast
+            archive_ext: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_suffix: macos-x86_64
+            bin_name: agy-fast
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and verify version alignment
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+          CARGO_VER="$(awk '/^\[workspace\.package\]/{in_sec=1;next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}' Cargo.toml)"
+          PLUGIN_VER="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' plugin/plugin.json | head -n 1)"
+          if [[ "${CARGO_VER}" != "${PLUGIN_VER}" ]]; then
+            echo "Version mismatch: Cargo.toml=${CARGO_VER} vs plugin.json=${PLUGIN_VER}" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${TAG}" != "v${CARGO_VER}" ]]; then
+            echo "Tag mismatch: tag=${TAG} vs Cargo.toml=v${CARGO_VER}" >&2
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PKG_DIR="agy-fast-${TAG}-${{ matrix.asset_suffix }}"
+          mkdir -p "dist/${PKG_DIR}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${PKG_DIR}/${{ matrix.bin_name }}"
+          cp LICENSE README.md README.zh-CN.md CHANGELOG.md "dist/${PKG_DIR}/"
+          cp -R plugin rules skills scripts "dist/${PKG_DIR}/"
+
+          if [[ "${{ matrix.archive_ext }}" == "zip" ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${PKG_DIR}' -DestinationPath 'dist/${PKG_DIR}.zip' -Force"
+          else
+            chmod +x "dist/${PKG_DIR}/${{ matrix.bin_name }}" "dist/${PKG_DIR}/scripts/install-plugin.sh"
+            tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          fi
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            artifacts/*.tar.gz \
+            artifacts/*.zip \
+            artifacts/SHA256SUMS.txt \
+            --title "agy-fast ${GITHUB_REF_NAME}" \
+            --generate-notes

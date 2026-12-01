@@ -1,0 +1,18 @@
+{
+  "name": "agy-fast",
+  "displayName": "agy-fast",
+  "version": "0.4.0",
+  "description": "High-performance Rust dual-shell (MCP + CLI) workspace accelerator with live trigram/AST search, 18 Tree-sitter + 12 lightweight symbol outlines, atomic CAS edits, AST diff impact, static dependency graphs, noise-compacted verify, and instant session snapshots.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "sbtxdy",
+    "url": "https://github.com/sbtxdy"
+  },
+  "homepage": "https://github.com/sbtxdy/agy-fast-rs",
+  "repository": "https://github.com/sbtxdy/agy-fast-rs",
+  "suggestedPrompts": [
+    "Search for all route handlers across the codebase and summarize their symbols",
+    "Apply related edits across multiple files and run a quick verification command in one call",
+    "Analyze the AST diff impact and impacted callers of my current branch against main"
+  ]
+}

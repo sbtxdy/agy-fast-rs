@@ -1,0 +1,509 @@
+//! Phase 0 argument validation, corruption diagnostics, and typed request entry tests.
+
+use super::{TestDir, default_cfg, mock_syntax_analyzer};
+use crate::{
+    ApplyEditsRequest, EditHunk, FileEditInput, MAX_EDITS_PER_CALL, SyntaxCheckMode, VerifySpec,
+    parse_apply_edits_from_json, run_apply_edits, run_apply_edits_request,
+};
+use agy_core::NoopAstAnalyzer;
+use serde_json::json;
+use std::fs;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn atomic_50_file_batch_write_and_limit_guard() {
+    let dir = TestDir::new("batch50");
+    let mut edits = Vec::new();
+    for i in 0..MAX_EDITS_PER_CALL {
+        let rel = format!("f_{i:02}.txt");
+        fs::write(dir.path().join(&rel), format!("value = {i}\n")).expect("seed file");
+        edits.push(json!({
+            "path": rel,
+            "hunks": [{ "target": format!("value = {i}"), "replacement": format!("value = {}", i + 100) }]
+        }));
+    }
+
+    let out = run_apply_edits(json!({ "edits": edits }), dir.path(), default_cfg()).await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(out.text.contains("Applied edits to 50 file(s):"));
+    assert!(out.text.len() <= default_cfg().inline_max_bytes);
+    for i in 0..MAX_EDITS_PER_CALL {
+        let content = fs::read_to_string(dir.path().join(format!("f_{i:02}.txt"))).expect("read");
+        assert_eq!(content, format!("value = {}\n", i + 100));
+    }
+
+    // 51 entries must be rejected without touching disk.
+    let mut too_many = Vec::new();
+    for i in 0..=MAX_EDITS_PER_CALL {
+        too_many.push(json!({ "path": format!("x_{i}.txt"), "create": "x" }));
+    }
+    let reject = run_apply_edits(json!({ "edits": too_many }), dir.path(), default_cfg()).await;
+    assert!(reject.is_error);
+    assert!(reject.text.contains("at most 50"));
+}
+
+#[tokio::test]
+async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
+    let dir = TestDir::new("diagnostics");
+    let file = dir.path().join("sample.ts");
+    fs::write(
+        &file,
+        "const alpha = 1;\nconst beta = 2;\nconst alpha = 1;\n",
+    )
+    .expect("write");
+
+    // 1. Host-corrupted edits array (collapsed to [true])
+    let corr1 = run_apply_edits(json!({ "edits": [true] }), dir.path(), default_cfg()).await;
+    assert!(corr1.is_error);
+    assert!(
+        corr1
+            .text
+            .contains("nested argument serialization corruption")
+    );
+    assert!(corr1.text.contains("edits[0]"));
+
+    // 2. Host-corrupted hunks array (collapsed to [null])
+    let corr2 = run_apply_edits(
+        json!({
+            "edits": [{ "path": "sample.ts", "hunks": [null] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(corr2.is_error);
+    assert!(
+        corr2
+            .text
+            .contains("nested argument serialization corruption")
+    );
+    assert!(corr2.text.contains("edits[0].hunks[0]"));
+
+    // 3. Stringified JSON array works
+    let dry = run_apply_edits(
+        json!({
+            "dryRun": true,
+            "showDiff": true,
+            "edits": "[{\"path\":\"sample.ts\",\"hunks\":[{\"target\":\"const beta = 2;\",\"replacement\":\"const beta = 20;\"}]}]"
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!dry.is_error, "dry run failed: {}", dry.text);
+    assert!(dry.text.contains("Dry run validated 1 file(s)"));
+    assert!(dry.text.contains("-const beta = 2;"));
+    assert!(dry.text.contains("+const beta = 20;"));
+    assert!(
+        fs::read_to_string(&file)
+            .expect("read")
+            .contains("const beta = 2;")
+    );
+
+    // 4. Ambiguous match reports line numbers + preview
+    let ambig = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "sample.ts",
+                "hunks": [{ "target": "const alpha = 1;", "replacement": "const alpha = 9;" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(ambig.is_error);
+    assert!(ambig.text.contains("matched 2 times (lines: 1, 3)"));
+
+    // 5. Closest-region + char-level diff diagnostic on typo
+    let miss = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "sample.ts",
+                "hunks": [{ "target": "const betaa = 2;", "replacement": "const beta = 3;" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(miss.is_error);
+    assert!(miss.text.contains("Closest match near line 2"));
+    assert!(miss.text.contains("Diff L2:"));
+
+    // 6. Conflicting renameTo destinations within batch
+    fs::write(dir.path().join("r1.txt"), "1\n").expect("r1");
+    fs::write(dir.path().join("r2.txt"), "2\n").expect("r2");
+    let conflict = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "r1.txt", "renameTo": "same.txt" },
+                { "path": "r2.txt", "renameTo": "same.txt" }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(conflict.is_error);
+    assert!(conflict.text.contains("conflicts with another edit"));
+
+    // 7. Windows reserved device name rejected on Windows
+    if cfg!(windows) {
+        let dev = run_apply_edits(
+            json!({
+                "edits": [{ "path": "CON.txt", "create": "nope" }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(dev.is_error);
+        assert!(dev.text.contains("Windows reserved device name"));
+    }
+
+    // 8. Conflicting replacement alias must not suppress missing target error
+    let both_bad = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "sample.ts",
+                "hunks": [{ "replacement": "a", "newText": "b" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(both_bad.is_error);
+    assert!(
+        both_bad
+            .text
+            .contains("conflicting 'replacement' and alias 'newText'")
+    );
+    assert!(
+        both_bad
+            .text
+            .contains("'target' must be a non-empty string")
+    );
+}
+
+#[tokio::test]
+async fn run_apply_edits_request_typed_entry_applies_edits_and_runs_verify() {
+    let dir = TestDir::new("typed-req");
+    let target_file = dir.path().join("main.rs");
+    fs::write(&target_file, "fn main() {\n    let v = 1;\n}\n").expect("seed main.rs");
+
+    let req = ApplyEditsRequest {
+        edits: vec![
+            FileEditInput {
+                path: "main.rs".to_string(),
+                hunks: vec![EditHunk {
+                    target: "let v = 1;".to_string(),
+                    replacement: "let v = 2;".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            FileEditInput {
+                path: "notes.txt".to_string(),
+                create: Some("created via typed request\n".to_string()),
+                ..Default::default()
+            },
+        ],
+        show_diff: true,
+        syntax_check: SyntaxCheckMode::Strict,
+        verify: Some(VerifySpec {
+            command: "echo typed-ok".to_string(),
+            cwd: None,
+            timeout_sec: Some(15),
+        }),
+        ..Default::default()
+    };
+
+    let out = run_apply_edits_request(req, dir.path(), default_cfg(), mock_syntax_analyzer()).await;
+    assert!(!out.is_error, "typed request failed: {}", out.text);
+    assert!(out.text.contains("Applied edits to 2 file(s):"));
+    assert!(out.text.contains("Verify [PASS"));
+    assert!(out.text.contains("Diff:"));
+    assert_eq!(
+        fs::read_to_string(&target_file).expect("read"),
+        "fn main() {\n    let v = 2;\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes.txt")).expect("read"),
+        "created via typed request\n"
+    );
+
+    // JSON parser round-trip into typed request works with NoopAstAnalyzer.
+    let parsed = parse_apply_edits_from_json(
+        &json!({
+            "dryRun": true,
+            "edits": [{ "path": "notes.txt", "hunks": [{ "target": "typed", "replacement": "json" }] }]
+        }),
+        default_cfg().inline_max_bytes,
+    )
+    .expect("parse valid json");
+    let noop: Arc<dyn agy_core::AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let dry_out = run_apply_edits_request(parsed, dir.path(), default_cfg(), Some(noop)).await;
+    assert!(!dry_out.is_error, "dry_out: {}", dry_out.text);
+    assert!(dry_out.text.contains("Dry run validated 1 file(s)"));
+}
+
+#[tokio::test]
+async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
+    let dir = TestDir::new("typed-validate");
+
+    // Empty edits rejected
+    let empty = run_apply_edits_request(
+        ApplyEditsRequest::default(),
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(empty.is_error);
+    assert!(empty.text.contains("non-empty"));
+
+    // Exceeding MAX_EDITS_PER_CALL rejected
+    let too_many_edits = (0..=MAX_EDITS_PER_CALL)
+        .map(|i| FileEditInput {
+            path: format!("f_{i}.txt"),
+            create: Some("x".to_string()),
+            ..Default::default()
+        })
+        .collect();
+    let over_limit = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: too_many_edits,
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(over_limit.is_error);
+    assert!(over_limit.text.contains("at most 50"));
+
+    // Invalid base cwd rejected
+    let missing_cwd = dir.path().join("no-such-dir");
+    let bad_cwd = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "a.txt".to_string(),
+                create: Some("hi".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        &missing_cwd,
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(bad_cwd.is_error);
+
+    // Invalid verify.cwd rejected when !dry_run, ignored when dry_run
+    let bad_verify_cwd = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "a.txt".to_string(),
+                create: Some("hi".to_string()),
+                ..Default::default()
+            }],
+            verify: Some(VerifySpec {
+                command: "echo ok".to_string(),
+                cwd: Some("nonexistent-sub".to_string()),
+                timeout_sec: None,
+            }),
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(bad_verify_cwd.is_error);
+    assert!(bad_verify_cwd.text.contains("verify.cwd"));
+}
+
+#[tokio::test]
+async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects() {
+    let dir = TestDir::new("unknown-params");
+    let file = dir.path().join("app.ts");
+    let orig = "export function demo() {\n  const x = 1;\n  return x;\n}\n";
+    fs::write(&file, orig).expect("seed app.ts");
+
+    // 1. Top-level snake_case `dry_run` must be rejected without writing to disk.
+    let top_snake = run_apply_edits(
+        json!({
+            "dry_run": true,
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [{ "target": "const x = 1;", "replacement": "const x = 2;" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(top_snake.is_error, "dry_run must fail: {}", top_snake.text);
+    assert!(
+        top_snake.text.contains("[effects: none]")
+            && top_snake
+                .text
+                .contains("Unknown parameter 'dry_run' (did you mean 'dryRun'?)"),
+        "unexpected top-level error: {}",
+        top_snake.text
+    );
+    assert_eq!(
+        fs::read_to_string(&file).expect("read unchanged"),
+        orig,
+        "dry_run typo must never mutate disk"
+    );
+
+    // 2. Top-level typo suggests closest key; unrelated unknown key omits guess.
+    let top_typo = run_apply_edits(
+        json!({
+            "showDif": true,
+            "totallyBogus": 123,
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [{ "target": "const x = 1;", "replacement": "const x = 2;" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(top_typo.is_error);
+    assert!(
+        top_typo
+            .text
+            .contains("Unknown parameter 'showDif' (did you mean 'showDiff'?)"),
+        "expected typo suggestion: {}",
+        top_typo.text
+    );
+    assert!(
+        top_typo.text.contains("Unknown parameter 'totallyBogus'")
+            && !top_typo
+                .text
+                .contains("Unknown parameter 'totallyBogus' (did you mean"),
+        "unrelated key should not emit bogus suggestion: {}",
+        top_typo.text
+    );
+
+    // 3. `verify` object unknown key rejected with suggestion.
+    let bad_verify = run_apply_edits(
+        json!({
+            "verify": { "command": "echo hi", "timeout_sec": 10 },
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [{ "target": "const x = 1;", "replacement": "const x = 2;" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(bad_verify.is_error);
+    assert!(
+        bad_verify.text.contains("[effects: none]")
+            && bad_verify
+                .text
+                .contains("Unknown parameter 'verify.timeout_sec' (did you mean 'timeoutSec'?)"),
+        "unexpected verify unknown key error: {}",
+        bad_verify.text
+    );
+
+    // 4. `edits[i]` unknown key `rename_to` rejected without touching disk.
+    let bad_entry = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "app.ts",
+                "rename_to": "renamed.ts"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(bad_entry.is_error);
+    assert!(
+        bad_entry.text.contains("[effects: none]")
+            && bad_entry
+                .text
+                .contains("Unknown parameter 'rename_to' (did you mean 'renameTo'?)"),
+        "unexpected entry unknown key error: {}",
+        bad_entry.text
+    );
+    assert!(file.exists() && !dir.path().join("renamed.ts").exists());
+
+    // 5. Hunk `end_target` and other snake_case fields rejected instead of silently degrading.
+    let bad_hunk = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [{
+                    "target": "export function demo() {",
+                    "end_target": "}",
+                    "start_line": 1,
+                    "end_line": 4,
+                    "replace_all": false,
+                    "ignore_indentation": false,
+                    "regex_flags": "i",
+                    "replacement": "export function demo() {\n  return 0;\n}"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(bad_hunk.is_error);
+    assert!(bad_hunk.text.contains("[effects: none]"));
+    for expected in [
+        "Unknown parameter 'end_target' (did you mean 'endTarget'?)",
+        "Unknown parameter 'start_line' (did you mean 'startLine'?)",
+        "Unknown parameter 'end_line' (did you mean 'endLine'?)",
+        "Unknown parameter 'replace_all' (did you mean 'replaceAll'?)",
+        "Unknown parameter 'ignore_indentation' (did you mean 'ignoreIndentation'?)",
+        "Unknown parameter 'regex_flags' (did you mean 'regexFlags'?)",
+    ] {
+        assert!(
+            bad_hunk.text.contains(expected),
+            "missing '{expected}' in: {}",
+            bad_hunk.text
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&file).expect("read unchanged after hunk err"),
+        orig
+    );
+
+    // 6. Host-injected `toolSummary` and legacy hunk aliases (`oldText`/`newText`, `old_string`/`new_string`) remain accepted.
+    let host_and_aliases = run_apply_edits(
+        json!({
+            "toolSummary": "Update demo constant",
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [
+                    { "oldText": "const x = 1;", "newText": "const x = 10;" },
+                    { "old_string": "return x;", "new_string": "return x + 1;" }
+                ]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !host_and_aliases.is_error,
+        "toolSummary and legacy aliases must succeed: {}",
+        host_and_aliases.text
+    );
+    assert_eq!(
+        fs::read_to_string(&file).expect("read updated"),
+        "export function demo() {\n  const x = 10;\n  return x + 1;\n}\n"
+    );
+}

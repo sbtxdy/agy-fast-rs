@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a new capability, language support, or workflow improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or friction point
+      description: What slows down your agent or CLI workflow today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected MCP/CLI interface, output format, or budget constraints.
+    validations:
+      required: true

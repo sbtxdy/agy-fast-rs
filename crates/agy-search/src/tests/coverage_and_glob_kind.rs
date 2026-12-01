@@ -1,0 +1,463 @@
+//! Coverage-gap banners, oversized skip tracking, `[Base: ...]` compression,
+//! `glob` directory discovery (`kind`), and `agy-edits` transient file filtering tests.
+
+use super::TempWorkspace;
+use crate::{
+    BatchSearchRequest, GlobKind, SearchQuery, SearchQueryType, SearchRuntimeConfig,
+    run_batch_search, run_batch_search_request,
+};
+use agy_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
+use serde_json::json;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn oversized_file_reports_incomplete_scan_banner_and_skip_note() {
+    let ws = TempWorkspace::new("oversized-skip");
+    let big_content = format!(
+        "OVERSIZED_NEEDLE\n{}",
+        format!("{}\n", "a".repeat(100)).repeat(21_500)
+    );
+    ws.write_file("big/huge.txt", &big_content);
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "OVERSIZED_NEEDLE" },
+                { "type": "text", "pattern": "OVERSIZED_NEEDLE", "path": "big/huge.txt" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let mut sections = out.text.split("## Query 2 ");
+    let q1 = sections.next().expect("q1 section");
+    let q2 = sections.next().expect("q2 section");
+
+    assert!(
+        q1.contains("[incomplete scan: 1 oversized; matches are a lower bound]"),
+        "missing incomplete banner in q1:\n{q1}"
+    );
+    assert!(
+        q1.contains("skipped 1 oversized file (>2 MiB): big/huge.txt"),
+        "missing oversized skip note in q1:\n{q1}"
+    );
+    assert!(q1.contains("50 MiB cap"), "missing 50 MiB hint in q1:\n{q1}");
+    assert!(q1.contains("(no matches)"), "missing no matches in q1:\n{q1}");
+
+    assert!(
+        q2.contains("  1: OVERSIZED_NEEDLE"),
+        "direct path search should match oversized file:\n{q2}"
+    );
+    assert!(
+        !q2.contains("[incomplete scan:"),
+        "direct path search should not report incomplete scan:\n{q2}"
+    );
+}
+
+#[tokio::test]
+async fn summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists() {
+    let ws_gap = TempWorkspace::new("summary-gap");
+    ws_gap.write_file("src/ok.txt", "SUMMARY_NEEDLE\n");
+    ws_gap.write_file(
+        "src/huge.txt",
+        &format!(
+            "SUMMARY_NEEDLE\n{}",
+            format!("{}\n", "x".repeat(100)).repeat(21_500)
+        ),
+    );
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let gap_out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "SUMMARY_NEEDLE", "outputMode": "summary" },
+                { "type": "text", "pattern": "ABSENT_TOKEN_XYZ", "outputMode": "summary" }
+            ]
+        }),
+        &ws_gap.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+
+    assert!(!gap_out.is_error, "unexpected error: {}", gap_out.text);
+    let mut parts = gap_out.text.split("## Query 2 ");
+    let q1 = parts.next().expect("q1");
+    let q2 = parts.next().expect("q2");
+
+    assert!(
+        q1.contains("Total: 1 matches across 1 files (incomplete scan; lower bound)"),
+        "expected incomplete marker on Total line:\n{q1}"
+    );
+    assert!(
+        q1.contains("skipped 1 oversized file (>2 MiB): src/huge.txt"),
+        "expected oversized skip note in summary:\n{q1}"
+    );
+    assert!(
+        q2.contains("[incomplete scan: 1 oversized; matches are a lower bound]\n(no matches)"),
+        "expected incomplete banner above empty summary:\n{q2}"
+    );
+
+    let ws_clean = TempWorkspace::new("summary-clean");
+    ws_clean.write_file("src/ok.txt", "SUMMARY_NEEDLE\n");
+    let clean_out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "SUMMARY_NEEDLE", "outputMode": "summary" }
+            ]
+        }),
+        &ws_clean.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!clean_out.is_error, "unexpected error: {}", clean_out.text);
+    assert!(
+        clean_out.text.contains("Total: 1 matches across 1 files"),
+        "{}",
+        clean_out.text
+    );
+    assert!(
+        !clean_out.text.contains("(incomplete scan; lower bound)"),
+        "clean summary should not report incomplete scan:\n{}",
+        clean_out.text
+    );
+    assert!(
+        !clean_out.text.contains("[incomplete scan:"),
+        "clean summary should not emit banner:\n{}",
+        clean_out.text
+    );
+}
+
+#[tokio::test]
+async fn max_results_truncation_does_not_report_incomplete_scan() {
+    let ws = TempWorkspace::new("max-results-no-incomplete");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        ws.write_file(
+            &format!("src/{name}"),
+            "CAP_TOKEN 1\nCAP_TOKEN 2\nCAP_TOKEN 3\n",
+        );
+    }
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "CAP_TOKEN", "maxResults": 2 },
+                { "type": "text", "pattern": "CAP_TOKEN", "outputMode": "files_with_matches", "maxResults": 2 },
+                { "type": "text", "pattern": "CAP_TOKEN", "outputMode": "count", "maxResults": 2 },
+                { "type": "text", "pattern": "CAP_TOKEN", "outputMode": "summary", "maxResults": 2 }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text
+            .contains("[truncated at 2 matches; 5 files total (4 omitted); omitted dirs: src/ (4)]"),
+        "expected normal content truncation with total files and omitted dirs:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("[truncated; showing 2 of 5 files"),
+        "expected normal file-list truncation:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("[incomplete scan:"),
+        "maxResults truncation must not emit incomplete scan banner:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("(incomplete scan; lower bound)"),
+        "maxResults truncation must not mark summary as incomplete:\n{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn glob_kind_directory_all_and_validation() {
+    assert_eq!(GlobKind::File.as_str(), "file");
+    assert_eq!(GlobKind::Directory.as_str(), "directory");
+    assert_eq!(GlobKind::All.as_str(), "all");
+
+    let ws = TempWorkspace::new("glob-kind");
+    ws.write_file("packages/alpha/index.ts", "export const a = 1;\n");
+    ws.write_file("packages/beta/sub/deep.ts", "export const b = 2;\n");
+    std::fs::create_dir_all(ws.root.join("packages/empty_dir")).expect("create empty dir");
+    ws.write_file("node_modules/ignored_pkg/index.js", "module.exports = 1;\n");
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "pattern": "**/*", "kind": "directory" },
+                { "type": "glob", "pattern": "packages/*/", "kind": "directory", "withStats": true },
+                { "type": "glob", "pattern": "**/*", "kind": "all", "withStats": true },
+                { "type": "glob", "pattern": "*", "path": "packages/alpha/index.ts", "kind": "directory" },
+                { "type": "text", "pattern": "export", "kind": "directory" },
+                { "type": "glob", "pattern": "*", "kind": "bogus" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+
+    assert!(!out.is_error, "expected partial success:\n{}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q4_start = out.text.find("## Query 4 ").expect("q4");
+    let q5_start = out.text.find("## Query 5 ").expect("q5");
+    let q6_start = out.text.find("## Query 6 ").expect("q6");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..q4_start];
+    let q4 = &out.text[q4_start..q5_start];
+    let q5 = &out.text[q5_start..q6_start];
+    let q6 = &out.text[q6_start..];
+
+    assert!(q1.contains("packages/\n"), "q1:\n{q1}");
+    assert!(q1.contains("packages/alpha/\n"), "q1:\n{q1}");
+    assert!(q1.contains("packages/empty_dir/"), "q1:\n{q1}");
+    assert!(q1.contains("packages/beta/sub/"), "q1:\n{q1}");
+    assert!(!q1.contains("index.ts"), "q1 must exclude files:\n{q1}");
+    assert!(!q1.contains("node_modules"), "q1 must skip ignored dirs:\n{q1}");
+
+    assert!(q2.contains("packages/alpha/ (dir)"), "q2:\n{q2}");
+    assert!(q2.contains("packages/beta/ (dir)"), "q2:\n{q2}");
+    assert!(q2.contains("packages/empty_dir/ (dir)"), "q2:\n{q2}");
+    assert!(
+        !q2.contains("packages/beta/sub/"),
+        "packages/*/ should match direct children only:\n{q2}"
+    );
+
+    assert!(q3.contains("packages/empty_dir/ (dir)"), "q3:\n{q3}");
+    assert!(q3.contains("packages/alpha/index.ts (1 line, "), "q3:\n{q3}");
+    assert!(!q3.contains("node_modules"), "q3:\n{q3}");
+
+    assert!(q4.contains("(no directories matched)"), "q4:\n{q4}");
+    assert!(
+        q5.contains("kind is only supported for type: \"glob\" queries"),
+        "q5:\n{q5}"
+    );
+    assert!(q6.contains("Invalid kind 'bogus'"), "q6:\n{q6}");
+
+    let mut bad_typed = SearchQuery::new(SearchQueryType::Text, "export");
+    bad_typed.kind = GlobKind::All;
+    let typed_out = run_batch_search_request(
+        BatchSearchRequest {
+            queries: vec![bad_typed],
+            max_chars: None,
+        },
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(typed_out.is_error, "expected typed kind rejection:\n{}", typed_out.text);
+    assert!(
+        typed_out
+            .text
+            .contains("kind is only supported for type: \"glob\" queries"),
+        "{}",
+        typed_out.text
+    );
+}
+
+#[tokio::test]
+async fn walk_always_ignores_agy_edits_transient_files_even_with_include_ignored() {
+    let ws = TempWorkspace::new("transient-files");
+    ws.write_file("src/real.rs", "TRANSIENT_PROBE\n");
+    ws.write_file("src/.hidden_real.rs", "TRANSIENT_PROBE\n");
+    ws.write_file("src/.foo.rs.agy-tmp-123-1", "TRANSIENT_PROBE\n");
+    ws.write_file("src/.foo.rs.agy-bak-123-2", "TRANSIENT_PROBE\n");
+    ws.write_file("src/.foo.rs.agy-rb-123-3", "TRANSIENT_PROBE\n");
+    ws.write_file("src/.agy-lock-42", "TRANSIENT_PROBE\n");
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "TRANSIENT_PROBE", "includeIgnored": true },
+                { "type": "glob", "pattern": "**/*", "includeIgnored": true }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let mut parts = out.text.split("## Query 2 ");
+    let q1 = parts.next().expect("q1");
+    let q2 = parts.next().expect("q2");
+
+    for (label, section) in [("text", q1), ("glob", q2)] {
+        assert!(section.contains("src/real.rs"), "{label}:\n{section}");
+        assert!(
+            section.contains("src/.hidden_real.rs"),
+            "{label} should still include normal hidden files:\n{section}"
+        );
+        assert!(
+            !section.contains(".agy-tmp-"),
+            "{label} leaked tmp file:\n{section}"
+        );
+        assert!(
+            !section.contains(".agy-bak-"),
+            "{label} leaked bak file:\n{section}"
+        );
+        assert!(
+            !section.contains(".agy-rb-"),
+            "{label} leaked rb file:\n{section}"
+        );
+        assert!(
+            !section.contains(".agy-lock-"),
+            "{label} leaked lock file:\n{section}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack() {
+    let ws = TempWorkspace::new("common-base");
+    let prefix = "packages/workspace/services/billing";
+    let names = ["invoice.rs", "ledger.rs", "payment.rs", "refund.rs"];
+    for name in names {
+        ws.write_file(
+            &format!("{prefix}/{name}"),
+            &format!("fn handle_{}() {{ BASE_TOKEN }}\nlet done = true;\n", name.trim_end_matches(".rs")),
+        );
+    }
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "BASE_TOKEN", "outputMode": "files_with_matches" },
+                { "type": "text", "pattern": "BASE_TOKEN", "outputMode": "count" },
+                { "type": "text", "pattern": "BASE_TOKEN", "outputMode": "content" },
+                { "type": "glob", "pattern": "**/*.rs" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q4_start = out.text.find("## Query 4 ").expect("q4");
+    let q1 = out.text[q1_start..q2_start].trim_end();
+    let q2 = out.text[q2_start..q3_start].trim_end();
+    let q3 = out.text[q3_start..q4_start].trim_end();
+    let q4 = out.text[q4_start..].trim_end();
+
+    let expected_base_line = format!("[Base: \"{prefix}\"]");
+    let uncompressed_q1 = format!(
+        "## Query 1 [text] BASE_TOKEN\n{}",
+        names
+            .iter()
+            .map(|n| format!("{prefix}/{n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(q1.contains(&expected_base_line), "q1:\n{q1}");
+    assert!(
+        q1.len() < uncompressed_q1.len(),
+        "expected [Base: ...] to strictly reduce byte size: compressed={}B vs uncompressed={}B\n{q1}",
+        q1.len(),
+        uncompressed_q1.len()
+    );
+    assert!(!q1.contains(&format!("{prefix}/invoice.rs")), "q1:\n{q1}");
+
+    for (label, section) in [("count", q2), ("content", q3), ("glob", q4)] {
+        assert!(section.contains(&expected_base_line), "{label}:\n{section}");
+        assert!(section.contains("invoice.rs"), "{label}:\n{section}");
+        assert!(
+            !section.contains(&format!("{prefix}/invoice.rs")),
+            "{label} should use stripped relative paths:\n{section}"
+        );
+    }
+
+    let ws_budget = TempWorkspace::new("common-base-budget");
+    let mut many_lines = String::new();
+    for i in 0..25 {
+        many_lines.push_str(&format!(
+            "let row_{i:02} = PACK_TOKEN; // extra padding text to force budget packing\n"
+        ));
+    }
+    for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        ws_budget.write_file(&format!("{prefix}/{name}"), &many_lines);
+    }
+    ws_budget.write_file(
+        &format!("{prefix}/oversized.txt"),
+        &format!("{}\n", "z".repeat(100)).repeat(21_500),
+    );
+
+    let budget_cfg = SearchRuntimeConfig {
+        inline_max_bytes: 1_400,
+        call_timeout_secs: 30,
+        workspace_engine: None,
+    };
+    let budget_out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "PACK_TOKEN", "maxResults": 100 }
+            ]
+        }),
+        &ws_budget.root,
+        budget_cfg,
+        analyzer,
+    )
+    .await;
+
+    assert!(!budget_out.is_error, "unexpected error: {}", budget_out.text);
+    assert!(
+        budget_out.text.len() <= budget_cfg.inline_max_bytes,
+        "budget output {}B exceeded {}B",
+        budget_out.text.len(),
+        budget_cfg.inline_max_bytes
+    );
+    assert_eq!(
+        budget_out
+            .text
+            .matches("[incomplete scan: 1 oversized; matches are a lower bound]")
+            .count(),
+        1,
+        "incomplete banner must appear exactly once under budget packing:\n{}",
+        budget_out.text
+    );
+    assert_eq!(
+        budget_out.text.matches(&expected_base_line).count(),
+        1,
+        "[Base: ...] header must appear once under budget packing:\n{}",
+        budget_out.text
+    );
+    assert!(
+        budget_out.text.contains("\na.rs\n") && budget_out.text.contains("\nd.rs\n"),
+        "expected files covered with short relative paths under budget packing:\n{}",
+        budget_out.text
+    );
+    assert!(
+        !budget_out.text.contains(&format!("{prefix}/a.rs")),
+        "budgeted output should use short relative path:\n{}",
+        budget_out.text
+    );
+}

@@ -1,0 +1,122 @@
+//! Unit tests for lightweight non-Tree-sitter outline scanners (Markdown, Vue, SQL, Diff, CSV, etc.).
+
+use super::extract;
+
+#[test]
+fn extracts_lightweight_formats_and_vue_shifted_ts_lines() {
+    let md = extract(
+        "README.md",
+        "---\ntitle: demo\n---\n# Intro\ntext\n```sh\n# not heading\n```\n## Usage\nmore\n",
+    );
+    assert_eq!(md.len(), 1);
+    assert_eq!(md[0].kind, "h1");
+    assert_eq!(md[0].name, "Intro");
+    assert_eq!(md[0].start_line, 4);
+    assert_eq!(md[0].children.len(), 1);
+    assert_eq!(md[0].children[0].kind, "h2");
+    assert_eq!(md[0].children[0].name, "Usage");
+    assert_eq!(md[0].children[0].start_line, 9);
+
+    let vue_src = "\
+<template>
+  <div>
+    <template v-if=\"ok\">hi</template>
+  </div>
+</template>
+<script setup lang=\"ts\">
+export interface Props {
+  title: string;
+}
+export function greet(name: string) {
+  return name;
+}
+</script>
+<style scoped>
+.title { color: red; }
+</style>";
+    let vue = extract("App.vue", vue_src);
+    assert_eq!(vue.len(), 3);
+    assert_eq!(vue[0].kind, "template");
+    assert_eq!(vue[0].start_line, 1);
+    assert_eq!(vue[0].end_line, 5);
+    assert_eq!(vue[1].kind, "script");
+    assert_eq!(vue[1].start_line, 6);
+    assert_eq!(vue[1].end_line, 13);
+    assert_eq!(vue[1].children.len(), 2);
+    assert_eq!(vue[1].children[0].name, "Props");
+    assert_eq!(vue[1].children[0].start_line, 7);
+    assert_eq!(vue[1].children[0].end_line, 9);
+    assert_eq!(vue[1].children[1].name, "greet");
+    assert_eq!(vue[1].children[1].start_line, 10);
+    assert_eq!(vue[1].children[1].end_line, 12);
+    assert_eq!(vue[2].kind, "style");
+    assert_eq!(vue[2].children.len(), 1);
+    assert_eq!(vue[2].children[0].start_line, 15);
+
+    let sql = extract(
+        "schema.sql",
+        "CREATE TABLE users (\n  id INT PRIMARY KEY\n);\nCREATE OR REPLACE VIEW active_users AS SELECT * FROM users;\n",
+    );
+    assert_eq!(sql.len(), 2);
+    assert_eq!(sql[0].kind, "table");
+    assert_eq!(sql[0].name, "users");
+    assert_eq!(sql[0].end_line, 3);
+    assert_eq!(sql[1].kind, "view");
+    assert_eq!(sql[1].name, "active_users");
+
+    let diff = extract(
+        "change.diff",
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@ fn main()\n-let a = 1;\n+let a = 2;\n let b = 3;\n",
+    );
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].kind, "file");
+    assert_eq!(diff[0].name, "src/a.rs");
+    assert_eq!(diff[0].children.len(), 1);
+    assert_eq!(diff[0].children[0].kind, "hunk");
+
+    let csv = extract("data.csv", "id,name,score\n1,alice,99\n2,bob,88\n");
+    assert_eq!(csv.len(), 1);
+    assert_eq!(csv[0].kind, "csv");
+    assert!(
+        csv[0]
+            .name
+            .contains("columns (3): id, name, score [2 rows]")
+    );
+
+    let make = extract(
+        "Makefile",
+        ".PHONY: build\nbuild:\n\tcargo build\ntest:\n\tcargo test\n",
+    );
+    assert_eq!(make.len(), 2);
+    assert_eq!(make[0].name, "build");
+    assert_eq!(make[0].start_line, 2);
+    assert_eq!(make[0].end_line, 3);
+
+    let docker = extract(
+        "Dockerfile",
+        "FROM rust:1.85 AS builder\nRUN cargo build\n\nFROM debian:bookworm-slim\nCOPY --from=builder /app /app\n",
+    );
+    assert_eq!(docker.len(), 2);
+    assert_eq!(docker[0].name, "rust:1.85 AS builder");
+    assert_eq!(docker[0].end_line, 2);
+    assert_eq!(docker[1].name, "debian:bookworm-slim");
+
+    let gd = extract(
+        "player.gd",
+        "class_name Player\nconst SPEED = 10\nsignal hit(dmg)\nenum State { IDLE, RUN }\nfunc _ready():\n\tpass\n",
+    );
+    assert_eq!(gd.len(), 5);
+    assert_eq!(gd[0].kind, "class_name");
+    assert_eq!(gd[1].kind, "const");
+    assert_eq!(gd[2].kind, "signal");
+    assert_eq!(gd[3].kind, "enum");
+    assert_eq!(gd[4].kind, "function");
+
+    let kt = extract(
+        "Repo.kt",
+        "data class User(val id: Int)\nclass Repo {\n  fun findAll(): List<User> {\n    return emptyList()\n  }\n}\n",
+    );
+    assert_eq!(kt.len(), 2);
+    assert_eq!(kt[1].children.len(), 1);
+    assert_eq!(kt[1].children[0].name, "findAll");
+}

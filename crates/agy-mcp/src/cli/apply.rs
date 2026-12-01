@@ -1,0 +1,129 @@
+//! `agy-fast apply` CLI subcommand adapter.
+
+use super::common::{
+    CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag,
+    resolve_cli_cwd, split_flag, take_value,
+};
+use super::help::subcommand_help_text;
+use agy_core::limits::{MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS};
+use agy_edits::{
+    SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json, run_apply_edits_request,
+};
+use agy_outline::TreeSitterAstAnalyzer;
+use serde_json::Value;
+use std::sync::Arc;
+
+pub(crate) async fn run_apply_cli(
+    args: &[String],
+    stdin_override: Option<&str>,
+) -> Result<CliOutcome, CliOutcome> {
+    let mut common = CommonCliFlags::new();
+    let mut dry_run = false;
+    let mut best_effort = false;
+    let mut show_diff = false;
+    let mut syntax_check: Option<SyntaxCheckMode> = None;
+    let mut rollback_on_verify_fail = false;
+    let mut verify_cmd: Option<String> = None;
+    let mut verify_timeout: Option<u64> = None;
+    let mut max_verify_chars: Option<usize> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            "-h" | "--help" => {
+                return Ok(CliOutcome::ok(subcommand_help_text("apply").unwrap_or("")));
+            }
+            "--dry-run" => dry_run = true,
+            "--best-effort" => best_effort = true,
+            "--show-diff" => show_diff = true,
+            "--syntax-check" => {
+                let raw = take_value(args, &mut i, inline_val, "--syntax-check")?;
+                syntax_check = Some(parse_enum_flag(&raw, "--syntax-check", "off, warn, strict")?);
+            }
+            "--no-syntax-check" => syntax_check = Some(SyntaxCheckMode::Off),
+            "--rollback-on-verify-fail" => rollback_on_verify_fail = true,
+            "--verify" => verify_cmd = Some(take_value(args, &mut i, inline_val, "--verify")?),
+            "--verify-timeout" => {
+                let raw = take_value(args, &mut i, inline_val, "--verify-timeout")?;
+                verify_timeout = Some(parse_int_flag(
+                    &raw,
+                    "--verify-timeout",
+                    1,
+                    MCP_CALL_BUDGET_SEC,
+                )?);
+            }
+            "--max-verify-chars" => {
+                let raw = take_value(args, &mut i, inline_val, "--max-verify-chars")?;
+                max_verify_chars = Some(parse_int_flag(
+                    &raw,
+                    "--max-verify-chars",
+                    MIN_VERIFY_MAX_CHARS,
+                    CLI_MAX_BYTES_CEILING,
+                )?);
+            }
+            _ if common.try_parse_flag(flag, inline_val, args, &mut i, false, false)? => {}
+            other => {
+                return Err(CliOutcome::usage_err(format!(
+                    "Error: unexpected argument '{other}' for `apply`. Pass edits via --json-file <FILE> or --json-stdin."
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let (payload, json_cwd) = common
+        .load_json_object(
+            stdin_override,
+            "apply",
+            Some("edits"),
+            None,
+            "Error: `apply` JSON input must be an object ({edits:[...],...}) or bare edits array.",
+        )
+        .await?;
+    let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
+
+    let mut request =
+        match parse_apply_edits_from_json(&Value::Object(payload), common.max_bytes) {
+            Ok(req) => req,
+            Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
+        };
+
+    if dry_run {
+        request.dry_run = true;
+    }
+    if best_effort {
+        request.best_effort = true;
+    }
+    if show_diff {
+        request.show_diff = true;
+    }
+    if let Some(mode) = syntax_check {
+        request.syntax_check = mode;
+    }
+    if rollback_on_verify_fail {
+        request.rollback_on_verify_fail = true;
+    }
+    if let Some(cmd) = verify_cmd {
+        request.verify = Some(VerifySpec {
+            command: cmd,
+            cwd: None,
+            timeout_sec: None,
+        });
+    }
+    if let Some(t) = verify_timeout {
+        request.verify_timeout_sec = Some(t);
+    }
+    if let Some(mvc) = max_verify_chars {
+        request.max_verify_chars = Some(mvc);
+    }
+
+    let out = run_apply_edits_request(
+        request,
+        &base_cwd,
+        common.runtime_config(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    Ok(CliOutcome::from_tool_output(out))
+}

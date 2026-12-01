@@ -1,0 +1,807 @@
+#!/usr/bin/env node
+/**
+ * Self-contained black-box regression & performance stress suite for `agy-fast-rs`.
+ *
+ * Zero external repo or npm dependencies — exercises the compiled release binary
+ * (`target/release/agy-fast.exe` or `target/release/agy-fast`) end-to-end across:
+ *   S1: MCP stdio framing (NDJSON + Content-Length + malformed recovery + 40-way concurrency)
+ *   S2: `batch_search` 20-query parallel mix + AST def/ref & comment/string noise filtering
+ *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + `includeBody`
+ *   S4: `apply_edits` 50-file 250-hunk atomic CAS + UTF-16LE/CRLF + `syntaxCheck: strict` + `verify` + `rollbackOnVerifyFail`
+ *   S5: `diff_impact` AST `[SIG CHANGED]` + cross-file caller blast radius (noise-free)
+ *   S6: `dep_graph` static deps/rdeps + cycle detection + non-code/lockfile exclusion
+ *   S7: `session-start` hook latency, UTF-8 byte ceiling, and fail-open safety
+ *   S8: Dual-shell CLI subcommand & exit-code contracts
+ *   S9: End-to-end regressions & features (B1-B11, U1-U6, F1-F5)
+ *
+ * Usage:
+ *   node tests/run-blackbox-stress.mjs [--json] [--bin <PATH>]
+ */
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import { s10Audit20261201 } from "./s10-audit-2026-12-01.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const RUST_ROOT = path.resolve(__dirname, "..");
+
+function parseArgs(argv) {
+  let binPath = path.join(
+    RUST_ROOT,
+    "target",
+    "release",
+    process.platform === "win32" ? "agy-fast.exe" : "agy-fast",
+  );
+  let jsonMode = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json") {
+      jsonMode = true;
+    } else if (a === "--rust") {
+      // Kept for backwards compatibility with documented commands.
+    } else if (a === "--bin" && argv[i + 1]) {
+      binPath = path.resolve(argv[++i]);
+    } else if (a.startsWith("--bin=")) {
+      binPath = path.resolve(a.slice("--bin=".length));
+    } else {
+      console.error(`Unknown argument: ${a}`);
+      process.exit(2);
+    }
+  }
+  return { binPath, jsonMode };
+}
+
+const { binPath: RUST_BIN, jsonMode: JSON_MODE } = parseArgs(process.argv.slice(2));
+
+if (!fs.existsSync(RUST_BIN)) {
+  console.error(`Rust release binary not found: ${RUST_BIN} (run \`cargo build --release\`)`);
+  process.exit(1);
+}
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `agy-fast-bb-${prefix}-`));
+}
+
+function writeFile(root, rel, content) {
+  const abs = path.join(root, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content, "utf8");
+  return abs;
+}
+
+function runBin(args, { cwd = RUST_ROOT, input = undefined, timeout = 60_000 } = {}) {
+  try {
+    const stdout = execFileSync(RUST_BIN, args, {
+      cwd,
+      input,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      timeout,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    return { status: 0, stdout, stderr: "" };
+  } catch (err) {
+    return {
+      status: typeof err.status === "number" ? err.status : 1,
+      stdout: typeof err.stdout === "string" ? err.stdout : "",
+      stderr: typeof err.stderr === "string" ? err.stderr : String(err.message || err),
+    };
+  }
+}
+
+class McpClient {
+  constructor(bin, args = []) {
+    this.child = spawn(bin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buf = "";
+    this.stderr = "";
+
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk) => {
+      this.buf += chunk;
+      let idx;
+      while ((idx = this.buf.indexOf("\n")) !== -1) {
+        const line = this.buf.slice(0, idx).trim();
+        this.buf = this.buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const { resolve } = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          resolve(msg);
+        }
+      }
+    });
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", (chunk) => {
+      this.stderr += chunk;
+    });
+  }
+
+  request(method, params = {}) {
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP request timed out: ${method} (id=${id})`));
+      }, 30_000);
+      this.pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+      });
+      this.child.stdin.write(payload);
+    });
+  }
+
+  notify(method, params = {}) {
+    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  }
+
+  async init() {
+    const res = await this.request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "blackbox-stress", version: "1.0" },
+    });
+    assert.equal(res.result.serverInfo.name, "agy-fast");
+    this.notify("notifications/initialized");
+    return res;
+  }
+
+  async callTool(name, args) {
+    const res = await this.request("tools/call", { name, arguments: args });
+    assert.ok(res.result, `tools/call ${name} missing result: ${JSON.stringify(res)}`);
+    const text = res.result.content?.[0]?.text ?? "";
+    const isError = Boolean(res.result.isError);
+    assert.ok(
+      Buffer.byteLength(text, "utf8") <= 9_800,
+      `${name} exceeded 9800B ceiling: ${Buffer.byteLength(text, "utf8")}B`,
+    );
+    return { text, isError };
+  }
+
+  async close() {
+    this.child.stdin.end();
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.child.kill();
+        resolve();
+      }, 3_000);
+      this.child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
+
+async function s1McpFramingAndConcurrency() {
+  const client = new McpClient(RUST_BIN);
+  try {
+    await client.init();
+    const list = await client.request("tools/list");
+    const names = list.result.tools.map((t) => t.name);
+    assert.deepEqual(names, [
+      "batch_search",
+      "apply_edits",
+      "quick_outline",
+      "diff_impact",
+      "dep_graph",
+    ]);
+
+    const t0 = performance.now();
+    const pings = await Promise.all(
+      Array.from({ length: 40 }, () => client.request("ping")),
+    );
+    const concurrent40Ms = +(performance.now() - t0).toFixed(1);
+    assert.equal(pings.length, 40);
+    for (const p of pings) {
+      assert.ok(p.result !== undefined);
+    }
+
+    // Content-Length batch + malformed NDJSON recovery on fresh short-lived stdio exchange.
+    const batch = JSON.stringify([
+      { jsonrpc: "2.0", id: 10, method: "ping" },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 11, method: "resources/list" },
+    ]);
+    const framed = `Content-Length: ${Buffer.byteLength(batch, "utf8")}\r\n\r\n${batch}`;
+    const clOut = runBin([], { input: framed });
+    assert.equal(clOut.status, 0);
+    assert.ok(clOut.stdout.startsWith("Content-Length: "));
+    const sepIdx = clOut.stdout.indexOf("\r\n\r\n");
+    assert.ok(sepIdx > 0, `missing header sep: ${clOut.stdout}`);
+    const clBody = JSON.parse(clOut.stdout.slice(sepIdx + 4));
+    assert.equal(Array.isArray(clBody) && clBody.length, 2, JSON.stringify(clBody));
+    assert.ok(clBody.some((m) => m.id === 10) && clBody.some((m) => m.id === 11), JSON.stringify(clBody));
+
+    const malformedOut = runBin([], {
+      input: '{bad json\n{"jsonrpc":"2.0","id":99,"method":"ping"}\n',
+    });
+    assert.equal(malformedOut.status, 0);
+    const lines = malformedOut.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    const parseErr = lines.find((m) => m.error?.code === -32700);
+    const pong = lines.find((m) => m.id === 99);
+    assert.ok(parseErr, `expected -32700 parse error in ${JSON.stringify(lines)}`);
+    assert.ok(pong, `expected id=99 ping response in ${JSON.stringify(lines)}`);
+
+    return { ok: true, concurrent40Ms, toolsCount: names.length };
+  } finally {
+    await client.close();
+  }
+}
+
+async function s2BatchSearchAndAstNoise(client) {
+  const dir = makeTmpDir("search");
+  try {
+    for (let i = 0; i < 120; i++) {
+      writeFile(
+        dir,
+        `src/mod_${String(i).padStart(3, "0")}.ts`,
+        `// targetToken in comment ${i}\nexport function worker_${i}(v: number): number {\n  const label = "targetToken string";\n  return v + ${i};\n}\n`,
+      );
+    }
+    writeFile(
+      dir,
+      "src/core.ts",
+      `export function targetToken(x: number): number {\n  return x * 2;\n}\nexport function caller(): number {\n  // targetToken comment\n  const s = "targetToken";\n  return targetToken(21);\n}\n`,
+    );
+
+    const queries = [
+      { type: "glob", pattern: "**/*.ts", withStats: true },
+      {
+        type: "text",
+        pattern: "targetToken",
+        wordBoundary: true,
+        excludeComments: true,
+        excludeStrings: true,
+        enclosingRole: "def",
+      },
+      {
+        type: "text",
+        pattern: "targetToken",
+        wordBoundary: true,
+        excludeComments: true,
+        excludeStrings: true,
+        enclosingRole: "ref",
+      },
+      ...Array.from({ length: 17 }, (_, i) => ({
+        type: "text",
+        pattern: `worker_${i * 5}`,
+        outputMode: "files_with_matches",
+      })),
+    ];
+
+    const t0 = performance.now();
+    const res = await client.callTool("batch_search", { cwd: dir, queries });
+    const batch20Ms = +(performance.now() - t0).toFixed(1);
+    assert.equal(res.isError, false, res.text);
+    assert.ok(res.text.includes("[def function targetToken"), res.text);
+    assert.ok(res.text.includes("[ref in function caller"), res.text);
+    assert.ok(!res.text.includes("targetToken comment"), res.text);
+    assert.ok(!res.text.includes('"targetToken"'), res.text);
+
+    return { ok: true, batch20Ms };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function s3QuickOutlineMultiLangAndHugeFile(client) {
+  const dir = makeTmpDir("outline");
+  try {
+    const samples = {
+      "a.ts": "/** Public adder. */\nexport function add(a: number, b: number): number {\n  return a + b;\n}\nfunction secret(): number { return 0; }\n",
+      "b.rs": "pub struct Engine { pub id: u32 }\npub fn boot() -> Engine { Engine { id: 1 } }\n",
+      "c.py": "class Runner:\n    def run(self):\n        return 1\n",
+      "d.go": "package main\nfunc Serve() {}\n",
+      "e.java": "public class App { public void start() {} }\n",
+      "f.cs": "public class Service { public int Run() => 1; }\n",
+      "g.c": "int compute(int x) { return x + 1; }\n",
+      "h.cpp": "class Vec { public: int size() const { return 0; } };\n",
+      "i.rb": "class Worker\n  def perform; end\nend\n",
+      "j.php": "<?php\nfunction handle($x) { return $x; }\n",
+      "k.md": "# Title\n## Section A\n### Details\n",
+      "l.sql": "CREATE TABLE users (id INT PRIMARY KEY);\n",
+    };
+    for (const [name, body] of Object.entries(samples)) {
+      writeFile(dir, name, body);
+    }
+
+    const hugeLines = [];
+    for (let i = 0; i < 1500; i++) {
+      hugeLines.push(`export function fn_${i}(x: number): number {\n  const a = x + ${i};\n  const b = a * 2;\n  return b;\n}`);
+    }
+    writeFile(dir, "huge.ts", hugeLines.join("\n"));
+
+    const t0 = performance.now();
+    const multi = await client.callTool("quick_outline", {
+      cwd: dir,
+      paths: Object.keys(samples),
+    });
+    const multi12Ms = +(performance.now() - t0).toFixed(1);
+    assert.equal(multi.isError, false, multi.text);
+    for (const sym of ["add", "Engine", "Runner", "Serve", "App", "Service", "compute", "Vec", "Worker", "handle", "Title", "users"]) {
+      assert.ok(multi.text.includes(sym), `missing '${sym}' in 12-lang outline:\n${multi.text}`);
+    }
+
+    const t1 = performance.now();
+    const huge = await client.callTool("quick_outline", {
+      cwd: dir,
+      paths: ["huge.ts"],
+      filter: "fn_1499",
+      includeBody: true,
+    });
+    const hugeBodyMs = +(performance.now() - t1).toFixed(1);
+    assert.equal(huge.isError, false, huge.text);
+    assert.ok(huge.text.includes("const a = x + 1499"), huge.text);
+
+    const sigs = await client.callTool("quick_outline", {
+      cwd: dir,
+      paths: ["a.ts"],
+      exportedOnly: true,
+      signatures: true,
+    });
+    assert.equal(sigs.isError, false, sigs.text);
+    assert.ok(sigs.text.includes("Public adder.") && sigs.text.includes("export function add"));
+    assert.ok(!sigs.text.includes("return a + b") && !sigs.text.includes("secret"));
+
+    return { ok: true, multi12Ms, hugeBodyMs };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
+  const dir = makeTmpDir("edits");
+  try {
+    const edits50 = [];
+    for (let i = 0; i < 50; i++) {
+      const rel = `batch/f_${String(i).padStart(2, "0")}.ts`;
+      const lines = Array.from({ length: 5 }, (_, k) => `export const v_${i}_${k} = ${k};`).join("\n") + "\n";
+      writeFile(dir, rel, lines);
+      edits50.push({
+        path: rel,
+        hunks: Array.from({ length: 5 }, (_, k) => ({
+          target: `export const v_${i}_${k} = ${k};`,
+          replacement: `export const v_${i}_${k} = ${k + 100};`,
+        })),
+      });
+    }
+
+    const t0 = performance.now();
+    const bulk = await client.callTool("apply_edits", { cwd: dir, edits: edits50 });
+    const atomic50Files250HunksMs = +(performance.now() - t0).toFixed(1);
+    assert.equal(bulk.isError, false, bulk.text);
+    assert.ok(fs.readFileSync(path.join(dir, "batch/f_49.ts"), "utf8").includes("v_49_4 = 104;"));
+
+    // UTF-16LE BOM + CRLF round-trip fidelity
+    const u16Path = path.join(dir, "utf16.txt");
+    const u16Body = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from("alpha = 1\r\nbeta = 2\r\n", "utf16le"),
+    ]);
+    fs.writeFileSync(u16Path, u16Body);
+    const u16Res = await client.callTool("apply_edits", {
+      cwd: dir,
+      edits: [{ path: "utf16.txt", hunks: [{ target: "beta = 2", replacement: "beta = 99" }] }],
+    });
+    assert.equal(u16Res.isError, false, u16Res.text);
+    const u16After = fs.readFileSync(u16Path);
+    assert.equal(u16After[0], 0xff);
+    assert.equal(u16After[1], 0xfe);
+    assert.equal(u16After.subarray(2).toString("utf16le"), "alpha = 1\r\nbeta = 99\r\n");
+
+    // syntaxCheck: strict blocks invalid syntax without modifying disk
+    writeFile(dir, "checked.ts", "export function ok(x: number): number {\n  return x + 1;\n}\n");
+    const strictFail = await client.callTool("apply_edits", {
+      cwd: dir,
+      syntaxCheck: "strict",
+      edits: [{ path: "checked.ts", hunks: [{ target: "return x + 1;", replacement: "return x + ;" }] }],
+    });
+    assert.equal(strictFail.isError, true, strictFail.text);
+    assert.ok(strictFail.text.includes("Syntax check failed"), strictFail.text);
+    assert.ok(fs.readFileSync(path.join(dir, "checked.ts"), "utf8").includes("return x + 1;"));
+
+    // Inline verify failure WITHOUT rollback keeps commit & returns isError === false
+    const noRollback = await client.callTool("apply_edits", {
+      cwd: dir,
+      edits: [{ path: "checked.ts", hunks: [{ target: "return x + 1;", replacement: "return x + 2;" }] }],
+      verify: "echo verify-fail-keep >&2 && exit 1",
+    });
+    assert.equal(noRollback.isError, false, noRollback.text);
+    assert.ok(noRollback.text.includes("Verify [FAIL"), noRollback.text);
+    assert.ok(fs.readFileSync(path.join(dir, "checked.ts"), "utf8").includes("return x + 2;"));
+
+    // Inline verify failure WITH rollbackOnVerifyFail restores disk & returns isError === true
+    const withRollback = await client.callTool("apply_edits", {
+      cwd: dir,
+      edits: [{ path: "checked.ts", hunks: [{ target: "return x + 2;", replacement: "return x + 999;" }] }],
+      verify: "echo verify-fail-revert >&2 && exit 1",
+      rollbackOnVerifyFail: true,
+    });
+    assert.equal(withRollback.isError, true, withRollback.text);
+    assert.ok(withRollback.text.includes("rolled back"), withRollback.text);
+    assert.ok(fs.readFileSync(path.join(dir, "checked.ts"), "utf8").includes("return x + 2;"));
+
+    return { ok: true, atomic50Files250HunksMs };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function s5DiffImpactAstAndCallers(client) {
+  const dir = makeTmpDir("diff-impact");
+  try {
+    const git = (args) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    git(["init"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+
+    writeFile(dir, "src/math.ts", "export function calc(a: number): number {\n  return a + 1;\n}\n");
+    writeFile(
+      dir,
+      "src/app.ts",
+      `import { calc } from "./math";\n// calc(0) comment\nconst note = "calc(0)";\nexport const out = calc(10);\n`,
+    );
+    git(["add", "."]);
+    git(["commit", "-m", "init"]);
+
+    writeFile(
+      dir,
+      "src/math.ts",
+      "export function calc(a: number, factor: number): number {\n  return a * factor;\n}\n",
+    );
+
+    const t0 = performance.now();
+    const res = await client.callTool("diff_impact", { cwd: dir, withCallers: true });
+    const diffImpactMs = +(performance.now() - t0).toFixed(1);
+    assert.equal(res.isError, false, res.text);
+    assert.ok(res.text.includes("[SIG CHANGED]"), res.text);
+    assert.ok(res.text.includes("src/app.ts:4"), res.text);
+    assert.ok(!res.text.includes("src/app.ts:2"), res.text);
+    assert.ok(!res.text.includes("src/app.ts:3"), res.text);
+
+    return { ok: true, diffImpactMs };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function s6DepGraphCyclesAndNonCodeExclusion(client) {
+  const dir = makeTmpDir("dep-graph");
+  try {
+    writeFile(dir, "src/a.ts", "import { b } from './b';\nexport const a = b + 1;\n");
+    writeFile(dir, "src/b.ts", "import { a } from './a';\nexport const b = a - 1;\n");
+    writeFile(dir, "Cargo.lock", "version = 3\n");
+    writeFile(dir, "README.md", "# Docs\n");
+    writeFile(dir, "config.json", '{"x":1}\n');
+
+    const t0 = performance.now();
+    const res = await client.callTool("dep_graph", {
+      cwd: dir,
+      paths: ["."],
+      direction: "both",
+      detectCycles: true,
+    });
+    const depGraphMs = +(performance.now() - t0).toFixed(1);
+    assert.equal(res.isError, false, res.text);
+    assert.ok(res.text.includes("Scanned: 2 files | Focus: 2 files"), res.text);
+    assert.ok(res.text.includes("src/a.ts -> src/b.ts -> src/a.ts"), res.text);
+    assert.ok(!res.text.includes("Cargo.lock") && !res.text.includes("README.md") && !res.text.includes("config.json"));
+
+    return { ok: true, depGraphMs };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function s7SessionStartHook() {
+  const dir = makeTmpDir("session-start");
+  try {
+    writeFile(dir, "Cargo.toml", '[package]\nname = "bb-snap"\nversion = "0.1.0"\n');
+    writeFile(dir, "src/main.rs", "fn main() {}\n");
+
+    const samples = [];
+    for (let i = 0; i < 5; i++) {
+      const t0 = performance.now();
+      const out = runBin(["session-start"], {
+        input: JSON.stringify({ workspacePaths: [dir] }),
+      });
+      samples.push(performance.now() - t0);
+      assert.equal(out.status, 0, out.stderr);
+      const parsed = JSON.parse(out.stdout);
+      const text = parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+      assert.ok(text.includes("bb-snap"), text);
+      assert.ok(Buffer.byteLength(text, "utf8") <= 2_800, `snapshot exceeded 2800B`);
+    }
+
+    // Malformed stdin must fail-open cleanly with exit 0.
+    const failOpen = runBin(["session-start"], { input: "{not json" });
+    assert.equal(failOpen.status, 0);
+    assert.doesNotThrow(() => JSON.parse(failOpen.stdout));
+
+    samples.sort((a, b) => a - b);
+    return {
+      ok: true,
+      p50Ms: +samples[Math.floor(samples.length / 2)].toFixed(1),
+      maxMs: +samples[samples.length - 1].toFixed(1),
+    };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function s8CliDualShellContracts() {
+  const dir = makeTmpDir("cli");
+  try {
+    writeFile(dir, "src/lib.rs", "pub fn alpha() -> i32 { 1 }\nfn beta() -> i32 { alpha() }\n");
+
+    const ver = runBin(["--version"], { cwd: dir });
+    assert.equal(ver.status, 0);
+    assert.match(ver.stdout.trim(), /^agy-fast \d+\.\d+\.\d+$/);
+
+    const snap = runBin(["snapshot", "."], { cwd: dir });
+    assert.equal(snap.status, 0);
+
+    const outl = runBin(["outline", "src/lib.rs", "--exported"], { cwd: dir });
+    assert.equal(outl.status, 0);
+    assert.ok(outl.stdout.includes("alpha") && !outl.stdout.includes("beta"));
+
+    const searchBadMix = runBin(["search", "--json-stdin", "--mode", "summary"], {
+      cwd: dir,
+      input: '[{"type":"text","pattern":"alpha"}]',
+    });
+    assert.equal(searchBadMix.status, 2);
+
+    const verifyPass = runBin(["verify", "echo", "ok-cli"], { cwd: dir });
+    assert.equal(verifyPass.status, 0);
+    assert.ok(verifyPass.stdout.includes("Verify [PASS"));
+
+    const verifyFail = runBin(["verify", "echo boom-cli >&2 && exit 1"], { cwd: dir });
+    assert.equal(verifyFail.status, 1);
+    assert.ok(verifyFail.stderr.includes("boom-cli"));
+
+    return { ok: true, version: ver.stdout.trim() };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function s9RegressionsAndNewFeatures(client) {
+  const dir = makeTmpDir("regressions");
+  try {
+    // B1 + B2 + B3 + U2: apply_edits endTarget, ignoreIndentation, regex ${}, null hunks/renameTo
+    writeFile(
+      dir,
+      "card.tsx",
+      "export function UserCard({ user }: Props) {\n  if (user) {\n    return user.name;\n  }\n}\n",
+    );
+    const b1 = await client.callTool("apply_edits", {
+      cwd: dir,
+      edits: [
+        {
+          path: "card.tsx",
+          hunks: [
+            {
+              target: "export function UserCard({ user }: Props) {",
+              endTarget: "}",
+              replacement: "export function UserCard({ user }: Props) {\n  return user.id;\n}",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(b1.isError, false, b1.text);
+    const cardAfter = fs.readFileSync(path.join(dir, "card.tsx"), "utf8");
+    assert.ok(cardAfter.includes("return user.id;") && !cardAfter.includes("if (user)"), cardAfter);
+
+    writeFile(dir, "tpl.ts", "function greet(a: string) {\n  const label = a;\n  return label;\n}\n");
+    const b2b3 = await client.callTool("apply_edits", {
+      cwd: dir,
+      edits: [
+        {
+          path: "tpl.ts",
+          hunks: [
+            {
+              target: "const label = a;",
+              replacement: "const msg = `hi`;\nconst label = a;",
+              ignoreIndentation: true,
+            },
+            {
+              target: "return (label);",
+              replacement: "return `${userId}:${$1}`;",
+              regex: true,
+            },
+          ],
+        },
+        { path: "created.ts", create: "export const ok = 1;\n", hunks: null, renameTo: null },
+      ],
+    });
+    assert.equal(b2b3.isError, false, b2b3.text);
+    const tplAfter = fs.readFileSync(path.join(dir, "tpl.ts"), "utf8");
+    assert.ok(tplAfter.includes("  const msg = `hi`;\n  const label = a;\n  return `${userId}:${label}`;"), tplAfter);
+
+    // B4 + B8 + F1: batch_search AST def past many refs, glob !tests/, caseSensitive:false, fileType, maxDepth
+    for (let i = 0; i < 55; i++) {
+      writeFile(dir, `refs/r_${String(i).padStart(2, "0")}.rs`, "fn use_it() { needle_fn(); }\n");
+    }
+    writeFile(dir, "zz/def.rs", "pub fn needle_fn() -> i32 { 42 }\n");
+    writeFile(dir, "tests/ignored.rs", "fn t() {}\n");
+    writeFile(dir, "README.md", "# Hi\n");
+    const searchRes = await client.callTool("batch_search", {
+      cwd: dir,
+      queries: [
+        { type: "text", pattern: "needle_fn", enclosingRole: "def", maxResults: 5 },
+        { type: "glob", pattern: "**", kind: "directory", glob: "!tests/", maxDepth: 1 },
+        { type: "glob", pattern: "*readme*", caseSensitive: false },
+        { type: "glob", pattern: "**", fileType: "rs", path: "zz" },
+      ],
+    });
+    assert.equal(searchRes.isError, false, searchRes.text);
+    assert.ok(searchRes.text.includes("zz/def.rs") && searchRes.text.includes("[def"), searchRes.text);
+    assert.ok(!searchRes.text.includes("tests/\n") && searchRes.text.includes("README.md"), searchRes.text);
+
+    // B5 + B6 + B7 + U4 + F3 + F4: quick_outline
+    writeFile(
+      dir,
+      "api.ts",
+      "export interface User { id: string; name: string; }\nexport class AuthService {\n  validate(u: User): Promise<{ ok: boolean }> {\n    return Promise.resolve({ ok: true });\n  }\n  other() { return 0; }\n}\n",
+    );
+    writeFile(
+      dir,
+      "trait.rs",
+      "pub trait Runner {\n    fn run(&self) -> bool;\n}\n",
+    );
+    const outRes = await client.callTool("quick_outline", {
+      cwd: dir,
+      paths: ["api.ts", "trait.rs"],
+      exportedOnly: true,
+      signatures: true,
+    });
+    assert.equal(outRes.isError, false, outRes.text);
+    assert.ok(outRes.text.includes("fn run") && outRes.text.includes("Promise<{ ok: boolean }>"), outRes.text);
+    assert.ok(outRes.text.includes("id: string"), outRes.text);
+
+    const f3Res = await client.callTool("quick_outline", {
+      cwd: dir,
+      paths: ["api.ts"],
+      filter: "AuthService.validate",
+      includeBody: true,
+    });
+    assert.equal(f3Res.isError, false, f3Res.text);
+    assert.ok(f3Res.text.includes("Promise.resolve") && !f3Res.text.includes("other()"), f3Res.text);
+    assert.ok(!f3Res.text.includes("L8:"), f3Res.text);
+
+    // B6-part2 + B9 + F2: diff_impact with mnemonicPrefix=true, Rust lifetime, main...WORKTREE
+    const gitDir = path.join(dir, "repo");
+    fs.mkdirSync(gitDir, { recursive: true });
+    const git = (args) =>
+      execFileSync("git", args, { cwd: gitDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    git(["init", "-b", "main"]);
+    git(["config", "user.email", "t@example.com"]);
+    git(["config", "user.name", "Test"]);
+    git(["config", "diff.mnemonicPrefix", "true"]);
+    writeFile(gitDir, "src/lib.rs", "pub fn borrow<'a>(s: &'a str) -> &'a str {\n    s\n}\n");
+    git(["add", "."]);
+    git(["commit", "-m", "init"]);
+    git(["checkout", "-b", "feat"]);
+    writeFile(gitDir, "src/branch_only.rs", "pub fn on_branch() -> i32 { 1 }\n");
+    git(["add", "src/branch_only.rs"]);
+    git(["commit", "-m", "feat commit"]);
+    git(["checkout", "main"]);
+    writeFile(gitDir, "src/upstream.rs", "pub fn upstream_only() {}\n");
+    git(["add", "src/upstream.rs"]);
+    git(["commit", "-m", "upstream"]);
+    git(["checkout", "feat"]);
+    writeFile(gitDir, "src/lib.rs", "pub fn borrow<'a>(s: &'a str) -> &'a str {\n    let _x = 1;\n    s\n}\n");
+    const diRes = await client.callTool("diff_impact", { cwd: gitDir, base: "main...WORKTREE" });
+    assert.equal(diRes.isError, false, diRes.text);
+    assert.ok(diRes.text.includes("src/lib.rs") && diRes.text.includes("src/branch_only.rs") && !diRes.text.includes("upstream.rs"), diRes.text);
+    assert.ok(!diRes.text.includes("[SIG CHANGED]"), diRes.text);
+
+    // B10 + U1 + F5: dep_graph JS/TS workspace + Rust parent-child cycle filter
+    const monoDir = path.join(dir, "mono");
+    writeFile(monoDir, "package.json", '{"workspaces":["packages/*"]}\n');
+    writeFile(monoDir, "packages/shared/package.json", '{"name":"@acme/shared","main":"dist/index.js"}\n');
+    writeFile(monoDir, "packages/shared/src/index.ts", "export const v = 1;\n");
+    writeFile(monoDir, "packages/app/src/main.ts", "import { v } from '@acme/shared';\nexport const x = v;\n");
+    const dgRes = await client.callTool("dep_graph", {
+      cwd: monoDir,
+      paths: ["packages/app/src/main.ts"],
+      direction: "deps",
+    });
+    assert.equal(dgRes.isError, false, dgRes.text);
+    assert.ok(dgRes.text.includes("packages/shared/src/index.ts"), dgRes.text);
+
+    // B11: CLI metacharacter quoting + search -t git flag passthrough
+    const vMeta = runBin(["verify", "node", "-e", "console.log(1+2)"], { cwd: dir });
+    assert.equal(vMeta.status, 0, vMeta.stderr);
+    const gFlags = runBin(["search", "-t", "git", "status", "-s"], { cwd: gitDir });
+    assert.equal(gFlags.status, 0, gFlags.stderr);
+    assert.ok(gFlags.stdout.includes("src/lib.rs"), gFlags.stdout);
+
+    return { ok: true };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const totalStart = performance.now();
+  const s1 = await s1McpFramingAndConcurrency();
+
+  const client = new McpClient(RUST_BIN);
+  let s2, s3, s4, s5, s6, s9, s10;
+  try {
+    await client.init();
+    s2 = await s2BatchSearchAndAstNoise(client);
+    s3 = await s3QuickOutlineMultiLangAndHugeFile(client);
+    s4 = await s4ApplyEditsAtomicUtf16SyntaxAndRollback(client);
+    s5 = await s5DiffImpactAstAndCallers(client);
+    s6 = await s6DepGraphCyclesAndNonCodeExclusion(client);
+    s9 = await s9RegressionsAndNewFeatures(client);
+    s10 = await s10Audit20261201(client, { makeTmpDir, writeFile, runBin });
+  } finally {
+    await client.close();
+  }
+
+  const s7 = s7SessionStartHook();
+  const s8 = s8CliDualShellContracts();
+
+  const report = {
+    ok: true,
+    binary: RUST_BIN,
+    totalElapsedSec: +((performance.now() - totalStart) / 1000).toFixed(2),
+    scenarios: {
+      s1_mcp_framing_and_concurrency: s1,
+      s2_batch_search_20q_ast: s2,
+      s3_quick_outline_multilang_and_huge: s3,
+      s4_apply_edits_50f_utf16_syntax_rollback: s4,
+      s5_diff_impact_sig_and_callers: s5,
+      s6_dep_graph_cycles_and_exclusion: s6,
+      s7_session_start_hook: s7,
+      s8_cli_dual_shell_contracts: s8,
+      s9_regressions_and_new_features: s9,
+      s10_audit_2026_12_01: s10,
+    },
+  };
+
+  if (JSON_MODE) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`PASS: all 10 self-contained black-box scenarios succeeded in ${report.totalElapsedSec}s`);
+    console.log(`  S1 MCP 40-way concurrent ping : ${s1.concurrent40Ms} ms`);
+    console.log(`  S2 batch_search 20q + AST     : ${s2.batch20Ms} ms`);
+    console.log(`  S3 outline 12 langs / 6k body : ${s3.multi12Ms} ms / ${s3.hugeBodyMs} ms`);
+    console.log(`  S4 apply_edits 50f/250hunks   : ${s4.atomic50Files250HunksMs} ms`);
+    console.log(`  S5 diff_impact + callers      : ${s5.diffImpactMs} ms`);
+    console.log(`  S6 dep_graph + cycles         : ${s6.depGraphMs} ms`);
+    console.log(`  S7 session-start p50 / max    : ${s7.p50Ms} ms / ${s7.maxMs} ms`);
+    console.log(`  S8 CLI dual-shell contracts   : ${s8.version}`);
+    console.log(`  S9 regressions B1-B11/U1-6/F1-5: ok`);
+    console.log(`  S10 audit 2026-12-01 #1-#19+NF: ok`);
+  }
+}
+
+main().catch((err) => {
+  console.error("FAIL:", err?.stack || err);
+  process.exit(1);
+});

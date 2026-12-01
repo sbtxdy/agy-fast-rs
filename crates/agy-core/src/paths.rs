@@ -1,0 +1,831 @@
+//! Cross-platform path helpers, Windows safety checks, and MCP `cwd` guard.
+
+use serde_json::Value;
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
+
+/// Shared default directory names ignored by `batch_search`, `agy-analyze`, and `session-start`.
+pub const DEFAULT_IGNORE_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".cache",
+    ".turbo",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "coverage",
+    ".idea",
+    ".vscode",
+    "vendor",
+];
+
+pub fn to_posix_path(p: &str) -> String {
+    p.replace('\\', "/")
+}
+
+/// Walks upward from `dir` looking for a `.git` file or directory.
+pub fn find_git_root(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Computes a root-relative POSIX path if `target` lies inside `root`.
+/// Handles Windows/macOS drive-letter and case-insensitive prefix differences on UTF-8 boundaries.
+pub fn rel_posix_under(root: &Path, target: &Path) -> Option<String> {
+    if let Ok(rel) = target.strip_prefix(root) {
+        let posix = to_posix_path(&rel.to_string_lossy());
+        return Some(posix.trim_start_matches('/').to_string());
+    }
+    if cfg!(any(windows, target_os = "macos")) {
+        let root_norm = to_posix_path(&root.to_string_lossy());
+        let target_norm = to_posix_path(&target.to_string_lossy());
+        let root_trimmed = root_norm.trim_end_matches('/');
+        let target_trimmed = target_norm.trim_end_matches('/');
+        if target_trimmed.eq_ignore_ascii_case(root_trimmed) {
+            return Some(String::new());
+        }
+        if target_trimmed.len() > root_trimmed.len()
+            && target_trimmed.as_bytes()[root_trimmed.len()] == b'/'
+            && target_trimmed[..root_trimmed.len()].eq_ignore_ascii_case(root_trimmed)
+        {
+            return Some(target_trimmed[root_trimmed.len() + 1..].to_string());
+        }
+    }
+    None
+}
+
+/// Normalizes a relative POSIX path, collapsing `.` and `..`.
+/// Returns `None` if `..` would escape above the repository root.
+pub fn normalize_rel_posix(raw: &str) -> Option<String> {
+    let normalized_slashes = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized_slashes.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+pub fn parent_posix(rel_posix: &str) -> &str {
+    match rel_posix.rfind('/') {
+        Some(idx) => &rel_posix[..idx],
+        None => "",
+    }
+}
+
+pub fn join_posix(dir: &str, child: &str) -> String {
+    let d = dir.trim_matches('/');
+    let c = child.trim_start_matches('/');
+    if d.is_empty() {
+        c.to_string()
+    } else if c.is_empty() {
+        d.to_string()
+    } else {
+        format!("{d}/{c}")
+    }
+}
+
+/// Extracts a shared POSIX parent directory prefix for high-density `[Base: "..."]` rendering.
+///
+/// Triggers only when all strict net-savings criteria hold:
+/// 1. At least 2 distinct paths are provided;
+/// 2. All paths share at least 2 directory segments (e.g. `crates/agy-search/src`);
+/// 3. Every path retains a non-empty relative suffix after stripping `<prefix>/`;
+/// 4. Removing `<prefix>/` from every path saves strictly more UTF-8 bytes than the
+///    `[Base: "<prefix>"]\n` header line costs.
+pub fn extract_common_base_dir<'a>(paths: &[&'a str]) -> Option<(String, Vec<&'a str>)> {
+    if paths.len() < 2 {
+        return None;
+    }
+
+    let first_parent = parent_posix(paths[0].trim_end_matches('/'));
+    if !first_parent.contains('/') {
+        return None;
+    }
+
+    let mut distinct_count = 0usize;
+    let first_path = paths[0];
+    let mut common_segs: Vec<&str> = first_parent.split('/').filter(|s| !s.is_empty()).collect();
+    if common_segs.len() < 2 {
+        return None;
+    }
+
+    for &p in &paths[1..] {
+        if p != first_path {
+            distinct_count += 1;
+        }
+        let parent = parent_posix(p.trim_end_matches('/'));
+        if parent.is_empty() {
+            return None;
+        }
+        let mut matched = 0usize;
+        for (a, b) in common_segs
+            .iter()
+            .zip(parent.split('/').filter(|s| !s.is_empty()))
+        {
+            if a == &b {
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+        common_segs.truncate(matched);
+        if common_segs.len() < 2 {
+            return None;
+        }
+    }
+
+    if distinct_count == 0 {
+        return None;
+    }
+
+    let prefix = common_segs.join("/");
+    let strip_len = prefix.len() + 1;
+    let header_cost = "[Base: \"\"]\n".len() + prefix.len();
+    let total_saved = strip_len.saturating_mul(paths.len());
+    if total_saved <= header_cost {
+        return None;
+    }
+
+    let mut stripped = Vec::with_capacity(paths.len());
+    for &p in paths {
+        let rest = p.strip_prefix(&prefix)?.strip_prefix('/')?;
+        if rest.is_empty() {
+            return None;
+        }
+        stripped.push(rest);
+    }
+
+    Some((prefix, stripped))
+}
+
+pub fn get_home_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        if let Ok(v) = std::env::var("USERPROFILE") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        if let (Ok(d), Ok(p)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+            let combined = format!("{}{}", d.trim(), p.trim());
+            if !combined.is_empty() {
+                return Some(PathBuf::from(combined));
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    } else {
+        std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// On Windows, converts Git Bash / MSYS2 drive paths such as `/d/repo/src` or `/c`
+/// into standard Windows drive paths (`D:\repo\src`, `C:\`).
+/// Leaves non-MSYS paths (e.g. `/foo/bar`, `//server/share`, `C:\foo`) untouched.
+pub fn normalize_msys_path(p: &str) -> Cow<'_, str> {
+    if !cfg!(windows) {
+        return Cow::Borrowed(p);
+    }
+    let b = p.as_bytes();
+    if b.len() >= 2
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && (b.len() == 2 || b[2] == b'/')
+    {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        let rest = if b.len() > 3 { &p[3..] } else { "" };
+        if rest.is_empty() {
+            return Cow::Owned(format!("{drive}:\\"));
+        }
+        return Cow::Owned(format!("{drive}:\\{}", rest.replace('/', "\\")));
+    }
+    Cow::Borrowed(p)
+}
+
+pub fn is_full_abs_path(p: &str) -> bool {
+    if cfg!(windows) {
+        let norm = normalize_msys_path(p);
+        let b = norm.as_bytes();
+        let drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        let unc = b.len() >= 3
+            && ((b[0] == b'\\' && b[1] == b'\\' && b[2] != b'\\')
+                || (b[0] == b'/' && b[1] == b'/' && b[2] != b'/'));
+        drive || unc
+    } else {
+        p.starts_with('/')
+    }
+}
+
+pub fn is_windows_drive_relative_path(p: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let norm = normalize_msys_path(p);
+    if (norm.starts_with('/') || norm.starts_with('\\')) && !is_full_abs_path(&norm) {
+        return true;
+    }
+    let b = norm.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || (b[2] != b'\\' && b[2] != b'/'))
+}
+
+pub fn is_windows_reserved_device_path(file_path: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    for raw_seg in file_path.split(['\\', '/']) {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        let b = raw_seg.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            continue;
+        }
+        let seg_after_drive = if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            &raw_seg[2..]
+        } else {
+            raw_seg
+        };
+        let no_stream = seg_after_drive.split(':').next().unwrap_or(seg_after_drive);
+        let cleaned = no_stream.trim_end_matches(['.', ' ']);
+        let stem = cleaned.split('.').next().unwrap_or(cleaned);
+        let lower = stem.to_ascii_lowercase();
+        let reserved = matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
+            || (lower.len() == 4
+                && (lower.starts_with("com") || lower.starts_with("lpt"))
+                && matches!(lower.as_bytes()[3], b'1'..=b'9'));
+        if reserved {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return get_home_dir().unwrap_or_else(|| PathBuf::from("~"));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = get_home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Lexically normalizes `.` and `..` without touching the filesystem.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    out.push(comp.as_os_str());
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub fn resolve_path(target: &str, base_cwd: &Path) -> PathBuf {
+    let trimmed = target.trim();
+    let msys_norm = normalize_msys_path(trimmed);
+    let expanded = expand_tilde(&msys_norm);
+    if expanded.is_absolute() || is_full_abs_path(&msys_norm) {
+        normalize_lexical(&expanded)
+    } else {
+        normalize_lexical(&base_cwd.join(expanded))
+    }
+}
+
+pub fn to_display_rel_path(base_cwd: &Path, abs_path: &Path) -> String {
+    if let Some(rel) = rel_posix_under(base_cwd, abs_path).filter(|s| !s.is_empty()) {
+        return rel;
+    }
+    abs_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| to_posix_path(&abs_path.to_string_lossy()))
+}
+
+pub fn validate_existing_dir(dir: &Path, label: &str) -> Result<PathBuf, String> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(dir.to_path_buf()),
+        Ok(_) => Err(format!(
+            "Error: {label} is not a directory: {}",
+            dir.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("Error: {label} does not exist: {}", dir.display()))
+        }
+        Err(err) => Err(format!(
+            "Error: cannot access {label} {}: {err}",
+            dir.display()
+        )),
+    }
+}
+
+/// Strips Windows `\\?\` verbatim prefix from `canonicalize` results for clean comparisons/display.
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .map(strip_windows_verbatim)
+        .unwrap_or_else(|_| normalize_lexical(path))
+}
+
+pub fn is_same_dir(a: &Path, b: &Path) -> bool {
+    let sa = to_posix_path(&canonicalize_best_effort(a).to_string_lossy());
+    let sb = to_posix_path(&canonicalize_best_effort(b).to_string_lossy());
+    let sa = sa.trim_end_matches('/');
+    let sb = sb.trim_end_matches('/');
+    if cfg!(any(windows, target_os = "macos")) {
+        sa.eq_ignore_ascii_case(sb)
+    } else {
+        sa == sb
+    }
+}
+
+/// Parses an RFC 8089 `file://` URI into a local filesystem path (handles Windows drive letters and `%XX`).
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    if uri.len() < 7 || !uri.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let decoded = percent_decode(rest)?;
+    if cfg!(windows) {
+        let local_decoded = if decoded.len() >= 10
+            && decoded.as_bytes()[9] == b'/'
+            && decoded[..9].eq_ignore_ascii_case("localhost")
+        {
+            &decoded[9..]
+        } else {
+            decoded.as_str()
+        };
+        if let Some(without_slash) = local_decoded.strip_prefix('/') {
+            let b = without_slash.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return Some(PathBuf::from(without_slash.replace('/', "\\")));
+            }
+        }
+        // Handle UNC file://server/share
+        if !local_decoded.starts_with('/') {
+            return Some(PathBuf::from(format!(
+                r"\\{}",
+                local_decoded.replace('/', "\\")
+            )));
+        }
+        Some(PathBuf::from(local_decoded.replace('/', "\\")))
+    } else {
+        if let Some(stripped) = decoded.strip_prefix("localhost/") {
+            return Some(PathBuf::from(format!("/{stripped}")));
+        }
+        if decoded.starts_with('/') {
+            Some(PathBuf::from(decoded))
+        } else {
+            None
+        }
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub fn is_installed_plugin_path(dir: &Path) -> bool {
+    let lower = to_posix_path(&dir.to_string_lossy()).to_ascii_lowercase();
+    lower.contains("/.gemini/config/plugins/")
+        || lower.contains("/.gemini/antigravity") && lower.contains("/plugins/")
+        || lower.contains("/.agents/plugins/")
+}
+
+pub fn is_filesystem_root(dir: &Path) -> bool {
+    let canon = canonicalize_best_effort(dir);
+    canon.parent().is_none()
+}
+
+pub fn detect_unsafe_fallback_cwd(
+    current_cwd: &Path,
+    plugin_root: Option<&Path>,
+) -> Option<String> {
+    let canon = canonicalize_best_effort(current_cwd);
+    if is_installed_plugin_path(&canon)
+        || plugin_root.is_some_and(|pr| is_same_dir(&canon, pr))
+    {
+        return Some(format!(
+            "the MCP server started inside the plugin directory ({})",
+            canon.display()
+        ));
+    }
+    if is_filesystem_root(&canon) {
+        return Some(format!(
+            "the MCP server started in the filesystem root ({}), which is not a workspace",
+            canon.display()
+        ));
+    }
+    if let Some(home) = get_home_dir()
+        && is_same_dir(&canon, &home)
+    {
+        return Some(format!(
+            "the MCP server started in the home directory ({}), which is not a workspace",
+            canon.display()
+        ));
+    }
+    None
+}
+
+pub fn should_request_roots_for_args(args: &serde_json::Map<String, Value>) -> bool {
+    match args.get("cwd") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let is_home = trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\");
+            !is_full_abs_path(trimmed) && !is_home
+        }
+        Some(_) => false,
+    }
+}
+
+/// Normalizes an optional JSON string value into a lexical absolute path (expanding `~` and MSYS drive paths).
+/// Returns `None` for missing, non-string, relative, or Windows drive-relative values.
+pub fn normalize_abs_target(raw: Option<&Value>) -> Option<PathBuf> {
+    let s = raw?.as_str()?.trim();
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let msys_norm = normalize_msys_path(s);
+    let expanded = if msys_norm == "~" || msys_norm.starts_with("~/") || msys_norm.starts_with("~\\") {
+        expand_tilde(&msys_norm).to_string_lossy().into_owned()
+    } else {
+        msys_norm.into_owned()
+    };
+    if is_windows_drive_relative_path(&expanded) || !is_full_abs_path(&expanded) {
+        return None;
+    }
+    Some(normalize_lexical(Path::new(&expanded)))
+}
+
+fn target_to_existing_dir(target: &Path) -> Option<PathBuf> {
+    if target.is_dir() {
+        return Some(target.to_path_buf());
+    }
+    let mut cur = target.parent();
+    while let Some(dir) = cur {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn find_common_ancestor_dir(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let first = dirs.first()?;
+    if dirs.len() == 1 {
+        return Some(first.clone());
+    }
+    let mut common: Vec<_> = first.components().collect();
+    for dir in &dirs[1..] {
+        let comps: Vec<_> = dir.components().collect();
+        let mut k = 0;
+        while k < common.len() && k < comps.len() {
+            let a = common[k].as_os_str().to_string_lossy();
+            let b = comps[k].as_os_str().to_string_lossy();
+            let eq = if cfg!(any(windows, target_os = "macos")) {
+                a.eq_ignore_ascii_case(&b)
+            } else {
+                a == b
+            };
+            if !eq {
+                break;
+            }
+            k += 1;
+        }
+        common.truncate(k);
+    }
+    if common.is_empty() {
+        None
+    } else {
+        Some(common.into_iter().collect())
+    }
+}
+
+/// Infers a safe, existing common ancestor directory for a non-empty list of absolute target paths.
+/// Returns `None` if any target lies inside an installed plugin directory, has no existing parent,
+/// or resolves only to an unsafe fallback root (filesystem root / home / plugin directory).
+pub fn infer_common_existing_dir(
+    targets: &[PathBuf],
+    plugin_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if targets.is_empty() {
+        return None;
+    }
+    let mut existing_dirs = Vec::with_capacity(targets.len());
+    for t in targets {
+        if is_installed_plugin_path(t) {
+            return None;
+        }
+        existing_dirs.push(target_to_existing_dir(t)?);
+    }
+    if let Some(common) = find_common_ancestor_dir(&existing_dirs)
+        && common.is_dir()
+        && detect_unsafe_fallback_cwd(&common, plugin_root).is_none()
+    {
+        return Some(common);
+    }
+    None
+}
+
+pub fn resolve_tool_cwd(
+    args: &serde_json::Map<String, Value>,
+    default_workspace_root: Option<&Path>,
+    process_cwd: &Path,
+    plugin_root: Option<&Path>,
+    extract_absolute_targets: impl FnOnce(&serde_json::Map<String, Value>) -> Option<Vec<PathBuf>>,
+) -> Result<PathBuf, String> {
+    let raw_cwd = match args.get("cwd") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(other) => {
+            let kind = if other.is_array() {
+                "array"
+            } else if other.is_boolean() {
+                "boolean"
+            } else if other.is_number() {
+                "number"
+            } else {
+                "object"
+            };
+            return Err(format!(
+                "Error: 'cwd' must be a string path (received {kind})."
+            ));
+        }
+    };
+
+    if raw_cwd.is_empty() {
+        if let Some(root) = default_workspace_root {
+            return Ok(root.to_path_buf());
+        }
+        if let Some(reason) = detect_unsafe_fallback_cwd(process_cwd, plugin_root) {
+            if let Some(targets) = extract_absolute_targets(args)
+                && let Some(inferred) = infer_common_existing_dir(&targets, plugin_root)
+            {
+                return Ok(inferred);
+            }
+            return Err(format!(
+                "Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and {reason}. Pass the active workspace root explicitly in 'cwd'."
+            ));
+        }
+        return Ok(process_cwd.to_path_buf());
+    }
+
+    let norm_cwd = normalize_msys_path(&raw_cwd);
+
+    if is_windows_drive_relative_path(&norm_cwd) {
+        return Err(format!(
+            "Error: 'cwd' cannot be a Windows drive-relative path ({raw_cwd:?}). Pass a full drive-letter (e.g. C:\\path\\to\\repo or D:/path/to/repo) or UNC (e.g. \\\\server\\share) absolute path."
+        ));
+    }
+
+    let is_home = norm_cwd == "~" || norm_cwd.starts_with("~/") || norm_cwd.starts_with("~\\");
+    if is_home {
+        return Ok(normalize_lexical(&expand_tilde(&norm_cwd)));
+    }
+    if is_full_abs_path(&norm_cwd) {
+        return Ok(normalize_lexical(Path::new(norm_cwd.as_ref())));
+    }
+
+    if let Some(root) = default_workspace_root {
+        return Ok(normalize_lexical(&root.join(norm_cwd.as_ref())));
+    }
+    if let Some(reason) = detect_unsafe_fallback_cwd(process_cwd, plugin_root) {
+        return Err(format!(
+            "Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and {reason}. Received relative cwd: {raw_cwd:?}."
+        ));
+    }
+    Ok(normalize_lexical(&process_cwd.join(norm_cwd.as_ref())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_device_and_file_uri_checks() {
+        if cfg!(windows) {
+            assert!(is_windows_reserved_device_path("C:\\repo\\CON.txt"));
+            assert!(is_windows_reserved_device_path("D:CON.txt"));
+            assert!(is_windows_reserved_device_path("nul"));
+            assert!(!is_windows_reserved_device_path("C:\\repo\\config.ts"));
+            assert!(is_windows_drive_relative_path("C:foo"));
+            assert!(is_windows_drive_relative_path("\\foo"));
+            assert!(is_windows_drive_relative_path("/foo/bar"));
+            assert!(!is_windows_drive_relative_path("C:\\foo"));
+            assert!(!is_windows_drive_relative_path("//server/share/repo"));
+            assert!(is_full_abs_path("//server/share/repo"));
+            assert!(is_full_abs_path(r"\\server\share\repo"));
+            assert!(!is_windows_drive_relative_path("/d/agy-fast-rs/src"));
+            assert!(!is_windows_drive_relative_path("/c"));
+            assert!(!is_windows_drive_relative_path("/c/"));
+            assert!(is_full_abs_path("/d/agy-fast-rs/src"));
+            assert_eq!(normalize_msys_path("/d/agy-fast-rs/src"), r"D:\agy-fast-rs\src");
+            assert_eq!(normalize_msys_path("/c"), r"C:\");
+            assert_eq!(normalize_msys_path("/c/"), r"C:\");
+            assert_eq!(normalize_msys_path("/d/中文/文件.rs"), r"D:\中文\文件.rs");
+            assert_eq!(normalize_msys_path("/foo/bar"), "/foo/bar");
+            assert_eq!(
+                resolve_path("/d/agy-fast-rs/src", Path::new(r"C:\other")),
+                PathBuf::from(r"D:\agy-fast-rs\src")
+            );
+            assert_eq!(
+                file_uri_to_path("file:///D:/agy-fast%20test"),
+                Some(PathBuf::from(r"D:\agy-fast test"))
+            );
+            assert_eq!(
+                file_uri_to_path("file://localhost/D:/agy-fast"),
+                Some(PathBuf::from(r"D:\agy-fast"))
+            );
+            assert_eq!(
+                file_uri_to_path("File:///D:/agy-fast"),
+                Some(PathBuf::from(r"D:\agy-fast"))
+            );
+            // Regression: non-ASCII base path whose byte length lands inside a multi-byte char
+            // of an unrelated path must never panic on UTF-8 boundary slicing.
+            let rel = to_display_rel_path(Path::new(r"D:\中文a"), Path::new(r"D:\a\测试.ts"));
+            assert_eq!(rel, "测试.ts");
+        }
+    }
+
+    #[test]
+    fn normalize_lexical_preserves_leading_parent_segments_for_relative_paths() {
+        assert_eq!(
+            normalize_lexical(Path::new("../foo/bar")),
+            PathBuf::from("../foo/bar")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("../../a/../b")),
+            PathBuf::from("../../b")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("./../x")),
+            PathBuf::from("../x")
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                normalize_lexical(Path::new(r"C:\..\foo")),
+                PathBuf::from(r"C:\foo")
+            );
+        } else {
+            assert_eq!(
+                normalize_lexical(Path::new("/../foo")),
+                PathBuf::from("/foo")
+            );
+        }
+    }
+
+    #[test]
+    fn extract_common_base_dir_enforces_depth_and_net_savings() {
+        // Requires >= 2 paths.
+        assert!(extract_common_base_dir(&["crates/agy-search/src/lib.rs"]).is_none());
+        // Duplicate single path should not trigger.
+        assert!(
+            extract_common_base_dir(&[
+                "crates/agy-search/src/lib.rs",
+                "crates/agy-search/src/lib.rs"
+            ])
+            .is_none()
+        );
+        // Single-segment shared dir ("src") is too shallow.
+        assert!(extract_common_base_dir(&["src/a.rs", "src/b.rs"]).is_none());
+        // Short 2-segment prefix ("a/b") with only 2 files: saved 8B <= header 14B.
+        assert!(extract_common_base_dir(&["a/b/x.rs", "a/b/y.rs"]).is_none());
+        // 3 files under "crates/agy-search/src" save 22*3=66B > header 32B.
+        let (base, rels) = extract_common_base_dir(&[
+            "crates/agy-search/src/scan/engine.rs",
+            "crates/agy-search/src/render/format.rs",
+            "crates/agy-search/src/lib.rs",
+        ])
+        .expect("should extract common base");
+        assert_eq!(base, "crates/agy-search/src");
+        assert_eq!(rels, vec!["scan/engine.rs", "render/format.rs", "lib.rs"]);
+        // Directory paths with trailing slash (e.g. glob kind="directory") must preserve non-empty suffix.
+        let (dir_base, dir_rels) = extract_common_base_dir(&[
+            "crates/agy-search/src/scan/",
+            "crates/agy-search/src/render/",
+            "crates/agy-search/src/parse/",
+        ])
+        .expect("should extract base for directory paths");
+        assert_eq!(dir_base, "crates/agy-search/src");
+        assert_eq!(dir_rels, vec!["scan/", "render/", "parse/"]);
+        // Parent + child directory paths should step up to the shared ancestor.
+        let (nested_base, nested_rels) = extract_common_base_dir(&[
+            "crates/agy-search/src/",
+            "crates/agy-search/src/scan/",
+            "crates/agy-search/src/render/",
+        ])
+        .expect("should step up to shared ancestor for nested dir paths");
+        assert_eq!(nested_base, "crates/agy-search");
+        assert_eq!(nested_rels, vec!["src/", "src/scan/", "src/render/"]);
+    }
+
+    #[test]
+    fn infer_common_existing_dir_rejects_unsafe_common_ancestors() {
+        let base = std::env::temp_dir().join(format!("agy-core-infer-{}", std::process::id()));
+        let a = base.join("pkg-a");
+        let b = base.join("pkg-b");
+        std::fs::create_dir_all(&a).expect("mkdir a");
+        std::fs::create_dir_all(&b).expect("mkdir b");
+        let file_a = a.join("a.rs");
+        let file_b = b.join("b.rs");
+        std::fs::write(&file_a, "").expect("write a");
+        std::fs::write(&file_b, "").expect("write b");
+
+        assert_eq!(
+            infer_common_existing_dir(&[file_a.clone(), file_b.clone()], None),
+            Some(base.clone())
+        );
+
+        let fs_root = base.ancestors().last().expect("fs root");
+        // When two targets only share an unsafe ancestor (filesystem root), must return None
+        // instead of silently returning the first target's directory.
+        assert_eq!(
+            infer_common_existing_dir(&[file_a.clone(), fs_root.to_path_buf()], None),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

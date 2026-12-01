@@ -1,0 +1,11 @@
+{
+  "agy-fast-snapshot": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "__AGY_FAST_BIN_CMD__ session-start",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -1,0 +1,777 @@
+//! `diff_impact`: AST-level Git diff summary + signature-change blast radius analysis.
+
+pub(crate) mod callers;
+mod callers_ctor;
+pub(crate) mod diff_parse;
+pub(crate) mod format;
+pub(crate) mod git;
+mod odb;
+pub(crate) mod signature;
+pub(crate) mod symbols;
+
+use crate::common::validate_request_paths;
+use agy_core::args::{
+    PathListOptions, parse_optional_bool, parse_optional_usize, parse_path_list,
+    with_validation_example,
+};
+use agy_core::budget::enforce_char_and_byte_budget;
+use agy_core::lang::is_lockfile_path;
+use agy_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
+use agy_core::paths::{
+    canonicalize_best_effort, infer_common_existing_dir, is_full_abs_path, rel_posix_under,
+    resolve_path, validate_existing_dir,
+};
+use agy_core::rayon_bridge::spawn_rayon;
+use agy_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
+use callers::{collect_caller_targets, scan_callers};
+use diff_parse::{FileDiffStatus, LineRange, ParsedFileDiff, parse_unified_diff};
+use format::{DiffImpactRenderInput, format_diff_impact_output, format_no_diff_output};
+use git::{
+    BaseRefSpec, ContentSource, GIT_DIFF_TIMEOUT_MS, MAX_DIFF_OUTPUT_BYTES,
+    build_diff_pathspec_args, format_git_failure, git_has_head, git_merge_base,
+    list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git, validate_git_base_ref,
+};
+use odb::{BlobFetchRequest, batch_load_git_blobs, batch_load_worktree_files};
+use rayon::prelude::*;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use symbols::{FileImpactSummary, FileVersionPair, analyze_file_symbols};
+
+pub const EXAMPLE_DIFF_IMPACT: &str =
+    r#"{"cwd":"C:\\path\\to\\repo","base":"HEAD~1","withCallers":true}"#;
+pub const MAX_DIFF_IMPACT_PATHS: usize = 40;
+pub const MIN_CALLERS_PER_SYMBOL: usize = 1;
+pub const MAX_CALLERS_PER_SYMBOL: usize = 30;
+pub const DEFAULT_CALLERS_PER_SYMBOL: usize = 8;
+
+const MAX_AST_FILES: usize = 80;
+const FALLBACK_ADVICE: &str =
+    "fall back to `batch_search` git diff queries and `quick_outline` on changed files.";
+
+async fn resolve_target_repo_root(
+    validated_cwd: &Path,
+    raw_paths: &[String],
+    deadline: Instant,
+) -> Result<PathBuf, String> {
+    let all_abs = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
+    let abs_targets: Vec<PathBuf> = if all_abs {
+        raw_paths
+            .iter()
+            .map(|raw| canonicalize_best_effort(&resolve_path(raw, validated_cwd)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let inferred = all_abs
+        .then(|| infer_common_existing_dir(&abs_targets, None))
+        .flatten();
+    let has_external = abs_targets
+        .iter()
+        .any(|t| rel_posix_under(validated_cwd, t).is_none());
+
+    if has_external
+        && let Some(ref dir) = inferred
+        && let Ok(root) = resolve_repo_root(dir, deadline).await
+    {
+        return Ok(root);
+    }
+
+    match resolve_repo_root(validated_cwd, deadline).await {
+        Ok(root) => Ok(root),
+        Err(cwd_err) => {
+            let fallback_dir = inferred
+                .as_deref()
+                .filter(|d| *d != validated_cwd)
+                .or_else(|| {
+                    has_external.then(|| {
+                        abs_targets.first().map(|t| {
+                            if t.is_dir() {
+                                t.as_path()
+                            } else {
+                                t.parent().unwrap_or(t.as_path())
+                            }
+                        })
+                    }).flatten()
+                });
+            if let Some(dir) = fallback_dir
+                && let Ok(root) = resolve_repo_root(dir, deadline).await
+            {
+                return Ok(root);
+            }
+            Err(cwd_err)
+        }
+    }
+}
+
+fn skipped_pair(diff: ParsedFileDiff, ast_supported: bool, skipped_reason: Option<String>) -> FileVersionPair {
+    FileVersionPair {
+        diff,
+        old_text: None,
+        new_text: None,
+        ast_supported,
+        is_untracked: false,
+        skipped_reason,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffImpactRequest {
+    pub base: Option<String>,
+    pub staged: bool,
+    pub paths: Vec<String>,
+    pub with_callers: bool,
+    pub max_callers_per_symbol: usize,
+    pub max_chars: Option<usize>,
+}
+
+impl Default for DiffImpactRequest {
+    fn default() -> Self {
+        Self {
+            base: None,
+            staged: false,
+            paths: Vec::new(),
+            with_callers: true,
+            max_callers_per_symbol: DEFAULT_CALLERS_PER_SYMBOL,
+            max_chars: None,
+        }
+    }
+}
+
+fn validate_base_and_staged(
+    base: Option<&str>,
+    staged: bool,
+) -> Result<Option<BaseRefSpec>, ToolOutput> {
+    let base_spec = match base {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => match validate_git_base_ref(raw) {
+            Ok(spec) => Some(spec),
+            Err(e) => return Err(ToolOutput::err(e)),
+        },
+    };
+
+    if staged {
+        match base_spec {
+            Some(BaseRefSpec::ThreeDotWorktree { .. }) => {
+                return Err(ToolOutput::err(
+                    "Error: 'base' with '...WORKTREE' cannot be combined with 'staged: true'.",
+                ));
+            }
+            Some(BaseRefSpec::TwoDot { .. } | BaseRefSpec::ThreeDot { .. }) => {
+                return Err(ToolOutput::err(
+                    "Error: 'base' cannot be a commit range ('..' / '...') when 'staged' is true.",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(base_spec)
+}
+
+pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, ToolOutput> {
+    let empty = serde_json::Map::new();
+    let obj = match args {
+        Value::Object(map) => map,
+        Value::Null => &empty,
+        _ => {
+            return Err(ToolOutput::err(with_validation_example(
+                "Error: 'diff_impact' arguments must be a JSON object.",
+                EXAMPLE_DIFF_IMPACT,
+            )));
+        }
+    };
+
+    let staged = parse_optional_bool(obj.get("staged")).unwrap_or(false);
+    let with_callers = parse_optional_bool(obj.get("withCallers")).unwrap_or(true);
+    let max_callers_per_symbol =
+        parse_optional_usize(obj.get("maxCallersPerSymbol")).unwrap_or(DEFAULT_CALLERS_PER_SYMBOL);
+    let max_chars = parse_optional_usize(obj.get("maxChars"));
+
+    let base = match obj.get("base") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.trim().is_empty()).then(|| s.clone()),
+        Some(_) => {
+            return Err(ToolOutput::err(with_validation_example(
+                "Error: 'base' must be a git ref or range string.",
+                EXAMPLE_DIFF_IMPACT,
+            )));
+        }
+    };
+
+    let paths: Vec<String> = match obj.get("paths") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(raw) => {
+            let opts = PathListOptions {
+                tool_name: "diff_impact",
+                example_json: EXAMPLE_DIFF_IMPACT,
+                fallback_advice: FALLBACK_ADVICE,
+                max_items: MAX_DIFF_IMPACT_PATHS,
+                item_label: "path string",
+            };
+            parse_path_list(raw, &opts).map_err(ToolOutput::err)?
+        }
+    };
+
+    Ok(DiffImpactRequest {
+        base,
+        staged,
+        paths,
+        with_callers,
+        max_callers_per_symbol,
+        max_chars,
+    })
+}
+
+pub async fn run_diff_impact_request(
+    request: DiffImpactRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    let base_spec = match validate_base_and_staged(request.base.as_deref(), request.staged) {
+        Ok(spec) => spec,
+        Err(err) => return err,
+    };
+    let raw_paths = match validate_request_paths(
+        &request.paths,
+        MAX_DIFF_IMPACT_PATHS,
+        EXAMPLE_DIFF_IMPACT,
+        false,
+    ) {
+        Ok(paths) => paths,
+        Err(err) => return err,
+    };
+
+    let staged = request.staged;
+    let with_callers = request.with_callers;
+    let max_callers_per_symbol = request
+        .max_callers_per_symbol
+        .clamp(MIN_CALLERS_PER_SYMBOL, MAX_CALLERS_PER_SYMBOL);
+
+    let max_bytes = config.inline_max_bytes.max(1);
+    let (min_chars, default_chars) =
+        compute_default_max_chars(max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
+    let max_chars = request
+        .max_chars
+        .map(|v| v.clamp(min_chars, max_bytes))
+        .unwrap_or(default_chars);
+
+    let validated_cwd = match validate_existing_dir(base_cwd, "cwd") {
+        Ok(dir) => canonicalize_best_effort(&dir),
+        Err(err) => return ToolOutput::err(err),
+    };
+
+    let budget_secs = config.call_timeout_secs.clamp(5, 300);
+    let deadline = Instant::now() + Duration::from_secs(budget_secs);
+
+    let repo_root = match resolve_target_repo_root(&validated_cwd, &raw_paths, deadline).await {
+        Ok(root) => root,
+        Err(err) => return ToolOutput::err(err),
+    };
+
+    let mut repo_paths: Vec<String> = Vec::with_capacity(raw_paths.len());
+    for raw in &raw_paths {
+        let abs = canonicalize_best_effort(&resolve_path(raw, &validated_cwd));
+        let Some(rel) = rel_posix_under(&repo_root, &abs) else {
+            return ToolOutput::err(format!(
+                "Error: path '{raw}' is outside the git repository root ({}). Pass 'cwd' pointing to the target repository root.",
+                repo_root.display()
+            ));
+        };
+        repo_paths.push(if rel.is_empty() { ".".to_string() } else { rel });
+    }
+
+    // Verified diff_impact result cache (only when OS file watcher is live + Git HEAD/refs/index verified).
+    let extra_refs: Vec<&str> = match base_spec.as_ref() {
+        Some(BaseRefSpec::Single(r)) => vec![r.as_str()],
+        Some(BaseRefSpec::TwoDot { left, right, .. } | BaseRefSpec::ThreeDot { left, right, .. }) => {
+            vec![left.as_str(), right.as_str()]
+        }
+        Some(BaseRefSpec::ThreeDotWorktree { left, .. }) => vec![left.as_str()],
+        None => Vec::new(),
+    };
+    let workspace_engine = config.workspace_engine;
+    let diff_cache_key: Option<String> = if let Some(engine) = workspace_engine {
+        let repo = engine.get_or_create_repo(&repo_root);
+        if repo.root() == repo_root {
+            let repo_for_sync = Arc::clone(&repo);
+            let _ = spawn_rayon(move || repo_for_sync.sync_if_needed(false)).await;
+            let state = repo.read_state();
+            if state.initialized
+                && state.watcher_active
+                && !state.has_symlinks
+                && !state.catalog_truncated
+                && let Some(git_fp) = odb::try_git_state_fingerprint(&repo_root, &extra_refs)
+            {
+                let key = format!(
+                    "root={}|git={}|gmeta={}|cgen={}|wgen={}|base={:?}|staged={}|paths={:?}|callers={}|maxc={}|mc={}|mb={}",
+                    repo_root.display(),
+                    git_fp,
+                    state.git_meta_generation,
+                    state.content_generation,
+                    state.worktree_event_generation,
+                    request.base,
+                    staged,
+                    repo_paths,
+                    with_callers,
+                    max_callers_per_symbol,
+                    max_chars,
+                    max_bytes,
+                );
+                if let Some(cached) = engine.get_diff_cache(&key) {
+                    return ToolOutput::ok(cached);
+                }
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut diff_args = vec![
+        "diff".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--unified=0".to_string(),
+        "--no-color".to_string(),
+        "--find-renames".to_string(),
+        "--full-index".to_string(),
+        "--src-prefix=a/".to_string(),
+        "--dst-prefix=b/".to_string(),
+    ];
+
+    let (old_source, new_source, scope_label, check_untracked) = if staged {
+        diff_args.push("--cached".to_string());
+        match base_spec {
+            Some(BaseRefSpec::Single(ref_name)) => {
+                diff_args.push(ref_name.clone());
+                let scope = format!("staged vs {ref_name}");
+                (
+                    ContentSource::GitRef(ref_name),
+                    ContentSource::GitIndex,
+                    scope,
+                    false,
+                )
+            }
+            _ => {
+                let old = if git_has_head(&repo_root, deadline).await {
+                    ContentSource::GitRef("HEAD".to_string())
+                } else {
+                    ContentSource::Empty
+                };
+                (old, ContentSource::GitIndex, "staged".to_string(), false)
+            }
+        }
+    } else {
+        match base_spec {
+            Some(BaseRefSpec::ThreeDotWorktree { raw, left }) => {
+                if !git_has_head(&repo_root, deadline).await {
+                    return ToolOutput::err(format!(
+                        "Error: cannot resolve '{raw}' because repository has no HEAD commit."
+                    ));
+                }
+                let merge_base = match git_merge_base(&repo_root, &left, "HEAD", deadline).await {
+                    Ok(sha) => sha,
+                    Err(err) => return ToolOutput::err(err),
+                };
+                let short_sha: String = merge_base.chars().take(7).collect();
+                let scope = format!("{raw} (merge-base {short_sha})");
+                diff_args.push(merge_base.clone());
+                (
+                    ContentSource::GitRef(merge_base),
+                    ContentSource::Worktree,
+                    scope,
+                    true,
+                )
+            }
+            Some(BaseRefSpec::ThreeDot { raw, left, right }) => {
+                let merge_base = match git_merge_base(&repo_root, &left, &right, deadline).await {
+                    Ok(sha) => sha,
+                    Err(err) => return ToolOutput::err(err),
+                };
+                diff_args.push(raw.clone());
+                (
+                    ContentSource::GitRef(merge_base),
+                    ContentSource::GitRef(right),
+                    raw,
+                    false,
+                )
+            }
+            Some(BaseRefSpec::TwoDot { raw, left, right }) => {
+                diff_args.push(raw.clone());
+                (
+                    ContentSource::GitRef(left),
+                    ContentSource::GitRef(right),
+                    raw,
+                    false,
+                )
+            }
+            Some(BaseRefSpec::Single(ref_name)) => {
+                diff_args.push(ref_name.clone());
+                let scope = format!("{ref_name}..WORKTREE");
+                (
+                    ContentSource::GitRef(ref_name),
+                    ContentSource::Worktree,
+                    scope,
+                    true,
+                )
+            }
+            None => {
+                if git_has_head(&repo_root, deadline).await {
+                    diff_args.push("HEAD".to_string());
+                    (
+                        ContentSource::GitRef("HEAD".to_string()),
+                        ContentSource::Worktree,
+                        "HEAD..WORKTREE".to_string(),
+                        true,
+                    )
+                } else {
+                    (
+                        ContentSource::GitIndex,
+                        ContentSource::Worktree,
+                        "INDEX..WORKTREE".to_string(),
+                        true,
+                    )
+                }
+            }
+        }
+    };
+
+    diff_args.extend(build_diff_pathspec_args(&repo_paths));
+
+    let diff_fut = run_git(
+        &repo_root,
+        &diff_args,
+        remaining_timeout_ms(deadline, GIT_DIFF_TIMEOUT_MS),
+        MAX_DIFF_OUTPUT_BYTES + 1,
+    );
+    let untracked_fut = async {
+        if check_untracked {
+            list_untracked_files(&repo_root, &repo_paths, deadline).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (diff_out, untracked_files) = tokio::join!(diff_fut, untracked_fut);
+    if diff_out.error.is_some() || diff_out.timed_out || diff_out.exit_code != Some(0) {
+        return ToolOutput::err(format_git_failure("git diff", &diff_out));
+    }
+
+    let diff_truncated = diff_out.stdout.len() > MAX_DIFF_OUTPUT_BYTES;
+    let diff_text = if diff_truncated {
+        let mut end = MAX_DIFF_OUTPUT_BYTES.min(diff_out.stdout.len());
+        while end > 0 && !diff_out.stdout.is_char_boundary(end) {
+            end -= 1;
+        }
+        &diff_out.stdout[..end]
+    } else {
+        diff_out.stdout.as_str()
+    };
+
+    let parsed_files = parse_unified_diff(diff_text);
+
+    enum FetchSlot {
+        None,
+        GitBlob(usize),
+        Worktree(usize),
+    }
+
+    let mut pairs: Vec<FileVersionPair> =
+        Vec::with_capacity(parsed_files.len() + untracked_files.len());
+    let mut pair_fetch_slots: Vec<(usize, FetchSlot, FetchSlot)> = Vec::new();
+    let mut git_requests: Vec<BlobFetchRequest> = Vec::new();
+    let mut worktree_paths: Vec<String> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(parsed_files.len());
+    let mut ast_analyzed_count = 0usize;
+
+    let mut enqueue_fetch = |source: &ContentSource,
+                             rel_path: &str,
+                             oid_hex: Option<&str>|
+     -> FetchSlot {
+        if rel_path.is_empty() {
+            return FetchSlot::None;
+        }
+        match source {
+            ContentSource::Empty => FetchSlot::None,
+            ContentSource::Worktree => {
+                let idx = worktree_paths.len();
+                worktree_paths.push(rel_path.to_string());
+                FetchSlot::Worktree(idx)
+            }
+            ContentSource::GitIndex => {
+                let idx = git_requests.len();
+                git_requests.push(BlobFetchRequest {
+                    spec: format!(":{rel_path}"),
+                    oid_hex: oid_hex.map(str::to_string),
+                });
+                FetchSlot::GitBlob(idx)
+            }
+            ContentSource::GitRef(git_ref) => {
+                let idx = git_requests.len();
+                git_requests.push(BlobFetchRequest {
+                    spec: format!("{git_ref}:{rel_path}"),
+                    oid_hex: oid_hex.map(str::to_string),
+                });
+                FetchSlot::GitBlob(idx)
+            }
+        }
+    };
+
+    for diff in parsed_files {
+        if !diff.new_path.is_empty() {
+            seen_paths.insert(diff.new_path.clone());
+        }
+        let probe_path = if !diff.new_path.is_empty() {
+            repo_root.join(&diff.new_path)
+        } else {
+            repo_root.join(&diff.old_path)
+        };
+        let ast_supported = ast_analyzer.is_supported_path(&probe_path);
+
+        if diff.is_binary || !ast_supported {
+            pairs.push(skipped_pair(diff, ast_supported, None));
+            continue;
+        }
+        if is_lockfile_path(&probe_path) {
+            pairs.push(skipped_pair(diff, true, Some("lockfile".to_string())));
+            continue;
+        }
+        if ast_analyzed_count >= MAX_AST_FILES {
+            pairs.push(skipped_pair(
+                diff,
+                true,
+                Some(format!("exceeded {MAX_AST_FILES}-file AST analysis cap")),
+            ));
+            continue;
+        }
+        ast_analyzed_count += 1;
+
+        let old_slot = if diff.status == FileDiffStatus::Added {
+            FetchSlot::None
+        } else {
+            enqueue_fetch(&old_source, &diff.old_path, diff.old_oid.as_deref())
+        };
+        let new_slot = if diff.status == FileDiffStatus::Deleted {
+            FetchSlot::None
+        } else {
+            enqueue_fetch(&new_source, &diff.new_path, diff.new_oid.as_deref())
+        };
+
+        let pair_idx = pairs.len();
+        pairs.push(FileVersionPair {
+            diff,
+            old_text: None,
+            new_text: None,
+            ast_supported: true,
+            is_untracked: false,
+            skipped_reason: None,
+        });
+        pair_fetch_slots.push((pair_idx, old_slot, new_slot));
+    }
+
+    let mut remaining_untracked: Vec<String> = Vec::new();
+    let mut untracked_candidates: Vec<(String, usize)> = Vec::new();
+    for rel in untracked_files {
+        if !seen_paths.insert(rel.clone()) {
+            continue;
+        }
+        let probe_path = repo_root.join(&rel);
+        if is_lockfile_path(&probe_path) {
+            continue;
+        }
+        if !ast_analyzer.is_supported_path(&probe_path) {
+            remaining_untracked.push(rel);
+            continue;
+        }
+        if ast_analyzed_count >= MAX_AST_FILES {
+            remaining_untracked.push(rel);
+            continue;
+        }
+        let wt_idx = worktree_paths.len();
+        worktree_paths.push(rel.clone());
+        untracked_candidates.push((rel, wt_idx));
+    }
+
+    let wt_root = repo_root.clone();
+    let wt_fut = tokio::task::spawn_blocking(move || {
+        batch_load_worktree_files(&wt_root, &worktree_paths)
+    });
+    let git_fut = batch_load_git_blobs(&repo_root, git_requests, deadline);
+    let (wt_join, mut git_results) = tokio::join!(wt_fut, git_fut);
+    let mut wt_results = wt_join.unwrap_or_default();
+
+    let take_slot = |slot: FetchSlot,
+                     git_res: &mut [Result<Option<String>, String>],
+                     wt_res: &mut [Result<Option<String>, String>]|
+     -> Result<Option<String>, String> {
+        match slot {
+            FetchSlot::None => Ok(None),
+            FetchSlot::GitBlob(i) => std::mem::replace(&mut git_res[i], Ok(None)),
+            FetchSlot::Worktree(i) => std::mem::replace(&mut wt_res[i], Ok(None)),
+        }
+    };
+
+    for (pair_idx, old_slot, new_slot) in pair_fetch_slots {
+        let mut skipped_reason: Option<String> = None;
+        let old_text = match take_slot(old_slot, &mut git_results, &mut wt_results) {
+            Ok(t) => t,
+            Err(reason) => {
+                skipped_reason = Some(reason);
+                None
+            }
+        };
+        let new_text = if skipped_reason.is_some() {
+            None
+        } else {
+            match take_slot(new_slot, &mut git_results, &mut wt_results) {
+                Ok(t) => t,
+                Err(reason) => {
+                    skipped_reason = Some(reason);
+                    None
+                }
+            }
+        };
+        let pair = &mut pairs[pair_idx];
+        pair.old_text = old_text;
+        pair.new_text = new_text;
+        pair.skipped_reason = skipped_reason;
+    }
+
+    for (rel, wt_idx) in untracked_candidates {
+        if ast_analyzed_count >= MAX_AST_FILES {
+            remaining_untracked.push(rel);
+            continue;
+        }
+        let res = std::mem::replace(&mut wt_results[wt_idx], Ok(None));
+        match res {
+            Ok(Some(text)) => {
+                ast_analyzed_count += 1;
+                let added_lines = text.lines().count();
+                let new_ranges = if added_lines > 0 {
+                    vec![LineRange {
+                        start: 1,
+                        end: added_lines,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                pairs.push(FileVersionPair {
+                    diff: ParsedFileDiff {
+                        status: FileDiffStatus::Added,
+                        old_path: String::new(),
+                        new_path: rel,
+                        old_oid: None,
+                        new_oid: None,
+                        old_ranges: Vec::new(),
+                        new_ranges,
+                        added_lines,
+                        removed_lines: 0,
+                        is_binary: false,
+                    },
+                    old_text: None,
+                    new_text: Some(text),
+                    ast_supported: true,
+                    is_untracked: true,
+                    skipped_reason: None,
+                });
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                if reason != "binary file" {
+                    remaining_untracked.push(rel);
+                }
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        let msg = format_no_diff_output(&remaining_untracked);
+        let budgeted = enforce_char_and_byte_budget(&msg, max_chars, max_bytes);
+        if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
+            engine.put_diff_cache(key, budgeted.clone());
+        }
+        return ToolOutput::ok(budgeted);
+    }
+
+    let engine_for_callers = workspace_engine;
+    let compute_result = spawn_rayon(move || {
+        let summaries: Vec<FileImpactSummary> = pairs
+            .par_iter()
+            .map(|pair| analyze_file_symbols(pair, &repo_root, ast_analyzer.as_ref()))
+            .collect();
+
+        let (
+            caller_reports,
+            caller_scan_truncated,
+            skipped_caller_symbols,
+            noise_skipped_symbols,
+        ) = if with_callers {
+            let collected = collect_caller_targets(&summaries);
+            let (reports, truncated) = scan_callers(
+                &repo_root,
+                &collected.targets,
+                max_callers_per_symbol,
+                ast_analyzer.as_ref(),
+                engine_for_callers,
+                deadline,
+            );
+            (
+                reports,
+                truncated,
+                collected.skipped_symbols,
+                collected.noise_skipped_symbols,
+            )
+        } else {
+            (Vec::new(), false, Vec::new(), Vec::new())
+        };
+
+        let rendered = format_diff_impact_output(&DiffImpactRenderInput {
+            scope_label: &scope_label,
+            summaries: &summaries,
+            caller_reports: &caller_reports,
+            with_callers,
+            caller_scan_truncated,
+            skipped_caller_symbols: &skipped_caller_symbols,
+            noise_skipped_symbols: &noise_skipped_symbols,
+            diff_truncated,
+            untracked_files: &remaining_untracked,
+            max_chars,
+            max_bytes,
+        });
+        (rendered, caller_scan_truncated || diff_truncated)
+    })
+    .await;
+
+    match compute_result {
+        Some((text, is_truncated)) => {
+            if !is_truncated
+                && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
+            {
+                engine.put_diff_cache(key, text.clone());
+            }
+            ToolOutput::ok(text)
+        }
+        None => ToolOutput::err("Internal error: diff_impact worker panicked."),
+    }
+}
+
+pub async fn run_diff_impact(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    let request = match parse_diff_impact_from_json(&args) {
+        Ok(req) => req,
+        Err(err) => return err,
+    };
+    run_diff_impact_request(request, base_cwd, config, ast_analyzer).await
+}

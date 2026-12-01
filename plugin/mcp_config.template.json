@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "fast": {
+      "command": "__AGY_FAST_BIN__",
+      "args": [
+        "--tools",
+        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"
+      ],
+      "env": {
+        "AGY_FAST_MAX_INLINE_BYTES": "9800"
+      },
+      "tools": {
+        "batch_search": {
+          "eager": true
+        },
+        "apply_edits": {
+          "eager": true
+        },
+        "quick_outline": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

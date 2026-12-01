@@ -1,0 +1,315 @@
+//! `type: "glob"` file and directory (`kind`) discovery execution with syntax hints, sorting, and `withStats`.
+
+use super::discover::{build_walk_options, map_walked_display_path};
+use super::fused::{BatchWalkCache, filter_shared_walk_for_glob, shared_walk_key_for_glob};
+use super::glob_filter::{build_glob_path_mismatch_hint, parse_glob_filter_for_kind};
+use super::matcher::FileTypeMatcher;
+use super::stats::{StatItem, annotate_items_with_stats};
+use super::walk::{WalkResult, walk_files};
+use crate::parse::types::{
+    GlobKind, QueryBudget, SearchQuery, SkipNotesInfo, SortBy, abs_posix_display,
+    display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
+};
+use crate::render::summary::{
+    format_base_header, format_skip_notes, resolve_base_display, summarize_omitted_dirs_for_base,
+};
+use std::path::{Path, PathBuf};
+
+fn glob_empty_message(pattern: &str, is_single_positive: bool, noun: &str) -> String {
+    if is_single_positive && !pattern.contains('{') && pattern.contains('|') {
+        return format!("(no {noun} matched; hint: glob uses * and {{a,b}}, not regex |)");
+    }
+    if is_single_positive
+        && !pattern.is_empty()
+        && pattern
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return format!(
+            "(no {noun} matched; hint: glob matches full names/paths — try \"*{pattern}*\" for substring matches)"
+        );
+    }
+    format!("(no {noun} matched)")
+}
+
+fn append_walk_skip_notes(text: String, walked: &WalkResult) -> String {
+    if walked.skipped_errors == 0 {
+        return text;
+    }
+    let info = SkipNotesInfo {
+        skipped_errors: walked.skipped_errors,
+        skipped_samples: walked.skipped_samples.clone(),
+        ..SkipNotesInfo::default()
+    };
+    let notes = format_skip_notes(&info, true);
+    if notes.is_empty() {
+        text
+    } else {
+        format!("{text}\n{notes}")
+    }
+}
+
+fn format_glob_walk_result(
+    walked: &WalkResult,
+    search_root: &Path,
+    base_cwd: &Path,
+    query: &SearchQuery,
+    budget: &QueryBudget,
+) -> String {
+    let rel_prefix = relative_prefix(base_cwd, search_root);
+    let external_base = rel_prefix
+        .is_none()
+        .then(|| abs_posix_display(search_root));
+    let mut sorted_files = walked.files.clone();
+    sorted_files.sort();
+    if query.sort_by == SortBy::Mtime {
+        sort_by_mtime_desc(
+            &mut sorted_files,
+            |f| search_root.join(f.trim_end_matches('/')),
+            String::as_str,
+        );
+    }
+
+    let shown_count = sorted_files.len().min(query.max_results);
+    let full_displays: Vec<(String, PathBuf)> = sorted_files[..shown_count]
+        .iter()
+        .map(|f| map_walked_display_path(search_root, rel_prefix.as_deref(), f))
+        .collect();
+
+    let display_refs: Vec<&str> = full_displays.iter().map(|(d, _)| d.as_str()).collect();
+    let resolved = resolve_base_display(&display_refs, external_base.as_deref());
+    let base_line = format_base_header(resolved.base_label.as_deref());
+    let stripped_sub = resolved.stripped_sub;
+    let short_displays: Vec<String> = resolved.display_paths.into_iter().map(str::to_string).collect();
+
+    let raw_items: Vec<StatItem> = full_displays
+        .into_iter()
+        .zip(short_displays)
+        .map(|((_, abs), display)| StatItem { display, abs })
+        .collect();
+
+    let items = if query.with_stats {
+        annotate_items_with_stats(&raw_items, budget)
+    } else {
+        raw_items.into_iter().map(|it| it.display).collect()
+    };
+
+    let truncated = walked.truncated || sorted_files.len() > query.max_results;
+    if !truncated {
+        return append_walk_skip_notes(format!("{base_line}{}", items.join("\n")), walked);
+    }
+
+    let omitted_displays: Vec<String> = sorted_files[shown_count..]
+        .iter()
+        .map(|f| match rel_prefix.as_deref() {
+            Some("") | None => f.clone(),
+            Some(prefix) => format!("{prefix}/{f}"),
+        })
+        .collect();
+    let omitted_refs: Vec<&str> = omitted_displays.iter().map(String::as_str).collect();
+    let dir_summary = summarize_omitted_dirs_for_base(
+        &omitted_refs,
+        external_base.as_deref(),
+        stripped_sub.as_deref(),
+        6,
+    )
+    .format_clause();
+    let total_label = if walked.truncated {
+        format!("{}+", walked.files.len())
+    } else {
+        walked.files.len().to_string()
+    };
+    let mtime_note = if query.sort_by == SortBy::Mtime && walked.truncated {
+        "; mtime ordering is partial — newer files outside the scan cap may be omitted"
+    } else {
+        ""
+    };
+    let budget_note = if walked.timed_out || walked.dirs_truncated {
+        "; scan budget reached — narrow 'path' or 'glob'"
+    } else {
+        ""
+    };
+    let unit = match query.kind {
+        GlobKind::File => "files",
+        GlobKind::Directory => "directories",
+        GlobKind::All => "entries",
+    };
+    let suffix = format!(
+        "\n... [truncated at {shown_count} of {total_label} {unit}{dir_summary}{mtime_note}{budget_note}]"
+    );
+    append_walk_skip_notes(format!("{base_line}{}{suffix}", items.join("\n")), walked)
+}
+
+pub(crate) struct GlobFinalizeParams<'a> {
+    pub(crate) query: &'a SearchQuery,
+    pub(crate) pattern: &'a str,
+    pub(crate) pattern_filter: &'a super::glob_filter::ParsedGlobFilter,
+    pub(crate) extra_glob_filter: Option<&'a super::glob_filter::ParsedGlobFilter>,
+    pub(crate) search_root: &'a Path,
+    pub(crate) base_cwd: &'a Path,
+    pub(crate) rel_prefix: Option<&'a str>,
+    pub(crate) budget: &'a QueryBudget,
+}
+
+pub(crate) fn finalize_glob_walk_output(
+    walked: &WalkResult,
+    params: &GlobFinalizeParams<'_>,
+) -> String {
+    let GlobFinalizeParams {
+        query,
+        pattern,
+        pattern_filter,
+        extra_glob_filter,
+        search_root,
+        base_cwd,
+        rel_prefix,
+        budget,
+    } = *params;
+    let is_single_positive =
+        pattern_filter.positives.len() == 1 && pattern_filter.negatives.is_empty();
+    let empty_noun = if query.kind == GlobKind::Directory {
+        "directories"
+    } else {
+        "files"
+    };
+
+    if !walked.files.is_empty() {
+        return format_glob_walk_result(walked, search_root, base_cwd, query, budget);
+    }
+
+    if walked.timed_out || walked.dirs_truncated {
+        return append_walk_skip_notes(
+            format!(
+                "(no {empty_noun} matched before scan budget reached — narrow 'path' or 'glob')"
+            ),
+            walked,
+        );
+    }
+
+    let base_empty = append_walk_skip_notes(
+        glob_empty_message(pattern, is_single_positive, empty_noun),
+        walked,
+    );
+    let empty_hint = build_glob_path_mismatch_hint(
+        base_cwd,
+        search_root,
+        rel_prefix,
+        Some(pattern),
+        Some(pattern_filter),
+    )
+    .or_else(|| {
+        build_glob_path_mismatch_hint(
+            base_cwd,
+            search_root,
+            rel_prefix,
+            query.glob.as_deref(),
+            extra_glob_filter,
+        )
+    });
+    match empty_hint {
+        Some(hint) => format!("{base_empty}\n{hint}"),
+        None => base_empty,
+    }
+}
+
+pub(crate) fn run_glob_query(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    is_file_target: bool,
+    budget: &QueryBudget,
+    walk_cache: Option<&BatchWalkCache>,
+) -> Result<String, String> {
+    let trimmed_pattern = query.pattern.trim();
+    let pattern = if trimmed_pattern.is_empty() {
+        "**/*"
+    } else {
+        trimmed_pattern
+    };
+    let type_matcher = FileTypeMatcher::build(query.file_type.as_deref())?;
+    let pattern_filter =
+        parse_glob_filter_for_kind(Some(pattern), query.case_sensitive, query.kind)?
+            .ok_or_else(|| format!("Invalid glob pattern '{pattern}'"))?;
+    let extra_glob_filter =
+        parse_glob_filter_for_kind(query.glob.as_deref(), query.case_sensitive, query.kind)?;
+    let is_single_positive =
+        pattern_filter.positives.len() == 1 && pattern_filter.negatives.is_empty();
+
+    let rel_prefix = (!is_file_target)
+        .then(|| relative_prefix(base_cwd, search_root).filter(|p| !p.is_empty()))
+        .flatten();
+
+    let matches_entry = |rel_posix: &str, is_dir: bool| {
+        let display_rel = rel_prefix
+            .as_deref()
+            .map(|prefix| format!("{prefix}/{rel_posix}"));
+        (is_dir || type_matcher.matches(rel_posix))
+            && pattern_filter.matches_paths(rel_posix, display_rel.as_deref(), is_dir)
+            && extra_glob_filter
+                .as_ref()
+                .is_none_or(|extra| extra.matches_paths(rel_posix, display_rel.as_deref(), is_dir))
+    };
+
+    if is_file_target {
+        if query.kind == GlobKind::Directory {
+            return Ok("(no directories matched)".to_string());
+        }
+        let rel = display_path_for_file_target(base_cwd, search_root);
+        if matches_entry(&rel, false) {
+            if query.with_stats {
+                return Ok(annotate_items_with_stats(
+                    &[StatItem {
+                        display: rel.clone(),
+                        abs: search_root.to_path_buf(),
+                    }],
+                    budget,
+                )
+                .into_iter()
+                .next()
+                .unwrap_or(rel));
+            }
+            return Ok(rel);
+        }
+        return Ok(glob_empty_message(pattern, is_single_positive, "files"));
+    }
+
+    let scan_limit = (query.max_results + 1).max(2_000);
+    let walked = if let Some(cache) = walk_cache
+        && let Some(key) = shared_walk_key_for_glob(
+            query,
+            search_root,
+            base_cwd,
+            &[Some(&pattern_filter), extra_glob_filter.as_ref()],
+        )
+        && let Some(shared_cell) = cache.get_or_walk_if_registered(&key, scan_limit, budget)
+        && let Some(shared) = shared_cell.get()
+        && !shared.truncated
+    {
+        filter_shared_walk_for_glob(shared, scan_limit, matches_entry)
+    } else {
+        let walk_opts = build_walk_options(
+            query,
+            search_root,
+            base_cwd,
+            &[Some(&pattern_filter), extra_glob_filter.as_ref()],
+            scan_limit,
+            query.kind,
+            budget,
+        );
+        walk_files(&walk_opts, matches_entry)
+    };
+
+    Ok(finalize_glob_walk_output(
+        &walked,
+        &GlobFinalizeParams {
+            query,
+            pattern,
+            pattern_filter: &pattern_filter,
+            extra_glob_filter: extra_glob_filter.as_ref(),
+            search_root,
+            base_cwd,
+            rel_prefix: rel_prefix.as_deref(),
+            budget,
+        },
+    ))
+}

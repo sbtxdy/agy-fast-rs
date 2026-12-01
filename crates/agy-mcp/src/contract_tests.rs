@@ -1,0 +1,578 @@
+//! Contract anti-drift tests ensuring MCP schemas, tool registry, CLI subcommands,
+//! help text, and domain SSOT constants stay strictly synchronized.
+
+use crate::cli::{EXTRA_CLI_SUBCOMMANDS, is_cli_subcommand, root_help_text, subcommand_help_text};
+use crate::parse_tool_filter;
+use crate::tools::{TOOL_SPECS, register_default_tools};
+use agy_analyze::{
+    MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
+    MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH,
+};
+use agy_core::limits::{DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC};
+use agy_edits::MAX_EDITS_PER_CALL;
+use agy_outline::MAX_OUTLINES;
+use agy_search::{
+    MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL,
+    MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS,
+};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+fn registered_schema_by_name(name: &str) -> Value {
+    let tools = register_default_tools(None, None);
+    let tool = tools
+        .into_iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("tool '{name}' missing from register_default_tools"));
+    tool.definition["inputSchema"].clone()
+}
+
+fn schema_property_keys(schema: &Value) -> BTreeSet<String> {
+    schema["properties"]
+        .as_object()
+        .expect("schema properties object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn registry_tools_filter_and_cli_help_stay_aligned() {
+    let registered = register_default_tools(None, None);
+    let reg_names: Vec<&str> = registered.iter().map(|t| t.name.as_str()).collect();
+    let spec_names: Vec<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
+    assert_eq!(reg_names, spec_names);
+
+    let all_csv = spec_names.join(",");
+    let parsed_filter = parse_tool_filter(&all_csv).expect("all spec tools accepted by --tools");
+    assert_eq!(parsed_filter.len(), spec_names.len());
+    assert!(parse_tool_filter("nonexistent_tool").is_err());
+
+    let root_help = root_help_text();
+    let mcp_help = subcommand_help_text("mcp").expect("mcp help text");
+    assert!(
+        root_help.contains(&all_csv),
+        "root help --tools list drifted from TOOL_SPECS ({all_csv})"
+    );
+    assert!(
+        mcp_help.contains(&all_csv),
+        "mcp help --tools list drifted from TOOL_SPECS ({all_csv})"
+    );
+
+    for spec in TOOL_SPECS {
+        assert!(
+            is_cli_subcommand(spec.cli_subcommand),
+            "TOOL_SPECS cli_subcommand '{}' not in CLI_SUBCOMMANDS",
+            spec.cli_subcommand
+        );
+        assert!(
+            subcommand_help_text(spec.cli_subcommand).is_some(),
+            "missing subcommand_help_text for '{}'",
+            spec.cli_subcommand
+        );
+        assert!(
+            root_help.contains(spec.cli_subcommand),
+            "root help missing subcommand '{}'",
+            spec.cli_subcommand
+        );
+    }
+
+    for &sub in EXTRA_CLI_SUBCOMMANDS {
+        assert!(
+            root_help.contains(sub),
+            "root help missing CLI subcommand '{sub}'"
+        );
+        if sub != "help" {
+            assert!(
+                subcommand_help_text(sub).is_some(),
+                "missing subcommand_help_text for '{sub}'"
+            );
+        }
+    }
+    assert!(subcommand_help_text("session-start").is_some());
+}
+
+#[test]
+fn mcp_schema_bounds_match_domain_ssot_constants() {
+    let search = registered_schema_by_name("batch_search");
+    assert_eq!(search["properties"]["queries"]["maxItems"], MAX_QUERIES_PER_CALL);
+    let q_props = &search["properties"]["queries"]["items"]["properties"];
+    assert_eq!(q_props["contextLines"]["maximum"], MAX_CONTEXT_LINES);
+    assert_eq!(q_props["maxResults"]["minimum"], MIN_MAX_RESULTS);
+    assert_eq!(q_props["maxResults"]["maximum"], MAX_MAX_RESULTS);
+    assert_eq!(q_props["maxLineChars"]["minimum"], MIN_MAX_LINE_CHARS);
+    assert_eq!(q_props["maxLineChars"]["maximum"], MAX_MAX_LINE_CHARS);
+    assert_eq!(q_props["maxDepth"]["minimum"], MIN_MAX_DEPTH);
+    assert_eq!(q_props["maxDepth"]["maximum"], MAX_MAX_DEPTH);
+
+    let edits = registered_schema_by_name("apply_edits");
+    assert_eq!(edits["properties"]["edits"]["maxItems"], MAX_EDITS_PER_CALL);
+    assert_eq!(edits["properties"]["verifyTimeoutSec"]["maximum"], MCP_CALL_BUDGET_SEC);
+
+    let outline = registered_schema_by_name("quick_outline");
+    assert_eq!(outline["properties"]["paths"]["maxItems"], MAX_OUTLINES);
+
+    let diff_impact = registered_schema_by_name("diff_impact");
+    assert_eq!(
+        diff_impact["properties"]["paths"]["maxItems"],
+        MAX_DIFF_IMPACT_PATHS
+    );
+    assert_eq!(
+        diff_impact["properties"]["maxCallersPerSymbol"]["minimum"],
+        MIN_CALLERS_PER_SYMBOL
+    );
+    assert_eq!(
+        diff_impact["properties"]["maxCallersPerSymbol"]["maximum"],
+        MAX_CALLERS_PER_SYMBOL
+    );
+
+    let dep_graph = registered_schema_by_name("dep_graph");
+    assert_eq!(dep_graph["properties"]["paths"]["maxItems"], MAX_DEP_GRAPH_PATHS);
+    assert_eq!(dep_graph["properties"]["depth"]["minimum"], MIN_DEP_GRAPH_DEPTH);
+    assert_eq!(dep_graph["properties"]["depth"]["maximum"], MAX_DEP_GRAPH_DEPTH);
+
+    for spec in TOOL_SPECS {
+        let def = (spec.build_definition)(DEFAULT_INLINE_MAX_BYTES);
+        assert_eq!(def["name"], spec.name);
+        assert!(
+            def["description"]
+                .as_str()
+                .is_some_and(|d| d.contains(&format!("{DEFAULT_INLINE_MAX_BYTES}B"))),
+            "description for '{}' should advertise inline_max_bytes",
+            spec.name
+        );
+    }
+}
+
+fn assert_schema_props_documented_in_help(
+    tool_name: &str,
+    subcommand: &str,
+    schema_obj: &Value,
+    prop_to_help_tokens: &[(&str, &str)],
+) {
+    let actual_keys = schema_property_keys(schema_obj);
+    let mapped_keys: BTreeSet<String> = prop_to_help_tokens
+        .iter()
+        .map(|(k, _)| (*k).to_string())
+        .collect();
+    assert_eq!(
+        actual_keys, mapped_keys,
+        "MCP schema properties for '{tool_name}' drifted from CLI/help mapping"
+    );
+
+    let help = subcommand_help_text(subcommand)
+        .unwrap_or_else(|| panic!("missing help text for '{subcommand}'"));
+    for &(prop, token) in prop_to_help_tokens {
+        assert!(
+            help.contains(token),
+            "CLI help for '{subcommand}' missing flag/token '{token}' corresponding to MCP field '{tool_name}.{prop}'"
+        );
+    }
+}
+
+#[test]
+fn mcp_schema_fields_are_covered_by_cli_help() {
+    let search = registered_schema_by_name("batch_search");
+    assert_schema_props_documented_in_help(
+        "batch_search",
+        "search",
+        &search,
+        &[
+            ("cwd", "--cwd"),
+            ("queries", "--json-stdin"),
+            ("maxChars", "--max-chars"),
+        ],
+    );
+    assert_schema_props_documented_in_help(
+        "batch_search.queries[]",
+        "search",
+        &search["properties"]["queries"]["items"],
+        &[
+            ("type", "--type"),
+            ("pattern", "<PATTERN>"),
+            ("path", "--path"),
+            ("glob", "--glob"),
+            ("kind", "--kind"),
+            ("maxDepth", "--max-depth"),
+            ("multiline", "--multiline"),
+            ("outputMode", "--mode"),
+            ("fileType", "--file-type"),
+            ("sortBy", "--sort"),
+            ("caseSensitive", "--case-sensitive"),
+            ("contextLines", "--context"),
+            ("maxResults", "--max-results"),
+            ("maxLineChars", "--max-line-chars"),
+            ("includeIgnored", "--include-ignored"),
+            ("withStats", "--with-stats"),
+            ("encoding", "--encoding"),
+            ("wordBoundary", "--word"),
+            ("enclosing", "--enclosing"),
+            ("enclosingRole", "--role"),
+            ("excludeComments", "--no-comments"),
+            ("excludeStrings", "--no-strings"),
+        ],
+    );
+
+    let edits = registered_schema_by_name("apply_edits");
+    assert_schema_props_documented_in_help(
+        "apply_edits",
+        "apply",
+        &edits,
+        &[
+            ("cwd", "--cwd"),
+            ("edits", "--json-stdin"),
+            ("dryRun", "--dry-run"),
+            ("bestEffort", "--best-effort"),
+            ("showDiff", "--show-diff"),
+            ("syntaxCheck", "--syntax-check"),
+            ("rollbackOnVerifyFail", "--rollback-on-verify-fail"),
+            ("verify", "--verify"),
+            ("verifyTimeoutSec", "--verify-timeout"),
+            ("maxVerifyChars", "--max-verify-chars"),
+        ],
+    );
+
+    let outline = registered_schema_by_name("quick_outline");
+    assert_schema_props_documented_in_help(
+        "quick_outline",
+        "outline",
+        &outline,
+        &[
+            ("cwd", "--cwd"),
+            ("paths", "<PATHS...>"),
+            ("filter", "--filter"),
+            ("exportedOnly", "--exported"),
+            ("signatures", "--signatures"),
+            ("includeBody", "--include-body"),
+            ("encoding", "--encoding"),
+            ("maxChars", "--max-chars"),
+        ],
+    );
+
+    let diff_impact = registered_schema_by_name("diff_impact");
+    assert_schema_props_documented_in_help(
+        "diff_impact",
+        "diff-impact",
+        &diff_impact,
+        &[
+            ("cwd", "--cwd"),
+            ("base", "--base"),
+            ("staged", "--staged"),
+            ("paths", "[PATHS...]"),
+            ("withCallers", "--with-callers"),
+            ("maxCallersPerSymbol", "--max-callers"),
+            ("maxChars", "--max-chars"),
+        ],
+    );
+
+    let dep_graph = registered_schema_by_name("dep_graph");
+    assert_schema_props_documented_in_help(
+        "dep_graph",
+        "dep-graph",
+        &dep_graph,
+        &[
+            ("cwd", "--cwd"),
+            ("paths", "<PATHS...>"),
+            ("direction", "--direction"),
+            ("depth", "--depth"),
+            ("detectCycles", "--no-cycles"),
+            ("includeExternal", "--external"),
+            ("maxChars", "--max-chars"),
+        ],
+    );
+}
+
+#[test]
+fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
+    use agy_core::paths::resolve_tool_cwd;
+    use serde_json::json;
+
+    let temp_root = std::env::temp_dir().join(format!("agy-cwd-infer-{}", std::process::id()));
+    let sub_a = temp_root.join("pkg-a");
+    let sub_b = temp_root.join("pkg-b");
+    let plugin_dir = temp_root.join("plugin-install");
+    std::fs::create_dir_all(&sub_a).expect("mkdir sub_a");
+    std::fs::create_dir_all(&sub_b).expect("mkdir sub_b");
+    std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin_dir");
+    let file_a = sub_a.join("a.rs");
+    let file_b = sub_b.join("b.rs");
+    std::fs::write(&file_a, "fn a() {}\n").expect("write a.rs");
+    std::fs::write(&file_b, "fn b() {}\n").expect("write b.rs");
+
+    let spec_by = |name: &str| {
+        TOOL_SPECS
+            .iter()
+            .find(|s| s.name == name)
+            .expect("tool spec")
+    };
+
+    let cases = [
+        (
+            "batch_search",
+            json!({ "queries": [{ "type": "text", "pattern": "a", "path": file_a }, { "type": "text", "pattern": "b", "path": file_b }] }),
+        ),
+        (
+            "apply_edits",
+            json!({ "edits": [{ "path": file_a, "hunks": [] }, { "path": file_b, "hunks": [] }] }),
+        ),
+        ("quick_outline", json!({ "paths": [file_a, file_b] })),
+        ("diff_impact", json!({ "paths": [file_a, file_b] })),
+        ("dep_graph", json!({ "paths": [file_a, file_b] })),
+    ];
+
+    for (name, payload) in cases {
+        let map = payload.as_object().expect("object");
+        let inferred = resolve_tool_cwd(
+            map,
+            None,
+            &plugin_dir,
+            Some(&plugin_dir),
+            spec_by(name).extract_absolute_targets,
+        )
+        .unwrap_or_else(|e| panic!("expected cwd inference for {name}, got: {e}"));
+        assert_eq!(
+            inferred, temp_root,
+            "common ancestor cwd mismatch for {name}"
+        );
+    }
+
+    // Relative path in dep_graph must still require explicit cwd under unsafe process_cwd.
+    let rel_args = json!({ "paths": ["pkg-a/a.rs"] });
+    let err = resolve_tool_cwd(
+        rel_args.as_object().expect("obj"),
+        None,
+        &plugin_dir,
+        Some(&plugin_dir),
+        spec_by("dep_graph").extract_absolute_targets,
+    )
+    .expect_err("relative dep_graph target must not infer unsafe cwd");
+    assert!(err.contains("'cwd' is required"));
+
+    // diff_impact with empty paths cannot infer cwd.
+    let empty_args = json!({});
+    let err2 = resolve_tool_cwd(
+        empty_args.as_object().expect("obj"),
+        None,
+        &plugin_dir,
+        Some(&plugin_dir),
+        spec_by("diff_impact").extract_absolute_targets,
+    )
+    .expect_err("empty diff_impact args must require cwd");
+    assert!(err2.contains("'cwd' is required"));
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn mcp_schema_byte_budgets_stay_bounded() {
+    let tools = register_default_tools(None, None);
+    // Compact JSON UTF-8 byte ceilings (~8-10% headroom over verified baselines:
+    // batch_search=1426B, apply_edits=1351B, quick_outline=794B, diff_impact=580B, dep_graph=655B)
+    // to catch accidental schema bloat without trimming parameter contracts.
+    let expected_ceilings: &[(&str, usize)] = &[
+        ("batch_search", 1_570),
+        ("apply_edits", 1_490),
+        ("quick_outline", 880),
+        ("diff_impact", 640),
+        ("dep_graph", 725),
+    ];
+
+    let mut eager_total = 0usize;
+    let mut lazy_total = 0usize;
+
+    for &(name, ceiling) in expected_ceilings {
+        let tool = tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("tool '{name}' missing from registry"));
+        let compact = serde_json::to_string(&tool.definition).expect("serialize tool definition");
+        let bytes = compact.len();
+        assert!(
+            bytes <= ceiling,
+            "MCP tool '{name}' definition bloated to {bytes}B (ceiling {ceiling}B)"
+        );
+        if matches!(name, "batch_search" | "apply_edits" | "quick_outline") {
+            eager_total += bytes;
+        } else {
+            lazy_total += bytes;
+        }
+    }
+
+    assert!(
+        eager_total <= 3_860,
+        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 3860B)"
+    );
+    assert!(
+        lazy_total <= 1_340,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 1340B)"
+    );
+}
+
+
+#[test]
+fn apply_edits_cwd_inference_ignores_null_rename_to() {
+    use agy_core::paths::resolve_tool_cwd;
+    use serde_json::json;
+
+    let temp_root =
+        std::env::temp_dir().join(format!("agy-cwd-infer-null-ren-{}", std::process::id()));
+    let sub_a = temp_root.join("pkg-a");
+    let sub_b = temp_root.join("pkg-b");
+    let plugin_dir = temp_root.join("plugin-install");
+    std::fs::create_dir_all(&sub_a).expect("mkdir sub_a");
+    std::fs::create_dir_all(&sub_b).expect("mkdir sub_b");
+    std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin_dir");
+    let file_a = sub_a.join("a.rs");
+    let file_b = sub_b.join("b.rs");
+    std::fs::write(&file_a, "fn a() {}\n").expect("write a.rs");
+    std::fs::write(&file_b, "fn b() {}\n").expect("write b.rs");
+
+    let apply_spec = TOOL_SPECS
+        .iter()
+        .find(|s| s.name == "apply_edits")
+        .expect("apply_edits spec");
+
+    let null_rename_payload = json!({
+        "edits": [
+            { "path": file_a, "hunks": [], "renameTo": null },
+            { "path": file_b, "hunks": [], "renameTo": null }
+        ]
+    });
+    let inferred = resolve_tool_cwd(
+        null_rename_payload.as_object().expect("obj"),
+        None,
+        &plugin_dir,
+        Some(&plugin_dir),
+        apply_spec.extract_absolute_targets,
+    )
+    .expect("renameTo: null must not break absolute cwd inference");
+    assert_eq!(inferred, temp_root);
+
+    let abs_rename_payload = json!({
+        "edits": [
+            { "path": file_a, "renameTo": sub_b.join("moved.rs") }
+        ]
+    });
+    let inferred_abs = resolve_tool_cwd(
+        abs_rename_payload.as_object().expect("obj"),
+        None,
+        &plugin_dir,
+        Some(&plugin_dir),
+        apply_spec.extract_absolute_targets,
+    )
+    .expect("absolute renameTo should infer common ancestor cwd");
+    assert_eq!(inferred_abs, temp_root);
+
+    let rel_rename_payload = json!({
+        "edits": [
+            { "path": file_a, "renameTo": "pkg-b/moved.rs" }
+        ]
+    });
+    let err = resolve_tool_cwd(
+        rel_rename_payload.as_object().expect("obj"),
+        None,
+        &plugin_dir,
+        Some(&plugin_dir),
+        apply_spec.extract_absolute_targets,
+    )
+    .expect_err("relative renameTo must still require explicit cwd");
+    assert!(err.contains("'cwd' is required"));
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
+    let tools = register_default_tools(None, None);
+    let desc_of = |name: &str| -> String {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("tool '{name}' missing"))
+            .definition["description"]
+            .as_str()
+            .expect("description string")
+            .to_string()
+    };
+
+    assert!(desc_of("batch_search").contains("maxDepth"));
+
+    let apply_desc = desc_of("apply_edits");
+    assert!(apply_desc.contains("endTarget=whole-line range"));
+    assert!(apply_desc.contains("insert=before|after (whole-line)"));
+    let apply_help = subcommand_help_text("apply").expect("apply help");
+    assert!(apply_help.contains("whole-line"));
+
+    let diff_desc = desc_of("diff_impact");
+    for token in ["a..b", "a...b", "main...WORKTREE"] {
+        assert!(
+            diff_desc.contains(token),
+            "diff_impact description missing '{token}': {diff_desc}"
+        );
+    }
+    let diff_help = subcommand_help_text("diff-impact").expect("diff-impact help");
+    for token in ["a..b", "a...b", "main...WORKTREE"] {
+        assert!(
+            diff_help.contains(token),
+            "diff-impact help missing '{token}': {diff_help}"
+        );
+    }
+
+    let outline_desc = desc_of("quick_outline");
+    for token in ["Parent.member", "Parent::member", "compact type fields"] {
+        assert!(
+            outline_desc.contains(token),
+            "quick_outline description missing '{token}': {outline_desc}"
+        );
+    }
+    let outline_help = subcommand_help_text("outline").expect("outline help");
+    for token in ["Parent.member", "Parent::member", "compact type fields"] {
+        assert!(
+            outline_help.contains(token),
+            "outline help missing '{token}': {outline_help}"
+        );
+    }
+}
+
+#[test]
+fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
+    use std::collections::BTreeSet;
+
+    let tools = register_default_tools(None, None);
+    let apply_schema = &tools
+        .iter()
+        .find(|t| t.name == "apply_edits")
+        .expect("apply_edits tool")
+        .definition["inputSchema"];
+
+    fn collect_props(obj: &Value) -> BTreeSet<&str> {
+        obj["properties"]
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    let root_schema_keys = collect_props(apply_schema);
+    let root_whitelist: BTreeSet<&str> = agy_edits::TOP_LEVEL_KEYS.iter().copied().collect();
+    assert_eq!(
+        root_schema_keys, root_whitelist,
+        "apply_edits top-level schema properties drifted from TOP_LEVEL_KEYS"
+    );
+
+    let edit_schema_keys = collect_props(&apply_schema["properties"]["edits"]["items"]);
+    let edit_whitelist: BTreeSet<&str> = agy_edits::EDIT_ENTRY_KEYS.iter().copied().collect();
+    assert_eq!(
+        edit_schema_keys, edit_whitelist,
+        "apply_edits edit entry schema properties drifted from EDIT_ENTRY_KEYS"
+    );
+
+    let hunk_schema_keys =
+        collect_props(&apply_schema["properties"]["edits"]["items"]["properties"]["hunks"]["items"]);
+    let hunk_whitelist: BTreeSet<&str> = agy_edits::HUNK_KEYS.iter().copied().collect();
+    assert_eq!(
+        hunk_schema_keys, hunk_whitelist,
+        "apply_edits hunk schema properties drifted from HUNK_KEYS"
+    );
+}

@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/agy-core",
+  "crates/agy-verify",
+  "crates/agy-search",
+  "crates/agy-outline",
+  "crates/agy-edits",
+  "crates/agy-snapshot",
+  "crates/agy-analyze",
+  "crates/agy-mcp",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+repository = "https://github.com/sbtxdy/agy-fast-rs"
+readme = "README.md"
+keywords = ["mcp", "cli", "ripgrep", "tree-sitter", "code-search"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+agy-core = { path = "crates/agy-core" }
+agy-verify = { path = "crates/agy-verify" }
+agy-search = { path = "crates/agy-search" }
+agy-outline = { path = "crates/agy-outline" }
+agy-edits = { path = "crates/agy-edits" }
+agy-snapshot = { path = "crates/agy-snapshot" }
+agy-analyze = { path = "crates/agy-analyze" }
+
+tokio = { version = "1.54", features = ["rt-multi-thread", "io-std", "io-util", "process", "time", "sync", "macros", "fs"] }
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+encoding_rs = "0.8"
+regex = "1.13"
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+globset = "0.4"
+similar = "3.2"
+gix-odb = { version = "0.88", features = ["sha1", "sha256"] }
+gix-hash = { version = "0.29", features = ["sha1", "sha256"] }
+gix-object = "0.67"
+notify = "9.0"
+parking_lot = "0.13"
+
+tree-sitter = "0.25"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-go = "0.25.0"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-java = "0.23.5"
+tree-sitter-c-sharp = "0.24.0"
+tree-sitter-html = "0.23.2"
+tree-sitter-css = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-bash = "0.25.1"
+tree-sitter-php = "0.25.2"
+tree-sitter-ruby = "0.23.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

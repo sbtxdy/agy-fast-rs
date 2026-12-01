@@ -1,0 +1,28 @@
+[package]
+name = "agy-analyze"
+description = "AST-level git diff impact analysis and zero-LSP static dependency graph engine for agy-fast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agy-core.workspace = true
+gix-hash.workspace = true
+gix-object.workspace = true
+gix-odb.workspace = true
+globset.workspace = true
+ignore.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+agy-outline.workspace = true

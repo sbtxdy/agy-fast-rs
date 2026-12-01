@@ -1,0 +1,361 @@
+//! Edit array parsing, host-corruption detection, hunk alias normalization, and line parsing.
+
+use crate::parse::diagnostics::{
+    EDIT_ENTRY_KEYS, collect_unknown_hunk_key_errors, collect_unknown_key_errors,
+};
+use crate::parse::validation::{example_error_result, parse_bool_field};
+use crate::render::format::corrupted_edits_error;
+use crate::types::{EditHunk, InsertMode, MAX_EDITS_PER_CALL};
+use agy_core::ToolOutput;
+use agy_core::args::{ArrayParseError, CorruptedItem, parse_maybe_json_array};
+use serde_json::{Map, Value};
+
+pub(crate) struct ParsedJsonEdit {
+    pub(crate) path: Option<String>,
+    pub(crate) hunks: Vec<EditHunk>,
+    pub(crate) create: Option<String>,
+    pub(crate) overwrite: bool,
+    pub(crate) delete: bool,
+    pub(crate) rename_to: Option<String>,
+    pub(crate) entry_errors: Vec<String>,
+}
+
+fn parse_positive_line_number(val: &Value, field: &str) -> Result<usize, String> {
+    if let Value::Number(n) = val {
+        if let Some(u) = n.as_u64()
+            && u >= 1
+            && let Ok(parsed) = usize::try_from(u)
+        {
+            return Ok(parsed);
+        }
+        if let Some(f) = n.as_f64()
+            && f.is_finite()
+            && f >= 1.0
+            && f.fract() == 0.0
+            && f <= usize::MAX as f64
+        {
+            return Ok(f as usize);
+        }
+    }
+    Err(format!("Invalid {field}: {val} (must be integer >= 1)"))
+}
+
+fn resolve_hunk_field_with_aliases<'a>(
+    raw: &'a Map<String, Value>,
+    canonical_key: &str,
+    alias_keys: &[&str],
+) -> Result<Option<&'a Value>, String> {
+    let present_aliases: Vec<(&str, &Value)> = alias_keys
+        .iter()
+        .filter_map(|&k| raw.get(k).map(|v| (k, v)))
+        .collect();
+
+    if let Some(canon_val) = raw.get(canonical_key) {
+        for (alias_key, alias_val) in present_aliases {
+            if alias_val != canon_val {
+                return Err(format!(
+                    "conflicting '{canonical_key}' and alias '{alias_key}' (values differ; omit the alias or make them identical)"
+                ));
+            }
+        }
+        return Ok(Some(canon_val));
+    }
+
+    let Some(&(first_key, first_val)) = present_aliases.first() else {
+        return Ok(None);
+    };
+    for &(other_key, other_val) in present_aliases.iter().skip(1) {
+        if other_val != first_val {
+            return Err(format!(
+                "conflicting aliases '{first_key}' and '{other_key}' (values differ; use '{canonical_key}')"
+            ));
+        }
+    }
+    Ok(Some(first_val))
+}
+
+pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, Vec<String>> {
+    let mut errors = collect_unknown_hunk_key_errors(raw);
+
+    let mut read_aliased_str = |canon: &str, aliases: &[&str], non_empty: bool| -> String {
+        match resolve_hunk_field_with_aliases(raw, canon, aliases) {
+            Ok(Some(Value::String(s))) if !non_empty || !s.is_empty() => s.clone(),
+            Ok(_) => {
+                let desc = if non_empty { "a non-empty string" } else { "a string" };
+                errors.push(format!("'{canon}' must be {desc}"));
+                String::new()
+            }
+            Err(e) => {
+                errors.push(e);
+                String::new()
+            }
+        }
+    };
+    let target = read_aliased_str("target", &["oldText", "old_string"], true);
+    let replacement = read_aliased_str("replacement", &["newText", "new_string"], false);
+
+    let end_target = match raw.get("endTarget") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => {
+            errors.push("'endTarget' must be a non-empty string".to_string());
+            None
+        }
+    };
+    let insert = match raw.get("insert") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "before" => Some(InsertMode::Before),
+        Some(Value::String(s)) if s == "after" => Some(InsertMode::After),
+        Some(_) => {
+            errors.push("'insert' must be \"before\" or \"after\"".to_string());
+            None
+        }
+    };
+
+    let mut read_opt_line = |field: &str| match raw.get(field) {
+        None | Some(Value::Null) => None,
+        Some(v) => match parse_positive_line_number(v, field) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        },
+    };
+    let start_line = read_opt_line("startLine");
+    let end_line = read_opt_line("endLine");
+
+    let replace_all = parse_bool_field(raw, "replaceAll", &mut errors);
+    let ignore_indentation = parse_bool_field(raw, "ignoreIndentation", &mut errors);
+    let regex = parse_bool_field(raw, "regex", &mut errors);
+
+    let regex_flags = match raw.get("regexFlags") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            errors.push("'regexFlags' must be a string".to_string());
+            None
+        }
+    };
+    if !regex
+        && regex_flags.is_some()
+        && raw
+            .get("regex")
+            .is_none_or(|v| v.is_null() || v.is_boolean())
+    {
+        errors.push("'regexFlags' requires 'regex: true'".to_string());
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(EditHunk {
+        target,
+        replacement,
+        end_target,
+        insert,
+        start_line,
+        end_line,
+        replace_all,
+        ignore_indentation,
+        regex,
+        regex_flags,
+    })
+}
+
+enum JsonArrayDecodeError {
+    Corrupted(Value),
+    InvalidJson(String),
+    WrongType,
+}
+
+fn decode_json_array_or_corrupt(input: Option<&Value>) -> Result<Vec<Value>, JsonArrayDecodeError> {
+    match parse_maybe_json_array(input) {
+        Ok(arr) => Ok(arr),
+        Err(ArrayParseError::CorruptedLiteral { value, .. }) => {
+            Err(JsonArrayDecodeError::Corrupted(value))
+        }
+        Err(ArrayParseError::WrongType { .. })
+            if matches!(input, Some(Value::Bool(_) | Value::Null)) =>
+        {
+            Err(JsonArrayDecodeError::Corrupted(
+                input.cloned().unwrap_or(Value::Null),
+            ))
+        }
+        Err(ArrayParseError::InvalidJson { detail }) => {
+            Err(JsonArrayDecodeError::InvalidJson(detail))
+        }
+        Err(_) => Err(JsonArrayDecodeError::WrongType),
+    }
+}
+
+pub(crate) fn parse_and_normalize_input_edits(
+    edits_input: Option<&Value>,
+    max_bytes: usize,
+) -> Result<Vec<ParsedJsonEdit>, ToolOutput> {
+    let raw_edits = match decode_json_array_or_corrupt(edits_input) {
+        Ok(arr) => arr,
+        Err(JsonArrayDecodeError::Corrupted(value)) => {
+            return Err(corrupted_edits_error(
+                &[CorruptedItem {
+                    label: "edits".to_string(),
+                    value,
+                    expected: "an array of edit objects".to_string(),
+                }],
+                max_bytes,
+            ));
+        }
+        Err(JsonArrayDecodeError::InvalidJson(detail)) => {
+            return Err(example_error_result(
+                &format!("Error: 'edits' is not a valid JSON array (0 files modified): {detail}"),
+                max_bytes,
+            ));
+        }
+        Err(JsonArrayDecodeError::WrongType) => {
+            return Err(example_error_result(
+                "Error: 'edits' must be a non-empty JSON array string (or array) of file edit objects.",
+                max_bytes,
+            ));
+        }
+    };
+
+    if raw_edits.is_empty() {
+        return Err(corrupted_edits_error(
+            &[CorruptedItem {
+                label: "edits".to_string(),
+                value: Value::Array(Vec::new()),
+                expected: "a non-empty array of edit objects".to_string(),
+            }],
+            max_bytes,
+        ));
+    }
+    if raw_edits.len() > MAX_EDITS_PER_CALL {
+        return Err(ToolOutput::err(format!(
+            "Error: 'edits' supports at most {MAX_EDITS_PER_CALL} file entries per call."
+        )));
+    }
+
+    let mut corrupted_items = Vec::new();
+    let mut invalid_hunk_result: Option<ToolOutput> = None;
+    let mut parsed_edits = Vec::with_capacity(raw_edits.len());
+
+    for (i, raw_entry) in raw_edits.iter().enumerate() {
+        let Some(entry_obj) = raw_entry.as_object() else {
+            corrupted_items.push(CorruptedItem {
+                label: format!("edits[{i}]"),
+                value: raw_entry.clone(),
+                expected: "an edit object".to_string(),
+            });
+            continue;
+        };
+
+        let mut entry_errors =
+            collect_unknown_key_errors(entry_obj, EDIT_ENTRY_KEYS, &[], &[], "");
+        let mut normalized_hunks = Vec::new();
+
+        let path = match entry_obj.get("path") {
+            Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.clone()),
+            _ => None,
+        };
+        let create = match entry_obj.get("create") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                entry_errors.push("'create' must be a string".to_string());
+                None
+            }
+        };
+        let overwrite = parse_bool_field(entry_obj, "overwrite", &mut entry_errors);
+        let delete = parse_bool_field(entry_obj, "delete", &mut entry_errors);
+        let rename_to = match entry_obj.get("renameTo") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.clone()),
+            Some(_) => {
+                entry_errors.push("'renameTo' must be a non-empty string path".to_string());
+                None
+            }
+        };
+
+        let has_other_op = create.is_some() || delete || rename_to.is_some();
+        if let Some(raw_hunks) = entry_obj.get("hunks")
+            && !(raw_hunks.is_null() && has_other_op)
+        {
+            match decode_json_array_or_corrupt(Some(raw_hunks)) {
+                Err(JsonArrayDecodeError::Corrupted(value)) => {
+                    corrupted_items.push(CorruptedItem {
+                        label: format!("edits[{i}].hunks"),
+                        value,
+                        expected: "an array of hunk objects".to_string(),
+                    });
+                    continue;
+                }
+                Err(JsonArrayDecodeError::InvalidJson(detail)) => {
+                    invalid_hunk_result.get_or_insert_with(|| {
+                        example_error_result(
+                            &format!(
+                                "Error: 'edits[{i}].hunks' is not a valid JSON array (0 files modified): {detail}"
+                            ),
+                            max_bytes,
+                        )
+                    });
+                    continue;
+                }
+                Err(JsonArrayDecodeError::WrongType) => {
+                    invalid_hunk_result.get_or_insert_with(|| {
+                        example_error_result(
+                            &format!(
+                                "Error: 'edits[{i}].hunks' must be a JSON array string (or array) of hunk objects (0 files modified)."
+                            ),
+                            max_bytes,
+                        )
+                    });
+                    continue;
+                }
+                Ok(hunk_arr) => {
+                    let mut hunk_corrupted = false;
+                    let mut resolved = Vec::with_capacity(hunk_arr.len());
+                    for (j, raw_hunk) in hunk_arr.iter().enumerate() {
+                        let Some(hunk_obj) = raw_hunk.as_object() else {
+                            corrupted_items.push(CorruptedItem {
+                                label: format!("edits[{i}].hunks[{j}]"),
+                                value: raw_hunk.clone(),
+                                expected: "a hunk object".to_string(),
+                            });
+                            hunk_corrupted = true;
+                            continue;
+                        };
+                        match normalize_edit_hunk(hunk_obj) {
+                            Ok(hunk) => resolved.push(hunk),
+                            Err(errs) => {
+                                entry_errors
+                                    .extend(errs.into_iter().map(|m| format!("hunk #{}: {m}", j + 1)));
+                            }
+                        }
+                    }
+                    if hunk_corrupted {
+                        continue;
+                    }
+                    normalized_hunks = resolved;
+                }
+            }
+        }
+
+        parsed_edits.push(ParsedJsonEdit {
+            path,
+            hunks: normalized_hunks,
+            create,
+            overwrite,
+            delete,
+            rename_to,
+            entry_errors,
+        });
+    }
+
+    if !corrupted_items.is_empty() {
+        return Err(corrupted_edits_error(&corrupted_items, max_bytes));
+    }
+    if let Some(err_out) = invalid_hunk_result {
+        return Err(err_out);
+    }
+    Ok(parsed_edits)
+}

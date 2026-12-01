@@ -1,0 +1,424 @@
+//! AST filter recounting across output modes, candidate pool expansion, and scan caps.
+
+use super::{MockAstAnalyzer, TempWorkspace};
+use crate::parse::types::{SearchQuery, SearchQueryType, TextSearchResult};
+use crate::render::format::format_text_or_regex_section;
+use crate::{SearchRuntimeConfig, run_batch_search};
+use agy_core::AstAnalyzer;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[tokio::test]
+async fn ast_filters_recount_in_count_files_with_matches_and_summary_modes() {
+    let ws = TempWorkspace::new("ast-summary-modes");
+    ws.write_file(
+        "src/only_comment.rs",
+        "// target in comment only\nlet clean = 1;\n",
+    );
+    ws.write_file(
+        "src/def_and_ref.rs",
+        concat!(
+            "fn target() {\n",
+            "    // target note\n",
+            "}\n",
+            "fn run() {\n",
+            "    target();\n",
+            "}\n",
+        ),
+    );
+    ws.write_file(
+        "src/only_ref.rs",
+        concat!(
+            "fn use_it() {\n",
+            "    let s = \"target\";\n",
+            "    target();\n",
+            "}\n",
+        ),
+    );
+
+    let analyzer = Arc::new(MockAstAnalyzer::new());
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "target", "outputMode": "count", "excludeComments": true, "excludeStrings": true },
+                { "type": "text", "pattern": "target", "outputMode": "files_with_matches", "excludeComments": true, "excludeStrings": true, "enclosingRole": "def" },
+                { "type": "text", "pattern": "target", "outputMode": "summary", "excludeComments": true, "excludeStrings": true }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..];
+
+    assert!(q1.contains("(filtered 3 noise)"), "q1:\n{q1}");
+    assert!(!q1.contains("only_comment.rs"), "q1:\n{q1}");
+    assert!(
+        q1.contains("src/def_and_ref.rs: 2 matching lines"),
+        "q1:\n{q1}"
+    );
+    assert!(
+        q1.contains("src/only_ref.rs: 1 matching lines"),
+        "q1:\n{q1}"
+    );
+
+    assert!(
+        q2.contains("(1 def, 0 ref; filtered 2 ref, 3 noise)"),
+        "q2:\n{q2}"
+    );
+    assert!(q2.contains("src/def_and_ref.rs"), "q2:\n{q2}");
+    assert!(!q2.contains("only_comment.rs"), "q2:\n{q2}");
+    assert!(!q2.contains("only_ref.rs"), "q2:\n{q2}");
+
+    assert!(q3.contains("(filtered 3 noise)"), "q3:\n{q3}");
+    assert!(q3.contains("Total: 3 matches across 2 files"), "q3:\n{q3}");
+}
+
+#[tokio::test]
+async fn ast_filter_candidate_pool_expansion_prevents_premature_truncation() {
+    let ws = TempWorkspace::new("ast-pool-expand");
+    ws.write_file(
+        "src/pool.rs",
+        concat!(
+            "// target_tok 1\n",
+            "// target_tok 2\n",
+            "// target_tok 3\n",
+            "// target_tok 4\n",
+            "let first_code = target_tok;\n",
+            "let second_code = target_tok;\n",
+        ),
+    );
+
+    let analyzer = Arc::new(MockAstAnalyzer::new());
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "target_tok", "maxResults": 2, "excludeComments": true }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(out.text.contains("(filtered 4 noise)"), "{}", out.text);
+    assert!(out.text.contains("first_code"), "{}", out.text);
+    assert!(out.text.contains("second_code"), "{}", out.text);
+    assert!(!out.text.contains("[truncated"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn ast_filter_in_loop_reaches_code_past_many_comments_and_rejects_bad_bools() {
+    let ws = TempWorkspace::new("ast-cap-and-strict-bool");
+    // 6 leading comment matches exceed the old 4x candidate cap when maxResults=1;
+    // in-loop AST filtering must keep scanning and find the real code match.
+    ws.write_file(
+        "src/capped.rs",
+        concat!(
+            "// needle 1\n",
+            "// needle 2\n",
+            "// needle 3\n",
+            "// needle 4\n",
+            "// needle 5\n",
+            "// needle 6\n",
+            "let real = needle;\n",
+        ),
+    );
+
+    let analyzer = Arc::new(MockAstAnalyzer::new());
+    let found = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "needle", "maxResults": 1, "excludeComments": true },
+                { "type": "text", "pattern": "needle", "maxResults": 1, "outputMode": "summary", "excludeComments": true }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+    assert!(!found.is_error, "unexpected error: {}", found.text);
+    let mut parts = found.text.split("## Query 2 ");
+    let q1 = parts.next().expect("q1");
+    let q2 = parts.next().expect("q2");
+    assert!(q1.contains("(filtered 6 noise)"), "q1:\n{q1}");
+    assert!(q1.contains("let real = needle;"), "q1:\n{q1}");
+    assert!(!q1.contains("[truncated"), "q1:\n{q1}");
+    assert!(q2.contains("(filtered 6 noise)"), "q2:\n{q2}");
+    assert!(q2.contains("Total: 1 matches across 1 files"), "q2:\n{q2}");
+
+    // Discovery-truncated empty result still reports the scan cap notice cleanly.
+    let mut q_stub = SearchQuery::new(SearchQueryType::Text, "needle");
+    q_stub.exclude_comments = true;
+    let section = format_text_or_regex_section(
+        &q_stub,
+        "## Query 1 [text] needle".to_string(),
+        TextSearchResult {
+            truncated: true,
+            discovery_truncated: true,
+            ..TextSearchResult::default()
+        },
+    );
+    assert!(
+        section
+            .text
+            .contains("no matches among scanned candidates before scan cap reached"),
+        "expected scan cap notice on truncated empty result:\n{}",
+        section.text
+    );
+
+    let bad_bool = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "needle", "excludeComments": 123 },
+                { "type": "text", "pattern": "needle", "excludeStrings": "yes" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        bad_bool.is_error,
+        "expected strict bool rejection:\n{}",
+        bad_bool.text
+    );
+    assert!(
+        bad_bool.text.contains("excludeComments"),
+        "{}",
+        bad_bool.text
+    );
+    assert!(
+        bad_bool.text.contains("excludeStrings"),
+        "{}",
+        bad_bool.text
+    );
+}
+
+#[tokio::test]
+async fn ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches() {
+    let ws = TempWorkspace::new("ast-in-loop-batches");
+    for i in 0..75 {
+        ws.write_file(
+            &format!("src/ref_{i:03}.rs"),
+            &format!(
+                "fn caller_{i:03}() {{\n    target_symbol();\n    target_symbol();\n}}\n"
+            ),
+        );
+    }
+    ws.write_file(
+        "src/zzz_def.rs",
+        concat!(
+            "// target_symbol comment\n",
+            "fn target_symbol() {\n",
+            "    let ok = 1;\n",
+            "}\n",
+        ),
+    );
+
+    let analyzer = Arc::new(MockAstAnalyzer::new());
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "target_symbol", "enclosingRole": "def", "maxResults": 2 },
+                { "type": "text", "pattern": "target_symbol", "outputMode": "files_with_matches", "enclosingRole": "def", "excludeComments": true, "maxResults": 2 },
+                { "type": "text", "pattern": "target_symbol", "outputMode": "count", "enclosingRole": "def", "excludeComments": true, "maxResults": 2 },
+                { "type": "text", "pattern": "target_symbol", "outputMode": "summary", "enclosingRole": "def", "excludeComments": true }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q4_start = out.text.find("## Query 4 ").expect("q4");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..q4_start];
+    let q4 = &out.text[q4_start..];
+
+    assert!(
+        q1.contains("(1 def, 0 ref; filtered 151 ref)"),
+        "q1 header:\n{q1}"
+    );
+    assert!(q1.contains("src/zzz_def.rs"), "q1:\n{q1}");
+    assert!(q1.contains("[def fn target_symbol L2-L4]"), "q1:\n{q1}");
+    assert!(!q1.contains("ref_000.rs"), "q1 leaked ref:\n{q1}");
+    assert!(!q1.contains("[truncated"), "q1 prematurely truncated:\n{q1}");
+
+    assert!(
+        q2.contains("(1 def, 0 ref; filtered 150 ref, 1 noise)"),
+        "q2 header:\n{q2}"
+    );
+    assert!(q2.contains("src/zzz_def.rs"), "q2:\n{q2}");
+    assert!(!q2.contains("ref_000.rs"), "q2 leaked ref:\n{q2}");
+    assert!(!q2.contains("[truncated"), "q2:\n{q2}");
+
+    assert!(
+        q3.contains("(1 def, 0 ref; filtered 150 ref, 1 noise)"),
+        "q3 header:\n{q3}"
+    );
+    assert!(
+        q3.contains("src/zzz_def.rs: 1 matching lines [fn target_symbol (1, def)]"),
+        "q3:\n{q3}"
+    );
+    assert!(!q3.contains("[truncated"), "q3:\n{q3}");
+
+    assert!(
+        q4.contains("(1 def, 0 ref; filtered 150 ref, 1 noise)"),
+        "q4 header:\n{q4}"
+    );
+    assert!(q4.contains("Total: 1 matches across 1 files"), "q4:\n{q4}");
+}
+
+#[tokio::test]
+async fn ast_filter_in_loop_respects_mtime_order_and_truncates_on_surviving_matches() {
+    let ws = TempWorkspace::new("ast-mtime-surviving");
+    ws.write_file("src/a_old_def.rs", "fn probe_fn() {\n    let old = 1;\n}\n");
+    std::thread::sleep(Duration::from_millis(30));
+    for i in 0..5 {
+        ws.write_file(
+            &format!("src/m_ref_{i}.rs"),
+            "fn caller() {\n    probe_fn();\n}\n",
+        );
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    ws.write_file("src/z_new_def.rs", "fn probe_fn() {\n    let new = 2;\n}\n");
+
+    let analyzer = Arc::new(MockAstAnalyzer::new());
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "probe_fn", "enclosingRole": "def", "sortBy": "mtime", "maxResults": 1 }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("src/z_new_def.rs"),
+        "expected newest def first:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("src/a_old_def.rs"),
+        "older def should be truncated at maxResults=1:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("[truncated at 1 matches; 2 files total (1 omitted); omitted dirs: src/ (1)]"),
+        "expected truncation with total files and omitted dirs because a second surviving def exists:\n{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn count_mode_with_enclosing_renders_per_symbol_breakdown() {
+    let ws = TempWorkspace::new("count-enclosing");
+    ws.write_file(
+        "src/def_file.rs",
+        concat!(
+            "fn needle() {\n",
+            "    let x = needle;\n",
+            "}\n",
+            "fn caller() {\n",
+            "    needle();\n",
+            "}\n",
+        ),
+    );
+    ws.write_file(
+        "src/parser.rs",
+        concat!(
+            "let top_use = needle;\n",
+            "fn parse() {\n",
+            "    // needle in comment\n",
+            "    let a = needle;\n",
+            "    let b = needle;\n",
+            "}\n",
+            "fn run() {\n",
+            "    let c = needle;\n",
+            "}\n",
+        ),
+    );
+
+    let analyzer = Arc::new(MockAstAnalyzer::new());
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "needle", "outputMode": "count", "enclosing": true },
+                { "type": "text", "pattern": "needle", "outputMode": "count", "enclosing": true, "excludeComments": true },
+                { "type": "text", "pattern": "needle", "outputMode": "count", "enclosing": true, "maxResults": 1 },
+                { "type": "text", "pattern": "needle", "outputMode": "count" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q4_start = out.text.find("## Query 4 ").expect("q4");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..q4_start];
+    let q4 = &out.text[q4_start..];
+
+    assert!(q1.contains("## Query 1 [text] needle (1 def, 7 ref)"), "q1:\n{q1}");
+    assert!(
+        q1.contains("src/def_file.rs: 3 matching lines [fn needle (2, def), fn caller (1)]"),
+        "q1:\n{q1}"
+    );
+    assert!(
+        q1.contains("src/parser.rs: 5 matching lines [fn parse (3), (top-level) (1), fn run (1)]"),
+        "q1:\n{q1}"
+    );
+
+    assert!(
+        q2.contains("## Query 2 [text] needle (1 def, 6 ref; filtered 1 noise)"),
+        "q2:\n{q2}"
+    );
+    assert!(
+        q2.contains("src/def_file.rs: 3 matching lines [fn needle (2, def), fn caller (1)]"),
+        "q2:\n{q2}"
+    );
+    assert!(
+        q2.contains("src/parser.rs: 4 matching lines [fn parse (2), (top-level) (1), fn run (1)]"),
+        "q2:\n{q2}"
+    );
+
+    assert!(q3.contains("## Query 3 [text] needle (1 def, 2 ref)"), "q3:\n{q3}");
+    assert!(
+        q3.contains("src/def_file.rs: 3 matching lines [fn needle (2, def), fn caller (1)]"),
+        "q3:\n{q3}"
+    );
+    assert!(q3.contains("showing 1 of 2 files"), "q3:\n{q3}");
+
+    assert!(q4.contains("src/def_file.rs: 3 matching lines\n"), "q4:\n{q4}");
+    assert!(!q4.contains("[fn needle"), "q4 without enclosing should omit symbols:\n{q4}");
+}

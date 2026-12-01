@@ -1,0 +1,678 @@
+//! Class-level regression tests for drive-relative paths, sibling external display paths,
+//! LIFO directory rollback, regex path/UNC preservation, anchored/space-step/EOF-after edits,
+//! strict validation, exported schema key constants, and real Tree-sitter `syntaxCheck`.
+
+use super::{TestDir, default_cfg};
+use crate::commit::cas::verify_plans_unchanged_on_disk;
+use crate::commit::transaction::commit_planned_writes_with_hook;
+use crate::parse::validation::prepare_batch_entries;
+use crate::plan::planner::plan_batch_entries;
+use crate::{
+    ApplyEditsRequest, EDIT_ENTRY_KEYS, EditHunk, FileEditInput, HUNK_KEYS, TOP_LEVEL_KEYS,
+    VERIFY_SPEC_KEYS, run_apply_edits, run_apply_edits_request, run_apply_edits_with_provider,
+};
+use agy_core::AstAnalyzer;
+use agy_core::process::find_windows_git_bash;
+use agy_outline::TreeSitterAstAnalyzer;
+use serde_json::json;
+use std::fs;
+use std::io;
+use std::sync::Arc;
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
+    let dir = TestDir::new("drive-relative");
+    let existing = dir.path().join("ok.txt");
+    fs::write(&existing, "hello = 1\n").expect("seed ok.txt");
+
+    // 1. Drive-relative `path` variants rejected without side effects.
+    for bad_path in ["/src/index.ts", r"\src\index.ts", "D:foo.txt"] {
+        let out = run_apply_edits(
+            json!({
+                "edits": [{ "path": bad_path, "create": "nope\n" }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("Windows drive-relative path"),
+            "expected drive-relative error for path {bad_path:?}, got: {}",
+            out.text
+        );
+    }
+
+    // 2. Drive-relative `renameTo` variants rejected without moving source.
+    for bad_ren in ["/dst/index.ts", r"\dst\index.ts", "D:renamed.txt"] {
+        let out = run_apply_edits(
+            json!({
+                "edits": [{ "path": "ok.txt", "renameTo": bad_ren }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("Windows drive-relative path"),
+            "expected drive-relative error for renameTo {bad_ren:?}, got: {}",
+            out.text
+        );
+        assert!(existing.exists(), "source must remain after rejected rename");
+    }
+
+    // 3. Drive-relative `verify.cwd` rejected without writing edits.
+    let bad_verify_cwd = run_apply_edits(
+        json!({
+            "edits": [{ "path": "ok.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }],
+            "verify": { "command": "echo hi", "cwd": "/src" }
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        bad_verify_cwd.is_error && bad_verify_cwd.text.contains("Windows drive-relative path"),
+        "expected drive-relative error for verify.cwd, got: {}",
+        bad_verify_cwd.text
+    );
+    assert_eq!(fs::read_to_string(&existing).expect("read"), "hello = 1\n");
+
+    // 4. MSYS `/<drive>/...` absolute path continues to work after normalization.
+    let abs_str = existing.to_string_lossy().replace('\\', "/");
+    let bytes = abs_str.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let msys_path = format!("/{drive}{}", &abs_str[2..]);
+        let msys_out = run_apply_edits(
+            json!({
+                "edits": [{
+                    "path": msys_path,
+                    "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }]
+                }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(!msys_out.is_error, "MSYS path must succeed: {}", msys_out.text);
+        assert_eq!(fs::read_to_string(&existing).expect("read"), "hello = 2\n");
+    }
+}
+
+#[tokio::test]
+async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_effort_and_cas() {
+    let root = TestDir::new("sibling-external");
+    let workspace = root.path().join("workspace");
+    let pkg_a = root.path().join("pkg-a");
+    let pkg_b = root.path().join("pkg-b");
+    fs::create_dir_all(workspace.join("src")).expect("mkdir workspace/src");
+    fs::create_dir_all(&pkg_a).expect("mkdir pkg-a");
+    fs::create_dir_all(&pkg_b).expect("mkdir pkg-b");
+
+    let file_in = workspace.join("src").join("index.ts");
+    let file_a = pkg_a.join("index.ts");
+    let file_b = pkg_b.join("index.ts");
+    fs::write(&file_in, "export const w = 1;\n").expect("seed workspace");
+    fs::write(&file_a, "export const a = 1;\n").expect("seed pkg-a");
+    fs::write(&file_b, "export const b = 1;\n").expect("seed pkg-b");
+
+    // 1. Editing sibling external files + in-workspace file preserves distinct display & diff headers.
+    let out = run_apply_edits(
+        json!({
+            "showDiff": true,
+            "edits": [
+                { "path": "src/index.ts", "hunks": [{ "target": "w = 1", "replacement": "w = 2" }] },
+                { "path": "../pkg-a/index.ts", "hunks": [{ "target": "a = 1", "replacement": "a = 2" }] },
+                { "path": "../pkg-b/index.ts", "hunks": [{ "target": "b = 1", "replacement": "b = 2" }] }
+            ]
+        }),
+        &workspace,
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "sibling edit failed: {}", out.text);
+    assert!(out.text.contains("- src/index.ts:"), "workspace path drifted: {}", out.text);
+    assert!(out.text.contains("- ../pkg-a/index.ts:"), "pkg-a display collided: {}", out.text);
+    assert!(out.text.contains("- ../pkg-b/index.ts:"), "pkg-b display collided: {}", out.text);
+    assert!(out.text.contains("a/../pkg-a/index.ts"), "pkg-a diff header missing: {}", out.text);
+    assert!(out.text.contains("a/../pkg-b/index.ts"), "pkg-b diff header missing: {}", out.text);
+
+    // 2. bestEffort distinguishes failed external sibling from applied external sibling.
+    let partial = run_apply_edits(
+        json!({
+            "bestEffort": true,
+            "edits": [
+                { "path": "../pkg-a/index.ts", "hunks": [{ "target": "a = 2", "replacement": "a = 3" }] },
+                { "path": "../pkg-b/index.ts", "hunks": [{ "target": "missing_target", "replacement": "x" }] }
+            ]
+        }),
+        &workspace,
+        default_cfg(),
+    )
+    .await;
+    assert!(partial.is_error);
+    assert!(partial.text.contains("../pkg-a/index.ts"));
+    assert!(partial.text.contains("../pkg-b/index.ts"));
+    assert_eq!(fs::read_to_string(&file_a).expect("read a"), "export const a = 3;\n");
+    assert_eq!(fs::read_to_string(&file_b).expect("read b"), "export const b = 2;\n");
+
+    // 3. CAS conflicts on both sibling external files report BOTH distinct paths (not deduped to `index.ts`).
+    let args = json!({
+        "edits": [
+            { "path": "../pkg-a/index.ts", "hunks": [{ "target": "a = 3", "replacement": "a = 4" }] },
+            { "path": "../pkg-b/index.ts", "hunks": [{ "target": "b = 2", "replacement": "b = 3" }] }
+        ]
+    });
+    let batch = prepare_batch_entries(&args, &workspace, default_cfg()).expect("prepare");
+    let (plans, errs) = plan_batch_entries(&batch.all_entries);
+    assert!(errs.is_empty(), "plan errs: {errs:?}");
+    fs::write(&file_a, "export const a = 99;\n").expect("mutate a");
+    fs::write(&file_b, "export const b = 99;\n").expect("mutate b");
+
+    let cas = verify_plans_unchanged_on_disk(plans);
+    assert_eq!(cas.stale_count, 2);
+    assert_eq!(cas.errors.len(), 2, "both sibling CAS conflicts must be kept: {:?}", cas.errors);
+    assert!(cas.errors.iter().any(|e| e.contains("../pkg-a/index.ts")));
+    assert!(cas.errors.iter().any(|e| e.contains("../pkg-b/index.ts")));
+}
+
+#[tokio::test]
+async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_file() {
+    let dir = TestDir::new("lifo-dir-rollback");
+    let config_path = dir.path().join("config");
+    let fail_path = dir.path().join("zzz_fail.txt");
+    fs::write(&config_path, "original-config-file\n").expect("seed config");
+    fs::write(&fail_path, "orig-fail\n").expect("seed zzz_fail.txt");
+
+    // 1. Phase 2 commit failure after `delete config` + `create config/default.toml`.
+    let args = json!({
+        "edits": [
+            { "path": "config", "delete": true },
+            { "path": "config/default.toml", "create": "mode = 'strict'\n" },
+            { "path": "zzz_fail.txt", "hunks": [{ "target": "orig-fail", "replacement": "new-fail" }] }
+        ]
+    });
+    let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errs) = plan_batch_entries(&batch.all_entries);
+    assert!(errs.is_empty(), "plan errors: {errs:?}");
+
+    let err = commit_planned_writes_with_hook(&plans, |target| {
+        if target
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == "zzz_fail.txt")
+        {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected commit failure",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .expect_err("expected injected failure");
+    assert!(err.rollback_failures.is_empty(), "rollback failed: {err}");
+    assert!(config_path.is_file(), "original config must be restored as regular file");
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("read restored config"),
+        "original-config-file\n"
+    );
+    assert_eq!(fs::read_to_string(&fail_path).expect("read fail"), "orig-fail\n");
+
+    // 2. End-to-end `rollbackOnVerifyFail: true` also removes `config/` dir before restoring `config` file.
+    let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+        "echo verify-boom 1>&2 & exit /b 1"
+    } else {
+        "echo verify-boom >&2; exit 1"
+    };
+    let rb_out = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "config", "delete": true },
+                { "path": "config/default.toml", "create": "mode = 'strict'\n" }
+            ],
+            "verify": fail_cmd,
+            "rollbackOnVerifyFail": true
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(rb_out.is_error, "expected verify rollback error: {}", rb_out.text);
+    assert!(
+        rb_out.text.contains("rolled back 2 file(s) to pre-edit state. [effects: none]"),
+        "expected clean rollback summary: {}",
+        rb_out.text
+    );
+    assert!(config_path.is_file(), "config file must be restored after verify rollback");
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("read restored config after verify"),
+        "original-config-file\n"
+    );
+}
+
+#[tokio::test]
+async fn regex_replacement_preserves_windows_paths_and_unc_ips() {
+    let dir = TestDir::new("regex-win-paths");
+    let file = dir.path().join("paths.ts");
+    fs::write(
+        &file,
+        "let dataDir = OLD;\nlet share = OLD_UNC;\nlet year = OLD_RAW;\nlet pair = (alpha, beta);\n",
+    )
+    .expect("seed paths.ts");
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "paths.ts",
+                "hunks": [
+                    {
+                        "target": r"let (\w+) = OLD;",
+                        "replacement": r#"const $1 = "C:\\2026\\data";"#,
+                        "regex": true
+                    },
+                    {
+                        "target": r"let (\w+) = OLD_UNC;",
+                        "replacement": r#"const $1 = "\\\\10.0.0.1\\share\\1";"#,
+                        "regex": true
+                    },
+                    {
+                        "target": r"let (\w+) = OLD_RAW;",
+                        "replacement": r#"const \1 = "D:\2026\data" + "\\\\10.0.0.1\\share";"#,
+                        "regex": true
+                    },
+                    {
+                        "target": r"let pair = \((\w+), (\w+)\);",
+                        "replacement": r"let \\1 = \1 + \2 + \\3;",
+                        "regex": true
+                    }
+                ]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "regex path preservation failed: {}", out.text);
+    assert_eq!(
+        fs::read_to_string(&file).expect("read paths.ts"),
+        "const dataDir = \"C:\\\\2026\\\\data\";\n\
+         const share = \"\\\\\\\\10.0.0.1\\\\share\\\\1\";\n\
+         const year = \"D:\\2026\\data\" + \"\\\\\\\\10.0.0.1\\\\share\";\n\
+         let \\1 = alpha + beta + \\\\3;\n"
+    );
+}
+
+#[tokio::test]
+async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_blank_line() {
+    let dir = TestDir::new("anchored-reindent-eof");
+
+    // 1. `endTarget` + `ignoreIndentation: true` reindents indented Python block (search & locked modes).
+    let py = dir.path().join("worker.py");
+    fs::write(
+        &py,
+        "class Worker:\n    def run(self, flag):\n        if flag:\n            old_a()\n            old_b()\n        return True\n",
+    )
+    .expect("seed worker.py");
+
+    let py_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "worker.py",
+                "hunks": [{
+                    "target": "if flag:",
+                    "endTarget": "old_b()",
+                    "ignoreIndentation": true,
+                    "replacement": "if flag:\n  new_a()\n  if nested:\n    new_b()"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!py_out.is_error, "endTarget reindent err: {}", py_out.text);
+    assert!(py_out.text.contains("indent-adjusted"), "missing note: {}", py_out.text);
+    assert_eq!(
+        fs::read_to_string(&py).expect("read worker.py"),
+        "class Worker:\n    def run(self, flag):\n        if flag:\n            new_a()\n            if nested:\n                new_b()\n        return True\n"
+    );
+
+    // 2. Space-step scaling for single-target `ignoreIndentation: true` (4->2 spaces and JSDoc safety).
+    let ts = dir.path().join("two_space.ts");
+    fs::write(
+        &ts,
+        "/**\n * doc line\n */\nexport function demo(ok: boolean) {\n  if (ok) {\n    runOld();\n  }\n}\n",
+    )
+    .expect("seed two_space.ts");
+
+    let ts_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "two_space.ts",
+                "hunks": [{
+                    "target": "if (ok) {\n    runOld();\n}",
+                    "replacement": "if (ok) {\n    runNew();\n    if (deep) {\n        runDeep();\n    }\n}",
+                    "ignoreIndentation": true
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!ts_out.is_error, "space-step scaling err: {}", ts_out.text);
+    assert_eq!(
+        fs::read_to_string(&ts).expect("read two_space.ts"),
+        "/**\n * doc line\n */\nexport function demo(ok: boolean) {\n  if (ok) {\n    runNew();\n    if (deep) {\n      runDeep();\n    }\n  }\n}\n"
+    );
+
+    // 3. `insert: "after"` on EOF without trailing newline preserves intentional leading blank line.
+    let eof_file = dir.path().join("no_eof_nl.rs");
+    fs::write(&eof_file, "fn foo() {}").expect("seed no_eof_nl.rs");
+
+    let eof_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "no_eof_nl.rs",
+                "hunks": [{
+                    "target": "fn foo() {}",
+                    "replacement": "\nfn bar() {}",
+                    "insert": "after"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!eof_out.is_error, "eof insert after err: {}", eof_out.text);
+    assert_eq!(
+        fs::read_to_string(&eof_file).expect("read no_eof_nl.rs"),
+        "fn foo() {}\n\nfn bar() {}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_case_only_rename_without_hunks_rejects_readonly_file() {
+    use std::path::Path;
+
+    fn set_readonly(path: &Path, readonly: bool) {
+        let mut perms = fs::metadata(path).expect("meta").permissions();
+        perms.set_readonly(readonly);
+        fs::set_permissions(path, perms).expect("set_permissions");
+    }
+
+    let dir = TestDir::new("readonly-case-rename");
+    let orig = dir.path().join("ReadOnly.txt");
+    fs::write(&orig, "locked\r\n").expect("seed ReadOnly.txt");
+    set_readonly(&orig, true);
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{ "path": "ReadOnly.txt", "renameTo": "readonly.txt" }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+
+    let still_ro = fs::metadata(&orig).expect("meta").permissions().readonly();
+    set_readonly(&orig, false);
+
+    assert!(out.is_error, "case-only rename of read-only file must fail");
+    assert!(still_ro, "read-only attribute must remain intact");
+    assert!(out.text.contains("[effects: none]"), "unexpected err: {}", out.text);
+    for entry in fs::read_dir(dir.path()).expect("read_dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".agy-bak") && !name.contains(".agy-tmp"),
+            "must not leak temp/backup file: {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_verify() {
+    let dir = TestDir::new("strict-params");
+    let file = dir.path().join("app.txt");
+    fs::write(&file, "hello = 1\n").expect("seed app.txt");
+
+    // 1. Invalid verifyTimeoutSec and verify.timeoutSec rejected without modifying disk.
+    for bad_timeout in [json!(0), json!(-5), json!(1.5), json!("30"), json!(true)] {
+        let top = run_apply_edits(
+            json!({
+                "verifyTimeoutSec": bad_timeout,
+                "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            top.is_error && top.text.contains("verifyTimeoutSec") && top.text.contains("[effects: none]"),
+            "expected invalid verifyTimeoutSec for {bad_timeout}: {}",
+            top.text
+        );
+
+        let nested = run_apply_edits(
+            json!({
+                "verify": { "command": "echo ok", "timeoutSec": bad_timeout },
+                "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            nested.is_error && nested.text.contains("verify.timeoutSec") && nested.text.contains("[effects: none]"),
+            "expected invalid verify.timeoutSec for {bad_timeout}: {}",
+            nested.text
+        );
+    }
+
+    // 2. Typed request also rejects verify_timeout_sec = Some(0).
+    let typed_zero = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "app.txt".to_string(),
+                hunks: vec![EditHunk {
+                    target: "hello = 1".to_string(),
+                    replacement: "hello = 2".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            verify_timeout_sec: Some(0),
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(typed_zero.is_error && typed_zero.text.contains("verifyTimeoutSec"));
+
+    // 3. `regexFlags` without `regex: true` rejected in both JSON and typed paths.
+    let bad_flags_json = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "app.txt",
+                "hunks": [{ "target": "hello = 1", "replacement": "hello = 2", "regexFlags": "i" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        bad_flags_json.is_error
+            && bad_flags_json.text.contains("'regexFlags' requires 'regex: true'"),
+        "unexpected regexFlags error: {}",
+        bad_flags_json.text
+    );
+
+    let bad_flags_typed = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "app.txt".to_string(),
+                hunks: vec![EditHunk {
+                    target: "hello = 1".to_string(),
+                    replacement: "hello = 2".to_string(),
+                    regex: false,
+                    regex_flags: Some("i".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        bad_flags_typed.is_error
+            && bad_flags_typed.text.contains("'regexFlags' requires 'regex: true'"),
+        "unexpected typed regexFlags error: {}",
+        bad_flags_typed.text
+    );
+
+    // 4. Empty or whitespace-only `verify` string rejected; `verify: null` allowed.
+    for blank_verify in ["", "   \t "] {
+        let blank = run_apply_edits(
+            json!({
+                "verify": blank_verify,
+                "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            blank.is_error && blank.text.contains("'verify'") && blank.text.contains("[effects: none]"),
+            "expected blank verify rejection for {blank_verify:?}: {}",
+            blank.text
+        );
+    }
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "hello = 1\n");
+
+    let null_verify = run_apply_edits(
+        json!({
+            "verify": null,
+            "edits": [{
+                "path": "app.txt",
+                "hunks": [{ "target": "hello = 1", "replacement": "hello = 2", "regexFlags": null }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!null_verify.is_error, "null verify/regexFlags must succeed: {}", null_verify.text);
+    assert_eq!(fs::read_to_string(&file).expect("updated"), "hello = 2\n");
+}
+
+#[tokio::test]
+async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
+    assert!(TOP_LEVEL_KEYS.contains(&"verifyTimeoutSec"));
+    assert!(EDIT_ENTRY_KEYS.contains(&"renameTo"));
+    assert!(HUNK_KEYS.contains(&"endTarget"));
+    assert!(VERIFY_SPEC_KEYS.contains(&"timeoutSec"));
+
+    let dir = TestDir::new("real-ts-syntax");
+    let rs_file = dir.path().join("lib.rs");
+    let ts_file = dir.path().join("mod.ts");
+    let orig_rs = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+    let orig_ts = "export function greet(name: string): string {\n  return name;\n}\n";
+    fs::write(&rs_file, orig_rs).expect("seed lib.rs");
+    fs::write(&ts_file, orig_ts).expect("seed mod.ts");
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. Valid edit passes real Tree-sitter strict check cleanly.
+    let ok = run_apply_edits_with_provider(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "lib.rs",
+                "hunks": [{ "target": "a + b", "replacement": "a.saturating_add(b)" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(!ok.is_error, "valid rust edit failed strict check: {}", ok.text);
+    assert!(!ok.text.contains("Syntax warnings"));
+
+    // 2. Broken TypeScript edit is blocked under `strict` without touching disk.
+    let strict_err = run_apply_edits_with_provider(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "mod.ts",
+                "hunks": [{ "target": "  return name;\n}", "replacement": "  return name + ;" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(strict_err.is_error, "broken TS must fail strict mode");
+    assert!(
+        strict_err.text.contains("Syntax check failed (strict) [effects: none]:")
+            && strict_err.text.contains("mod.ts:"),
+        "unexpected strict Tree-sitter output: {}",
+        strict_err.text
+    );
+    assert_eq!(fs::read_to_string(&ts_file).expect("unchanged ts"), orig_ts);
+
+    // 3. Broken Rust edit under `warn` writes to disk and emits real Tree-sitter warnings.
+    let warn_out = run_apply_edits_with_provider(
+        json!({
+            "syntaxCheck": "warn",
+            "edits": [{
+                "path": "lib.rs",
+                "hunks": [{ "target": "    a.saturating_add(b)\n}", "replacement": "    let x = ;\n}" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(!warn_out.is_error, "warn mode must still apply: {}", warn_out.text);
+    assert!(
+        warn_out.text.contains("Syntax warnings (") && warn_out.text.contains("lib.rs:"),
+        "expected real Tree-sitter warning: {}",
+        warn_out.text
+    );
+
+    // 4. Delta filtering with real Tree-sitter ignores pre-existing syntax error on unrelated edit.
+    let legacy = dir.path().join("legacy.rs");
+    fs::write(&legacy, "pub fn ok() -> i32 { 1 }\npub fn broken() { let y = ; }\n")
+        .expect("seed legacy.rs");
+    let delta_ok = run_apply_edits_with_provider(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "legacy.rs",
+                "hunks": [{ "target": "pub fn ok() -> i32 { 1 }", "replacement": "pub fn ok() -> i32 { 2 }" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer),
+    )
+    .await;
+    assert!(
+        !delta_ok.is_error,
+        "pre-existing real Tree-sitter error must not fail clean delta edit: {}",
+        delta_ok.text
+    );
+}

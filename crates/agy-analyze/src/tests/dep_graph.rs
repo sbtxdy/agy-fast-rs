@@ -1,0 +1,458 @@
+use super::TempDirGuard;
+use crate::dep_graph::graph::tarjan_scc;
+use crate::{
+    AnalyzeRuntimeConfig, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS,
+    run_dep_graph, run_dep_graph_request,
+};
+use agy_outline::TreeSitterAstAnalyzer;
+use serde_json::json;
+use std::sync::Arc;
+
+#[test]
+fn tarjan_scc_identifies_cycles_and_singletons() {
+    // 0 -> 1 -> 2 -> 0 (cycle), 2 -> 3 (acyclic tail), 4 -> 4 (self-loop)
+    let adj = vec![vec![1], vec![2], vec![0, 3], vec![], vec![4]];
+    let mut sccs = tarjan_scc(5, &adj);
+    for c in &mut sccs {
+        c.sort_unstable();
+    }
+    sccs.sort();
+    assert_eq!(sccs, vec![vec![0, 1, 2], vec![3], vec![4]]);
+}
+
+#[tokio::test]
+async fn dep_graph_handles_ts_cycles_paths_depth_and_external_deps() {
+    let dir = TempDirGuard::new("dep-graph-ts");
+    dir.write(
+        "tsconfig.json",
+        r#"{
+  // JSONC comment with trailing comma
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+    },
+  },
+}
+"#,
+    );
+    dir.write(
+        "src/a.ts",
+        "\
+import { bVal } from './b';
+import React from 'react';
+export const aVal = bVal + 1;
+export const view = React;
+",
+    );
+    dir.write(
+        "src/b.ts",
+        "\
+import { aVal } from './a.js';
+import { helper } from '@/utils/helper';
+export const bVal = aVal + helper();
+",
+    );
+    dir.write(
+        "src/utils/helper.ts",
+        "export function helper(): number { return 42; }\n",
+    );
+    dir.write(
+        "src/entry.ts",
+        "import { aVal } from './a';\nconsole.log(aVal);\n",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    let both = run_dep_graph(
+        json!({
+            "paths": ["src/a.ts"],
+            "direction": "both",
+            "depth": 1,
+            "detectCycles": true,
+            "includeExternal": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!both.is_error, "unexpected error: {}", both.text);
+    assert!(
+        both.text.contains("Upstream (deps) (1): src/b.ts"),
+        "expected upstream src/b.ts, got:\n{}",
+        both.text
+    );
+    assert!(
+        both.text
+            .contains("Downstream (rdeps) (2): src/b.ts, src/entry.ts"),
+        "expected downstream src/b.ts and src/entry.ts, got:\n{}",
+        both.text
+    );
+    assert!(
+        both.text.contains("External (1): react"),
+        "expected external react, got:\n{}",
+        both.text
+    );
+    assert!(
+        both.text
+            .contains("[focus] src/a.ts -> src/b.ts -> src/a.ts"),
+        "expected focus cycle a -> b -> a, got:\n{}",
+        both.text
+    );
+
+    // Multi-hop `deps` without cycle detection (exercises lazy BFS path).
+    let deps_deep = run_dep_graph(
+        json!({
+            "paths": ["src/entry.ts"],
+            "direction": "deps",
+            "depth": 3,
+            "detectCycles": false
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!deps_deep.is_error, "unexpected error: {}", deps_deep.text);
+    assert!(deps_deep.text.contains("[d1] src/a.ts"), "{}", deps_deep.text);
+    assert!(deps_deep.text.contains("[d2] src/b.ts"), "{}", deps_deep.text);
+    assert!(
+        deps_deep.text.contains("[d3] src/utils/helper.ts"),
+        "{}",
+        deps_deep.text
+    );
+    assert!(!deps_deep.text.contains("Downstream (rdeps)"));
+    assert!(deps_deep.text.contains("Cycles: skipped"));
+
+    // Multi-hop `rdeps` back from helper.ts -> b.ts -> a.ts -> entry.ts.
+    let rdeps = run_dep_graph(
+        json!({
+            "paths": ["src/utils/helper.ts"],
+            "direction": "rdeps",
+            "depth": 3,
+            "detectCycles": false
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!rdeps.is_error, "unexpected error: {}", rdeps.text);
+    assert!(rdeps.text.contains("[d1] src/b.ts"), "{}", rdeps.text);
+    assert!(rdeps.text.contains("[d2] src/a.ts"), "{}", rdeps.text);
+    assert!(rdeps.text.contains("[d3] src/entry.ts"), "{}", rdeps.text);
+    assert!(!rdeps.text.contains("Upstream (deps)"));
+
+    // Budget enforcement check.
+    let tight = AnalyzeRuntimeConfig {
+        inline_max_bytes: 1_024,
+        call_timeout_secs: 30,
+        workspace_engine: None,
+    };
+    let budgeted = run_dep_graph(
+        json!({
+            "paths": ["src"],
+            "direction": "both",
+            "depth": 2,
+            "maxChars": 1_000
+        }),
+        dir.path(),
+        tight,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!budgeted.is_error);
+    assert!(budgeted.text.len() <= 1_024);
+    assert!(budgeted.text.chars().count() <= 1_000);
+
+    // Corrupted argument & invalid direction checks.
+    let corrupted = run_dep_graph(
+        json!({ "paths": true }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(corrupted.is_error);
+    assert!(corrupted.text.contains("serialization corruption"));
+
+    let bad_dir = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "sideways" }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(bad_dir.is_error);
+}
+
+#[tokio::test]
+async fn dep_graph_excludes_rust_mod_tree_and_inline_test_super_from_false_cycles() {
+    let dir = TempDirGuard::new("dep-graph-rust-cycles");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    dir.write(
+        "src/lib.rs",
+        "\
+pub mod child;
+pub mod leaf;
+pub mod peer_a;
+pub mod peer_b;
+
+pub struct SharedCfg;
+",
+    );
+    dir.write(
+        "src/child.rs",
+        "\
+use crate::SharedCfg;
+
+pub fn make_cfg() -> SharedCfg {
+    SharedCfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ok() { let _ = make_cfg(); }
+}
+",
+    );
+    dir.write(
+        "src/leaf.rs",
+        "\
+pub fn val() -> i32 { 42 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ok() { assert_eq!(val(), 42); }
+}
+",
+    );
+    dir.write(
+        "src/peer_a.rs",
+        "use crate::peer_b::b_val;\npub fn a_val() -> i32 { b_val() + 1 }\n",
+    );
+    dir.write(
+        "src/peer_b.rs",
+        "use crate::peer_a::a_val;\npub fn b_val() -> i32 { a_val() - 1 }\n",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let out = run_dep_graph(
+        json!({
+            "paths": ["src/lib.rs", "src/leaf.rs"],
+            "direction": "both",
+            "depth": 1,
+            "detectCycles": true,
+            "includeExternal": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    // `lib.rs` still shows its declared `mod` children in Upstream (deps),
+    // but `leaf.rs` (only `mod tests { use super::*; }`) must NOT appear as a downstream dep of `lib.rs`.
+    assert!(
+        out.text.contains(
+            "Upstream (deps) (4): src/child.rs, src/leaf.rs, src/peer_a.rs, src/peer_b.rs"
+        ),
+        "expected mod declarations in lib.rs upstream deps, got:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Downstream (rdeps) (1): src/child.rs"),
+        "only child.rs explicitly imports from lib.rs (leaf.rs inline super::* must not), got:\n{}",
+        out.text
+    );
+    // Genuine sibling mutual `use` cycle is still reported, while parent `mod` <-> child `use crate::` is not.
+    assert!(
+        out.text.contains("## Cycles (1 detected)")
+            && out.text.contains("src/peer_a.rs -> src/peer_b.rs -> src/peer_a.rs"),
+        "expected exactly the real sibling use cycle, got:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("src/child.rs -> src/lib.rs")
+            && !out.text.contains("src/leaf.rs -> src/lib.rs"),
+        "must not report Rust mod tree or inline super::* as cycles, got:\n{}",
+        out.text
+    );
+    // Same-file `self::` / `super::*` must not pollute External deps.
+    assert!(
+        !out.text.contains("self::") && !out.text.contains("super::"),
+        "internal Rust paths must not leak into External deps, got:\n{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_request_enforces_constraints_and_runs_typed_request() {
+    let dir = TempDirGuard::new("dep-graph-typed-req");
+    dir.write("src/a.ts", "import { b } from './b';\nexport const a = b;\n");
+    dir.write("src/b.ts", "export const b = 1;\n");
+
+    let cfg = AnalyzeRuntimeConfig::default();
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    // Empty paths and oversized path lists must be rejected even when bypassing JSON parsing.
+    let empty = run_dep_graph_request(DepGraphRequest::default(), dir.path(), cfg, analyzer.clone())
+        .await;
+    assert!(empty.is_error);
+
+    let too_many = run_dep_graph_request(
+        DepGraphRequest {
+            paths: (0..=MAX_DEP_GRAPH_PATHS).map(|i| format!("src/f{i}.ts")).collect(),
+            ..Default::default()
+        },
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(too_many.is_error && too_many.text.contains("limit exceeded"));
+
+    // Depth outside [MIN_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_DEPTH] must be clamped cleanly.
+    let ok = run_dep_graph_request(
+        DepGraphRequest {
+            paths: vec!["src/a.ts".to_string()],
+            direction: DepDirection::Deps,
+            depth: 99,
+            detect_cycles: false,
+            include_external: false,
+            max_chars: None,
+        },
+        dir.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(!ok.is_error, "unexpected error: {}", ok.text);
+    assert!(
+        ok.text.contains(&format!("depth: {MAX_DEP_GRAPH_DEPTH}")),
+        "expected depth clamped to {MAX_DEP_GRAPH_DEPTH}, got:\n{}",
+        ok.text
+    );
+    assert!(ok.text.contains("Upstream (deps) (1): src/b.ts"), "{}", ok.text);
+}
+
+#[tokio::test]
+async fn dep_graph_skips_non_code_and_lockfiles_in_scan_and_dir_focus() {
+    let dir = TempDirGuard::new("dep-graph-skip-non-code");
+    dir.write("src/a.ts", "import { b } from './b';\nexport const a = b;\n");
+    dir.write("src/b.ts", "export const b = 1;\n");
+    dir.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    dir.write("Cargo.lock", "version = 3\n");
+    dir.write("package-lock.json", "{\"name\":\"demo\"}\n");
+    dir.write("README.md", "# Demo\n");
+    dir.write("config.json", "{\"ok\":true}\n");
+    dir.write("settings.yaml", "key: value\n");
+
+    let out = run_dep_graph(
+        json!({
+            "paths": ["."],
+            "direction": "both",
+            "depth": 1,
+            "detectCycles": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("Scanned: 2 files | Focus: 2 files"),
+        "expected only 2 TS files scanned and focused, got:\n{}",
+        out.text
+    );
+    for noise in [
+        "Cargo.lock",
+        "Cargo.toml",
+        "package-lock.json",
+        "README.md",
+        "config.json",
+        "settings.yaml",
+    ] {
+        assert!(
+            !out.text.contains(noise),
+            "non-code/lockfile '{noise}' must not pollute dep_graph output:\n{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_preserves_cycles_and_compacts_deep_hops_under_tight_budget() {
+    let dir = TempDirGuard::new("dep-graph-budget-cycles");
+    dir.write(
+        "packages/mod/src/cycle_a.ts",
+        "import { b } from './cycle_b';\nexport const a = b + 1;\n",
+    );
+    dir.write(
+        "packages/mod/src/cycle_b.ts",
+        "import { a } from './cycle_a';\nexport const b = a + 1;\n",
+    );
+    for i in 0..16 {
+        let next = if i + 1 < 16 {
+            format!("import {{ v{} }} from './node_{:02}';\n", i + 1, i + 1)
+        } else {
+            "import { a } from './cycle_a';\n".to_string()
+        };
+        let body = if i + 1 < 16 {
+            format!("export const v{i} = v{} + 1;\n", i + 1)
+        } else {
+            format!("export const v{i} = a + 1;\n")
+        };
+        dir.write(&format!("packages/mod/src/node_{i:02}.ts"), &format!("{next}{body}"));
+    }
+
+    let cap = 1_400usize;
+    let out = run_dep_graph(
+        json!({
+            "paths": ["packages/mod/src"],
+            "direction": "both",
+            "depth": 2,
+            "detectCycles": true,
+            "maxChars": cap
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig {
+            inline_max_bytes: cap,
+            call_timeout_secs: 30,
+            workspace_engine: None,
+        },
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.len() <= cap && out.text.chars().count() <= cap,
+        "output exceeded cap {cap}: len={}, chars={}\n{}",
+        out.text.len(),
+        out.text.chars().count(),
+        out.text
+    );
+    assert!(
+        out.text.contains("## Cycles (1 detected)")
+            && out.text.contains("packages/mod/src/cycle_a.ts -> packages/mod/src/cycle_b.ts -> packages/mod/src/cycle_a.ts"),
+        "expected Cycles section preserved under tight budget:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("## Focus Nodes\n[Base: \"packages/mod/src\"]"),
+        "expected compact common base header in Focus Nodes:\n{}",
+        out.text
+    );
+}
