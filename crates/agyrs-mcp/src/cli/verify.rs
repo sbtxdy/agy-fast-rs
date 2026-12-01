@@ -1,11 +1,11 @@
 //! `agyrs verify` CLI subcommand adapter.
 
 use super::CliOutcome;
-use super::common::{
+use super::help::subcommand_help_text;
+use super::options::{
     CLI_MAX_BYTES_CEILING, join_shell_tokens, parse_int_flag, resolve_cli_cwd, split_flag,
     take_value,
 };
-use super::help::subcommand_help_text;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
     resolve_inline_max_bytes,

@@ -3,7 +3,7 @@
 use super::callers::{CallerReport, MAX_CALLER_SCAN_SYMBOLS};
 use super::diff_parse::FileDiffStatus;
 use super::symbols::{FileImpactSummary, SymbolChange, SymbolChangeKind};
-use crate::common::{DualBudget, format_preview_list, pack_lines_with_footer};
+use crate::workspace_io::{DualBudget, format_preview_list, pack_lines_with_footer};
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::paths::extract_common_base_dir;
 use std::fmt::Write as _;

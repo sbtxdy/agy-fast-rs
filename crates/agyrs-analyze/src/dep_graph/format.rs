@@ -2,7 +2,7 @@
 
 use super::graph::{DepGraphView, DetectedCycle, bfs_layers};
 use super::{DepDirection, DepGraphOpts};
-use crate::common::{DualBudget, pack_lines_with_footer};
+use crate::workspace_io::{DualBudget, pack_lines_with_footer};
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::paths::extract_common_base_dir;
 use std::collections::BTreeSet;

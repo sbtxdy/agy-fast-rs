@@ -2,7 +2,7 @@
 //! and bare/subpath workspace package import resolution.
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, WildcardPattern, push_unique_str};
-use crate::common::read_bounded_text;
+use crate::workspace_io::read_bounded_text;
 use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, join_posix, normalize_rel_posix};
 use agyrs_core::toml::strip_toml_comment;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};

@@ -7,17 +7,17 @@
 //! for terminal, script, and Skills+CLI usage.
 
 mod apply;
-mod common;
 mod dep_graph;
 mod diff_impact;
 mod help;
+mod options;
 mod outline;
 mod search;
 mod snapshot;
 mod verify;
 
-pub use common::{CliOutcome, split_flag};
 pub use help::{root_help_text, subcommand_help_text};
+pub use options::{CliOutcome, split_flag};
 
 use crate::tools::TOOL_SPECS;
 

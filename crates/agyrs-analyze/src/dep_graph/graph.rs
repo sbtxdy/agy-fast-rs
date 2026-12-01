@@ -2,7 +2,7 @@
 
 use super::resolve::{ImportResolver, ResolvedImport};
 use super::{DepDirection, DepGraphOpts, MAX_SCAN_FILES};
-use crate::common::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
+use crate::workspace_io::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
 use agyrs_core::AstAnalyzer;
 use agyrs_core::paths::parent_posix;
 use rayon::prelude::*;

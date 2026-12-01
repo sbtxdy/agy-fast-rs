@@ -1,7 +1,7 @@
 //! Rust module/use path resolution and `Cargo.toml` workspace discovery.
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, clean_specifier};
-use crate::common::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
+use crate::workspace_io::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
 use agyrs_core::ImportedModule;
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use agyrs_core::toml::parse_cargo_toml_str;

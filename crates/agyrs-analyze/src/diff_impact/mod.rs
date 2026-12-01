@@ -9,7 +9,7 @@ mod odb;
 pub(crate) mod signature;
 pub(crate) mod symbols;
 
-use crate::common::{validate_checked_cwd, validate_request_paths};
+use crate::workspace_io::{validate_checked_cwd, validate_request_paths};
 use agyrs_core::args::{
     PathListOptions, parse_optional_bool, parse_optional_usize, parse_path_list,
     with_validation_example,

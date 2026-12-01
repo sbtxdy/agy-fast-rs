@@ -5,7 +5,7 @@ mod format;
 pub(crate) mod graph;
 pub(crate) mod resolve;
 
-use crate::common::{
+use crate::workspace_io::{
     read_bounded_text, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::args::{

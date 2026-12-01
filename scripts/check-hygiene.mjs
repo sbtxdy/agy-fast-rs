@@ -37,10 +37,7 @@ const FORBIDDEN_BUCKET_NAMES = new Set([
  * If an exempted item is fixed, this script fails and instructs you to delete the stale exemption.
  */
 const BASELINE_EXEMPTIONS = {
-  badNames: [
-    "crates/agyrs-analyze/src/common.rs",
-    "crates/agyrs-mcp/src/cli/common.rs",
-  ],
+  badNames: [],
   prodUnwrap: [],
   intraCrateCycles: [
     "agyrs-edits: plan -> render -> plan",

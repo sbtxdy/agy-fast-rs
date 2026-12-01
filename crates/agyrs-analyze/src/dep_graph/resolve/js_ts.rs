@@ -1,7 +1,7 @@
 //! JS/TS/Vue/Svelte import path resolution and JSONC `tsconfig.json` / `jsconfig.json` loading.
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, WildcardPattern, clean_specifier};
-use crate::common::read_bounded_text;
+use crate::workspace_io::read_bounded_text;
 use agyrs_core::paths::{
     canonicalize_best_effort, join_posix, normalize_rel_posix, parent_posix, rel_posix_under,
 };

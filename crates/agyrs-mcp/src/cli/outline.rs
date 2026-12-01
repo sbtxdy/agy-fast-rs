@@ -1,10 +1,10 @@
 //! `agyrs outline` CLI subcommand adapter.
 
-use super::common::{
+use super::help::subcommand_help_text;
+use super::options::{
     CliOutcome, CommonCliFlags, parse_encoding_flag, resolve_cli_cwd, split_flag, take_value,
     unknown_option_error,
 };
-use super::help::subcommand_help_text;
 use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_outline::{

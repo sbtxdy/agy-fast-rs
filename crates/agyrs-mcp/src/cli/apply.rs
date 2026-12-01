@@ -1,10 +1,10 @@
 //! `agyrs apply` CLI subcommand adapter.
 
-use super::common::{
+use super::help::subcommand_help_text;
+use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag,
     resolve_cli_cwd, split_flag, take_value, unknown_option_error,
 };
-use super::help::subcommand_help_text;
 use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS};
 use agyrs_edits::{
     SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json, run_apply_edits_request,
