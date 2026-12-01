@@ -730,12 +730,26 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "plugin/hooks.template.json SessionStart timeout must be >= 1"
     );
 
-    // 4. Root AGENTS.md, plugin rules/AGENTS.md, and all skills/*/SKILL.md stay under 24,000 B.
-    for rel in ["AGENTS.md", "rules/AGENTS.md"] {
+    // 4. Root AGENTS.md, plugin rules/AGENTS.md, Windows companion rule, and all skills/*/SKILL.md stay under 24,000 B.
+    for rel in ["AGENTS.md", "rules/AGENTS.md", "plugin/AGENTS.gitbash.md"] {
         let (_, bytes) = read_utf8_no_bom(rel);
         assert!(
             bytes < ANTIGRAVITY_RULE_CAP_BYTES,
             "{rel} is {bytes} B, exceeding Antigravity's {ANTIGRAVITY_RULE_CAP_BYTES} B cap"
+        );
+    }
+
+    let (gitbash_rule, _) = read_utf8_no_bom("plugin/AGENTS.gitbash.md");
+    for required in ["agy-fast_fast", "agy-fast_gitbash", "agy-fast verify", "file_locks"] {
+        assert!(
+            gitbash_rule.contains(required),
+            "plugin/AGENTS.gitbash.md missing expected routing token '{required}'"
+        );
+    }
+    for removed in ["compact_mode", "request_status", "request_id"] {
+        assert!(
+            !gitbash_rule.contains(removed),
+            "plugin/AGENTS.gitbash.md must not reference removed gitbash-mcp parameter '{removed}'"
         );
     }
 

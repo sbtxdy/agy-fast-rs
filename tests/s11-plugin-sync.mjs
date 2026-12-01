@@ -25,6 +25,11 @@ function runSyncScript({
   cwd = repoRoot,
   pluginDir,
   binPath = "",
+  gitbashBinPath = "",
+  gitbashSkillPath = "",
+  gitbashTools = "",
+  gitbashEagerTools = "",
+  gitbashBashPath = "",
   skipChecks = true,
   dryRun = false,
   forceTemplates = false,
@@ -43,6 +48,21 @@ function runSyncScript({
     ];
     if (binPath) {
       args.push("-BinaryPath", binPath);
+    }
+    if (gitbashBinPath) {
+      args.push("-GitbashBinaryPath", gitbashBinPath);
+    }
+    if (gitbashSkillPath) {
+      args.push("-GitbashSkillPath", gitbashSkillPath);
+    }
+    if (gitbashTools) {
+      args.push("-GitbashTools", gitbashTools);
+    }
+    if (gitbashEagerTools) {
+      args.push("-GitbashEagerTools", gitbashEagerTools);
+    }
+    if (gitbashBashPath) {
+      args.push("-GitbashBashPath", gitbashBashPath);
     }
     if (skipChecks) args.push("-SkipChecks");
     if (dryRun) args.push("-DryRun");
@@ -518,6 +538,176 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
       rollbackFaultInjected = true;
     }
 
+    // 7. Windows dual-binary companion mode (-GitbashBinaryPath):
+    //    auto-detects assets/SKILL.md, renders dual-server mcp_config.json, uses plugin/AGENTS.gitbash.md,
+    //    hot-swaps locked gitbash-mcp.exe, supports --eager-tools none, preserves companion skill/rule
+    //    across subsequent standalone agy-fast upgrades, validates tool names, and rolls back on copy failure.
+    let gitbashBundleTested = false;
+    let gitbashLockHolder = null;
+    if (process.platform === "win32") {
+      try {
+        const repoGitbashRuleRaw = fs.readFileSync(
+          path.join(repoRoot, "plugin", "AGENTS.gitbash.md"),
+          "utf8",
+        );
+        const gbSourceRepo = path.join(baseTmp, "gitbash source repo");
+        const gbSourceExe = path.join(gbSourceRepo, "target", "release", "gitbash-mcp.exe");
+        const gbSourceSkill = path.join(gbSourceRepo, "assets", "SKILL.md");
+        fs.mkdirSync(path.dirname(gbSourceExe), { recursive: true });
+        fs.mkdirSync(path.dirname(gbSourceSkill), { recursive: true });
+        // Reuse agy-fast binary as a self-contained executable stub supporting `--version` and MCP `initialize`.
+        fs.copyFileSync(binPath, gbSourceExe);
+        const skillMarker = "---\nname: gitbash-mcp\ndescription: test companion skill\n---\n# gitbash-mcp test\n";
+        fs.writeFileSync(gbSourceSkill, skillMarker, "utf8");
+
+        const unifiedDir = path.join(baseTmp, "agy $& $$ fast unified dir");
+        const unifiedFastBin = path.join(unifiedDir, "bin", "agy-fast.exe");
+        const unifiedGbBin = path.join(unifiedDir, "bin", "gitbash-mcp.exe");
+        const unifiedMcpPath = path.join(unifiedDir, "mcp_config.json");
+        const unifiedSkillPath = path.join(unifiedDir, "skills", "gitbash-mcp", "SKILL.md");
+        const unifiedRulePath = path.join(unifiedDir, "rules", "AGENTS.md");
+
+        runSyncScript({
+          repoRoot,
+          pluginDir: unifiedDir,
+          binPath,
+          gitbashBinPath: gbSourceExe,
+        });
+
+        assert.ok(fs.existsSync(unifiedFastBin), "Missing unified agy-fast.exe");
+        assert.ok(fs.existsSync(unifiedGbBin), "Missing unified gitbash-mcp.exe");
+        assert.equal(
+          fs.readFileSync(unifiedSkillPath, "utf8"),
+          skillMarker,
+          "Companion assets/SKILL.md should auto-detect and sync into skills/gitbash-mcp/SKILL.md",
+        );
+        assert.equal(
+          fs.readFileSync(unifiedRulePath, "utf8"),
+          repoGitbashRuleRaw,
+          "Unified bundle should install plugin/AGENTS.gitbash.md into rules/AGENTS.md",
+        );
+
+        const { parsed: unifiedManifest } = readJsonNoBom(path.join(unifiedDir, "plugin.json"));
+        assert.ok(
+          String(unifiedManifest.description || "").includes("gitbash-mcp"),
+          "Unified plugin.json description should advertise bundled gitbash-mcp",
+        );
+
+        const { parsed: unifiedMcp } = readJsonNoBom(unifiedMcpPath);
+        assert.equal(unifiedMcp.mcpServers.fast.command, unifiedFastBin);
+        assert.equal(unifiedMcp.mcpServers.gitbash.command, unifiedGbBin);
+        assert.deepEqual(unifiedMcp.mcpServers.gitbash.args, [
+          "--eager-tools",
+          "exec,exec_batch,log_read",
+        ]);
+        assert.equal(unifiedMcp.mcpServers.gitbash.env.GITBASH_COMPACT_DEFAULT, "1");
+        assert.equal(unifiedMcp.mcpServers.gitbash.env.GITBASH_REQUIRE_CWD, "1");
+        assert.equal(unifiedMcp.mcpServers.gitbash.tools.exec.eager, true);
+        assert.equal(unifiedMcp.mcpServers.gitbash.tools.exec_batch.eager, true);
+        assert.equal(unifiedMcp.mcpServers.gitbash.tools.log_read.eager, true);
+
+        // Hot-swap locked gitbash-mcp.exe and verify --tools + --eager-tools none rendering.
+        gitbashLockHolder = await spawnLockedMcpProcess(unifiedGbBin);
+        runSyncScript({
+          repoRoot,
+          pluginDir: unifiedDir,
+          binPath,
+          gitbashBinPath: gbSourceExe,
+          gitbashTools: "exec,log_read,file_locks",
+          gitbashEagerTools: "none",
+          forceTemplates: true,
+        });
+        const unifiedBinEntries = fs.readdirSync(path.join(unifiedDir, "bin"));
+        assert.ok(
+          unifiedBinEntries.some((name) => name.startsWith("gitbash-mcp.exe.old.")),
+          `Expected locked gitbash-mcp backup in bin/, saw: ${unifiedBinEntries.join(", ")}`,
+        );
+        const { parsed: lazyMcp } = readJsonNoBom(unifiedMcpPath);
+        assert.deepEqual(lazyMcp.mcpServers.gitbash.args, [
+          "--tools",
+          "exec,log_read,file_locks",
+          "--eager-tools",
+          "none",
+        ]);
+        assert.equal(
+          lazyMcp.mcpServers.gitbash.tools,
+          undefined,
+          "--eager-tools none should omit eager tools map",
+        );
+        await stopChild(gitbashLockHolder);
+        gitbashLockHolder = null;
+
+        // Subsequent standalone agy-fast upgrade must preserve bundled gitbash-mcp skill,
+        // unified AGENTS.gitbash.md rule source, and plugin.json description, and clean `.old.*`.
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(
+          fs.readFileSync(unifiedSkillPath, "utf8"),
+          skillMarker,
+          "Standalone upgrade must NOT delete bundled skills/gitbash-mcp/SKILL.md",
+        );
+        assert.equal(
+          fs.readFileSync(unifiedRulePath, "utf8"),
+          repoGitbashRuleRaw,
+          "Standalone upgrade must NOT downgrade unified rules/AGENTS.md",
+        );
+        const { parsed: keptManifest } = readJsonNoBom(path.join(unifiedDir, "plugin.json"));
+        assert.ok(String(keptManifest.description || "").includes("gitbash-mcp"));
+        const unifiedBinAfterStandalone = fs.readdirSync(path.join(unifiedDir, "bin"));
+        assert.equal(
+          unifiedBinAfterStandalone.some((name) => name.startsWith("gitbash-mcp.exe.old.")),
+          false,
+          `Stale gitbash-mcp.exe.old.* should be cleaned on subsequent sync, saw: ${unifiedBinAfterStandalone.join(", ")}`,
+        );
+
+        // Unknown or blank -GitbashTools fails fast before mutating disk.
+        for (const badTools of ["exec,totally_unknown_tool", " , "]) {
+          let invalidToolErr = null;
+          try {
+            runSyncScript({
+              repoRoot,
+              pluginDir: unifiedDir,
+              binPath,
+              gitbashBinPath: gbSourceExe,
+              gitbashTools: badTools,
+            });
+          } catch (err) {
+            invalidToolErr = err;
+          }
+          assert.ok(invalidToolErr, `Invalid -GitbashTools (${badTools}) should fail fast`);
+          assert.notEqual(invalidToolErr.status, 0);
+        }
+
+        // Copy-failure fault injection restores gitbash-mcp.exe byte-for-byte.
+        const origGbHash = sha256File(unifiedGbBin);
+        const lockedGbSrc = path.join(baseTmp, "unreadable-gitbash.exe");
+        fs.writeFileSync(lockedGbSrc, "locked-gitbash-payload", "utf8");
+        sourceLockHolder = await spawnExclusiveFileLockWindows(lockedGbSrc);
+        let gbCopyErr = null;
+        try {
+          runSyncScript({
+            repoRoot,
+            pluginDir: unifiedDir,
+            binPath,
+            gitbashBinPath: lockedGbSrc,
+          });
+        } catch (err) {
+          gbCopyErr = err;
+        } finally {
+          await stopChild(sourceLockHolder);
+          sourceLockHolder = null;
+        }
+        assert.ok(gbCopyErr, "Locked gitbash-mcp source should fail copy");
+        assert.equal(
+          sha256File(unifiedGbBin),
+          origGbHash,
+          "Catch rollback must restore gitbash-mcp.exe byte-for-byte",
+        );
+        gitbashBundleTested = true;
+      } finally {
+        await stopChild(gitbashLockHolder);
+      }
+    }
+
     return {
       ok: true,
       platform: process.platform,
@@ -525,6 +715,7 @@ export async function s11PluginPackagingAndSync({ repoRoot, binPath, makeTmpDir 
       customRulesProtected: true,
       releaseAutoDetectTested: true,
       rollbackFaultInjected,
+      gitbashBundleTested,
       elapsedMs: +(performance.now() - t0).toFixed(1),
     };
   } finally {
