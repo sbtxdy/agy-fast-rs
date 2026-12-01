@@ -1,0 +1,147 @@
+//! Fast stat-only detector for workspace rule files exceeding Antigravity's 24,000 B silent truncation cap.
+
+use crate::sanitize::sanitize_snapshot_text;
+use crate::tree::WorkspaceDirScan;
+use std::path::Path;
+use std::time::Instant;
+
+pub(crate) const ANTIGRAVITY_RULE_FILE_MAX_BYTES: u64 = 24_000;
+
+const WORKSPACE_RULE_FILES: &[&str] = &["agents.md", "gemini.md", "claude.md"];
+const WORKSPACE_RULE_DIR_ROOTS: &[&str] = &[".agent", ".agents", ".gemini"];
+const MAX_RULE_FILES_PER_DIR: usize = 16;
+const MAX_DISPLAYED_OVERSIZED: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OversizedRuleFile {
+    pub(crate) rel_path: String,
+    pub(crate) bytes: u64,
+}
+
+fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Checks root rule files and `.agent/rules`, `.agents/rules`, `.gemini/rules` `.md` files
+/// via `stat` only (`<1 ms`, zero reads). Returns oversized files sorted descending by size.
+pub(crate) fn detect_oversized_workspace_rule_files(
+    workspace_dir: &Path,
+    scan: &WorkspaceDirScan,
+    deadline: Instant,
+    limit_bytes: u64,
+) -> Vec<OversizedRuleFile> {
+    if Instant::now() >= deadline {
+        return Vec::new();
+    }
+    let mut oversized = Vec::new();
+
+    for name in &scan.top_files {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !WORKSPACE_RULE_FILES.contains(&lower.as_str()) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(workspace_dir.join(name))
+            && meta.is_file()
+            && meta.len() > limit_bytes
+        {
+            let clean = sanitize_snapshot_text(name, Some(80));
+            if !clean.is_empty() {
+                oversized.push(OversizedRuleFile {
+                    rel_path: clean,
+                    bytes: meta.len(),
+                });
+            }
+        }
+    }
+
+    for &dir_root in WORKSPACE_RULE_DIR_ROOTS {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some(actual_root) = scan
+            .top_dirs
+            .iter()
+            .find(|d| d.eq_ignore_ascii_case(dir_root))
+        else {
+            continue;
+        };
+        let rules_dir = workspace_dir.join(actual_root).join("rules");
+        let Ok(read_dir) = std::fs::read_dir(&rules_dir) else {
+            continue;
+        };
+        let mut md_files: Vec<String> = read_dir
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                lower.ends_with(".md").then_some(name)
+            })
+            .collect();
+        md_files.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+
+        let clean_root = sanitize_snapshot_text(actual_root, Some(32));
+        for fname in md_files.into_iter().take(MAX_RULE_FILES_PER_DIR) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(meta) = std::fs::metadata(rules_dir.join(&fname))
+                && meta.is_file()
+                && meta.len() > limit_bytes
+            {
+                let clean_name = sanitize_snapshot_text(&fname, Some(80));
+                if !clean_root.is_empty() && !clean_name.is_empty() {
+                    oversized.push(OversizedRuleFile {
+                        rel_path: format!("{clean_root}/rules/{clean_name}"),
+                        bytes: meta.len(),
+                    });
+                }
+            }
+        }
+    }
+
+    oversized.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    oversized
+}
+
+/// Formats a compact warning line when one or more workspace rule files exceed `limit_bytes`,
+/// or `None` (0 B overhead) when all rule files are within the limit.
+pub(crate) fn format_rule_limit_notice(
+    oversized: &[OversizedRuleFile],
+    limit_bytes: u64,
+) -> Option<String> {
+    if oversized.is_empty() {
+        return None;
+    }
+    let mut items: Vec<String> = oversized
+        .iter()
+        .take(MAX_DISPLAYED_OVERSIZED)
+        .map(|f| format!("{} ({} B)", f.rel_path, format_u64_commas(f.bytes)))
+        .collect();
+    if oversized.len() > MAX_DISPLAYED_OVERSIZED {
+        items.push(format!("+{} more", oversized.len() - MAX_DISPLAYED_OVERSIZED));
+    }
+    Some(format!(
+        "Warning: rule file exceeds {} B Antigravity truncation cap: {} — split or trim to prevent silent truncation",
+        format_u64_commas(limit_bytes),
+        items.join(", ")
+    ))
+}

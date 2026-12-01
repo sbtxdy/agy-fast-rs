@@ -265,7 +265,7 @@ fn is_test_pass_item_line(trimmed: &str) -> bool {
     static TEST_PASS_ITEM_RE: OnceLock<Regex> = OnceLock::new();
     TEST_PASS_ITEM_RE
         .get_or_init(|| {
-            Regex::new(r"^(?:---\s+PASS:\s+\S|ok\s+\d+\s+-\s+\S|test\s+\S+\s+\.\.\.\s+ok\b|PASS\s+\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|vue|svelte)\b|PASS[ \t]+\[[ \t]{0,8}\d+(?:\.\d+)?(?:ms|s|m)\][ \t]+\S|(?:[A-Za-z]:[\\/])?[^\s:]+\.py::[^\s\[\]]+(?:\[[^\]\r\n]*\])?[ \t]+PASSED\b|[A-Za-z_]\w*[ \t]+\([A-Za-z_][\w.<>]*\)[ \t]+\.\.\.[ \t]+ok$)")
+            Regex::new(r"^(?:---\s+PASS:\s+\S|ok\s+\d+\s+-\s+\S|test\s+\S+\s+\.\.\.\s+ok\b|PASS\s+\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|vue|svelte)\b|PASS[ \t]+\[[ \t]{0,8}\d+(?:\.\d+)?(?:ms|s|m)\][ \t]+\S|(?:[A-Za-z]:[\\/])?[^\s:]+\.py::[^\s\[\]]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\])?[ \t]+PASSED(?:[ \t]+\[[ \t]*\d+%\])?$|(?:[A-Za-z]:[\\/])?[^\s:]+\.py[ \t]+\.+(?:[ \t]+\[[ \t]*\d+%\])?$|[A-Za-z_]\w*[ \t]+\([A-Za-z_][\w.<>]*\)[ \t]+\.\.\.[ \t]+ok$)")
                 .expect("valid regex")
         })
         .is_match(trimmed)
@@ -641,5 +641,70 @@ mod tests {
         assert!(is_summary_line("Duration  1.45s (transform 120ms)"));
         assert!(is_summary_line("✓ built in 1.23s"));
         assert!(is_summary_line("ok  \tgithub.com/org/pkg\t0.012s"));
+    }
+
+    #[test]
+    fn folds_pytest_dot_and_nested_verbose_passes_while_preserving_failures() {
+        // Pure-dot pytest pass lines and nested-bracket verbose PASSED lines count as pass items.
+        assert!(is_unambiguous_test_pass_line("tests/test_a.py ..... [ 20%]"));
+        assert!(is_unambiguous_test_pass_line("tests/test_error_paths.py .... [ 50%]"));
+        assert!(is_unambiguous_test_pass_line(
+            "tests/test_matrix.py::test_fn[[1, 2]] PASSED [ 50%]"
+        ));
+        assert!(!is_summary_line("tests/test_a.py ..... [ 20%]"));
+        assert!(!is_summary_line(
+            "tests/test_matrix.py::test_fn[[1, 2]] PASSED [ 50%]"
+        ));
+        // Filename containing `error` on a pure-dot pass line must NOT classify as an error.
+        assert_eq!(
+            classify_failure_line("tests/test_error_paths.py .... [ 50%]"),
+            FailureLineSignal::None
+        );
+
+        // Any F/E/x/X/s marker in pytest dot progress MUST NOT be treated as a pure pass line.
+        for non_pure in [
+            "tests/test_bad.py ..F. [ 60%]",
+            "tests/test_bad.py .E. [ 60%]",
+            "tests/test_bad.py .x. [ 60%]",
+            "tests/test_bad.py .s. [ 60%]",
+        ] {
+            assert!(
+                !is_unambiguous_test_pass_line(non_pure),
+                "must not treat non-pure dot line as pass: {non_pure}"
+            );
+        }
+
+        // Green-phase folding collapses runs of pure-dot + nested-bracket pass lines while keeping `..F.` intact.
+        let mut lines: Vec<String> = (1..=10)
+            .map(|n| format!("tests/test_{n}.py ..... [ {:>2}%]", n * 5))
+            .collect();
+        lines.push("tests/test_matrix.py::test_fn[[1, 2]] PASSED [ 55%]".to_string());
+        lines.push("tests/test_matrix.py::test_fn[[3, 4]] PASSED [ 60%]".to_string());
+        lines.push("tests/test_bad.py ..F. [ 65%]".to_string());
+        lines.push("=================================== FAILURES ===================================".to_string());
+        lines.push("__________________________________ test_bad ____________________________________".to_string());
+        for frame in 1..=8 {
+            lines.push(format!("    frame_{frame}()"));
+        }
+        lines.push(">       assert 1 == 2".to_string());
+        lines.push("E       AssertionError: expected 1 == 2".to_string());
+        lines.push("tests/test_bad.py:42: AssertionError".to_string());
+        lines.push("=========================== short test summary info ============================".to_string());
+        lines.push("FAILED tests/test_bad.py::test_bad - AssertionError: expected 1 == 2".to_string());
+        lines.push("1 failed, 52 passed in 0.84s".to_string());
+
+        let folded = fold_green_build_phase_lines(&lines);
+        assert!(
+            folded.iter().any(|l| l.contains("collapsed 12 build/pass lines")),
+            "expected 12 pytest passing lines to fold: {folded:?}"
+        );
+        assert!(
+            folded.iter().any(|l| l == "tests/test_bad.py ..F. [ 65%]"),
+            "must preserve failing pytest dot line: {folded:?}"
+        );
+        assert!(
+            folded.iter().any(|l| l.contains("AssertionError: expected 1 == 2")),
+            "must preserve assertion error: {folded:?}"
+        );
     }
 }

@@ -4,6 +4,7 @@ mod git_log_fast;
 mod git_summary;
 mod manifest;
 mod manifest_parsers;
+mod rules_limit;
 mod sanitize;
 mod tree;
 mod workspace;
@@ -63,7 +64,7 @@ fn fit_section_to_bytes(section: &str, budget_bytes: usize, marker: &str) -> Str
 async fn collect_project_and_tree(
     workspace_dir: &Path,
     timeout_ms: u64,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<String>) {
     let budget = Duration::from_millis(timeout_ms.max(1));
     let deadline = std::time::Instant::now() + budget;
     let dir = workspace_dir.to_path_buf();
@@ -72,21 +73,35 @@ async fn collect_project_and_tree(
         budget,
         tokio::task::spawn_blocking(move || {
             let mut scan = tree::scan_workspace_entries(&dir, deadline);
+            let oversized = rules_limit::detect_oversized_workspace_rule_files(
+                &dir,
+                &scan,
+                deadline,
+                rules_limit::ANTIGRAVITY_RULE_FILE_MAX_BYTES,
+            );
+            let rule_warning = rules_limit::format_rule_limit_notice(
+                &oversized,
+                rules_limit::ANTIGRAVITY_RULE_FILE_MAX_BYTES,
+            );
             let project = manifest::build_manifest_summary_from_scan(&dir, &mut scan, deadline);
             let layout = tree::format_two_level_tree_from_scan(&dir, &scan, deadline);
-            (project, layout)
+            (rule_warning, project, layout)
         }),
     )
     .await
     {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(_)) => (None, None),
-        Err(_) => (None, Some("Layout (2 levels):\n  ... (scan timed out)".to_string())),
+        Ok(Ok(triple)) => triple,
+        Ok(Err(_)) => (None, None, None),
+        Err(_) => (
+            None,
+            None,
+            Some("Layout (2 levels):\n  ... (scan timed out)".to_string()),
+        ),
     }
 }
 
 /// Builds a bounded UTF-8 workspace snapshot by concurrently collecting Git summary,
-/// project manifests / key docs, and a 2-level directory tree.
+/// project manifests / key docs, oversized rule-file warnings, and a 2-level directory tree.
 pub async fn build_workspace_snapshot(
     workspace_dir: &Path,
     max_bytes: usize,
@@ -107,12 +122,16 @@ pub async fn build_workspace_snapshot(
         return None;
     }
 
-    let (git_summary, (project_summary, tree_summary)) = tokio::join!(
+    let (git_summary, (rule_warning, project_summary, tree_summary)) = tokio::join!(
         git_summary::collect_git_summary(workspace_dir, git_timeout_ms),
         collect_project_and_tree(workspace_dir, DEFAULT_SCAN_TIMEOUT_MS),
     );
 
-    if git_summary.is_none() && project_summary.is_none() && tree_summary.is_none() {
+    if rule_warning.is_none()
+        && git_summary.is_none()
+        && project_summary.is_none()
+        && tree_summary.is_none()
+    {
         return None;
     }
 
@@ -120,6 +139,9 @@ pub async fn build_workspace_snapshot(
     let header = format!("[agy-fast startup snapshot] Workspace: {clean_ws}");
 
     let mut sections: Vec<&str> = vec![header.as_str()];
+    if let Some(ref warn) = rule_warning {
+        sections.push(warn.as_str());
+    }
     if let Some(ref git) = git_summary {
         sections.push(git.as_str());
     }
@@ -141,17 +163,33 @@ pub async fn build_workspace_snapshot(
     }
 
     let remaining_after_header = max_bytes - header.len();
-    let non_empty_count = usize::from(git_summary.is_some())
+    let non_empty_count = usize::from(rule_warning.is_some())
+        + usize::from(git_summary.is_some())
         + usize::from(project_summary.is_some())
         + usize::from(tree_summary.is_some());
     let available_for_bodies = remaining_after_header.saturating_sub(non_empty_count);
 
+    let mut warn_part = String::new();
     let mut project_part = String::new();
     let mut git_part = String::new();
     let mut tree_part = String::new();
     let mut budget_left = available_for_bodies;
 
-    if let Some(ref project) = project_summary {
+    if let Some(ref warn) = rule_warning {
+        let other_present =
+            git_summary.is_some() || project_summary.is_some() || tree_summary.is_some();
+        let warn_cap = if other_present {
+            warn.len().min((available_for_bodies / 4).max(120))
+        } else {
+            budget_left
+        };
+        warn_part = fit_section_to_bytes(warn, budget_left.min(warn_cap), "...");
+        budget_left = budget_left.saturating_sub(warn_part.len());
+    }
+
+    if let Some(ref project) = project_summary
+        && budget_left > 0
+    {
         let other_present = git_summary.is_some() || tree_summary.is_some();
         let project_cap = if other_present {
             project.len().min((available_for_bodies / 4).max(80))
@@ -185,6 +223,9 @@ pub async fn build_workspace_snapshot(
     }
 
     let mut assembled_parts: Vec<&str> = vec![header.as_str()];
+    if !warn_part.is_empty() {
+        assembled_parts.push(warn_part.as_str());
+    }
     if !git_part.is_empty() {
         assembled_parts.push(git_part.as_str());
     }
@@ -566,6 +607,41 @@ mod tests {
         assert!(
             snap_both.contains("Modified (1): M init.rs | Untracked (1): 中文改动.rs"),
             "expected separated Modified and Untracked: {snap_both}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warns_only_when_workspace_rule_files_exceed_24kb_cap() {
+        let ws = TempDirGuard::new("rule-cap");
+        let root = ws.path();
+        std::fs::create_dir_all(root.join(".agent/rules")).expect("mkdir .agent/rules");
+        std::fs::create_dir_all(root.join(".gemini/rules")).expect("mkdir .gemini/rules");
+
+        // 1. Exactly at 24,000 B cap -> zero warning bytes emitted.
+        std::fs::write(root.join("AGENTS.md"), "a".repeat(24_000)).expect("write AGENTS.md");
+        std::fs::write(root.join(".agent/rules/style.md"), "b".repeat(24_000))
+            .expect("write style.md");
+        let under = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 500)
+            .await
+            .expect("snapshot at exact cap");
+        assert!(
+            !under.contains("Warning: rule file exceeds"),
+            "must not warn at or below 24,000 B: {under}"
+        );
+
+        // 2. Exceeding 24,000 B triggers descending size-ordered warning within byte budget.
+        std::fs::write(root.join("AGENTS.md"), "a".repeat(24_001)).expect("write oversized AGENTS");
+        std::fs::write(root.join(".gemini/rules/big.md"), "c".repeat(30_000))
+            .expect("write oversized big.md");
+        let over = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 500)
+            .await
+            .expect("snapshot above cap");
+        assert!(over.len() <= MAX_SNAPSHOT_BYTES);
+        assert!(
+            over.contains(
+                "Warning: rule file exceeds 24,000 B Antigravity truncation cap: .gemini/rules/big.md (30,000 B), AGENTS.md (24,001 B)"
+            ),
+            "expected descending oversized rule-file warning: {over}"
         );
     }
 }
