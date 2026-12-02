@@ -1,7 +1,8 @@
 //! Phase 1 in-memory batch planning (delete, hunk writes, create/overwrite) and CAS snapshots.
 
 use crate::commit::fs_ops::{
-    format_io_error, normalize_path_key, read_overwrite_original, resolve_actual_disk_path,
+    CappedReadError, format_io_error, normalize_path_key, read_file_bytes_capped,
+    read_overwrite_original, resolve_actual_disk_path,
 };
 use crate::plan::hunk_plan::{
     apply_spans_preserving_mixed_eol, count_lines, plan_hunks_for_content,
@@ -14,8 +15,8 @@ use agyrs_core::encoding::{
 };
 use rayon::prelude::*;
 use std::collections::HashSet;
-use std::fs::{self, File, Metadata};
-use std::io::{self, Read};
+use std::fs::{self, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn cas_meta_from_fs(meta: &Metadata) -> CasMetadata {
@@ -53,33 +54,24 @@ pub(crate) fn read_and_plan_text_hunks(
     item: &MergedEditEntry,
     is_rename: bool,
 ) -> Result<PlannedTextHunks, Vec<String>> {
-    let mut file = match File::open(src_path) {
-        Ok(f) => f,
-        Err(e) => {
-            if e.kind() == io::ErrorKind::PermissionDenied
-                && fs::metadata(src_path).is_ok_and(|m| m.is_dir())
-            {
-                return Err(vec![format!(
-                    "{}: target path is a directory",
-                    item.rel_path
-                )]);
-            }
+    let (raw_bytes, meta) = match read_file_bytes_capped(src_path, MAX_EDIT_FILE_BYTES) {
+        Ok(pair) => pair,
+        Err(CappedReadError::IsDir) => {
+            return Err(vec![format!(
+                "{}: target path is a directory",
+                item.rel_path
+            )]);
+        }
+        Err(CappedReadError::TooLarge { actual, limit }) => {
+            return Err(vec![format!(
+                "{}: File exceeds maximum size ({actual} bytes > {limit} bytes)",
+                item.rel_path
+            )]);
+        }
+        Err(CappedReadError::Io(e)) => {
             return Err(vec![format!("{}: {}", item.rel_path, format_io_error(&e))]);
         }
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| vec![format!("{}: {}", item.rel_path, format_io_error(&e))])?;
-    if meta.is_dir() {
-        return Err(vec![format!(
-            "{}: target path is a directory",
-            item.rel_path
-        )]);
-    }
-    check_max_edit_file_size(&item.rel_path, meta.len()).map_err(|e| vec![e])?;
-    let mut raw_bytes = Vec::with_capacity((meta.len() as usize).saturating_add(1));
-    file.read_to_end(&mut raw_bytes)
-        .map_err(|e| vec![format!("{}: {}", item.rel_path, format_io_error(&e))])?;
 
     let decoded = match decode_text_buffer(
         &raw_bytes,
@@ -233,9 +225,20 @@ pub(crate) fn plan_delete_entry(
         errors.push(err);
         return;
     }
-    let orig_buf = match fs::read(&actual_path) {
-        Ok(b) => b,
-        Err(err) => {
+    let (orig_buf, read_meta) = match read_file_bytes_capped(&actual_path, MAX_EDIT_FILE_BYTES) {
+        Ok(pair) => pair,
+        Err(CappedReadError::IsDir) => {
+            errors.push(format!("{}: refusing to delete a directory", item.rel_path));
+            return;
+        }
+        Err(CappedReadError::TooLarge { actual, limit }) => {
+            errors.push(format!(
+                "{}: File exceeds maximum size ({actual} bytes > {limit} bytes)",
+                item.rel_path
+            ));
+            return;
+        }
+        Err(CappedReadError::Io(err)) => {
             errors.push(format!("{}: {}", item.rel_path, format_io_error(&err)));
             return;
         }
@@ -246,7 +249,7 @@ pub(crate) fn plan_delete_entry(
 
     let mut plan = PlannedWrite::new(PlanKind::Delete, actual_path, item.rel_path.clone());
     plan.original_bytes = Some(orig_buf);
-    plan.original_meta = Some(cas_meta_from_fs(&lst));
+    plan.original_meta = Some(cas_meta_from_fs(&read_meta));
     plan.line_delta = -old_lines;
     plan.diff_old_text = orig_text;
     plans.push(plan);
@@ -326,11 +329,12 @@ fn inspect_existing_create_target(
             item.rel_path
         ));
     }
-    let orig_bytes = read_overwrite_original(&item.write_target_path, lst.len(), &item.rel_path)?;
+    let (orig_bytes, read_meta) =
+        read_overwrite_original(&item.write_target_path, lst.len(), &item.rel_path)?;
     Ok(ExistingCreateInspection {
         exists: true,
         original_bytes: Some(orig_bytes),
-        original_meta: Some(cas_meta_from_fs(&lst)),
+        original_meta: Some(cas_meta_from_fs(&read_meta)),
         original_symlink_target: None,
     })
 }

@@ -1,6 +1,6 @@
 //! Phase 2 compare-and-swap (CAS) disk snapshot verification and vacate propagation.
 
-use crate::commit::fs_ops::normalize_path_key;
+use crate::commit::fs_ops::{normalize_path_key, read_file_bytes_capped};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -34,7 +34,8 @@ fn verify_regular_file_unchanged(
     {
         return false;
     }
-    fs::read(path).is_ok_and(|cur| cur == expected_bytes)
+    read_file_bytes_capped(path, expected_bytes.len() as u64)
+        .is_ok_and(|(cur, _)| cur == expected_bytes)
 }
 
 fn verify_symlink_unchanged(path: &Path, expected_target: &Path) -> bool {

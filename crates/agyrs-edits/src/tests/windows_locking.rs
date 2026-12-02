@@ -2,8 +2,12 @@
 
 use super::{TestDir, default_cfg};
 use crate::commit::file_lock::acquire_for_paths_with_timeout;
-use crate::commit::transaction::{CommitWriteError, RollbackFailure};
-use crate::render::format::format_write_failure_text;
+use crate::commit::fs_ops::{CappedReadError, read_file_bytes_capped, rename_with_retry};
+use crate::commit::transaction::{
+    CommitWriteError, RollbackFailure, clean_backup_files_collect_warnings,
+    restore_regular_file_bytes,
+};
+use crate::render::format::{format_cleanup_warnings_section, format_write_failure_text};
 use crate::run_apply_edits;
 use agyrs_core::process::find_windows_git_bash;
 use serde_json::json;
@@ -416,11 +420,23 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     let clean = CommitWriteError {
         primary_message: "disk full".to_string(),
         rollback_failures: Vec::new(),
+        cleanup_warnings: Vec::new(),
     };
     let clean_text = format_write_failure_text(&clean, 9_800);
     assert_eq!(
         clean_text,
         "Write failed (changes rolled back) [effects: none]: disk full"
+    );
+
+    let with_cleanup = CommitWriteError {
+        primary_message: "disk full".to_string(),
+        rollback_failures: Vec::new(),
+        cleanup_warnings: vec!["leftover backup .a.agy-bak: access denied".to_string()],
+    };
+    let with_cleanup_text = format_write_failure_text(&with_cleanup, 9_800);
+    assert!(
+        with_cleanup_text.contains("Cleanup warnings: leftover backup .a.agy-bak"),
+        "{with_cleanup_text}"
     );
 
     let incomplete = CommitWriteError {
@@ -435,6 +451,7 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
                 reason: "access denied".to_string(),
             },
         ],
+        cleanup_warnings: Vec::new(),
     };
     let expected_prefix = "Write failed (incomplete rollback; 2 rollback failure(s); workspace may be partially modified) [effects: unknown — inspect disk state before retrying]: ";
     assert!(incomplete.to_string().starts_with(expected_prefix));
@@ -446,4 +463,124 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
         tight.starts_with(expected_prefix),
         "truncated write-failure header drifted: {tight}"
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
+    let dir = TestDir::new("win-transient-lock-retry");
+    let target = dir.path().join("transient.txt");
+    fs::write(&target, "before_retry\r\n").expect("seed target");
+
+    // Hold FILE_SHARE_READ without FILE_SHARE_DELETE briefly (10ms) so initial rename hits
+    // ERROR_SHARING_VIOLATION and succeeds inside the bounded 35ms retry window.
+    let read_handle = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&target)
+        .expect("open FILE_SHARE_READ handle");
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        drop(read_handle);
+    });
+
+    let src_dst = dir.path().join("transient_renamed.txt");
+    rename_with_retry(&target, &src_dst).expect("transient sharing lock must recover within retry");
+    releaser.join().expect("join releaser");
+    assert_eq!(
+        fs::read_to_string(&src_dst).expect("read renamed"),
+        "before_retry\r\n"
+    );
+    assert_no_temp_residue(dir.path());
+
+    // Verify Windows lock diagnostics surface `file_locks` hint when lock persists.
+    let persistent = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&src_dst)
+        .expect("open persistent handle");
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "transient_renamed.txt",
+                "hunks": [{ "target": "before_retry", "replacement": "after_retry" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    drop(persistent);
+    assert!(out.is_error);
+    assert!(
+        out.text.contains("file_locks"),
+        "persistent Windows lock error should guide caller to file_locks: {}",
+        out.text
+    );
+    assert_no_temp_residue(dir.path());
+}
+
+#[test]
+fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
+    let dir = TestDir::new("cleanup-warn-and-cap");
+
+    // 1. A non-removable backup path (directory) must not be silently swallowed.
+    let stubborn_bak = dir.path().join(".stubborn.agy-bak-1");
+    fs::create_dir(&stubborn_bak).expect("create stubborn dir");
+    let warnings = clean_backup_files_collect_warnings(std::slice::from_ref(&stubborn_bak));
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected 1 cleanup warning: {warnings:?}"
+    );
+    assert!(warnings[0].contains(".stubborn.agy-bak-1"), "{warnings:?}");
+    let section = format_cleanup_warnings_section(&warnings, 1024);
+    assert!(section.contains("Cleanup warnings (1 leftover backup file(s))"));
+    fs::remove_dir(&stubborn_bak).expect("cleanup stubborn dir");
+
+    // 2. Hard byte-capped read rejects oversized files and directories cleanly.
+    let sample = dir.path().join("sample.txt");
+    fs::write(&sample, "0123456789abcdef").expect("write sample");
+    let (bytes, meta) = read_file_bytes_capped(&sample, 16).expect("exact cap should succeed");
+    assert_eq!(bytes.len(), 16);
+    assert_eq!(meta.len(), 16);
+    assert!(matches!(
+        read_file_bytes_capped(&sample, 8),
+        Err(CappedReadError::TooLarge {
+            actual: 16,
+            limit: 8
+        })
+    ));
+    assert!(matches!(
+        read_file_bytes_capped(dir.path(), 64),
+        Err(CappedReadError::IsDir)
+    ));
+
+    // 3. Atomic temp-file rollback swap restores exact original bytes with zero residue
+    // and never truncates target on failure.
+    let target = dir.path().join("atomic_rb.txt");
+    fs::write(&target, "mutated-content-length-24").expect("seed mutated");
+    restore_regular_file_bytes(&target, b"original-short", None)
+        .expect("atomic rollback restore must succeed");
+    assert_eq!(fs::read(&target).expect("read restored"), b"original-short");
+    #[cfg(windows)]
+    {
+        // Hold FILE_SHARE_READ without FILE_SHARE_DELETE on target: atomic rollback rename fails,
+        // and target must remain intact (never truncated in place) with zero temp residue.
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target)
+            .expect("lock target");
+        let err = restore_regular_file_bytes(&target, b"different-bytes", None);
+        drop(lock);
+        assert!(err.is_err(), "locked target rollback must fail cleanly");
+        assert_eq!(
+            fs::read(&target).expect("target after failed rollback"),
+            b"original-short",
+            "failed atomic rollback must never truncate target"
+        );
+        assert_no_temp_residue(dir.path());
+    }
 }

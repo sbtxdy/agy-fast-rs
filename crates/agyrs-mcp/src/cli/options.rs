@@ -62,6 +62,7 @@ pub(crate) struct CommonCliFlags {
     pub cwd: Option<String>,
     pub max_chars: Option<usize>,
     pub max_bytes: usize,
+    pub max_bytes_explicit: bool,
     pub timeout_secs: u64,
     pub json_file: Option<String>,
     pub json_stdin: bool,
@@ -73,15 +74,29 @@ impl CommonCliFlags {
             cwd: None,
             max_chars: None,
             max_bytes: resolve_inline_max_bytes(None),
+            max_bytes_explicit: false,
             timeout_secs: MCP_CALL_BUDGET_SEC,
             json_file: None,
             json_stdin: false,
         }
     }
 
+    pub(crate) fn raise_default_max_bytes(&mut self, needed: usize) {
+        if !self.max_bytes_explicit {
+            self.max_bytes = self.max_bytes.max(needed).min(CLI_MAX_BYTES_CEILING);
+        }
+    }
+
     pub(crate) fn runtime_config(&self) -> ToolRuntimeConfig {
+        let effective_max_bytes = if self.max_bytes_explicit {
+            self.max_bytes
+        } else {
+            self.max_bytes
+                .max(self.max_chars.unwrap_or(0))
+                .min(CLI_MAX_BYTES_CEILING)
+        };
         ToolRuntimeConfig {
-            inline_max_bytes: self.max_bytes,
+            inline_max_bytes: effective_max_bytes,
             call_timeout_secs: self.timeout_secs,
             workspace_engine: None,
         }
@@ -119,6 +134,7 @@ impl CommonCliFlags {
                     MIN_INLINE_MAX_BYTES,
                     CLI_MAX_BYTES_CEILING,
                 )?;
+                self.max_bytes_explicit = true;
                 Ok(true)
             }
             "--timeout" if allow_timeout => {
@@ -598,5 +614,31 @@ mod tests {
             .expect("query obj");
         assert!(!q0.contains_key("cwd"));
         assert!(!q0.contains_key("maxChars"));
+    }
+
+    #[test]
+    fn max_chars_raises_default_max_bytes_unless_max_bytes_is_explicit() {
+        let mut implicit = super::CommonCliFlags::new();
+        let args = vec_s(&["--max-chars", "20000"]);
+        let mut idx = 0;
+        assert!(
+            implicit
+                .try_parse_flag("--max-chars", None, &args, &mut idx, true, false)
+                .expect("parse max-chars")
+        );
+        assert_eq!(implicit.runtime_config().inline_max_bytes, 20_000);
+
+        let mut explicit = super::CommonCliFlags::new();
+        let args2 = vec_s(&["--max-chars", "20000", "--max-bytes", "12000"]);
+        let mut idx2 = 0;
+        while idx2 < args2.len() {
+            assert!(
+                explicit
+                    .try_parse_flag(&args2[idx2], None, &args2, &mut idx2, true, false)
+                    .expect("parse flag")
+            );
+            idx2 += 1;
+        }
+        assert_eq!(explicit.runtime_config().inline_max_bytes, 12_000);
     }
 }

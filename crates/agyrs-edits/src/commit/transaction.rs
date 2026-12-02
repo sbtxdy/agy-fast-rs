@@ -1,7 +1,8 @@
 //! Phase 2 Windows-safe temp-file backup-swap commit (parallel CAS/staging/cleanup under COMMIT_MUTEX) and reverse-order disk rollback.
 
 use crate::commit::fs_ops::{
-    create_file_symlink, format_io_error, remove_file_ignore_not_found, resolve_actual_disk_path,
+    create_file_symlink, format_io_error, read_file_bytes_capped, remove_file_ignore_not_found,
+    rename_with_retry, resolve_actual_disk_path,
 };
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use rayon::prelude::*;
@@ -30,12 +31,13 @@ pub(crate) struct RollbackFailure {
 pub(crate) struct CommitWriteError {
     pub(crate) primary_message: String,
     pub(crate) rollback_failures: Vec<RollbackFailure>,
+    pub(crate) cleanup_warnings: Vec<String>,
 }
 
 impl fmt::Display for CommitWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.rollback_failures.is_empty() {
-            write!(f, "{}", self.primary_message)
+            write!(f, "{}", self.primary_message)?;
         } else {
             let details = self
                 .rollback_failures
@@ -48,8 +50,16 @@ impl fmt::Display for CommitWriteError {
                 "Write failed (incomplete rollback; {} rollback failure(s); workspace may be partially modified) [effects: unknown — inspect disk state before retrying]: {} | Rollback failures: {details}",
                 self.rollback_failures.len(),
                 self.primary_message
-            )
+            )?;
         }
+        if !self.cleanup_warnings.is_empty() {
+            write!(
+                f,
+                " | Cleanup warnings: {}",
+                self.cleanup_warnings.join("; ")
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -120,21 +130,76 @@ fn stage_temp_file(target: &Path, bytes: &[u8], meta: Option<&CasMetadata>) -> i
     Ok(tmp)
 }
 
-fn restore_regular_file_bytes(
+pub(crate) fn restore_regular_file_bytes(
     target: &Path,
     bytes: &[u8],
     meta: Option<&CasMetadata>,
 ) -> io::Result<()> {
-    if let Err(err) = fs::write(target, bytes) {
-        if fs::read(target).is_ok_and(|cur| cur == bytes) {
+    let target_exists = match fs::symlink_metadata(target) {
+        Ok(disk_meta) => {
+            if disk_meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    format!(
+                        "cannot restore regular file over directory: {}",
+                        target.display()
+                    ),
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let tmp = match stage_temp_file(target, bytes, meta) {
+        Ok(p) => p,
+        Err(err) => {
+            if target_exists
+                && read_file_bytes_capped(target, bytes.len() as u64)
+                    .is_ok_and(|(cur, _)| cur == bytes)
+            {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
+
+    if cfg!(windows) && target_exists {
+        let old_bak = make_sibling_temp_path(target, "agy-rb-old");
+        if let Err(err) = rename_with_retry(target, &old_bak) {
+            let _ = remove_file_ignore_not_found(&tmp);
+            if read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
+            {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if let Err(err) = rename_with_retry(&tmp, target) {
+            let _ = remove_file_ignore_not_found(&tmp);
+            if let Err(undo_err) = rename_with_retry(&old_bak, target) {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{err} (also failed to restore {} -> {}: {undo_err})",
+                        old_bak.display(),
+                        target.display()
+                    ),
+                ));
+            }
+            return Err(err);
+        }
+        let _ = remove_file_ignore_not_found(&old_bak);
+        return Ok(());
+    }
+
+    if let Err(err) = rename_with_retry(&tmp, target) {
+        let _ = remove_file_ignore_not_found(&tmp);
+        if target_exists
+            && read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
+        {
             return Ok(());
         }
         return Err(err);
-    }
-    if !cfg!(windows)
-        && let Some(perms) = meta.and_then(|m| m.permissions.as_ref())
-    {
-        let _ = fs::set_permissions(target, perms.clone());
     }
     Ok(())
 }
@@ -150,9 +215,9 @@ fn restore_casing_on_windows(original_path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let hop = make_sibling_temp_path(original_path, "agy-rb");
-    fs::rename(&actual, &hop)?;
-    if let Err(err) = fs::rename(&hop, original_path) {
-        if let Err(undo_err) = fs::rename(&hop, &actual) {
+    rename_with_retry(&actual, &hop)?;
+    if let Err(err) = rename_with_retry(&hop, original_path) {
+        if let Err(undo_err) = rename_with_retry(&hop, &actual) {
             return Err(io::Error::new(
                 err.kind(),
                 format!(
@@ -197,6 +262,7 @@ enum CommittedStep {
 #[derive(Debug)]
 pub(crate) struct CommitReceipt {
     committed: Vec<CommittedStep>,
+    pub(crate) cleanup_warnings: Vec<String>,
 }
 
 impl CommittedStep {
@@ -244,8 +310,9 @@ impl CommittedStep {
 }
 
 fn try_restore_backup(backup_path: Option<&Path>, dest: &Path) -> bool {
-    backup_path
-        .is_some_and(|bak| fs::symlink_metadata(bak).is_ok() && fs::rename(bak, dest).is_ok())
+    backup_path.is_some_and(|bak| {
+        fs::symlink_metadata(bak).is_ok() && rename_with_retry(bak, dest).is_ok()
+    })
 }
 
 struct RollbackTarget<'a> {
@@ -333,12 +400,12 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                 }
             }
             let hop = make_sibling_temp_path(src, "agy-rb");
-            let moved_to_hop = match fs::rename(dest, &hop) {
+            let moved_to_hop = match rename_with_retry(dest, &hop) {
                 Ok(()) => true,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => false,
                 Err(err) => return Err(err),
             };
-            if moved_to_hop && plan.hunk_count == 0 && fs::rename(&hop, src).is_ok() {
+            if moved_to_hop && plan.hunk_count == 0 && rename_with_retry(&hop, src).is_ok() {
                 return Ok(());
             }
             if let Some(ref sym) = plan.original_symlink_target {
@@ -351,7 +418,7 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                 if let Err(err) =
                     restore_regular_file_bytes(src, orig_bytes, plan.original_meta.as_ref())
                 {
-                    if moved_to_hop && let Err(undo_err) = fs::rename(&hop, dest) {
+                    if moved_to_hop && let Err(undo_err) = rename_with_retry(&hop, dest) {
                         return Err(io::Error::new(
                             err.kind(),
                             format!(
@@ -367,7 +434,7 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                     let _ = remove_file_ignore_not_found(&hop);
                 }
             } else if moved_to_hop {
-                fs::rename(&hop, src)?;
+                rename_with_retry(&hop, src)?;
             }
             Ok(())
         }
@@ -410,12 +477,41 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
     }
 }
 
+pub(crate) fn clean_backup_files_collect_warnings(backups: &[PathBuf]) -> Vec<String> {
+    let format_warn = |bak: &Path, err: io::Error| {
+        format!(
+            "leftover backup {}: {}",
+            bak.display(),
+            format_io_error(&err)
+        )
+    };
+    if backups.len() >= 2 {
+        backups
+            .par_iter()
+            .filter_map(|bak| {
+                remove_file_ignore_not_found(bak)
+                    .err()
+                    .map(|e| format_warn(bak, e))
+            })
+            .collect()
+    } else {
+        backups
+            .iter()
+            .filter_map(|bak| {
+                remove_file_ignore_not_found(bak)
+                    .err()
+                    .map(|e| format_warn(bak, e))
+            })
+            .collect()
+    }
+}
+
 fn rollback_committed_steps(
     committed: &[CommittedStep],
     plans: &[PlannedWrite],
     backups_to_clean: &[PathBuf],
     mut failures: Vec<RollbackFailure>,
-) -> Vec<RollbackFailure> {
+) -> (Vec<RollbackFailure>, Vec<String>) {
     for step in committed.iter().rev() {
         if let Err(err) = rollback_single_step(step, plans) {
             let reason = match step.backup_path() {
@@ -432,12 +528,12 @@ fn rollback_committed_steps(
             });
         }
     }
-    if failures.is_empty() {
-        for bak in backups_to_clean {
-            let _ = remove_file_ignore_not_found(bak);
-        }
-    }
-    failures
+    let cleanup_warnings = if failures.is_empty() {
+        clean_backup_files_collect_warnings(backups_to_clean)
+    } else {
+        Vec::new()
+    };
+    (failures, cleanup_warnings)
 }
 
 fn reject_if_readonly_file(path: &Path) -> io::Result<()> {
@@ -461,7 +557,7 @@ fn undo_rename_or_record(
     label: &str,
     rollback_failures: &mut Vec<RollbackFailure>,
 ) {
-    if let Err(restore_err) = fs::rename(bak, restore_dest) {
+    if let Err(restore_err) = rename_with_retry(bak, restore_dest) {
         rollback_failures.push(RollbackFailure {
             path: label.to_string(),
             reason: format!(
@@ -493,11 +589,11 @@ fn write_atomic_with_backup(
 
     if target_existed_on_disk {
         let bak = make_sibling_temp_path(target, "agy-bak");
-        if let Err(err) = fs::rename(target, &bak) {
+        if let Err(err) = rename_with_retry(target, &bak) {
             let _ = remove_file_ignore_not_found(&tmp);
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp, target) {
+        if let Err(err) = rename_with_retry(&tmp, target) {
             let _ = remove_file_ignore_not_found(&tmp);
             undo_rename_or_record(
                 &bak,
@@ -510,7 +606,7 @@ fn write_atomic_with_backup(
         return Ok(Some(bak));
     }
 
-    if let Err(err) = fs::rename(&tmp, target) {
+    if let Err(err) = rename_with_retry(&tmp, target) {
         let _ = remove_file_ignore_not_found(&tmp);
         return Err(err);
     }
@@ -523,7 +619,7 @@ fn vacate_to_backup(
 ) -> io::Result<Option<PathBuf>> {
     reject_if_readonly_file(target)?;
     let bak = make_sibling_temp_path(target, "agy-bak");
-    match fs::rename(target, &bak) {
+    match rename_with_retry(target, &bak) {
         Ok(()) => {
             backups_to_clean.push(bak.clone());
             Ok(Some(bak))
@@ -541,11 +637,11 @@ fn swap_staged_temp_into_target(
 ) -> Result<Option<PathBuf>, (io::Error, Vec<RollbackFailure>)> {
     if target_existed_on_disk {
         let bak = make_sibling_temp_path(target, "agy-bak");
-        if let Err(err) = fs::rename(target, &bak) {
+        if let Err(err) = rename_with_retry(target, &bak) {
             let _ = remove_file_ignore_not_found(tmp);
             return Err((err, Vec::new()));
         }
-        if let Err(err) = fs::rename(tmp, target) {
+        if let Err(err) = rename_with_retry(tmp, target) {
             let _ = remove_file_ignore_not_found(tmp);
             let mut inline_failures = Vec::new();
             undo_rename_or_record(&bak, target, label, &mut inline_failures);
@@ -554,7 +650,7 @@ fn swap_staged_temp_into_target(
         return Ok(Some(bak));
     }
 
-    if let Err(err) = fs::rename(tmp, target) {
+    if let Err(err) = rename_with_retry(tmp, target) {
         let _ = remove_file_ignore_not_found(tmp);
         return Err((err, Vec::new()));
     }
@@ -701,7 +797,7 @@ where
             before_step(dest)?;
             reject_if_readonly_file(src)?;
             let hop = make_sibling_temp_path(src, "agy-bak");
-            fs::rename(src, &hop)?;
+            rename_with_retry(src, &hop)?;
             if plan.hunk_count > 0 {
                 if let Err(err) = write_atomic_with_backup(
                     dest,
@@ -727,7 +823,7 @@ where
                     backup_path: Some(hop),
                 });
             } else {
-                if let Err(err) = fs::rename(&hop, dest) {
+                if let Err(err) = rename_with_retry(&hop, dest) {
                     undo_rename_or_record(
                         &hop,
                         src,
@@ -770,7 +866,7 @@ where
                 let bak = if dest_occupied {
                     reject_if_readonly_file(dest)?;
                     let b = make_sibling_temp_path(dest, "agy-bak");
-                    fs::rename(dest, &b)?;
+                    rename_with_retry(dest, &b)?;
                     Some(b)
                 } else {
                     None
@@ -837,7 +933,7 @@ where
     })();
 
     if let Err(err) = exec_result {
-        let rollback_failures = rollback_committed_steps(
+        let (rollback_failures, cleanup_warnings) = rollback_committed_steps(
             &tx.committed,
             plans,
             &backups_to_clean,
@@ -846,23 +942,17 @@ where
         return Err(CommitWriteError {
             primary_message: format_io_error(&err),
             rollback_failures,
+            cleanup_warnings,
         });
     }
 
-    if backups_to_clean.len() >= 2 {
-        backups_to_clean.par_iter().for_each(|bak| {
-            let _ = remove_file_ignore_not_found(bak);
-        });
-    } else {
-        for bak in &backups_to_clean {
-            let _ = remove_file_ignore_not_found(bak);
-        }
-    }
+    let cleanup_warnings = clean_backup_files_collect_warnings(&backups_to_clean);
     for step in &mut tx.committed {
         step.clear_backup_path();
     }
     Ok(CommitReceipt {
         committed: tx.committed,
+        cleanup_warnings,
     })
 }
 
@@ -876,7 +966,7 @@ pub(crate) fn rollback_committed_receipt(
     receipt: &CommitReceipt,
     plans: &[PlannedWrite],
 ) -> Vec<RollbackFailure> {
-    rollback_committed_steps(&receipt.committed, plans, &[], Vec::new())
+    rollback_committed_steps(&receipt.committed, plans, &[], Vec::new()).0
 }
 
 #[cfg(test)]

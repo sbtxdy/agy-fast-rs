@@ -4,11 +4,96 @@ use crate::types::MAX_EDIT_FILE_BYTES;
 use agyrs_core::encoding::is_likely_binary_text_buffer;
 use agyrs_core::paths::{normalize_lexical, rel_posix_under, strip_windows_verbatim};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const WINDOWS_FILE_LOCK_HINT: &str =
-    " (Windows file lock suspected; inspect holding processes before retrying)";
+    " (Windows file lock suspected; inspect holding processes via file_locks before retrying)";
+const WINDOWS_SHARING_RETRY_ATTEMPTS: usize = 4;
+const WINDOWS_SHARING_RETRY_BASE_MS: u64 = 5;
+
+#[derive(Debug)]
+pub(crate) enum CappedReadError {
+    IsDir,
+    TooLarge { actual: u64, limit: u64 },
+    Io(io::Error),
+}
+
+fn is_transient_windows_sharing_error(err: &io::Error) -> bool {
+    cfg!(windows)
+        && (err.kind() == io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+/// Retries a synchronous filesystem operation on transient Windows sharing/AV locks with
+/// bounded exponential backoff (`5ms -> 10ms -> 20ms`, max 35ms total).
+pub(crate) fn retry_windows_sharing<T, F>(mut op: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS
+                    && is_transient_windows_sharing_error(&err) =>
+            {
+                let wait_ms = WINDOWS_SHARING_RETRY_BASE_MS.saturating_mul(1u64 << attempt);
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    retry_windows_sharing(|| fs::rename(from, to))
+}
+
+/// Opens `path` once, rejects directories, enforces `max_bytes` on both metadata and
+/// stream read (via `.take(max_bytes + 1)`), and returns the raw bytes plus handle metadata.
+pub(crate) fn read_file_bytes_capped(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, fs::Metadata), CappedReadError> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
+            ) && fs::metadata(path).is_ok_and(|m| m.is_dir())
+            {
+                return Err(CappedReadError::IsDir);
+            }
+            return Err(CappedReadError::Io(err));
+        }
+    };
+    let meta = file.metadata().map_err(CappedReadError::Io)?;
+    if meta.is_dir() {
+        return Err(CappedReadError::IsDir);
+    }
+    if meta.len() > max_bytes {
+        return Err(CappedReadError::TooLarge {
+            actual: meta.len(),
+            limit: max_bytes,
+        });
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024).saturating_add(1));
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(CappedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(CappedReadError::TooLarge {
+            actual: buf.len() as u64,
+            limit: max_bytes,
+        });
+    }
+    Ok((buf, meta))
+}
 
 /// Anchors `base_cwd` to a verbatim-free lexical absolute path plus its canonical path so
 /// boundary checks stay fail-closed even when callers pass relative paths (e.g. `"."`) or `\\?\` paths.
@@ -180,25 +265,36 @@ fn clear_readonly_for_windows_remove(_path: &Path, _meta: &fs::Metadata) -> bool
 }
 
 pub(crate) fn remove_file_ignore_not_found(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) if cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied => {
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.is_dir() {
-                    return Err(err);
+    let mut cleared_readonly = false;
+    let mut attempt = 0usize;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                if cfg!(windows)
+                    && err.kind() == io::ErrorKind::PermissionDenied
+                    && let Ok(meta) = fs::symlink_metadata(path)
+                {
+                    if meta.is_dir() {
+                        return Err(err);
+                    }
+                    if !cleared_readonly && clear_readonly_for_windows_remove(path, &meta) {
+                        cleared_readonly = true;
+                        continue;
+                    }
                 }
-                if clear_readonly_for_windows_remove(path, &meta) {
-                    return match fs::remove_file(path) {
-                        Ok(()) => Ok(()),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                        Err(e) => Err(e),
-                    };
+                if attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS
+                    && is_transient_windows_sharing_error(&err)
+                {
+                    let wait_ms = WINDOWS_SHARING_RETRY_BASE_MS.saturating_mul(1u64 << attempt);
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    attempt += 1;
+                    continue;
                 }
+                return Err(err);
             }
-            Err(err)
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -206,20 +302,32 @@ pub(crate) fn read_overwrite_original(
     write_target_path: &Path,
     size: u64,
     rel_path: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, fs::Metadata), String> {
     if size > MAX_EDIT_FILE_BYTES {
         return Err(format!(
             "{rel_path}: File exceeds maximum size ({size} bytes > {MAX_EDIT_FILE_BYTES} bytes)"
         ));
     }
-    let buffer =
-        fs::read(write_target_path).map_err(|e| format!("{rel_path}: {}", format_io_error(&e)))?;
+    let (buffer, meta) = match read_file_bytes_capped(write_target_path, MAX_EDIT_FILE_BYTES) {
+        Ok(pair) => pair,
+        Err(CappedReadError::IsDir) => {
+            return Err(format!("{rel_path}: target path is a directory"));
+        }
+        Err(CappedReadError::TooLarge { actual, limit }) => {
+            return Err(format!(
+                "{rel_path}: File exceeds maximum size ({actual} bytes > {limit} bytes)"
+            ));
+        }
+        Err(CappedReadError::Io(e)) => {
+            return Err(format!("{rel_path}: {}", format_io_error(&e)));
+        }
+    };
     if is_likely_binary_text_buffer(&buffer, None, Some(buffer.len())) {
         return Err(format!(
             "{rel_path}: Cannot overwrite binary file with text content"
         ));
     }
-    Ok(buffer)
+    Ok((buffer, meta))
 }
 
 pub(crate) fn has_windows_parent_dir_case_change(src_abs: &Path, dst_abs: &Path) -> bool {

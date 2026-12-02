@@ -11,7 +11,7 @@ use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
     SummaryOmitReason, compact_summary_lines_to_bytes, format_applied_summary_compact,
 };
-use crate::render::render_syntax_warnings_budgeted;
+use crate::render::{render_cleanup_warnings_budgeted, render_syntax_warnings_budgeted};
 use crate::types::{PlannedWrite, VerifySpec};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
@@ -127,6 +127,11 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
         return clamp_output_to_bytes(ToolOutput::err(final_text), ctx.max_bytes);
     }
 
+    let cleanup_warnings: &[String] = ctx
+        .commit_receipt
+        .map(|r| r.cleanup_warnings.as_slice())
+        .unwrap_or(&[]);
+    let cleanup_section = render_cleanup_warnings_budgeted(cleanup_warnings, ctx.max_bytes);
     let warnings_section = render_syntax_warnings_budgeted(
         ctx.syntax_warnings,
         ctx.max_bytes,
@@ -134,7 +139,9 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
         160,
         ctx.max_bytes / 3,
     );
-    let budget_after_warnings = ctx.max_bytes.saturating_sub(warnings_section.len());
+    let budget_after_warnings = ctx
+        .max_bytes
+        .saturating_sub(warnings_section.len() + cleanup_section.len());
 
     let effective_header = if failed {
         format!(
@@ -193,14 +200,16 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
         SummaryOmitReason::Verify,
     );
 
-    let mut combined = format!("{applied_section}{verify_section}{warnings_section}");
+    let mut combined =
+        format!("{applied_section}{verify_section}{warnings_section}{cleanup_section}");
     if ctx.show_diff {
         let rem_for_diff = ctx.max_bytes.saturating_sub(combined.len());
         if rem_for_diff >= 120 {
             let fitted_diff = build_plans_diff_section(ctx.plans, rem_for_diff);
             if !fitted_diff.is_empty() {
-                combined =
-                    format!("{applied_section}{fitted_diff}{verify_section}{warnings_section}");
+                combined = format!(
+                    "{applied_section}{fitted_diff}{verify_section}{warnings_section}{cleanup_section}"
+                );
             }
         }
     }

@@ -2,8 +2,8 @@
 //! and Windows case-only rename handling.
 
 use crate::commit::fs_ops::{
-    canonicalize_target_path, format_io_error, has_windows_parent_dir_case_change,
-    normalize_path_key, resolve_actual_disk_path,
+    CappedReadError, canonicalize_target_path, format_io_error, has_windows_parent_dir_case_change,
+    normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
 };
 use crate::plan::planner::{
     build_write_plan_from_hunks, cas_meta_from_fs, check_max_edit_file_size,
@@ -91,13 +91,30 @@ fn inspect_rename_destination(
             dst_lst.len()
         ));
     }
-    let bytes = fs::read(effective_dest_path)
-        .map_err(|e| format!("{}: {}", item.rel_path, format_io_error(&e)))?;
+    let (bytes, read_meta) = match read_file_bytes_capped(effective_dest_path, MAX_EDIT_FILE_BYTES)
+    {
+        Ok(pair) => pair,
+        Err(CappedReadError::IsDir) => {
+            return Err(format!(
+                "{}: rename destination '{rename_rel}' is a directory",
+                item.rel_path
+            ));
+        }
+        Err(CappedReadError::TooLarge { actual, limit }) => {
+            return Err(format!(
+                "{}: rename destination '{rename_rel}' exceeds maximum size ({actual} bytes > {limit} bytes)",
+                item.rel_path
+            ));
+        }
+        Err(CappedReadError::Io(e)) => {
+            return Err(format!("{}: {}", item.rel_path, format_io_error(&e)));
+        }
+    };
     Ok(RenameDestInfo {
         dest_existed: true,
         dest_original_path,
         dest_original_bytes: Some(bytes),
-        dest_original_meta: Some(cas_meta_from_fs(&dst_lst)),
+        dest_original_meta: Some(cas_meta_from_fs(&read_meta)),
         ..Default::default()
     })
 }
@@ -147,12 +164,29 @@ fn inspect_rename_source(
             });
         }
         check_max_edit_file_size(&item.rel_path, src_lst.len()).map_err(|e| vec![e])?;
-        let orig_buf = fs::read(&effective_src_path)
-            .map_err(|e| vec![format!("{}: {}", item.rel_path, format_io_error(&e))])?;
+        let (orig_buf, read_meta) =
+            match read_file_bytes_capped(&effective_src_path, MAX_EDIT_FILE_BYTES) {
+                Ok(pair) => pair,
+                Err(CappedReadError::IsDir) => {
+                    return Err(vec![format!(
+                        "{}: refusing to rename a directory",
+                        item.rel_path
+                    )]);
+                }
+                Err(CappedReadError::TooLarge { actual, limit }) => {
+                    return Err(vec![format!(
+                        "{}: File exceeds maximum size ({actual} bytes > {limit} bytes)",
+                        item.rel_path
+                    )]);
+                }
+                Err(CappedReadError::Io(e)) => {
+                    return Err(vec![format!("{}: {}", item.rel_path, format_io_error(&e))]);
+                }
+            };
         return Ok(MoveSourceState {
             effective_src_path,
             original_bytes: Some(orig_buf.clone()),
-            original_meta: Some(cas_meta_from_fs(&src_lst)),
+            original_meta: Some(cas_meta_from_fs(&read_meta)),
             new_bytes: orig_buf,
             ..Default::default()
         });

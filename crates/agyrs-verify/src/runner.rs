@@ -7,7 +7,9 @@ use crate::compactor::{
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, slice_safe_chars, slice_utf8_bytes};
 use agyrs_core::limits::MIN_VERIFY_MAX_CHARS;
-use agyrs_core::process::{ExecOutput, exec_binary_async, find_windows_git_bash};
+use agyrs_core::process::{
+    ExecOutput, exec_binary_async, find_windows_git_bash, windows_git_bash_path_env,
+};
 use std::path::Path;
 use std::time::Instant;
 
@@ -89,15 +91,17 @@ pub async fn execute_verify_shell(
         env_pairs.push(("NO_COLOR", "1"));
     }
 
+    let mut augmented_path: Option<String> = None;
     let (program, args) = if cfg!(windows) {
         if let Some(bash_path) = find_windows_git_bash() {
             env_pairs.push(("MSYS_NO_PATHCONV", "1"));
             if !has_env_ci("PYTHONUTF8") {
                 env_pairs.push(("PYTHONUTF8", "1"));
             }
+            augmented_path = windows_git_bash_path_env(&bash_path);
             (
                 bash_path.to_string_lossy().into_owned(),
-                vec!["-c".to_string(), command.to_string()],
+                vec!["-c".to_string(), "--".to_string(), command.to_string()],
             )
         } else {
             (
@@ -113,9 +117,12 @@ pub async fn execute_verify_shell(
     } else {
         (
             "sh".to_string(),
-            vec!["-c".to_string(), command.to_string()],
+            vec!["-c".to_string(), "--".to_string(), command.to_string()],
         )
     };
+    if let Some(ref path_val) = augmented_path {
+        env_pairs.push(("PATH", path_val.as_str()));
+    }
 
     let res = exec_binary_async(
         &program,
@@ -291,5 +298,17 @@ mod tests {
         assert!(fail.is_error, "expected fail: {}", fail.text);
         assert!(fail.text.contains("Verify [FAIL"), "{}", fail.text);
         assert!(fail.text.contains("standalone-boom"), "{}", fail.text);
+    }
+
+    #[tokio::test]
+    async fn execute_verify_shell_uses_dash_dash_separator_so_leading_dash_is_not_option() {
+        let cwd = std::env::temp_dir();
+        let (out, _) = execute_verify_shell("-definitely-not-a-valid-command", &cwd, 5_000).await;
+        assert!(out.exit_code != Some(0));
+        let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+        assert!(
+            !combined.contains("invalid option") && !combined.contains("illegal option"),
+            "shell must pass `--` before command so leading `-` is never parsed as shell option: {combined}"
+        );
     }
 }

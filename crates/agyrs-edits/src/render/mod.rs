@@ -7,7 +7,8 @@ pub(crate) mod inline_verify;
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
-    SummaryOmitReason, compact_summary_lines_to_bytes, format_syntax_warnings_section,
+    SummaryOmitReason, compact_summary_lines_to_bytes, format_cleanup_warnings_section,
+    format_syntax_warnings_section,
 };
 use crate::types::PlannedWrite;
 use agyrs_core::ToolOutput;
@@ -22,7 +23,16 @@ pub(crate) struct SuccessFormatParams<'a> {
     pub(crate) summary_lines: &'a [String],
     pub(crate) no_op_count: usize,
     pub(crate) syntax_warnings: &'a [SyntaxWarningEntry],
+    pub(crate) cleanup_warnings: &'a [String],
     pub(crate) max_bytes: usize,
+}
+
+pub(crate) fn render_cleanup_warnings_budgeted(warnings: &[String], max_bytes: usize) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let cap = (max_bytes / 4).max(160).min(max_bytes);
+    format_cleanup_warnings_section(warnings, cap)
 }
 
 pub(crate) fn render_syntax_warnings_budgeted(
@@ -41,29 +51,30 @@ pub(crate) fn render_syntax_warnings_budgeted(
 }
 
 pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) -> ToolOutput {
+    let cleanup_section =
+        render_cleanup_warnings_budgeted(params.cleanup_warnings, params.max_bytes);
+    let body_budget = params
+        .max_bytes
+        .saturating_sub(cleanup_section.len())
+        .max(64);
     if !params.show_diff {
         if params.syntax_warnings.is_empty() {
+            let applied = truncate_with_byte_notice(params.applied_full, body_budget);
             return clamp_output_to_bytes(
-                ToolOutput::ok(truncate_with_byte_notice(
-                    params.applied_full,
-                    params.max_bytes,
-                )),
+                ToolOutput::ok(format!("{applied}{cleanup_section}")),
                 params.max_bytes,
             );
         }
-        let header_floor = params.header.len().min(params.max_bytes / 2) + 32;
-        let warnings_upper = params.max_bytes.saturating_sub(header_floor);
+        let header_floor = params.header.len().min(body_budget / 2) + 32;
+        let warnings_upper = body_budget.saturating_sub(header_floor);
         let warnings_section = render_syntax_warnings_budgeted(
             params.syntax_warnings,
-            params.max_bytes,
+            body_budget,
             40,
             160,
             warnings_upper,
         );
-        let applied_budget = params
-            .max_bytes
-            .saturating_sub(warnings_section.len())
-            .max(64);
+        let applied_budget = body_budget.saturating_sub(warnings_section.len()).max(64);
         let applied_section = if params.applied_full.len() <= applied_budget {
             params.applied_full.to_string()
         } else {
@@ -76,20 +87,20 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
                 SummaryOmitReason::SyntaxWarnings,
             )
         };
-        let full_text = format!("{applied_section}{warnings_section}");
+        let full_text = format!("{applied_section}{warnings_section}{cleanup_section}");
         return clamp_output_to_bytes(ToolOutput::ok(full_text), params.max_bytes);
     }
 
-    let header_floor = params.header.len().min(params.max_bytes / 2) + 32;
-    let warnings_upper = params.max_bytes.saturating_sub(header_floor);
+    let header_floor = params.header.len().min(body_budget / 2) + 32;
+    let warnings_upper = body_budget.saturating_sub(header_floor);
     let warnings_section = render_syntax_warnings_budgeted(
         params.syntax_warnings,
-        params.max_bytes,
+        body_budget,
         30,
         160,
         warnings_upper,
     );
-    let budget_without_warnings = params.max_bytes.saturating_sub(warnings_section.len());
+    let budget_without_warnings = body_budget.saturating_sub(warnings_section.len());
 
     let applied_section = compact_summary_lines_to_bytes(
         params.header,
@@ -111,6 +122,6 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     } else {
         String::new()
     };
-    let full_text = format!("{chosen_applied}{fitted_diff}{warnings_section}");
+    let full_text = format!("{chosen_applied}{fitted_diff}{warnings_section}{cleanup_section}");
     clamp_output_to_bytes(ToolOutput::ok(full_text), params.max_bytes)
 }

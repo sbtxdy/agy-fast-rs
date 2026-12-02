@@ -6,8 +6,8 @@ use super::types::{
 };
 use super::{EXAMPLE_BATCH_SEARCH, validate_and_normalize_query};
 use agyrs_core::args::{
-    ArrayParseError, CorruptedItem, format_corrupted_array_error, parse_maybe_json_array,
-    parse_optional_usize, with_validation_example,
+    ArrayParseError, CorruptedItem, collect_unknown_key_errors, format_corrupted_array_error,
+    parse_maybe_json_array, parse_strict_optional_usize, with_validation_example,
 };
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::{Map, Value};
@@ -152,7 +152,37 @@ fn parse_opt_enum<T: FromStr>(
     }
 }
 
+pub const QUERY_KEYS: &[&str] = &[
+    "type",
+    "pattern",
+    "path",
+    "glob",
+    "kind",
+    "maxDepth",
+    "multiline",
+    "outputMode",
+    "fileType",
+    "sortBy",
+    "caseSensitive",
+    "contextLines",
+    "maxResults",
+    "maxLineChars",
+    "includeIgnored",
+    "withStats",
+    "encoding",
+    "wordBoundary",
+    "enclosing",
+    "enclosingRole",
+    "excludeComments",
+    "excludeStrings",
+];
+
 pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, String> {
+    let unknown = collect_unknown_key_errors(raw, QUERY_KEYS, &[], &[], "");
+    if !unknown.is_empty() {
+        return Err(example_err(&unknown.join("; ")));
+    }
+
     let pattern = match raw.get("pattern") {
         Some(Value::String(s)) if !s.is_empty() => s.clone(),
         _ => return Err(example_err("Query 'pattern' must be a non-empty string")),
@@ -218,6 +248,13 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
 
     let default_case_sensitive = query_type != SearchQueryType::Glob;
 
+    let context_lines =
+        parse_strict_optional_usize(raw.get("contextLines"), "contextLines")?.unwrap_or(0);
+    let max_results = parse_strict_optional_usize(raw.get("maxResults"), "maxResults")?
+        .unwrap_or(DEFAULT_MAX_RESULTS);
+    let max_line_chars = parse_strict_optional_usize(raw.get("maxLineChars"), "maxLineChars")?
+        .unwrap_or(DEFAULT_MAX_LINE_CHARS);
+
     validate_and_normalize_query(SearchQuery {
         query_type,
         pattern,
@@ -228,10 +265,9 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         output_mode,
         sort_by,
         case_sensitive: parse_opt_bool(raw, "caseSensitive", default_case_sensitive)?,
-        context_lines: parse_optional_usize(raw.get("contextLines")).unwrap_or(0),
-        max_results: parse_optional_usize(raw.get("maxResults")).unwrap_or(DEFAULT_MAX_RESULTS),
-        max_line_chars: parse_optional_usize(raw.get("maxLineChars"))
-            .unwrap_or(DEFAULT_MAX_LINE_CHARS),
+        context_lines,
+        max_results,
+        max_line_chars,
         include_ignored: parse_opt_bool(raw, "includeIgnored", false)?,
         with_stats: parse_opt_bool(raw, "withStats", false)?,
         encoding,
@@ -244,4 +280,21 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         kind,
         max_depth,
     })
+}
+
+#[cfg(test)]
+mod strict_arg_tests {
+    use super::parse_single_query;
+    use serde_json::json;
+
+    #[test]
+    fn batch_search_query_rejects_unknown_keys_with_suggestion_and_invalid_numeric_types() {
+        let typo = json!({ "type": "text", "pattern": "foo", "caseSensetive": true });
+        let err = parse_single_query(typo.as_object().expect("obj")).unwrap_err();
+        assert!(err.contains("did you mean 'caseSensitive'"), "{err}");
+
+        let bad_num = json!({ "type": "text", "pattern": "foo", "maxResults": "many" });
+        let err_num = parse_single_query(bad_num.as_object().expect("obj")).unwrap_err();
+        assert!(err_num.contains("'maxResults'"), "{err_num}");
+    }
 }

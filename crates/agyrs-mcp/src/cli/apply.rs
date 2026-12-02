@@ -141,6 +141,7 @@ pub(crate) async fn run_apply_cli(
     }
     if let Some(mvc) = max_verify_chars {
         request.max_verify_chars = Some(mvc);
+        common.raise_default_max_bytes(mvc.saturating_add(1024));
     }
 
     let out = run_apply_edits_request(

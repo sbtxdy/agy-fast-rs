@@ -323,9 +323,14 @@ pub(crate) fn format_abort_result(
 
 pub(crate) fn format_write_failure_text(err: &CommitWriteError, max_bytes: usize) -> String {
     if err.rollback_failures.is_empty() {
+        let cleanup_suffix = if err.cleanup_warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" | Cleanup warnings: {}", err.cleanup_warnings.join("; "))
+        };
         return truncate_with_byte_notice(
             &format!(
-                "Write failed (changes rolled back) [effects: none]: {}",
+                "Write failed (changes rolled back) [effects: none]: {}{cleanup_suffix}",
                 err.primary_message
             ),
             max_bytes,
@@ -415,6 +420,25 @@ pub(crate) fn format_syntax_warnings_section(
     }
     pack_lines_within_bytes(&format!("{heading}\n"), &bullets, max_bytes, |rem| {
         format!("\n... (+{rem} more syntax warning(s) omitted)")
+    })
+    .unwrap_or_else(|| truncate_with_byte_notice(&full, max_bytes))
+}
+
+pub(crate) fn format_cleanup_warnings_section(warnings: &[String], max_bytes: usize) -> String {
+    if warnings.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let heading = format!(
+        "\n\nCleanup warnings ({} leftover backup file(s)):",
+        warnings.len()
+    );
+    let bullets: Vec<String> = warnings.iter().map(|w| format!("- {w}")).collect();
+    let full = format!("{heading}\n{}", bullets.join("\n"));
+    if full.len() <= max_bytes {
+        return full;
+    }
+    pack_lines_within_bytes(&format!("{heading}\n"), &bullets, max_bytes, |rem| {
+        format!("\n... (+{rem} more cleanup warning(s) omitted)")
     })
     .unwrap_or_else(|| truncate_with_byte_notice(&full, max_bytes))
 }
