@@ -5,7 +5,6 @@ use super::options::{
     CliOutcome, CommonCliFlags, parse_encoding_flag, resolve_cli_cwd, split_flag, take_value,
     unknown_option_error,
 };
-use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_outline::{
     OutlineRenderMode, QuickOutlineRequest, parse_quick_outline_from_json,
@@ -123,11 +122,6 @@ pub(crate) async fn run_outline_cli(
     }
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
-    let out = run_quick_outline_request(
-        request,
-        &base_cwd,
-        ToolRuntimeConfig::with_inline_max_bytes(common.max_bytes),
-    )
-    .await;
+    let out = run_quick_outline_request(request, &base_cwd, common.runtime_config()).await;
     Ok(CliOutcome::from_tool_output(out))
 }

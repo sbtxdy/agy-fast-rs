@@ -150,6 +150,32 @@ fn snapshot_and_outline_subcommands() {
     let missing = run_bin(&["outline", "src/missing.rs"], Some(root), None);
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr_str(&missing).contains("ERROR"));
+
+    // Explicit --max-chars > 9800 must auto-raise default inline_max_bytes without --max-bytes.
+    let mut big_src = String::new();
+    for i in 0..400 {
+        big_src.push_str(&format!(
+            "pub fn generated_symbol_name_for_budget_test_{i:03}(value: i32) -> i32 {{ value + {i} }}\n"
+        ));
+    }
+    std::fs::write(root.join("src/big.rs"), big_src).expect("write big.rs");
+    let big_outline = run_bin(
+        &["outline", "src/big.rs", "--max-chars", "20000"],
+        Some(root),
+        None,
+    );
+    assert_eq!(
+        big_outline.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&big_outline)
+    );
+    let big_out = stdout_str(&big_outline);
+    assert!(
+        big_out.len() > 11_000,
+        "outline --max-chars 20000 should exceed default 9800B cap (got {}B)",
+        big_out.len()
+    );
 }
 
 #[test]

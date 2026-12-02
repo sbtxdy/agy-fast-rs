@@ -114,7 +114,15 @@ fn trim_utf8_cut_edges(raw: &[u8], trim_start: bool, trim_end: bool) -> &[u8] {
     if !trim_end || slice.is_empty() {
         return slice;
     }
-    let check_from = slice.len().saturating_sub(4);
+    let mut check_from = slice.len().saturating_sub(4);
+    // Advance past up to 3 UTF-8 continuation bytes so we start checking at a valid character
+    // lead byte; otherwise a complete multibyte char right before an incomplete trailing sequence
+    // reports `error_len() == Some(1)` instead of `None` and prevents trimming.
+    let mut skipped = 0usize;
+    while check_from < slice.len() && skipped < 3 && (slice[check_from] & 0xC0) == 0x80 {
+        check_from += 1;
+        skipped += 1;
+    }
     match std::str::from_utf8(&slice[check_from..]) {
         Ok(_) => slice,
         Err(err) if err.error_len().is_none() => &slice[..check_from + err.valid_up_to()],
@@ -708,7 +716,8 @@ mod tests {
             "missing truncation marker: {rendered}"
         );
 
-        // 3. UTF-8 multibyte character split right across truncation cut stays UTF-8.
+        // 3. UTF-8 multibyte character split right across truncation cut stays UTF-8 (never
+        // mis-decoded as GB18030 mojibake).
         let mut utf8_cut = HeadTailBuffer::new(20);
         let repeated = "中文测试行\n".repeat(10);
         utf8_cut.push(repeated.as_bytes());
@@ -717,7 +726,22 @@ mod tests {
             !utf8_rendered.contains('\u{FFFD}'),
             "split UTF-8 seam should trim cleanly without replacement chars: {utf8_rendered}"
         );
-        assert!(utf8_rendered.contains("中文") || utf8_rendered.contains("测试"));
+        assert!(
+            utf8_rendered.starts_with("中\n...[truncated "),
+            "head split mid-UTF-8 after 3-byte char must preserve UTF-8 '中', got: {utf8_rendered:?}"
+        );
+        assert!(utf8_rendered.contains("测试行"), "{utf8_rendered:?}");
+
+        // 4-byte emoji split across head cap (28 / 4 = 7 bytes: 4-byte 🚀 + 3 bytes of 🔥).
+        let mut emoji_cut = HeadTailBuffer::new(28);
+        let emojis = "🚀🔥✨\n".repeat(10);
+        emoji_cut.push(emojis.as_bytes());
+        let emoji_rendered = emoji_cut.into_string();
+        assert!(
+            emoji_rendered.starts_with("🚀\n...[truncated "),
+            "head split mid-emoji must preserve leading 🚀, got: {emoji_rendered:?}"
+        );
+        assert!(emoji_rendered.contains("🔥✨"), "{emoji_rendered:?}");
 
         // 4. Valid GB18030 output decodes cleanly to Chinese text without mojibake.
         let (gb_bytes, _, _) = encoding_rs::GB18030.encode("编译失败：找不到符号\n");

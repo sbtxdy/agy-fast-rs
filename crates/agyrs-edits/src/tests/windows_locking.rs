@@ -586,5 +586,21 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
             "failed atomic rollback must never truncate target"
         );
         assert_no_temp_residue(dir.path());
+
+        // Under FILE_SHARE_READ | FILE_SHARE_DELETE (typical AV/indexer reader), rollback
+        // must swap atomically via rename rather than deleting target into STATUS_DELETE_PENDING.
+        let share_delete_reader = OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
+            .open(&target)
+            .expect("open share-delete reader");
+        restore_regular_file_bytes(&target, b"swapped-under-reader", None)
+            .expect("atomic rollback swap must succeed under FILE_SHARE_READ|DELETE");
+        drop(share_delete_reader);
+        assert_eq!(
+            fs::read(&target).expect("read swapped"),
+            b"swapped-under-reader"
+        );
+        assert_no_temp_residue(dir.path());
     }
 }

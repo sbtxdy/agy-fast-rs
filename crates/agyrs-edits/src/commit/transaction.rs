@@ -333,16 +333,20 @@ fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
         remove_file_ignore_not_found(t.dest)?;
         return Ok(());
     }
-    let _ = remove_file_ignore_not_found(t.dest);
-    if try_restore_backup(t.backup_path, t.restore_dest) {
-        return Ok(());
+    if t.backup_path.is_some() {
+        let _ = remove_file_ignore_not_found(t.dest);
+        if try_restore_backup(t.backup_path, t.restore_dest) {
+            return Ok(());
+        }
     }
     if !t.vacated_in_batch {
         if let Some(sym) = t.orig_symlink {
+            let _ = remove_file_ignore_not_found(t.dest);
             create_file_symlink(sym, t.restore_dest)?;
         } else if t.existed
             && let Some(bytes) = t.orig_bytes
         {
+            // Keep existing target intact on disk until sibling temp staging and atomic swap succeed.
             restore_regular_file_bytes(t.restore_dest, bytes, t.orig_meta)?;
             restore_casing_on_windows(t.restore_dest)?;
         }
@@ -366,11 +370,14 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
         } => {
             let plan = &plans[*plan_idx];
             let target = &plan.write_target_path;
-            let _ = remove_file_ignore_not_found(target);
-            if try_restore_backup(backup_path.as_deref(), target) {
-                return Ok(());
+            if backup_path.is_some() {
+                let _ = remove_file_ignore_not_found(target);
+                if try_restore_backup(backup_path.as_deref(), target) {
+                    return Ok(());
+                }
             }
             if let Some(ref sym) = plan.original_symlink_target {
+                let _ = remove_file_ignore_not_found(target);
                 create_file_symlink(sym, target)?;
             } else if let Some(ref orig_bytes) = plan.original_bytes {
                 restore_regular_file_bytes(target, orig_bytes, plan.original_meta.as_ref())?;
