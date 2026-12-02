@@ -1,6 +1,6 @@
 # 增量规格：双引擎融合为单二进制 `agyrs.exe`
 
-> 状态：待评审（阶段 0 产物）。合入完成后，本文件内容按模块拆回 `specs/code/*` 与 `specs/shell/*`，并删除本文件。
+> 状态：实施中（用户已确认 Windows 插件发布范围与工具列表预算）。合入完成后，本文件内容按模块拆回 `specs/code/*` 与 `specs/shell/*`，并删除本文件。
 > 范围：Windows 插件交付、单 MCP 服务、共享执行器与作业/日志体系。
 > 实施分支：`feat/unified-single-binary`；合并回 `main` 前按 `AGENTS.md` 打 `backup/` tag。
 
@@ -17,7 +17,7 @@
 ## 2. 可量化达标标准（Success Metrics）
 
 - **单服务单二进制**：插件只注册一个 `mcpServers.agyrs`，只交付一个 `bin/agyrs.exe`；`--version`、`schema`、`session-start`、`__win32-console-break` 四个快路径不经过多线程运行时初始化。
-- **默认工具面**：默认暴露 12 个工具（代码 5 + shell 7），可启用 16 个（代码 5 + shell 11）；eager 3 个（`batch_search`、`apply_edits`、`exec`）。首屏 `tools/list` 字节数不高于融合前两个服务中较大者的实测值。
+- **默认工具面**：默认暴露 12 个工具（代码 5 + shell 7），可启用 16 个（代码 5 + shell 11）；eager 3 个（`batch_search`、`apply_edits`、`exec`）。保留完整工具定义与性能，记录默认首屏 `tools/list` 字节数；融合完成后再决定是否调低预算。
 - **验证只跑一次**：端到端场景中，一次 `apply_edits` 带失败 `verify` 的构建在审计日志里只有一次 spawn；截断后 `log_read` 能读到完整 8 MiB 捕获内容。
 - **行为不变**：`rollbackOnVerifyFail == false` 时校验失败仍返回 `is_error == false` 与 `[effects: applied — edits committed; do NOT re-apply, fix forward]`；`true` 时完整回滚并返回 `is_error == true`。
 - **启动开销**：`agyrs --version` p50 < 20 ms；`session-start` p50 < 50 ms；均在融合产物上实测。
@@ -130,7 +130,7 @@
 
 - `agyrs-app` 维护一张合并表：代码 5 条来自代码引擎现有的工具表（`crates/agyrs-mcp/src/tools.rs`），shell 11 条来自 shell 侧工具名常量（`crates/agyrs-shell/src/shared/tools.rs`）；每条声明 name、schema、eager、profile 归属、read_only、dispatch。
 - `--profile all|code|shell` 与 `--tools`/`--eager-tools` 作用于同一张表；`all` 默认 12 个工具（shell 诊断 4 个需显式 `--tools` 开启）。
-- 首屏 schema 字节在构建期或测试期断言，超预算直接失败。
+- 在测试期校验默认列表的名称、参数与 eager 属性并测量字节数，融合后的新字节上限留待实测后决定。
 
 ### 2.3 权限门
 
