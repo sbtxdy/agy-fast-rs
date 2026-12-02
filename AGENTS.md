@@ -12,17 +12,17 @@
 - **唯一真源**：只认根目录 `AGENTS.md`、`specs/`、`crates/*/README.md` 与 `docs/`，**严禁新建 `HANDOFF.md` / `TODO.md` / `NOTES.md`**。
 - **大小改分界**：
   - **小改**（文案、单 crate 内部局部修 Bug/清理、补测试、同步文档）：读对应 Spec 与 crate `README.md` → 直接改并跑 L1/L2 → 简明汇报结果。
-  - **大改**（新功能、跨 crate 契约、工具 Schema/预算、`win32/` `unsafe`、并发锁/缓存、Non-Goals）：走 SDD 四步（**Specify** 写齐 6 板块并确认变更范围、兼容性与验证方式 → **Plan** → **Implement & 绑定测试锚点** → **Validate** 跑 L3 + 独立审查，完工立刻合回基准 Spec 并删 `specs/changes/` 临时稿）。
+  - **大改**（新功能、跨 crate 契约、工具 Schema/预算、`agyrs-win32` FFI、并发锁/缓存、Non-Goals）：走 SDD 四步（**Specify** 写齐 6 板块并确认变更范围、兼容性与验证方式 → **Plan** → **Implement & 绑定测试锚点** → **Validate** 跑 L3 + 独立审查，完工立刻合回基准 Spec 并删 `specs/changes/` 临时稿）。
 
 ---
 
 ## 2. 硬红线与熔断纪律
 
 - **文件与规范**：UTF-8（无 BOM）+ LF 换行；本文件严格 **≤150 行**（且 `< 24,000 B`），各 crate `README.md` **≤40 行**；`Cargo.toml` 与 `plugin/plugin.json` 版本号严格锁步；Windows / Linux / macOS 全仓零警告编测通过。
-- **Rust 结构红线**：生产代码零 `#[allow(clippy::...)]`、零裸 `.unwrap()`、零 `pub use *` 及非 prelude `use *`、严禁 `utils`/`helpers`/`common`/`misc` 垃圾桶命名、单 crate `src/` 深度 ≤3 层、生产文件严禁 >1000 行（`agyrs-shell` 由 `tests/architecture.rs` 强锁 ≤700 行）；严禁作弊凑绿灯、套壳糊弄、机械拆碎或顺手扩范围。
+- **Rust 结构红线**：生产代码零 `#[allow(clippy::...)]`、零裸 `.unwrap()`、零 `pub use *` 及非 prelude `use *`、严禁 `utils`/`helpers`/`common`/`misc` 垃圾桶命名、单 crate `src/` 深度 ≤3 层、生产文件严禁 >1000 行（`agyrs-shell`、`agyrs-win32` 由 `tests/architecture.rs` 强锁 ≤700 行）；严禁作弊凑绿灯、套壳糊弄、机械拆碎或顺手扩范围。
 - **双引擎不可变契约**（完整细则见 [`docs/maintenance.md`](docs/maintenance.md)）：
   - **代码引擎（8 crate）**：零 `unsafe`；`agyrs-core` 禁引入 Tree-sitter；`search`/`edits`/`analyze` 禁直接依赖 `agyrs-outline`（统一经 `Arc<dyn AstAnalyzer>`）；`apply_edits` 默认拒绝逃逸 `cwd` 且保留提交后 `rollbackOnVerifyFail == false` 返回 `is_error == false` 语义；输出 `<= inline_max_bytes`；`agyrs-mcp` 退出前刷新 stdio 并 `std::process::exit(...)`。
-  - **终端引擎（`agyrs-shell`）**：7 层无环 DAG 与仅 `src/win32/` 允许 `unsafe` 由 `tests/architecture.rs` 强守卫；命令干净冷启；审计走 `audit::redaction` + `spawn_audit_append`；11 工具手写内联 Schema 守住 `8,500 B / 16,500 B` 预算；禁 `#[serde(flatten)]` 叠加 `#[serde(deny_unknown_fields)]`。
+  - **终端引擎（`agyrs-shell`）**：7 层无环 DAG 与仅独立 `agyrs-win32/src/win32/` FFI 模块允许 `unsafe` 由 `tests/architecture.rs` 强守卫；命令干净冷启；审计走 `audit::redaction` + `spawn_audit_append`；11 工具手写内联 Schema 守住 `8,500 B / 16,500 B` 预算；禁 `#[serde(flatten)]` 叠加 `#[serde(deny_unknown_fields)]`。
 - **分支与熔断**：大改在独立分支分步提交，合回本地 `main` 前打 `backup/...` tag、正常合并、**绝不自动推送远端**。常规排错 **3 次熔断**（第 2 次失败转只读归因，第 3 次停手给 2 个止损选项）；大重构 **2 轮熔断**（连续 2 轮修不好立刻退回上个存档）。
 
 ---
@@ -62,7 +62,7 @@
 | 流式解码、转存分页与 4 KiB 首屏 | [`specs/shell/output-and-logging.md`](specs/shell/output-and-logging.md) | `crates/agyrs-shell/src/output/`、`shared/{present,preview}.rs` |
 | 本机体检与端口/文件锁诊断 | [`specs/shell/diagnostics.md`](specs/shell/diagnostics.md) | `crates/agyrs-shell/src/diag/` |
 | 11 工具能力（默认包 7 MCP + 4 CLI 诊断）与终端 CLI | [`specs/shell/mcp-and-cli.md`](specs/shell/mcp-and-cli.md) | `crates/agyrs-shell/src/{mcp,cli,main.rs}`、`skills/agyrs-shell/` |
-| 脱敏审计、Win32 隔离与全局 SSOT | [`specs/shell/security-and-audit.md`](specs/shell/security-and-audit.md) | `crates/agyrs-shell/src/{audit,win32,shared,lib.rs}` |
+| 脱敏审计、Win32 隔离与全局 SSOT | [`specs/shell/security-and-audit.md`](specs/shell/security-and-audit.md) | `crates/agyrs-shell/src/{audit,shared,lib.rs}`、[`agyrs-win32`](crates/agyrs-win32/README.md) |
 
 ### 统一打包与增量变更
 

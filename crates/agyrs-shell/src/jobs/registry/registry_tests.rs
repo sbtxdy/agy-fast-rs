@@ -128,6 +128,11 @@ async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff
     assert_eq!(reg.running_total(), 2);
     assert_eq!(reg.active_total(), 2);
     assert_eq!(reg.running_pids().len(), 2);
+    assert_eq!(
+        reg.job_id_for_pid(j1.pid()).as_deref(),
+        Some(j1.job_id.as_str())
+    );
+    assert_eq!(reg.job_id_for_pid(std::process::id()), None);
 
     // Third background job exceeds `max_background_jobs = 2`.
     let h3 = spawn_ping_handle(30);

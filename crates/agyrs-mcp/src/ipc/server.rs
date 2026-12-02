@@ -510,16 +510,24 @@ async fn dispatch_call_frame(
             ToolCallOverrides {
                 inline_max_bytes: max_bytes,
                 call_timeout_secs: timeout_secs,
+                entered_at: Some(std::time::Instant::now()),
+                ..Default::default()
             },
         )
         .await
     {
-        Ok(out) => json!({
-            "v": IPC_PROTOCOL_VERSION,
-            "ok": true,
-            "is_error": out.is_error,
-            "text": out.text,
-        }),
+        Ok(out) => {
+            let mut reply = json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "ok": true,
+                "is_error": out.is_error,
+                "text": out.text,
+            });
+            if let Some(data) = out.structured_content {
+                reply["structuredContent"] = data;
+            }
+            reply
+        }
         Err(IpcDispatchRejection::ToolNotEnabled) => {
             fallback_error(&format!("Tool '{tool_name}' is disabled on host server"))
         }

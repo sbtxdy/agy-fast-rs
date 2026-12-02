@@ -126,8 +126,9 @@ fn is_server_control_key(upper: &str) -> bool {
     {
         return true;
     }
-    // Keep AGYRS_SHELL_BASH for child tools; all other server settings stay local to the host service.
-    upper != "AGYRS_SHELL_BASH" && SETTING_DESCRIPTIONS.iter().any(|(name, _)| *name == upper)
+    // Keep both Bash overrides for child tools; all other server settings stay local to the host service.
+    !crate::shared::settings::BASH_SETTINGS.contains(&upper)
+        && SETTING_DESCRIPTIONS.iter().any(|(name, _)| *name == upper)
 }
 
 fn same_windows_path(a: &str, b: &str) -> bool {

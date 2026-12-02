@@ -41,6 +41,9 @@ enum ProtocolEra {
 pub struct ToolCallOverrides {
     pub inline_max_bytes: Option<usize>,
     pub call_timeout_secs: Option<u64>,
+    pub entered_at: Option<std::time::Instant>,
+    #[cfg(windows)]
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,14 +562,7 @@ impl McpServer {
             .execute_registered_tool(tool, args, default_root, ToolCallOverrides::default())
             .await;
 
-        let result = decorate_result(
-            json!({
-                "content": [{ "type": "text", "text": out.text }],
-                "isError": out.is_error
-            }),
-            era,
-            None,
-        );
+        let result = decorate_result(tool_result(out), era, None);
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -686,7 +682,18 @@ impl McpServer {
     }
 }
 
-fn parse_tool_arguments(name: &str, raw: Option<&Value>) -> Result<Map<String, Value>, String> {
+pub fn tool_result(out: ToolOutput) -> Value {
+    let mut value = json!({
+        "content": [{ "type": "text", "text": out.text }],
+        "isError": out.is_error,
+    });
+    if let Some(content) = out.structured_content {
+        value["structuredContent"] = content;
+    }
+    value
+}
+
+pub fn parse_tool_arguments(name: &str, raw: Option<&Value>) -> Result<Map<String, Value>, String> {
     match raw {
         None | Some(Value::Null) => Ok(Map::new()),
         Some(Value::Object(map)) => Ok(map.clone()),

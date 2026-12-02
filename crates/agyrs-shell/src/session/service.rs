@@ -87,7 +87,7 @@ pub(super) fn ensure_server_job_attached() {
     });
 }
 
-fn new_audit_id() -> String {
+pub(super) fn new_audit_id() -> String {
     let hex = Uuid::new_v4().simple().to_string();
     format!("aud-{}", &hex[..16])
 }
@@ -180,15 +180,16 @@ impl Default for ExecutionServiceConfig {
 /// Session-scoped execution orchestrator owning the foreground FIFO gate, job/log registry,
 /// workspace provider, and shutdown lifecycle.
 pub struct ExecutionService {
-    session_id: u64,
+    pub(super) session_id: u64,
+    pub(super) verify_slots: FifoSemaphore,
     pub(super) jobs: Arc<JobRegistry>,
     pub(super) semaphore: Arc<FifoSemaphore>,
     pub(super) shutdown: CancellationToken,
     workspace: Arc<dyn WorkspaceProvider>,
     pub(super) audit_target: AuditTarget,
-    spill_dir: Option<PathBuf>,
-    stdout_tap: Option<RawByteTap>,
-    stderr_tap: Option<RawByteTap>,
+    pub(super) spill_dir: Option<PathBuf>,
+    pub(super) stdout_tap: Option<RawByteTap>,
+    pub(super) stderr_tap: Option<RawByteTap>,
     one_shot_default: bool,
     reachable_exits: ReachableExits,
     pub(super) tracked_handles: TrackedHandles,
@@ -224,6 +225,7 @@ impl ExecutionService {
             .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
             session_id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
+            verify_slots: FifoSemaphore::new(1),
             jobs: cfg.jobs,
             semaphore: cfg.semaphore,
             shutdown: CancellationToken::new(),
@@ -607,7 +609,7 @@ impl ExecutionService {
         }
         while join_set.join_next().await.is_some() {}
 
-        self.jobs.kill_all_jobs().await;
+        tokio::join!(self.jobs.kill_all_jobs(), self.verify_slots.wait_idle());
         drain_wsl_guards(self.session_id).await;
         flush_session_audits().await;
     }

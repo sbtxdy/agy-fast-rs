@@ -7,7 +7,7 @@
 - 负责 stdio NDJSON / `Content-Length` 帧收发、只读 MCP `resources`（内嵌 Skill 与 `agyrs://snapshot`）、调用超时、热工作区引擎挂载及可选本机热索引 IPC 桥接（`--ipc`）；退出前先排空 IPC 再刷新 stdio 并立即 `std::process::exit(...)`。
 
 ## 对外入口（`src/main.rs`）
-- 无库导出（纯 `bin` crate）；对外暴露 `agyrs` 二进制的 MCP 服务模式（含 `--tools`、`--read-only`、`--read-only-dir`、`--workspace`、`--ipc`、`--build-info`）及 `search` / `outline` / `apply` / `diff-impact` / `dep-graph` / `verify` / `snapshot` / `schema` / `session-start` 子命令。
+- 库导出 `run_code_entry`、代码工具注册、协议与 IPC 入口；对外暴露 `agyrs` 二进制的 MCP 服务模式（含 `--tools`、`--read-only`、`--read-only-dir`、`--workspace`、`--ipc`、`--build-info`）及 `search` / `outline` / `apply` / `diff-impact` / `dep-graph` / `verify` / `snapshot` / `schema` / `session-start` 子命令。
 
 ## 依赖关系
 - Workspace 内部依赖：`agyrs-core`、`agyrs-verify`、`agyrs-search`、`agyrs-outline`、`agyrs-edits`、`agyrs-snapshot`、`agyrs-analyze`。

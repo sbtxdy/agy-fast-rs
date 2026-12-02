@@ -904,3 +904,24 @@ async fn detect_bash_force_refresh_candidate_scan_and_network_cache_policy() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn configured_bash_prefers_canonical_name_and_falls_back_to_legacy_alias() {
+    let make = |canonical: &str| {
+        EnvSnapshot::from_pairs(
+            PathBuf::new(),
+            [
+                ("AGYRS_BASH".into(), canonical.into()),
+                ("AGYRS_SHELL_BASH".into(), "legacy".into()),
+            ],
+        )
+    };
+    let configured = make("canonical");
+    assert_eq!(
+        configured.bash_override(),
+        Some(("AGYRS_BASH", "canonical"))
+    );
+    let blank = make("");
+    assert_eq!(blank.bash_override(), Some(("AGYRS_SHELL_BASH", "legacy")));
+    assert_ne!(configured.bash_cache_key(), blank.bash_cache_key());
+}

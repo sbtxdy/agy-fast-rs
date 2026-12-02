@@ -20,7 +20,7 @@ use crate::shared::limits::{
 use crate::shared::tools::ReachableExits;
 use chrono::Utc;
 use lifecycle::{
-    EvictionPostAction, RegistryInner, RegistryState, SpillEntry, SpillKind, enforce_spill_budget,
+    RegistryInner, RegistryState, SpillEntry, SpillKind, enforce_spill_budget,
     execute_eviction_actions, finalize_job_record, observe_job_lifecycle, remove_job_spill_files,
 };
 use std::fmt;
@@ -235,9 +235,7 @@ impl JobRegistry {
             while st.log_order.len() > self.inner.limits.max_retained_jobs {
                 if let Some(oldest_id) = st.log_order.pop_front() {
                     st.remove_spill_entry(SpillKind::Log, &oldest_id);
-                    if let Some(old_log) = st.logs.remove(&oldest_id) {
-                        actions.push(EvictionPostAction::ReleaseLogSpill(old_log));
-                    }
+                    st.evict_log(&oldest_id, &mut actions);
                 }
             }
             enforce_spill_budget(
@@ -265,6 +263,21 @@ impl JobRegistry {
             .cloned()
     }
 
+    /// Resolve a live PID using Job Object membership, including descendants of an exited shell.
+    pub fn job_id_for_pid(&self, pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        self.list_snapshot(false).jobs.into_iter().find_map(|job| {
+            let owns = job
+                .handle
+                .command_job()
+                .and_then(|tree| tree.contains_pid(pid))
+                == Some(true);
+            owns.then(|| job.job_id.clone())
+        })
+    }
+
     /// Look up a retained read-only foreground log by `log_id`.
     pub fn get_log(&self, id: &str) -> Option<Arc<RetainedLogRecord>> {
         if id.is_empty() {
@@ -272,6 +285,15 @@ impl JobRegistry {
         }
         let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.logs.get(id).cloned()
+    }
+
+    pub(crate) fn evicted_log_bytes(&self, id: &str) -> Option<(u64, u64)> {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.evicted_logs
+            .iter()
+            .rev()
+            .find(|item| item.id == id)
+            .map(|item| (item.stdout_bytes, item.stderr_bytes))
     }
 
     /// Capture jobs, optional logs, and active counters under a single lock so `job_list`

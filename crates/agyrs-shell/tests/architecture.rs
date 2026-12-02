@@ -1,6 +1,6 @@
 //! Architecture guards enforcing:
 //! 1. Strict acyclic 7-tier module DAG across `src/*` (including `src/main.rs` & braced imports).
-//! 2. `unsafe` strictly quarantined to `src/win32/`.
+//! 2. `unsafe` strictly quarantined to `agyrs-win32/src/win32/`.
 //! 3. Zero `#[allow(clippy::...)]` bypasses in production modules.
 //! 4. Strict Tier 1–6 module facades (no `pub`/`pub(...) mod` submodules and no cross-module deep imports).
 //! 5. Production file size ratchet keeping every production `.rs` file within a single-read window.
@@ -318,26 +318,6 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
             ));
         }
 
-        // Guard 1: `unsafe` quarantine to `src/win32/`
-        if top_mod != "win32" {
-            for (idx, line) in prod_lines.iter().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                if trimmed.contains("unsafe_code") && trimmed.contains("allow(")
-                    || trimmed.contains("unsafe {")
-                    || trimmed.contains("unsafe fn ")
-                    || trimmed.contains("unsafe impl ")
-                {
-                    violations.push(format!(
-                        "{rel_posix}:{} unsafe usage outside src/win32/",
-                        idx + 1
-                    ));
-                }
-            }
-        }
-
         // Guard 2: no clippy bypass annotations in production code
         for (idx, line) in prod_lines.iter().enumerate() {
             let trimmed = line.trim();
@@ -449,4 +429,61 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
         "Architecture guard violations:\n{}",
         violations.join("\n")
     );
+}
+
+/// Walk Rust token trees so comments, strings and words in error hints cannot look like unsafe code.
+fn has_unsafe_token(tokens: proc_macro2::TokenStream) -> bool {
+    tokens.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => ident == "unsafe",
+        proc_macro2::TokenTree::Group(group) => has_unsafe_token(group.stream()),
+        _ => false,
+    })
+}
+
+#[test]
+fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates");
+    let allowed = crates.join("agyrs-win32/src/win32");
+    let mut violations = Vec::new();
+    for entry in fs::read_dir(crates)
+        .expect("list workspace crates")
+        .flatten()
+    {
+        let dir = entry.path();
+        let mut files = Vec::new();
+        collect_rs_files(&dir, &mut files);
+        for path in files {
+            let source = fs::read_to_string(&path).expect("read Rust source");
+            if !path.starts_with(&allowed) {
+                let tokens = source
+                    .parse()
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                if has_unsafe_token(tokens) {
+                    violations.push(format!("unsafe outside Win32 FFI: {}", path.display()));
+                }
+            }
+            if path.starts_with(dir.join("src"))
+                && matches!(
+                    dir.file_name().and_then(|n| n.to_str()),
+                    Some("agyrs-win32" | "agyrs-app")
+                )
+            {
+                let name = normalize_rel(path.strip_prefix(crates).expect("crate source"));
+                let lines = production_lines(&path, &name, &source, &mut violations);
+                if lines.len() > MAX_PROD_LINES {
+                    violations.push(format!(
+                        "{name}: {} production lines exceed {MAX_PROD_LINES}",
+                        lines.len()
+                    ));
+                }
+            }
+        }
+    }
+    let native_manifest =
+        fs::read_to_string(crates.join("agyrs-win32/Cargo.toml")).expect("FFI manifest");
+    assert!(!native_manifest.contains("agyrs-shell") && !native_manifest.contains("agyrs-app"));
+    assert!(native_manifest.contains("unsafe_code = \"deny\""));
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
 }

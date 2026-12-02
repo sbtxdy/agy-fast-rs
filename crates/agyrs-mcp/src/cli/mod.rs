@@ -35,6 +35,14 @@ fn unwrap_outcome(res: Result<CliOutcome, CliOutcome>) -> CliOutcome {
     }
 }
 
+pub async fn run_apply_with_services(
+    args: &[String],
+    stdin_override: Option<&str>,
+    services: &crate::edit_services::EditServices,
+) -> CliOutcome {
+    unwrap_outcome(apply::run_apply_cli_with_services(args, stdin_override, services).await)
+}
+
 pub async fn run_cli_subcommand(
     subcmd: &str,
     args: &[String],

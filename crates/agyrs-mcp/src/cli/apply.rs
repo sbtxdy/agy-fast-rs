@@ -5,16 +5,13 @@ use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag,
     resolve_cli_cwd, split_flag, take_value, unknown_option_error,
 };
+use crate::edit_services::EditServices;
 use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS};
-use agyrs_edits::{
-    ApplyEditsRequest, SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json,
-    run_apply_edits_request, run_apply_edits_request_with_read_only_dirs,
-};
-use agyrs_outline::TreeSitterAstAnalyzer;
+use agyrs_edits::{ApplyEditsRequest, SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::time::Instant;
 
 fn extract_json_positive_usize(val: Option<&Value>) -> Option<usize> {
     let Value::Number(n) = val? else {
@@ -258,6 +255,15 @@ pub(crate) async fn run_apply_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
+    run_apply_cli_with_services(args, stdin_override, &EditServices::default()).await
+}
+
+pub(super) async fn run_apply_cli_with_services(
+    args: &[String],
+    stdin_override: Option<&str>,
+    services: &EditServices,
+) -> Result<CliOutcome, CliOutcome> {
+    let entered_at = Instant::now();
     let prepared = match prepare_apply_cli(args, stdin_override).await? {
         PrepareApplyOutcome::Immediate(outcome) => return Ok(outcome),
         PrepareApplyOutcome::Ready(p) => *p,
@@ -280,24 +286,15 @@ pub(crate) async fn run_apply_cli(
         return Ok(CliOutcome::from_tool_output(out));
     }
 
-    let out = if prepared.read_only_dirs.is_empty() {
-        run_apply_edits_request(
+    let out = services
+        .apply_request(
             prepared.request,
             &prepared.base_cwd,
             prepared.runtime_cfg,
-            Some(Arc::new(TreeSitterAstAnalyzer)),
-        )
-        .await
-    } else {
-        run_apply_edits_request_with_read_only_dirs(
-            prepared.request,
-            &prepared.base_cwd,
-            prepared.runtime_cfg,
-            Some(Arc::new(TreeSitterAstAnalyzer)),
             &prepared.read_only_dirs,
+            entered_at,
         )
-        .await
-    };
+        .await;
     Ok(CliOutcome::from_tool_output(out))
 }
 

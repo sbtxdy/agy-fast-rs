@@ -4,7 +4,7 @@
 
 > **架构与代码组织约定（由 `tests/architecture.rs` 强制守卫）**：
 > 1. **7 层严格单向无环 DAG**：覆盖 `src/` 下全部模块及 `src/main.rs`（含花括号聚合导入），禁止同层互依与反向依赖。
-> 2. **`unsafe` 隔离**：全局 `#![deny(unsafe_code)]`，仅 `src/win32/` 允许 `#![allow(unsafe_code)]` 且所有 Win32 句柄均以 RAII 确定性释放。
+> 2. **`unsafe` 隔离**：`agyrs-shell` 继承工作区的 `forbid`，仅 `../agyrs-win32/src/win32/` 允许 `#![allow(unsafe_code)]` 且所有 Win32 句柄均以 RAII 确定性释放。
 > 3. **零 `clippy` 绕过**：生产代码中禁止 `allow(clippy::...)`。
 > 4. **Tier 1–6 严格私密子模块门面**：各顶层域模块 `mod.rs` 仅使用私密 `mod` 声明并通过 `pub use` 统一重导出公共 API，禁止 `pub`/`pub(...) mod` 及跨模块深层路径导入（例如外部须经 `crate::output::RawByteTap` 而非内部子模块路径访问）。
 > 5. **生产代码行数上限**：所有生产 `.rs` 文件生产代码（`mod tests` 之前）严格上限 `MAX_PROD_LINES = 700`（`PROD_LINE_RATCHET` 已清零）。
@@ -15,7 +15,7 @@
 | 路径 | 职责 |
 | :--- | :--- |
 | `src/main.rs` | 极薄入口：在 tokio 初始化前拦截 `__win32-console-break` 自调用助手并调用 `win32::suppress_wer_dialogs`；无参或仅传 `--tools`/`--eager-tools`/`--read-only`/`--workspace` 进 `mcp::run_stdio_server*`，`--build-info` 输出构建指纹，其余子命令进 `cli::run_cli` |
-| `src/lib.rs` | 全局 `#![deny(unsafe_code)]` 与 7 层 11 个顶层模块导出根 |
+| `src/lib.rs` | 终端引擎模块入口与外部 Win32 安全门面重导出 |
 | `../../skills/agyrs-shell/SKILL.md` | `include_str!` 内嵌于 `src/shared/tools.rs`（`EMBEDDED_SKILL_MD`），供 `prompts/get`（`agyrs-shell-guide`）剥离 YAML frontmatter 后返回 |
 | `assets/wsl-probe.py` | `include_str!` 内嵌于 `src/shared/mod.rs`（`WSL_PROBE_PY`），供 `src/env/wsl.rs`（及经其调用的 `src/diag/wsl_doctor.rs`）探测 WSL 2 发行版与 systemd scope |
 | `assets/wsl-command.py` | `include_str!` 内嵌于 `src/shared/mod.rs`（`WSL_COMMAND_PY`），供 `src/exec/wsl_spawn.rs` 运行隔离的 systemd user scope 与优雅清理 |
@@ -30,7 +30,7 @@
 | `src/shared/mod.rs` | `PACKAGE_NAME` / `PACKAGE_VERSION`、编译期构建溯源（`BUILD_GIT_SHA` / `BUILD_GIT_DIRTY` / `BUILD_PROFILE` / `BUILD_TARGET` / `build_info_json`）与内嵌 `WSL_PROBE_PY` / `WSL_COMMAND_PY` 导出根 |
 | `src/shared/limits.rs` | 全部执行/作业/输出/首屏/协议硬限制常量（`FOREGROUND_MS=45000`、`OUTPUT_CAP_BYTES=65536`、`CHANNEL_MEMORY_CAP_BYTES=524288`、`COMPACT_SCREEN_BYTES=4096`、`MAX_RESOURCE_LOG_BYTES=1048576`、`MAX_TAIL_LINES=1000`、`MAX_CONTEXT_LINES=20`、`SPAWN_PATH_CHECK_MS=300`、`ROOTS_CACHE_TTL_MS=3000`、`ROOTS_LIST_CHANGED_CACHE_TTL_MS=60000`、`MAX_MATCHES_CAP=1000`、`MAX_ABORT_TEXT_ITEMS=16` 等） |
 | `src/shared/schemas.rs` | 11 工具严格内联 JSON Schema 唯一真源（无 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`、`additionalProperties: false`），供 Tier 6 MCP (`tools/list`) 与 CLI (`schema`) 无耦合复用 |
-| `src/shared/settings.rs` | 13 个 `AGYRS_SHELL_*` 环境变量目录（含 7 个布尔开关，统一解析器 `parse_bool_str`：`1|true` vs `0|false`） |
+| `src/shared/settings.rs` | `AGYRS_BASH` 与 13 个 `AGYRS_SHELL_*` 兼容设置目录（含 7 个布尔开关，统一解析器 `parse_bool_str`：`1|true` vs `0|false`） |
 | `src/shared/error_code.rs` | 全部 38 个公开机器可读 `ErrorCode`（`SCREAMING_SNAKE_CASE`） |
 | `src/shared/credentials.rs` | 凭据环境变量名识别与豁免白名单（`TOKEN_EXPIRES_IN`、`TOKEN_TYPE`、`AWS_DEFAULT_OUTPUT` 等） |
 | `src/shared/tools.rs` | 11 个工具名 SSOT、`EAGER_TOOLS`（`exec`/`exec_batch`/`log_read`）、中立 `INSTRUCTIONS` 与按暴露子集路由的 `instructions_for` / `ReachableExits`、`ToolFilter`（`--tools`/`--eager-tools` 解析）、工具注解与内嵌 `SKILL.md` 剥离辅助 |
@@ -38,21 +38,21 @@
 | `src/shared/present.rs` | 统一 JSON 呈现管线 SSOT：紧凑字段裁剪（`compact_object`）、健康 `doctor` 投影（`compact_doctor_json`）、`previewOverlap` 去重、未选空流游标省略、结果/批次/诊断键稳定排序与单次序列化（`present_value` / `present_to_json_string` / `order_outcome_object`）及精确 4 KiB 首屏线长测量（`compact_wire_len` / `exceeds_screen_budget`） |
 | `src/shared/win_path.rs` | 纯词法 Windows / UNC / MSYS2 / WSL 路径分类与拆根折叠 SSOT（`is_network_path`、`is_bare_drive`、`has_drive_prefix`、`has_drive_root_prefix`、`is_root_relative`、`parse_msys_drive_path`、`is_msys_drive_path`、`is_self_contained_windows_cwd`、`is_direct_wsl_cwd`、`split_windows_root`、`collapse_windows_segments`）及 Windows 瞬态文件共享锁退避重试（`is_transient_sharing_error`、`retry_sharing`） |
 
-### Tier 1 — `src/win32/`（唯一允许 `#![allow(unsafe_code)]` 边界，严格门面）
+### Tier 1 — `../agyrs-win32/src/win32/`（唯一允许 `#![allow(unsafe_code)]` 边界，严格门面）
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/win32/mod.rs` | 唯一 `#![allow(unsafe_code)]` 根与严格门面重导出；提供 `CREATE_NO_WINDOW`、`suppress_wer_dialogs`、`active_code_page`、`is_pid_alive` 与 `process_start_ms` |
-| `src/win32/handle.rs` | `OwnedHandle` RAII 封装、宽字符串编解码与句柄等待原语 |
-| `src/win32/job.rs` | `ServerJob`（服务退出连带回收）与 `CommandJob`（每命令子 Job Object、活跃进程列举、优雅/强杀） |
-| `src/win32/spawn.rs` | `CreateProcessW` + `STARTUPINFOEXW` + 作用域绑定 `ScopedAttrList<'a>` 的 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、长目录短路径解析、环境块缓存、隐藏独立控制台（`spawn_process`）与无控制台通道（`spawn_process_no_console`）及合并流管道 |
-| `src/win32/console_break.rs` | 独立短生命周期自调用助手 `__win32-console-break` 发送 `CTRL_BREAK_EVENT`（主 MCP 进程绝不 `FreeConsole`/`AttachConsole`） |
-| `src/win32/tcp.rs` | 进程内 `GetExtendedTcpTable` 查询 IPv4/IPv6 TCP 监听进程、单遍双栈回环监听探测（`probe_loopback_port_owners`）与作业/进程端口归属校验 |
-| `src/win32/file_locks.rs` | 进程内 Windows `RestartManager` RAII 会话查询文件句柄占用进程与防 PID 复用校验 |
-| `src/win32/proc_info.rs` | `QueryFullProcessImageNameW` / `NtQueryInformationProcess` 进程路径、命令行查询与 `FILETIME` 防 PID 复用校验 |
-| `src/win32/pipe_lock.rs` | 基于 `CreateNamedPipeW`（`FILE_FLAG_FIRST_PIPE_INSTANCE`）的跨进程独占互斥锁（审计轮转写锁） |
-| `src/win32/registry.rs` | RAII `OwnedHkey` 读取系统（`HKLM`）与用户（`HKCU`）注册表 `Path` 值（`RegistryPathSnapshot` / `read_registry_paths`，经 `ExpandEnvironmentStringsW` 展开 `REG_EXPAND_SZ`） |
-| `src/win32/reparse.rs` | `FSCTL_GET_REPARSE_POINT` 解析 `IO_REPARSE_TAG_APPEXECLINK`（WindowsApps 别名）、符号链接与目录联接点 |
+| `../agyrs-win32/src/win32/mod.rs` | 唯一 `#![allow(unsafe_code)]` 根与严格门面重导出；提供 `CREATE_NO_WINDOW`、`suppress_wer_dialogs`、`active_code_page`、`is_pid_alive` 与 `process_start_ms` |
+| `../agyrs-win32/src/win32/handle.rs` | `OwnedHandle` RAII 封装、宽字符串编解码与句柄等待原语 |
+| `../agyrs-win32/src/win32/job.rs` | `ServerJob`（服务退出连带回收）与 `CommandJob`（每命令子 Job Object、活跃进程列举、优雅/强杀） |
+| `../agyrs-win32/src/win32/spawn.rs` | `CreateProcessW` + `STARTUPINFOEXW` + 作用域绑定 `ScopedAttrList<'a>` 的 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、长目录短路径解析、环境块缓存、隐藏独立控制台（`spawn_process`）与无控制台通道（`spawn_process_no_console`）及合并流管道 |
+| `../agyrs-win32/src/win32/console_break.rs` | 独立短生命周期自调用助手 `__win32-console-break` 发送 `CTRL_BREAK_EVENT`（主 MCP 进程绝不 `FreeConsole`/`AttachConsole`） |
+| `../agyrs-win32/src/win32/tcp.rs` | 进程内 `GetExtendedTcpTable` 查询 IPv4/IPv6 TCP 监听进程、单遍双栈回环监听探测（`probe_loopback_port_owners`）与作业/进程端口归属校验 |
+| `../agyrs-win32/src/win32/file_locks.rs` | 进程内 Windows `RestartManager` RAII 会话查询文件句柄占用进程与防 PID 复用校验 |
+| `../agyrs-win32/src/win32/proc_info.rs` | `QueryFullProcessImageNameW` / `NtQueryInformationProcess` 进程路径、命令行查询与 `FILETIME` 防 PID 复用校验 |
+| `../agyrs-win32/src/win32/pipe_lock.rs` | 基于 `CreateNamedPipeW`（`FILE_FLAG_FIRST_PIPE_INSTANCE`）的跨进程独占互斥锁（审计轮转写锁） |
+| `../agyrs-win32/src/win32/registry.rs` | RAII `OwnedHkey` 读取系统（`HKLM`）与用户（`HKCU`）注册表 `Path` 值（`RegistryPathSnapshot` / `read_registry_paths`，经 `ExpandEnvironmentStringsW` 展开 `REG_EXPAND_SZ`） |
+| `../agyrs-win32/src/win32/reparse.rs` | `FSCTL_GET_REPARSE_POINT` 解析 `IO_REPARSE_TAG_APPEXECLINK`（WindowsApps 别名）、符号链接与目录联接点 |
 
 ### Tier 2 — `src/env/`、`src/output/`、`src/audit/`（各自严格门面）
 
@@ -172,6 +172,7 @@
 | `src/session/background.rs` | `job_start` 后台作业启动与可选 `ready.text`/`ready.port` 启动就绪观察 |
 | `src/session/foreground_queue.rs` | 前台 FIFO 并发名额获取、出队后 Windows 工作目录复核（未排队且已新鲜校验的本地默认根跳过重复 `check_windows_cwd`）与启动前预算/容量检查 |
 | `src/session/foreground.rs` | 前台执行流水线（`exec`/`exec_batch` 单项/一次性 CLI）与原子句柄追踪器 `TrackedHandles`（同步关闭竞态与残留后代追踪）：进程启动、前台预算等待与完成/移交结算 |
+| `src/session/inline_verify.rs` | 独立验证通道、绝对截止时间、共享进程树和日志捕获 |
 | `src/session/service.rs` | `ExecutionService` 顶层编排（`ServerJob` 绑定、单条/批次/一次性执行入口与会话 `close()` / `Drop` 确定性回收 WSL 守卫） |
 
 ### Tier 6 — `src/mcp/`、`src/cli/`（同层互斥，禁止互依赖，各自严格门面）
@@ -227,7 +228,7 @@
 
 ### (b) 新增或修改诊断工具或检查项
 
-1. **底层原语与探测（按需，Tier 1–2）**：新增原生 Win32 能力先在 `src/win32/` 封装 RAII 原语并经 `src/win32/mod.rs` 重导出；新增宿主/WSL 探测放在 `src/env/detect/`、`src/env/windows_tools.rs` 或 `src/env/wsl.rs` 并经 `src/env/mod.rs` 重导出。
+1. **底层原语与探测（按需，Tier 1–2）**：新增原生 Win32 能力先在 `../agyrs-win32/src/win32/` 封装 RAII 原语并经 `../agyrs-win32/src/win32/mod.rs` 重导出；新增宿主/WSL 探测放在 `src/env/detect/`、`src/env/windows_tools.rs` 或 `src/env/wsl.rs` 并经 `src/env/mod.rs` 重导出。
 2. **诊断核心（Tier 4）**：
    - 宿主 `doctor`：`src/diag/doctor/mod.rs`、`src/diag/doctor/format.rs`、`src/diag/doctor_probes/mod.rs`、`src/diag/doctor_probes/parse.rs`、`src/diag/doctor_probes/host_checks.rs`、`src/diag/pwsh_which.rs`；
    - WSL：`src/diag/wsl_doctor.rs`；

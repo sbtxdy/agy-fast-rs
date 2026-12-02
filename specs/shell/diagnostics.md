@@ -68,7 +68,7 @@
 
 ## 6. 技术约束（Constraints）
 
-- 归属分层：`crates/agyrs-shell/src/diag/` 属 Tier 4，与 `crates/agyrs-shell/src/jobs/` 同层互斥（禁止互依），严禁直接包含 `unsafe`，底层 TCP / RestartManager / 进程信息查询必须经 `crates/agyrs-shell/src/win32/` 门面调用（`cargo test -p agyrs-shell --test architecture`）。
+- 归属分层：`crates/agyrs-shell/src/diag/` 属 Tier 4，与 `crates/agyrs-shell/src/jobs/` 同层互斥（禁止互依），严禁直接包含 `unsafe`，底层 TCP / RestartManager / 进程信息查询必须经 `crates/agyrs-win32/src/win32/` 门面调用（`cargo test -p agyrs-shell --test architecture`）。
 - 4 个 MCP 诊断工具统一经 `DiagnosticsTracker` 登记取消令牌，且均固定返回 JSON（`compact` 投影规则统一委托 `crates/agyrs-shell/src/shared/present.rs`）。
 - 独立 CLI 子命令（`wsl-doctor`、`port-listeners`、`file-locks` 及其下划线别名）必须与 `doctor` 组合参数复用同一 `crates/agyrs-shell/src/diag/` 核心实现，禁止分叉两套诊断逻辑。
 - 定向验证命令：`cargo test -p agyrs-shell diag:: && cargo test -p agyrs-shell cli::doctor_cmd`。

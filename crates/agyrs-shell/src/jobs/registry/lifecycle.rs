@@ -26,6 +26,13 @@ pub(super) struct SpillEntry {
 }
 
 #[derive(Debug)]
+pub(super) struct EvictedLog {
+    pub(super) id: String,
+    pub(super) stdout_bytes: u64,
+    pub(super) stderr_bytes: u64,
+}
+
+#[derive(Debug)]
 pub(super) struct RegistryState {
     pub(super) sequence: u64,
     pub(super) jobs: HashMap<String, Arc<JobRecord>>,
@@ -33,6 +40,7 @@ pub(super) struct RegistryState {
     pub(super) completed: VecDeque<String>,
     pub(super) logs: HashMap<String, Arc<RetainedLogRecord>>,
     pub(super) log_order: VecDeque<String>,
+    pub(super) evicted_logs: VecDeque<EvictedLog>,
     pub(super) spill_order: VecDeque<SpillEntry>,
 }
 
@@ -45,6 +53,7 @@ impl RegistryState {
             completed: VecDeque::new(),
             logs: HashMap::new(),
             log_order: VecDeque::new(),
+            evicted_logs: VecDeque::new(),
             spill_order: VecDeque::new(),
         }
     }
@@ -113,6 +122,20 @@ impl RegistryState {
             0
         };
         running + evicted + completed_descendants
+    }
+
+    pub(super) fn evict_log(&mut self, id: &str, actions: &mut Vec<EvictionPostAction>) {
+        if let Some(log) = self.logs.remove(id) {
+            if self.evicted_logs.len() >= crate::shared::limits::MAX_RETAINED_JOBS {
+                self.evicted_logs.pop_front();
+            }
+            self.evicted_logs.push_back(EvictedLog {
+                id: log.log_id.clone(),
+                stdout_bytes: log.stdout.total_bytes(),
+                stderr_bytes: log.stderr.total_bytes(),
+            });
+            actions.push(EvictionPostAction::ReleaseLogSpill(log));
+        }
     }
 
     pub(super) fn remove_spill_entry(&mut self, kind: SpillKind, id: &str) {
@@ -248,9 +271,7 @@ pub(super) fn enforce_spill_budget(
                 if let Some(pos) = st.log_order.iter().position(|lid| lid == &entry.id) {
                     st.log_order.remove(pos);
                 }
-                if let Some(log) = st.logs.remove(&entry.id) {
-                    actions.push(EvictionPostAction::ReleaseLogSpill(log));
-                }
+                st.evict_log(&entry.id, actions);
             }
         }
     }

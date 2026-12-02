@@ -303,8 +303,13 @@ fn missing_handle_payload(req: &ReadJobRequest, registry: &JobRegistry) -> Value
                 "This ID is a job_id, not a log_id. Use log_read {{\"job_id\":{}}} instead.",
                 serde_json::to_string(log_id).unwrap_or_else(|_| "\"\"".to_string())
             )
+        } else if let Some((stdout, stderr)) = registry.evicted_log_bytes(log_id) {
+            format!(
+                "Evicted by session retention limits; stdout bytes [0, {stdout}) and stderr bytes [0, {stderr}) are no longer available."
+            )
         } else {
-            "The log handle is unknown or expired in this session.".to_string()
+            "The log handle is unknown or expired in this session. No byte ranges remain available."
+                .to_string()
         };
         return MissingHandleOutcome::log_not_found(log_id, hint).into_value();
     }

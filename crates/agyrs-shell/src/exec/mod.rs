@@ -33,6 +33,7 @@ pub use preflight::{PreflightError, check_windows_cwd, normalize_windows_cwd, no
 #[cfg(test)]
 pub(crate) use process_handle::ProcessHandleArgs;
 pub use process_handle::{ExitSnapshot, KillReason, ProcessHandle, StopResult};
+pub(crate) use runner::launch_with_interpreter;
 pub use runner::{
     ForegroundOutcome, Heartbeat, LaunchError, LaunchRequest, format_heartbeat_detail, launch,
     run_with_foreground_budget,

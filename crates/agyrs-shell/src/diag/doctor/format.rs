@@ -34,9 +34,9 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
         String::new(),
     ];
 
-    let env_unchecked = candidates
-        .iter()
-        .any(|c| c.label == "AGYRS_SHELL_BASH env" && c.incomplete);
+    let env_unchecked = candidates.iter().any(|c| {
+        matches!(c.label.as_str(), "AGYRS_BASH env" | "AGYRS_SHELL_BASH env") && c.incomplete
+    });
     let env_line = match meta.env_value {
         Some(val) => {
             let state = if meta.env_valid {
@@ -56,7 +56,7 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
         }
         None => "(unset)".to_string(),
     };
-    lines.push(format!("AGYRS_SHELL_BASH : {env_line}"));
+    lines.push(format!("AGYRS_BASH : {env_line}"));
     match doc.bash_path.as_deref() {
         Some(p) => {
             let prefix = if verified { "FOUND" } else { "UNVERIFIED" };
@@ -195,7 +195,7 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
             "  1. Install Git for Windows: {GIT_FOR_WINDOWS_URL}"
         ));
         lines.push(
-            "  2. Or set AGYRS_SHELL_BASH to your bash.exe path, then restart the MCP server."
+            "  2. Or set AGYRS_BASH to your bash.exe path, then restart the MCP server."
                 .to_string(),
         );
     }

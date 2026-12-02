@@ -59,11 +59,14 @@ dependencies = [
  "agyrs-edits",
  "agyrs-outline",
  "agyrs-search",
+ "agyrs-shell",
  "agyrs-snapshot",
  "agyrs-verify",
+ "agyrs-win32",
  "gix-hash",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -116,12 +119,14 @@ dependencies = [
 name = "agyrs-shell"
 version = "1.1.0"
 dependencies = [
+ "agyrs-win32",
  "aho-corasick",
  "base64",
  "chrono",
  "clap",
  "encoding_rs",
  "memchr",
+ "proc-macro2",
  "regex",
  "serde",
  "serde_json",
@@ -130,7 +135,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
- "windows-sys",
 ]
 
 [[package]]
@@ -153,6 +157,16 @@ dependencies = [
  "agyrs-core",
  "regex",
  "tokio",
+]
+
+[[package]]
+name = "agyrs-win32"
+version = "1.1.0"
+dependencies = [
+ "sha2 0.10.9",
+ "thiserror",
+ "uuid",
+ "windows-sys",
 ]
 
 [[package]]

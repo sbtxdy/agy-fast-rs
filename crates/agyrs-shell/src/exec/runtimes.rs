@@ -60,7 +60,7 @@ impl Runtime {
     /// Configuration variable or search setting that locates this runtime.
     pub const fn setting_name(self) -> &'static str {
         match self {
-            Self::Bash => "AGYRS_SHELL_BASH",
+            Self::Bash => "AGYRS_BASH",
             Self::Pwsh | Self::Python | Self::Wsl => "PATH",
         }
     }

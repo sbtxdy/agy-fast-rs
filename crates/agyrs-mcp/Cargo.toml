@@ -28,3 +28,8 @@ agyrs-verify.workspace = true
 gix-hash.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+agyrs-shell = { path = "../agyrs-shell" }
+agyrs-win32 = { path = "../agyrs-win32" }
+tokio-util = "0.7"

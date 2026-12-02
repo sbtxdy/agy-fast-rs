@@ -163,7 +163,8 @@ fn decode_process_bytes(bytes: Vec<u8>) -> String {
     }
 }
 
-fn decode_process_segment(raw: &[u8], trim_start: bool, trim_end: bool) -> String {
+/// Decode a captured stream or a head/tail fragment, tolerating a cut codepoint at a seam.
+pub fn decode_process_segment(raw: &[u8], trim_start: bool, trim_end: bool) -> String {
     if let Ok(s) = std::str::from_utf8(raw) {
         return s.to_string();
     }

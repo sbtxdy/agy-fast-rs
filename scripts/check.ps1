@@ -35,7 +35,7 @@ function Has-Command([string]$Name) {
 
 function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
     $hasNextest = Has-Command "cargo-nextest"
-    $isBinOnly = ($TargetCrate -eq "agyrs-mcp")
+    $isBinOnly = (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "crates/$TargetCrate/src/lib.rs")))
     if ($LibOnly) {
         if ($isBinOnly) {
             if ($hasNextest) { cargo nextest run -p $TargetCrate --bins --status-level fail }

@@ -191,7 +191,7 @@ pub(super) async fn detect_bash_outcome(
     cwd_display: &str,
     cancel: &CancellationToken,
 ) -> Result<BashDetectOutcome, Box<DoctorReport>> {
-    // Force-refresh Bash detection so doctor always reflects current PATH / AGYRS_SHELL_BASH state.
+    // Force-refresh Bash detection so doctor always reflects current PATH / AGYRS_BASH state.
     match detect_bash(
         true,
         Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS),
@@ -446,7 +446,7 @@ fn warn_on_bash_path_anomalies(bash_path: &Path, warnings: &mut Vec<String>) {
                 .replace("/bin/bash.exe", "/usr/bin/bash.exe")
         };
         warnings.push(format!(
-            "Git\\bin\\bash.exe starts an extra wrapper process. Set AGYRS_SHELL_BASH to {suggested} for direct interpreter startup."
+            "Git\\bin\\bash.exe starts an extra wrapper process. Set AGYRS_BASH to {suggested} for direct interpreter startup."
         ));
     }
 }

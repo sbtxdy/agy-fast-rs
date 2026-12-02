@@ -13,7 +13,7 @@ run_crate_tests() {
   local crate="$1"
   local lib_only="${2:-false}"
   local bin_only="false"
-  [[ "$crate" == "agyrs-mcp" ]] && bin_only="true"
+  [[ ! -f "crates/$crate/src/lib.rs" ]] && bin_only="true"
 
   if [[ "$lib_only" == "true" ]]; then
     if [[ "$bin_only" == "true" ]]; then

@@ -45,11 +45,11 @@ pub const fn host_error_hint(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::BashDetectionTimeout => {
             Some("Check that the Git installation and PATH directories are accessible, then retry.")
         }
-        ErrorCode::BashNotFound => Some(
-            "Install Git for Windows or set AGYRS_SHELL_BASH to an installed Git Bash executable.",
-        ),
+        ErrorCode::BashNotFound => {
+            Some("Install Git for Windows or set AGYRS_BASH to an installed Git Bash executable.")
+        }
         ErrorCode::BashProbeFailed => {
-            Some("Check bash_path and set AGYRS_SHELL_BASH to a working Git for Windows bash.exe.")
+            Some("Check bash_path and set AGYRS_BASH to a working Git for Windows bash.exe.")
         }
         ErrorCode::PwshNotFound => Some("Install PowerShell 7 and put pwsh.exe on PATH."),
         ErrorCode::PwshProbeFailed => Some(

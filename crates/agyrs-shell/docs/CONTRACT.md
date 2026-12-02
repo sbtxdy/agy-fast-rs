@@ -8,7 +8,7 @@
 
 - 服务运行在宿主客户端沙箱之外，拥有启动进程的全部本机用户权限，**不存在文件系统沙箱**。
 - MCP 工具调用是否需要人工确认由宿主客户端自身权限机制决定；一次性 CLI（`agyrs-shell exec --stdin-json`）直接由终端执行，无 MCP 客户端代为确认。
-- 全局启用 `#![deny(unsafe_code)]`，仅 `src/win32/`（`src/win32/mod.rs` 的 `#![allow(unsafe_code)]`）允许 `unsafe_code`；所有 Win32 内核句柄必须经 RAII（`OwnedHandle` / `OwnedHkey` / `ServerJob` / `CommandJob` / `ScopedAttrList<'a>`）在 `Drop` 时确定性关闭。
+- shell 使用工作区的 `unsafe_code = "forbid"`，仅 `agyrs-win32/src/win32/` 允许 Win32 FFI 使用 `unsafe`；所有 Win32 内核句柄必须经 RAII（`OwnedHandle` / `OwnedHkey` / `ServerJob` / `CommandJob` / `ScopedAttrList<'a>`）在 `Drop` 时确定性关闭。
 
 ---
 
@@ -50,6 +50,8 @@
   - 只有生命周期到点、显式 `job_kill` 或客户端断连/服务退出才终止整棵进程树；自然退出的直接 shell 若确认 Windows `CommandJob` 或 WSL scope 仍有存活后代，继续计入 `job_list.active_total`（Windows 历史项按需探测、WSL 历史项凭 guard 正常退出确认停止并按需刷新），并在历史淘汰后保留 `evicted_controls` 控制句柄（无后台轮询）：后代自然清空时在查询/结算入口惰性回收，仍存活者交由显式 `job_kill`、会话关闭 `close()` 或进程级 `ServerJob` 回收。
 
 ---
+
+- 内联验证在独立单槽中使用绝对截止时间，取消和超时主动回收整棵树。需要分页时保存原始 `OutputChannel`，退出码、`timed_out` 与命令关联的唯一审计 ID 一同写入注册表。
 
 ## 4. 输出通道、编码与 4 KiB 首屏预算
 

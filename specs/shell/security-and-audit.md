@@ -1,6 +1,6 @@
 # 模块规格：日志脱敏与全局安全底线（security-and-audit）
 
-> 归属代码目录：`crates/agyrs-shell/src/audit/`、`crates/agyrs-shell/src/win32/`、`crates/agyrs-shell/src/shared/`、`crates/agyrs-shell/src/lib.rs`
+> 归属代码目录：`crates/agyrs-shell/src/audit/`、`crates/agyrs-win32/src/win32/`、`crates/agyrs-shell/src/shared/`、`crates/agyrs-shell/src/lib.rs`
 
 ## 1. 解决什么问题（Problem）
 
@@ -8,9 +8,9 @@
 
 ## 2. 可量化达标标准（Metrics）
 
-- **`unsafe` 隔离与代码边界**：全仓仅 `crates/agyrs-shell/src/win32/` 允许 `unsafe`；所有生产 `.rs` 文件 `mod tests` 之前上限 `700` 行（`PROD_LINE_RATCHET` 清零）；生产代码 `#[allow(clippy::...)]` 数量恒为 `0`。
+- **`unsafe` 隔离与代码边界**：全仓仅 `crates/agyrs-win32/src/win32/` 允许 `unsafe`；所有生产 `.rs` 文件 `mod tests` 之前上限 `700` 行（`PROD_LINE_RATCHET` 清零）；生产代码 `#[allow(clippy::...)]` 数量恒为 `0`。
 - **审计存储与轮转**：日志写入 `%LOCALAPPDATA%\agyrs-shell\audit.jsonl`（依次回退 `XDG_STATE_HOME` 与 `%TEMP%`）；单条记录上限 `64 KiB`（超长截断为可关联摘要）；文件达 `5 MiB` 自动轮转至 `audit.jsonl.1`；按 `limit` 查询走 `64 KiB` 逆向分块扫描。
-- **全局开关与错误码 SSOT**：全部 `13` 个公开 `AGYRS_SHELL_*` 设置与 `7` 个布尔开关统一走对称解析（`1|true` vs `0|false`）；全部 `38` 个机器可读 `ErrorCode` 统一序列化为 `SCREAMING_SNAKE_CASE`。
+- **全局开关与错误码 SSOT**：Bash 路径的规范名 `AGYRS_BASH` 与兼容别名 `AGYRS_SHELL_BASH` 共用设置，`7` 个布尔开关统一走对称解析（`1|true` vs `0|false`）；全部 `38` 个机器可读 `ErrorCode` 统一序列化为 `SCREAMING_SNAKE_CASE`。
 - **进程与锁隔离**：每个原生命令绑定独立 `CommandJob` 且进程创建仅继承 `[stdin, stdout, stderr]` 白名单句柄（经作用域绑定 `ScopedAttrList<'a>` 杜绝自引用移动悬垂）；跨进程审计互斥走 Named Pipe，进程崩溃后由内核即时释放、零磁盘残留锁文件。
 
 ## 3. 核心使用场景（Scenarios）
@@ -23,6 +23,7 @@
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 
 - [x] **7 层无环 DAG、`unsafe` 隔离、零 `clippy` 绕过、700 行上限与 `REPO_MAP.md` 1:1 映射**：
+  - `workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules`（扫描全工作区 Rust 标记，检查 FFI 单向依赖和新 crate 文件上限）
   - `enforces_layered_dag_facades_ratchet_and_unsafe_quarantine`（`cargo test -p agyrs-shell --test architecture`）
 - [x] **凭据脱敏（Token/JWT/PEM/URL/赋值/Python 源码）且不误伤正常命令**：
   - `audit::redaction::tests::redacts_bearer_basic_api_tokens_jwt_and_pem_keys`
@@ -66,12 +67,12 @@
 ## 5. 明确不做什么（Non-Goals）
 
 - **不宣称提供文件系统沙箱或命令审批拦截**：本工具直接以当前 Windows 用户权限执行，安全确认由宿主客户端负责，不恢复已退役的 v5 审批/策略字段。
-- **不在 `crates/agyrs-shell/src/win32/` 之外放宽 `unsafe_code`**：也不在主 MCP 进程中调用 `FreeConsole` / `AttachConsole`。
+- **不在 `crates/agyrs-win32/src/win32/` 之外放宽 `unsafe_code`**：也不在主 MCP 进程中调用 `FreeConsole` / `AttachConsole`。
 - **不做反拆字混淆检测或普通赋值的整行擦除**：脱敏严格保持线性时间正则与可预测边界，防止正则回溯卡死或误毁排障信息。
 
 ## 6. 技术约束（Constraints）
 
-- 归属分层：`crates/agyrs-shell/src/shared/` 属 Tier 0、`crates/agyrs-shell/src/win32/` 属 Tier 1、`crates/agyrs-shell/src/audit/` 属 Tier 2，所有 Win32 内核句柄必须封装为 RAII 类型并在 `Drop` 中确定性关闭。
+- 归属分层：`crates/agyrs-shell/src/shared/` 属 Tier 0、`crates/agyrs-win32/src/win32/` 属 Tier 1、`crates/agyrs-shell/src/audit/` 属 Tier 2，所有 Win32 内核句柄必须封装为 RAII 类型并在 `Drop` 中确定性关闭。
 - 全仓一切 fire-and-forget 异步审计写入必须经 `audit::spawn_audit_append` 先同步登记刷盘屏障再 spawn，禁止调用方直接裸 `tokio::spawn`。
-- 涉及 `crates/agyrs-shell/src/win32/` `unsafe` 或审计刷盘屏障的任何修改，按 `AGENTS.md` 规范必须经过独立只读审查后方可验收。
-- 定向验证命令：`cargo test -p agyrs-shell audit:: && cargo test -p agyrs-shell win32:: && cargo test -p agyrs-shell shared:: && cargo test --test architecture`。
+- 涉及 `crates/agyrs-win32/src/win32/` `unsafe` 或审计刷盘屏障的任何修改，按 `AGENTS.md` 规范必须经过独立只读审查后方可验收。
+- 定向验证命令：`cargo test -p agyrs-shell audit:: && cargo test -p agyrs-win32 && cargo test -p agyrs-shell shared:: && cargo test --test architecture`。

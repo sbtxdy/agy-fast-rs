@@ -324,6 +324,7 @@ where
         return CandidateAttempt::Handled(ToolOutput {
             text: text.to_string(),
             is_error,
+            structured_content: resp_val.get("structuredContent").cloned(),
         });
     }
 

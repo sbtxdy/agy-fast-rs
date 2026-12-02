@@ -9,6 +9,7 @@ mod batch_fit;
 mod foreground;
 mod foreground_queue;
 mod foreground_result;
+mod inline_verify;
 mod outcomes;
 mod semaphore;
 mod service;
@@ -23,6 +24,7 @@ pub use batch::{
     BatchCommandItem, BatchRequest, PreparedBatchItem, prepare_batch_items, run_batch,
 };
 pub use foreground_result::{DeferredScreenLog, base_result_map};
+pub use inline_verify::{InlineVerifyOutput, InlineVerifyRequest};
 pub use outcomes::{
     BackgroundStartedOutcome, BatchFailureRow, BatchHandoffRow, BatchNotStartedRow, BatchOutcome,
     BatchSuccessLogRow, ExecOutcome, PreviewOverlap,
