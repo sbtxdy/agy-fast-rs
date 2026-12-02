@@ -39,6 +39,9 @@
 - **内联 `verify` 与 `rollbackOnVerifyFail` 不变量（不可变更）**：已提交且 `rollbackOnVerifyFail == false` 时，即使 `verify` 失败也必须返回 `is_error == false`、首行显眼 `[VERIFY <status> — fix before proceeding]` 徽章与 `[effects: applied — edits committed; do NOT re-apply, fix forward]`；`rollbackOnVerifyFail == true` 时按逆序完整回滚（先 LIFO 删新建目录再恢复已删文件）、重新通知引擎并返回 `is_error == true`。
   - 挂钩测试：`agyrs-edits::tests::windows_locking::apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure`、`agyrs-edits::tests::transactions::rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pass`、`agyrs-edits::tests::audit_regressions::rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_file`、`agyrs-edits::tests::verify_and_syntax::two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code`、`node tests/run-blackbox-stress.mjs`（`S4`）
 
+- **内联校验注入与续读**：会话的 `VerifyRunner` 接收命令、已解析工作目录、从请求到达起计的截止时间和渲染预算。跨平台独立调用使用本地校验器。两条路径共用压噪规则，进程清理结束后处理回滚。当 `log_read` 已启用，捕获或首屏渲染截断、或执行超时，结果才附上留存的 `log_id`。响应正文包含句柄，结构化结果包含 `log_id`、`timed_out` 和 `exit_code`。
+  - 挂钩测试：`agyrs-edits::tests::verify_runner::injected_runner_obeys_rollback_and_exposes_only_reachable_clipped_logs`、`agyrs-edits::tests::verify_runner::expired_request_skips_local_spawn_and_rolls_back`。
+
 ## 5. 明确不做什么（Non-Goals）
 
 - **不提供 `sequential` 链式 hunk 模式**：所有 hunk 均基于原始文件内容匹配，连续改动应合并为单个 hunk。

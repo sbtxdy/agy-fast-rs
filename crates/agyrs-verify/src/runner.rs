@@ -186,6 +186,17 @@ pub async fn execute_and_prepare_verify(
     max_bytes: usize,
 ) -> ExecutedVerify {
     let (output, duration_ms) = execute_verify_shell(command, cwd, timeout_ms).await;
+    prepare_executed_verify(command, output, duration_ms, max_bytes)
+}
+
+/// Prepare a capture supplied by a caller's executor using the same status and log rules as
+/// the standalone verification command.
+pub fn prepare_executed_verify(
+    command: &str,
+    output: ExecOutput,
+    duration_ms: u128,
+    max_bytes: usize,
+) -> ExecutedVerify {
     let status = format_status_badge(&output);
     let passed = output.error.is_none() && !output.timed_out && output.exit_code == Some(0);
 

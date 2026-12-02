@@ -756,6 +756,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
     ToolOutput {
         text: format!("{prefix}{body}"),
         is_error: all_failed,
+        structured_content: None,
     }
 }
 

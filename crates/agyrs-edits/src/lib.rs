@@ -4,6 +4,7 @@ mod commit;
 mod parse;
 mod plan;
 mod render;
+mod services;
 mod types;
 
 #[cfg(test)]
@@ -36,6 +37,7 @@ use std::sync::Arc;
 pub use crate::commit::fs_ops::{ENV_READ_ONLY_DIRS, set_process_read_only_dirs};
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
+pub use crate::services::{EditServices, VerifyRequest, VerifyResult, VerifyRunner};
 pub use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,
     MAX_EDITS_PER_CALL, SyntaxCheckMode, VerifySpec,
@@ -58,11 +60,31 @@ pub async fn run_apply_edits_with_provider(
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
 ) -> ToolOutput {
+    run_apply_edits_with_services(
+        args,
+        base_cwd,
+        config,
+        ast_analyzer,
+        EditServices::default(),
+    )
+    .await
+}
+
+pub async fn run_apply_edits_with_services(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    mut services: EditServices<'_>,
+) -> ToolOutput {
+    services
+        .entered_at
+        .get_or_insert_with(std::time::Instant::now);
     let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
         Ok(req) => req,
         Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
     };
-    run_apply_edits_request(request, base_cwd, config, ast_analyzer).await
+    run_apply_edits_request_with_services(request, base_cwd, config, ast_analyzer, services).await
 }
 
 pub async fn run_apply_edits_request(
@@ -71,13 +93,30 @@ pub async fn run_apply_edits_request(
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
 ) -> ToolOutput {
+    run_apply_edits_request_with_services(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        EditServices::default(),
+    )
+    .await
+}
+
+pub async fn run_apply_edits_request_with_services(
+    request: ApplyEditsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    services: EditServices<'_>,
+) -> ToolOutput {
     run_apply_edits_request_inner(
         request,
         base_cwd,
         config,
         ast_analyzer,
         is_outside_cwd_write_allowed(),
-        &[],
+        services,
     )
     .await
 }
@@ -89,13 +128,15 @@ pub async fn run_apply_edits_request_with_read_only_dirs(
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     extra_read_only_dirs: &[PathBuf],
 ) -> ToolOutput {
-    run_apply_edits_request_inner(
+    run_apply_edits_request_with_services(
         request,
         base_cwd,
         config,
         ast_analyzer,
-        is_outside_cwd_write_allowed(),
-        extra_read_only_dirs,
+        EditServices {
+            extra_read_only_dirs,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -111,7 +152,15 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
         Ok(req) => req,
         Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
     };
-    run_apply_edits_request_inner(request, base_cwd, config, None, allow_outside_cwd, &[]).await
+    run_apply_edits_request_inner(
+        request,
+        base_cwd,
+        config,
+        None,
+        allow_outside_cwd,
+        EditServices::default(),
+    )
+    .await
 }
 
 async fn run_apply_edits_request_inner(
@@ -120,9 +169,9 @@ async fn run_apply_edits_request_inner(
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     allow_outside_cwd: bool,
-    extra_read_only_dirs: &[PathBuf],
+    services: EditServices<'_>,
 ) -> ToolOutput {
-    let call_started = std::time::Instant::now();
+    let call_started = services.entered_at.unwrap_or_else(std::time::Instant::now);
     let max_bytes = config.inline_max_bytes;
     let workspace_engine = config.workspace_engine;
 
@@ -132,7 +181,7 @@ async fn run_apply_edits_request_inner(
         base_cwd,
         config,
         allow_outside_cwd,
-        extra_read_only_dirs,
+        services.extra_read_only_dirs,
     ) {
         Ok(b) => b,
         Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
@@ -358,16 +407,18 @@ async fn run_apply_edits_request_inner(
     if !batch.dry_run
         && let Some(ref verify_spec) = batch.verify
     {
-        let elapsed_secs = call_started.elapsed().as_secs();
         let safe_budget_cap = agyrs_core::limits::MCP_CALL_BUDGET_SEC
-            .saturating_sub(INLINE_VERIFY_CLEANUP_HEADROOM_SECS)
-            .saturating_sub(elapsed_secs)
-            .max(1);
-        let effective_verify_timeout_sec = batch.verify_timeout_sec.min(safe_budget_cap);
+            .saturating_sub(INLINE_VERIFY_CLEANUP_HEADROOM_SECS);
+        let deadline = call_started
+            + std::time::Duration::from_secs(batch.verify_timeout_sec.min(safe_budget_cap));
         let out = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             base_cwd,
-            verify_timeout_sec: effective_verify_timeout_sec,
+            deadline,
+            runner: services
+                .verify_runner
+                .unwrap_or(&services::LocalVerifyRunner),
+            log_read_enabled: services.log_read_enabled,
             max_verify_chars: batch.max_verify_chars,
             show_diff: batch.show_diff,
             rollback_on_verify_fail: batch.rollback_on_verify_fail,
