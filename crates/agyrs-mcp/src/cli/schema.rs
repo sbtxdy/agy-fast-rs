@@ -13,6 +13,7 @@ fn build_tool_schema_entry(spec: &ToolSpec, inline_max_bytes: usize) -> Value {
         "cli_subcommand": spec.cli_subcommand,
         "description": def["description"],
         "inputSchema": def["inputSchema"],
+        "annotations": def["annotations"],
     })
 }
 

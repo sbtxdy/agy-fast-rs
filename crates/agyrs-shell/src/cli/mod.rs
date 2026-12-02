@@ -27,8 +27,11 @@ const VERSION_STR: &str = PACKAGE_VERSION;
 /// stay strictly decoupled.
 #[derive(Debug)]
 pub enum CliAction {
-    /// Start the MCP stdio server with the parsed tool exposure / eager filter.
-    ServeMcp(ToolFilter),
+    /// Start the MCP stdio server with the parsed tool filter and optional static `--workspace`.
+    ServeMcp {
+        filter: ToolFilter,
+        workspace: Option<PathBuf>,
+    },
     /// Exit the process with the given exit code.
     Exit(i32),
 }
@@ -53,6 +56,14 @@ struct Cli {
     /// Comma-separated subset of MCP tools to mark `anthropic/alwaysLoad: true`, or `none`
     #[arg(long = "eager-tools", value_name = "LIST|none")]
     eager_tools: Option<String>,
+
+    /// Expose only read-only MCP tools (`annotations.readOnlyHint == true`) when running as an MCP stdio server
+    #[arg(long = "read-only")]
+    read_only: bool,
+
+    /// Default workspace directory when running as an MCP stdio server (avoids `roots/list`)
+    #[arg(long = "workspace", value_name = "DIR")]
+    workspace: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -152,6 +163,36 @@ fn emit_cli_error(args: &[String], message: &str) -> i32 {
     1
 }
 
+fn canonicalize_workspace_dir(ws: &Path) -> Result<PathBuf, String> {
+    if !ws.is_dir() {
+        return Err(format!(
+            "--workspace path is not an existing directory: {}",
+            ws.display()
+        ));
+    }
+    let abs = std::fs::canonicalize(ws).or_else(|_| {
+        if ws.is_absolute() {
+            Ok(ws.to_path_buf())
+        } else {
+            std::env::current_dir().map(|cwd| cwd.join(ws))
+        }
+    });
+    let Ok(resolved) = abs else {
+        return Err(format!(
+            "--workspace path could not be resolved to an absolute directory: {}",
+            ws.display()
+        ));
+    };
+    let s = resolved.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        Ok(PathBuf::from(format!(r"\\{unc}")))
+    } else if let Some(local) = s.strip_prefix(r"\\?\") {
+        Ok(PathBuf::from(local))
+    } else {
+        Ok(resolved)
+    }
+}
+
 /// Primary CLI entrypoint invoked by `main.rs` whenever command-line arguments are non-empty.
 pub async fn run_cli(args: Vec<String>) -> CliAction {
     let argv = std::iter::once(PACKAGE_NAME.to_string()).chain(args.iter().cloned());
@@ -170,10 +211,26 @@ pub async fn run_cli(args: Vec<String>) -> CliAction {
         }
     };
 
+    let has_mcp_flags = parsed.tools.is_some()
+        || parsed.eager_tools.is_some()
+        || parsed.read_only
+        || parsed.workspace.is_some();
+
     let Some(command) = parsed.command else {
-        if parsed.tools.is_some() || parsed.eager_tools.is_some() {
-            return match ToolFilter::parse(parsed.tools.as_deref(), parsed.eager_tools.as_deref()) {
-                Ok(filter) => CliAction::ServeMcp(filter),
+        if has_mcp_flags {
+            let workspace = match parsed.workspace.as_deref() {
+                Some(ws) => match canonicalize_workspace_dir(ws) {
+                    Ok(canon) => Some(canon),
+                    Err(msg) => return CliAction::Exit(emit_cli_error(&args, &msg)),
+                },
+                None => None,
+            };
+            return match ToolFilter::parse_with_read_only(
+                parsed.tools.as_deref(),
+                parsed.eager_tools.as_deref(),
+                parsed.read_only,
+            ) {
+                Ok(filter) => CliAction::ServeMcp { filter, workspace },
                 Err(msg) => CliAction::Exit(emit_cli_error(&args, &msg)),
             };
         }
@@ -183,10 +240,10 @@ pub async fn run_cli(args: Vec<String>) -> CliAction {
         return CliAction::Exit(0);
     };
 
-    if parsed.tools.is_some() || parsed.eager_tools.is_some() {
+    if has_mcp_flags {
         return CliAction::Exit(emit_cli_error(
             &args,
-            "--tools and --eager-tools apply only when starting the MCP stdio server (without a subcommand).",
+            "--tools, --eager-tools, --read-only and --workspace apply only when starting the MCP stdio server (without a subcommand).",
         ));
     }
 
@@ -426,11 +483,29 @@ mod tests {
         ])
         .await;
         match action {
-            CliAction::ServeMcp(filter) => {
+            CliAction::ServeMcp { filter, workspace } => {
                 assert!(filter.is_enabled("exec"));
                 assert!(filter.is_enabled("log_read"));
                 assert!(!filter.is_enabled("doctor"));
                 assert!(!filter.is_eager("exec"));
+                assert!(workspace.is_none());
+            }
+            CliAction::Exit(code) => panic!("expected ServeMcp, got Exit({code})"),
+        }
+
+        // --read-only and --workspace route to ServeMcp cleanly.
+        let temp_ws = std::env::temp_dir();
+        let ro_ws_action = run_cli(vec![
+            "--read-only".to_string(),
+            "--workspace".to_string(),
+            temp_ws.to_string_lossy().into_owned(),
+        ])
+        .await;
+        match ro_ws_action {
+            CliAction::ServeMcp { filter, workspace } => {
+                assert!(!filter.is_enabled("exec"));
+                assert!(filter.is_enabled("doctor"));
+                assert_eq!(workspace.as_deref(), Some(temp_ws.as_path()));
             }
             CliAction::Exit(code) => panic!("expected ServeMcp, got Exit({code})"),
         }
@@ -466,6 +541,19 @@ mod tests {
             run_cli(vec!["schema".to_string(), "does_not_exist".to_string()]).await,
             CliAction::Exit(1)
         ));
+
+        // Relative --workspace . canonicalizes to a non-empty absolute directory.
+        let dot_ws = run_cli(vec!["--workspace".to_string(), ".".to_string()]).await;
+        match dot_ws {
+            CliAction::ServeMcp {
+                workspace: Some(ws),
+                ..
+            } => {
+                assert!(ws.is_absolute(), "--workspace . must canonicalize: {ws:?}");
+                assert!(ws.is_dir(), "--workspace . must exist as dir: {ws:?}");
+            }
+            other => panic!("expected ServeMcp with canonicalized workspace, got {other:?}"),
+        }
 
         // exec with no args or conflicting modes exits 1 without blocking on stdin.
         assert!(matches!(

@@ -33,6 +33,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
@@ -55,6 +56,7 @@ enum DoctorTarget {
 pub struct McpSessionConfig {
     pub execution_config: Option<ExecutionServiceConfig>,
     pub tool_filter: ToolFilter,
+    pub default_workspace: Option<PathBuf>,
     pub workspace_ttl: Duration,
     pub workspace_list_changed_ttl: Duration,
     pub workspace_timeout: Duration,
@@ -66,6 +68,7 @@ impl Default for McpSessionConfig {
         Self {
             execution_config: None,
             tool_filter: ToolFilter::default(),
+            default_workspace: None,
             workspace_ttl: Duration::from_millis(ROOTS_CACHE_TTL_MS),
             workspace_list_changed_ttl: Duration::from_millis(ROOTS_LIST_CHANGED_CACHE_TTL_MS),
             workspace_timeout: Duration::from_millis(ROOTS_TIMEOUT_MS),
@@ -80,6 +83,7 @@ pub struct McpSession {
     peer: PeerHandle,
     tool_filter: ToolFilter,
     tools_list_json: String,
+    modern_2026: AtomicBool,
     workspace: McpWorkspaceResolver,
     diagnostics: DiagnosticsTracker,
     execution: Arc<ExecutionService>,
@@ -97,12 +101,13 @@ impl McpSession {
         let fetcher = cfg
             .roots_fetcher
             .unwrap_or_else(|| default_roots_fetcher(peer.clone()));
-        let workspace = McpWorkspaceResolver::with_ttls(
+        let workspace = McpWorkspaceResolver::with_ttls_and_workspace(
             fetcher,
             false,
             cfg.workspace_ttl,
             cfg.workspace_list_changed_ttl,
             cfg.workspace_timeout,
+            cfg.default_workspace,
         );
         let mut exec_cfg = cfg.execution_config.unwrap_or_default();
         exec_cfg.workspace = Arc::new(workspace.clone());
@@ -114,6 +119,7 @@ impl McpSession {
             peer,
             tool_filter: cfg.tool_filter,
             tools_list_json,
+            modern_2026: AtomicBool::new(false),
             workspace,
             diagnostics,
             execution,
@@ -255,12 +261,28 @@ impl McpSession {
         let hb = self.make_heartbeat(&ctx);
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let payload = match call {
-            ExecCall::Single(req) => {
+            ExecCall::Single(mut req) => {
+                if ctx.modern_2026 && req.cwd.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                    req.cwd = Some(
+                        self.workspace
+                            .fallback_workspace_path()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
                 self.execution
                     .execute(req, ctx.cancel, hb_ref, screen_budget)
                     .await?
             }
-            ExecCall::Batch(req) => {
+            ExecCall::Batch(mut req) => {
+                if ctx.modern_2026 && req.cwd.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                    req.cwd = Some(
+                        self.workspace
+                            .fallback_workspace_path()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
                 self.execution
                     .execute_batch(req, ctx.cancel, hb_ref, screen_budget)
                     .await?
@@ -304,6 +326,9 @@ impl McpSession {
     ) -> Result<Option<PathBuf>, Value> {
         if !needs_base {
             return Ok(None);
+        }
+        if ctx.modern_2026 {
+            return Ok(Some(self.workspace.fallback_workspace_path()));
         }
         match self
             .workspace
@@ -398,6 +423,17 @@ impl McpHandler for McpSession {
 
     fn on_roots_list_changed(&self) {
         self.workspace.invalidate();
+    }
+
+    fn on_protocol_era(&self, modern_2026: bool) {
+        self.modern_2026.store(modern_2026, Ordering::Release);
+        if modern_2026 {
+            self.workspace.set_roots_capabilities(false, false);
+        }
+    }
+
+    fn is_modern_2026(&self) -> bool {
+        self.modern_2026.load(Ordering::Acquire)
     }
 
     fn list_tools(&self) -> Vec<Value> {

@@ -9,7 +9,8 @@
 ## 2. 可量化达标标准（Metrics）
 
 - **11 工具公开契约与精简字节预算**（由 `crates/agyrs-shell/tests/contract_snapshot.rs` 锁定）：精确暴露 `11` 个工具，默认仅 `3` 个高频工具（`exec`、`exec_batch`、`log_read`）标记预加载；序列化 Schema 体积严格受 `MAX_EAGER_SCHEMA_BYTES = 8,500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16,500` 守卫。
-- **按需裁剪与懒加载开关**：支持顶层启动参数 `--tools <csv>` 与 `--eager-tools <csv|none>`；未开启工具既不出现在 `tools/list`，调用时也在 `tools/call` 入口直接返回 `-32602` 拦截；`--eager-tools none` 可彻底移除所有 `_meta["anthropic/alwaysLoad"]`；非法工具名、空段或与 CLI 子命令混用均以退出码 `1` 报错退出。
+- **按需裁剪、只读模式与懒加载开关**：支持顶层启动参数 `--tools <csv>`、`--eager-tools <csv|none>`、`--read-only` 与 `--workspace <DIR>`；11 个工具均输出完整 4-hint `ToolAnnotations`；`--read-only` 仅暴露 7 个 `readOnlyHint: true` 工具（移除 `exec`/`exec_batch`/`job_start`/`job_kill`），与 `--tools` 交集为空时报错退出；未开启工具既不出现在 `tools/list`，调用时也在 `tools/call` 入口直接返回 `-32602` 拦截；`--eager-tools none` 可彻底移除所有 `_meta["anthropic/alwaysLoad"]`；非法工具名、空段或与 CLI 子命令混用均以退出码 `1` 报错退出。
+- **双纪元 MCP `2026-07-28` 协议**：保持 2025-era `initialize` 与既有返回零破坏，同时支持 MCP `2026-07-28` 的 `server/discover`、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]` 解析与未知版本 `-32022`（附 `data: { supported, requested }`）、`resultType: "complete"` 与 `ttlMs`/`cacheScope` 缓存语义（动态会话日志与 `resources/list` 标记 `"private"` + `ttlMs: 0`，静态工具/提示词/内嵌技能标记 `"public"`）；`2026-07-28` 模式下禁止反向发起 `roots/list`，改由 `--workspace <DIR>` / `AGYRS_SHELL_DEFAULT_CWD` 提供默认目录。
 - **中立握手指引**：`INSTRUCTIONS` 仅客观说明 Windows 多运行时与诊断能力，不包含“覆盖/劫持客户端默认 shell”类指令，避免插件内多服务路由冲突。
 - **协议帧与一次性输入上限**：MCP 入站单条 NDJSON 帧与 CLI `exec --stdin-json` 输入硬上限均为 `16 MiB`；超限帧返回 JSON-RPC `-32600` 并无缝恢复解析下一帧，不崩溃断连。
 - **工作区 `roots` 缓存自适应 TTL**：客户端声明 `capabilities.roots.listChanged: true` 且根已校验时缓存 `60 s`；未声明或回退路径保持 `3 s`；收到 `notifications/roots/list_changed` 立即失效。
@@ -65,6 +66,8 @@
   - `mcp::resources::tests::parses_valid_and_invalid_log_queries_and_validates_ids`
   - `mcp::server::tests::resources_expose_embedded_skill_and_bounded_session_logs_with_strict_error_codes`
   - `tests/shell-blackbox/run.mjs`（Case 17）
+- [x] **双纪元 MCP `2026-07-28`（`server/discover`、无状态 `_meta`、`-32022`、缓存标注与 `--workspace` 零 `roots/list`）**：
+  - `mcp::server::tests::mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots`
 - [x] **一次性 CLI 收到真实 `Ctrl-C`（`SIGINT`）清理整树并返回退出码 `130`**：
   - `tests/shell-blackbox/run.mjs`（Case 14）
 
@@ -77,7 +80,7 @@
 
 ## 6. 技术约束（Constraints）
 
-- 归属分层：`crates/agyrs-shell/src/mcp/` 与 `crates/agyrs-shell/src/cli/` 同属 Tier 6，**严格禁止同层互相依赖**（`cli::run_cli` 返回 `CliAction::ServeMcp(ToolFilter)` 交由 `crates/agyrs-shell/src/main.rs` 分派至 `mcp`），且不得被任何下层依赖（`cargo test -p agyrs-shell --test architecture`）。
+- 归属分层：`crates/agyrs-shell/src/mcp/` 与 `crates/agyrs-shell/src/cli/` 同属 Tier 6，**严格禁止同层互相依赖**（`cli::run_cli` 返回 `CliAction::ServeMcp { filter, workspace }` 交由 `crates/agyrs-shell/src/main.rs` 分派至 `mcp`），且不得被任何下层依赖（`cargo test -p agyrs-shell --test architecture`）。
 - `crates/agyrs-shell/src/main.rs` 必须在 Tokio 初始化前拦截自调用助手参数（`__win32-console-break`）并抑制 Windows 错误弹窗。
 - 严禁在含 `#[serde(flatten)]` 的结构体上叠加 `#[serde(deny_unknown_fields)]`。
 - 定向验证命令：`cargo test -p agyrs-shell mcp:: && cargo test -p agyrs-shell cli:: && cargo test -p agyrs-shell --test contract_snapshot`。

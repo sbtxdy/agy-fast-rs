@@ -1203,3 +1203,115 @@ async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_er
     )
     .await;
 }
+
+#[tokio::test]
+async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
+    use crate::mcp::protocol::{
+        DEFAULT_CACHE_TTL_MS, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION_2026,
+    };
+
+    let ws = canonical_temp_dir("agyrs-shell-2026-ws");
+    let ws_str = ws.to_string_lossy().into_owned();
+    let cfg = McpSessionConfig {
+        default_workspace: Some(ws.clone()),
+        ..McpSessionConfig::default()
+    };
+
+    run_in_memory_session(cfg, |mut client, _session| async move {
+        // 1. server/discover returns 2026-07-28 DiscoverResult with resultType, _meta.serverInfo, and public cache hints.
+        let disc = client
+            .request(
+                "server/discover",
+                json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION_2026,
+                        "io.modelcontextprotocol/clientInfo": { "name": "test-2026", "version": "1.0" }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(disc["result"]["resultType"], "complete");
+        assert_eq!(
+            disc["result"]["supportedVersions"],
+            json!([PROTOCOL_VERSION_2026])
+        );
+        assert_eq!(
+            disc["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "agyrs-shell"
+        );
+        assert_eq!(disc["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
+        assert_eq!(disc["result"]["cacheScope"], "public");
+
+        // 2. tools/list, prompts/list, resources/templates/list -> public cache; resources/list -> private ttlMs=0.
+        let tools_resp = client.request("tools/list", json!({})).await;
+        assert_eq!(tools_resp["result"]["resultType"], "complete");
+        assert_eq!(tools_resp["result"]["cacheScope"], "public");
+        assert_eq!(tools_resp["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
+
+        let prompts_resp = client.request("prompts/list", json!({})).await;
+        assert_eq!(prompts_resp["result"]["resultType"], "complete");
+        assert_eq!(prompts_resp["result"]["cacheScope"], "public");
+
+        let res_list = client.request("resources/list", json!({})).await;
+        assert_eq!(res_list["result"]["resultType"], "complete");
+        assert_eq!(res_list["result"]["cacheScope"], "private");
+        assert_eq!(res_list["result"]["ttlMs"], json!(0));
+
+        let skill_read = client
+            .request(
+                "resources/read",
+                json!({ "uri": "skill://agyrs-shell/SKILL.md" }),
+            )
+            .await;
+        assert_eq!(skill_read["result"]["resultType"], "complete");
+        assert_eq!(skill_read["result"]["cacheScope"], "public");
+
+        // 3. Unsupported version in _meta returns -32022 with supported & requested data.
+        let unsup = client
+            .request(
+                "tools/list",
+                json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2099-01-01"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            unsup["error"]["code"],
+            json!(JSONRPC_UNSUPPORTED_PROTOCOL_VERSION)
+        );
+        assert_eq!(unsup["error"]["data"]["requested"], "2099-01-01");
+        assert!(
+            unsup["error"]["data"]["supported"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v == PROTOCOL_VERSION_2026))
+        );
+
+        // 4. Static --workspace resolves without ever emitting server->client roots/list.
+        let call_resp = client
+            .request(
+                "tools/call",
+                json!({
+                    "name": "doctor",
+                    "arguments": { "compact": true }
+                }),
+            )
+            .await;
+        assert_eq!(call_resp["result"]["resultType"], "complete");
+        let body: Value =
+            serde_json::from_str(call_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(
+            body["cwd"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&ws_str)),
+            "expected static --workspace `{ws_str}`, got {body}"
+        );
+
+        drop(client);
+    })
+    .await;
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
