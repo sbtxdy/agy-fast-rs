@@ -960,14 +960,9 @@ async function main() {
     : undefined;
   const s7 = s7SessionStartHook();
   const s8 = s8CliDualShellContracts();
-  const shellBinPath =
-    process.platform === "win32"
-      ? path.join(path.dirname(RUST_BIN), "agyrs-shell.exe")
-      : "";
   const s11 = await s11PluginPackagingAndSync({
     repoRoot: RUST_ROOT,
     binPath: RUST_BIN,
-    shellBinPath,
     makeTmpDir,
   });
 

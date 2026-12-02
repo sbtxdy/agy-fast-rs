@@ -98,7 +98,7 @@ try {
                     $prevShellBin = $env:AGYRS_SHELL_BIN
                     $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
                     try {
-                        $env:AGYRS_SHELL_BIN = "./target/release/agyrs-shell.exe"
+                        $env:AGYRS_SHELL_BIN = "./target/release/agyrs.exe"
                         if ($SkipWslTests) {
                             $env:AGYRS_SHELL_SKIP_WSL_TESTS = "1"
                         }

@@ -1,6 +1,6 @@
 # agyrs-shell
 
-Windows 原生终端执行与系统诊断引擎 crate（编译产出 `agyrs-shell` / `agyrs-shell.exe`；非 Windows 仅保留返回退出码 `2` 的轻量入口）。
+Windows 插件通过 `agyrs-app` 调用本库。开发与兼容测试仍可编译独立入口 `agyrs-shell` / `agyrs-shell.exe`；非 Windows 仅保留返回退出码 `2` 的轻量入口。
 
 ## 职责边界
 - 提供 Git Bash / PowerShell 7 / Python / WSL 2 干净冷启执行、批处理并发控制、后台作业与 `4 KiB` 首屏流式转存分页。

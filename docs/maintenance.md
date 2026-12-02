@@ -34,14 +34,14 @@
 - L0 `agyrs-core` 严禁引入 Tree-sitter，也不得硬编码工具名、Schema 或示例；`agyrs-search`、`agyrs-edits`、`agyrs-analyze` 严禁在 `[dependencies]` 中依赖 `agyrs-outline`，统一通过 `Arc<dyn agyrs_core::AstAnalyzer>` 消费 AST。
 - `apply_edits` 默认在第 0 阶段以 `[effects: none]` 拒绝任何逃逸 `cwd` 的写/改名/删及 `verify.cwd`（含 `../`、越界绝对路径、符号链接逃逸）；跨工作区写入仅由 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行。
 - 提交后内联校验语义不可变更：`apply_edits` 原子落盘成功且 `rollbackOnVerifyFail == false` 时，即使内联 `verify` 失败，必须返回 `is_error == false` 与 `[effects: applied — ...]`；仅当 `rollbackOnVerifyFail == true` 时回滚并返回 `is_error == true`。
-- 所有响应严格 `<= inline_max_bytes`（默认 `9,800 B`，合法 UTF-8 边界截断）；`crates/agyrs-mcp/src/main.rs` 退出前必须刷新 stdio 并调用 `std::process::exit(...)`。
+- 所有响应严格 `<= inline_max_bytes`（默认 `9,800 B`，合法 UTF-8 边界截断）；统一和便携 CLI 入口退出前必须刷新 stdio 并调用 `std::process::exit(...)`。
 - Windows 句柄安全与四处防漂移：`WorkspaceEngine` 在 `std::env::temp_dir()` 下自动跳过目录监听改用 stat-diff；`gix_odb::Store` 读完即释放防 mmap 锁；`apply_edits` 在 `COMMIT_MUTEX` + 256 槽锁下提交、失败零残留；参数与上限改动必须同步 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与 `contract_tests.rs`。
 
 ### 3.2 Windows 终端与诊断引擎（`crates/agyrs-shell`）
 - 7 层严格单向无环 DAG（`shared(T0) 与外部 agyrs-win32(T1) ← env/output/audit(T2) ← exec(T3) ← jobs/diag(T4) ← session(T5) ← mcp/cli(T6) ← main`）、仅独立 `agyrs-win32/src/win32/` FFI 模块允许 `unsafe`、生产文件 ≤700 行与 `crates/agyrs-shell/docs/REPO_MAP.md` 1:1 映射，均由 `crates/agyrs-shell/tests/architecture.rs` 强守卫。
 - 所有 Win32 句柄必须 RAII 封装，`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 经 `ScopedAttrList<'a>` 守护；命令一律干净冷启（零常驻 shell 池）；`ServerJob` 存进程全局 `OUTER_SERVER_JOB`；主进程严禁 `FreeConsole`/`AttachConsole`（优雅中断走 `__win32-console-break`）；关闭移交竞态由单锁 `TrackedHandles` 保护。
 - 审计与诊断命令行经 `audit::redaction` 脱敏，所有异步审计必须经 `audit::spawn_audit_append` 先登记刷盘屏障再 spawn。
-- 11 工具手写内联 Schema（SSOT 在 `src/shared/schemas.rs`，零 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`，强制 `additionalProperties: false`，守住 `8,500 B / 16,500 B` 预算），支持 `--tools`/`--eager-tools`/`--read-only`/`--workspace`（默认统一插件包在 MCP 只注册 7 个执行/作业工具，4 个无状态诊断路由至 CLI）并在 `tools/call` 拦截隐藏工具；全部 13 个 `AGYRS_SHELL_*` 设置对称解析，严禁在 `#[serde(flatten)]` 上叠加 `#[serde(deny_unknown_fields)]`。
+- 11 工具手写内联 Schema（SSOT 在 `src/shared/schemas.rs`，零 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`，强制 `additionalProperties: false`，守住 `8,500 B / 16,500 B` 预算），支持 `--tools`/`--eager-tools`/`--read-only`/`--workspace`（默认统一插件包注册 5 个代码工具及 7 个执行/作业工具，4 个无状态诊断走 CLI）并在 `tools/call` 拦截隐藏工具；全部 13 个 `AGYRS_SHELL_*` 设置对称解析，严禁在 `#[serde(flatten)]` 上叠加 `#[serde(deny_unknown_fields)]`。
 
 ---
 

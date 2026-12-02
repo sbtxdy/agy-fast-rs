@@ -273,20 +273,29 @@ mod tests {
     #[test]
     fn combined_default_index_and_output_buffers_stay_bounded() {
         use agyrs_core::workspace::DEFAULT_MAX_ENGINE_BYTES;
+        use agyrs_shell::jobs::RegistryLimits;
+        use agyrs_shell::output::ChannelConfig;
         use agyrs_shell::shared::limits::{
-            CHANNEL_MEMORY_CAP_BYTES, INLINE_VERIFY_CONCURRENCY, MAX_ACTIVE_PROCESSES,
-            MAX_INLINE_VERIFY_STREAM_BYTES, MAX_RETAINED_JOBS,
+            INLINE_VERIFY_CONCURRENCY, MAX_INLINE_VERIFY_STREAM_BYTES,
         };
-        // Upper bounds for the engine index, stdout/stderr channels and inline capture.
-        // Spill quota controls files on disk. This measures managed buffers, not process RSS.
-        const JOB_STREAMS: usize = 2 * (MAX_ACTIVE_PROCESSES + MAX_RETAINED_JOBS);
-        const VERIFY_STREAMS: usize = 2 * INLINE_VERIFY_CONCURRENCY;
-        let total = DEFAULT_MAX_ENGINE_BYTES
-            + JOB_STREAMS * CHANNEL_MEMORY_CAP_BYTES
-            + VERIFY_STREAMS * MAX_INLINE_VERIFY_STREAM_BYTES;
+
+        let limits = RegistryLimits::default();
+        let channel = ChannelConfig::default();
+        // Completed jobs and standalone log handles each have their own retention queue.
+        // OutputChannel clones share storage; handing a live job or log to the registry
+        // does not allocate another pair of buffers for that handle.
+        let ordinary_handles = limits.max_active_processes + 2 * limits.max_retained_jobs;
+        let bytes_per_handle = 2 * (channel.memory_cap + channel.tail_capacity);
+
+        // Verification can run beside a full ordinary queue. It owns regular stdout/stderr
+        // channels for paging, and a separate bounded head+tail preview per stream.
+        let verify_bytes =
+            INLINE_VERIFY_CONCURRENCY * (bytes_per_handle + 2 * MAX_INLINE_VERIFY_STREAM_BYTES);
+        let total = DEFAULT_MAX_ENGINE_BYTES + ordinary_handles * bytes_per_handle + verify_bytes;
+        const DEFAULT_MANAGED_BUFFER_CEILING: usize = 372 * 1024 * 1024 + 32 * 1024;
         assert!(
-            total <= 336 * 1024 * 1024,
-            "managed default buffer ceilings total {total} B"
+            total <= DEFAULT_MANAGED_BUFFER_CEILING,
+            "managed index and output buffer capacities total {total} B (limit {DEFAULT_MANAGED_BUFFER_CEILING} B)"
         );
     }
 
@@ -333,5 +342,40 @@ mod tests {
                 .expect("read only")
                 .can_execute()
         );
+    }
+
+    #[test]
+    fn windows_plugin_template_matches_the_public_default_surface() {
+        let template: Value =
+            serde_json::from_str(include_str!("../../../plugin/mcp_config.template.json"))
+                .expect("valid Windows plugin template");
+        let servers = template["mcpServers"].as_object().expect("server map");
+        assert_eq!(servers.len(), 1);
+        let server = &servers["agyrs"];
+        assert_eq!(server["command"], "__AGYRS_BIN__");
+        let args = server["args"]
+            .as_array()
+            .expect("MCP args")
+            .iter()
+            .map(|v| v.as_str().expect("string flag").to_owned())
+            .collect();
+        let options = crate::options::Options::parse(args).expect("configured flags");
+        let configured = Registry::select(
+            options.profile,
+            options.tools.as_deref(),
+            options.eager.as_deref(),
+            options.read_only,
+        )
+        .expect("configured registry");
+        let defaults = Registry::select(Profile::All, None, None, false).expect("default registry");
+        assert_eq!(configured.definitions(), defaults.definitions());
+        let eager: HashSet<_> = server["tools"]
+            .as_object()
+            .expect("eager tools")
+            .iter()
+            .filter(|(_, cfg)| cfg["eager"] == true)
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(eager, defaults.eager);
     }
 }

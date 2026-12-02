@@ -6,18 +6,18 @@ This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`ass
 
 Run the platform installer from the repository root to compile and install into `~/.gemini/config/plugins/agyrs/`:
 
-- **Windows (PowerShell)** — builds and lock-safe hot-swaps both `agyrs.exe` (`mcpServers.code`) and `agyrs-shell.exe` (`mcpServers.shell`), installs all 4 skills (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`) and `rules/AGENTS.md` (from `plugin/rules/AGENTS.windows.md`):
+- **Windows (PowerShell)** — builds and lock-safe hot-swaps `agyrs.exe` (`mcpServers.agyrs`), installs all 4 skills (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`) and `rules/AGENTS.md` (from `plugin/rules/AGENTS.windows.md`):
   ```powershell
   pwsh -File scripts/sync-plugin.ps1
   ```
-  Optional flags: `-SkipShell` (code-only install), `-ShellTools <csv>` (default `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`; diagnostics run via `agyrs-shell` CLI by default and can be re-enabled on MCP here), `-ShellEagerTools <csv|none>` (default `exec`), `-ShellBashPath <bash.exe>`, `-SkipChecks`, `-ForceTemplates`, `-ForceRules`, `-DryRun`.
+  Optional flags: `-SkipShell` (code-only install), `-ShellTools <csv>` (default `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`; diagnostics run via `agyrs` CLI by default and can be re-enabled on MCP here), `-ShellEagerTools <csv|none>` (default `exec`), `-ShellBashPath <bash.exe>`, `-SkipChecks`, `-ForceTemplates`, `-ForceRules`, `-DryRun`.
 
 - **macOS / Linux** — builds and atomically installs `agyrs` (`mcpServers.code`), 3 cross-platform skills, and `rules/AGENTS.md` (from `plugin/rules/AGENTS.unix.md`):
   ```bash
   bash scripts/install-plugin.sh
   ```
 
-Existing `mcp_config.json`, `hooks.json`, and locally customized `rules/AGENTS.md` files are preserved on upgrades unless you pass `-ForceTemplates`/`-ForceRules` (PowerShell) or `--force-templates`/`--force-rules` (Bash).
+Legacy Windows `code` and `shell` entries are migrated to `agyrs`, retaining tool filters and the Bash path. Existing unrelated MCP entries, `hooks.json`, and locally customized `rules/AGENTS.md` files are preserved on upgrades unless you pass `-ForceTemplates`/`-ForceRules` (PowerShell) or `--force-templates`/`--force-rules` (Bash).
 
 ## Attribution
 

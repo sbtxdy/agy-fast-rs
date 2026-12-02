@@ -77,7 +77,7 @@ case "$LEVEL" in
       node tests/run-blackbox-stress.mjs
       if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGWIN* ]]; then
         node --test tests/unified-blackbox.mjs
-        AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
+        AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
       fi
     fi
     ;;

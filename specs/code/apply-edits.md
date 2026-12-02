@@ -1,7 +1,5 @@
 # 模块规格：批量原子改文件（`apply_edits` / `agyrs apply`）
 
-> 本轮变更范围见[单二进制增量规格](../changes/unified-single-binary.md)第 4 节第 3–8 项。
-
 > 负责目录：`crates/agyrs-edits/src/`
 
 ## 1. 解决什么问题（Problem）

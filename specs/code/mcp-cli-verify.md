@@ -1,8 +1,6 @@
 # 模块规格：双壳入口、校验与启动快照（MCP / CLI / `verify` / `snapshot`）
 
-> 本轮变更范围见[单二进制增量规格](../changes/unified-single-binary.md)第 4 节第 2、3、9、10、12、13 项。
-
-> 负责目录：`crates/agyrs-mcp/src/`、`crates/agyrs-verify/src/`、`crates/agyrs-snapshot/src/`
+> 负责目录：`crates/agyrs-app/src/`、`crates/agyrs-mcp/src/`、`crates/agyrs-verify/src/`、`crates/agyrs-snapshot/src/`
 
 ## 1. 解决什么问题（Problem）
 
@@ -25,17 +23,17 @@
 ## 4. 验收标准（Acceptance Criteria）
 
 - Windows 统一入口由 `agyrs-app` 构建。跨平台独立代码程序由 `agyrs-mcp` 构建为 `agyrs-code`。Windows 的 `--version`、`schema` 与控制台中断助手直接返回，`session-start` 使用单线程运行时。统一 stdio 与 IPC 共享一套代码处理函数、工具权限和工作区。受限工具面遇带校验的编辑时在写入前终止；IPC 认证后禁用的编辑返回明确拒绝，CLI 保留终态。
-  - 默认工作区索引、作业双流缓冲与内联校验捕获的合计配置上限为 336 MiB。磁盘转存仍单独计量。
+  - 默认工作区索引、活动作业、两类历史记录与独立内联校验的双流缓冲容量合计为 372 MiB 加 32 KiB。各项口径见[终端协议规格](../shell/mcp-and-cli.md)。
   - 挂钩测试：`agyrs-app::options::tests::preserves_subcommand_arguments_that_resemble_host_switches`、`agyrs-app::registry::tests::combined_default_index_and_output_buffers_stay_bounded`、`agyrs-app::registry::tests::unified_catalog_preserves_full_schemas_and_filters_aliases`、`agyrs-shell::mcp::protocol::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
 
 ### 双壳 MCP 与 CLI（`agyrs-mcp`）
-- **四处防漂移契约、ToolAnnotations 与 `--read-only`**：`TOOL_SPECS`（`crates/agyrs-mcp/src/tools.rs`）、CLI 解析（`crates/agyrs-mcp/src/cli/*.rs`）、CLI 帮助（`crates/agyrs-mcp/src/cli/help.rs`）与 `crates/agyrs-mcp/src/contract_tests.rs` 在工具名、参数名、领域上限常量、`apply_edits` 键白名单与 Schema 字节预算上严格一致；5 个工具均输出完整 4-hint MCP `ToolAnnotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；`agyrs mcp --read-only` 基于 `read_only` 过滤仅注册 4 个只读工具（排除 `apply_edits`），与 `--tools` 交集为空时报退出码 `2`。
+- **四处防漂移契约、ToolAnnotations 与 `--read-only`**：`TOOL_SPECS`（`crates/agyrs-mcp/src/tools.rs`）、CLI 解析（`crates/agyrs-mcp/src/cli/*.rs`）、CLI 帮助（`crates/agyrs-mcp/src/cli/help.rs`）与 `crates/agyrs-mcp/src/contract_tests.rs` 在工具名、参数名、领域上限常量、`apply_edits` 键白名单与 Schema 字节预算上严格一致；5 个工具均输出完整 4-hint MCP `ToolAnnotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；在代码 profile 下，`--read-only` 基于 `read_only` 过滤仅注册 4 个只读工具（排除 `apply_edits`），与 `--tools` 交集为空时报退出码 `2`。
   - 挂钩测试：`agyrs-mcp::contract_tests::registry_tools_filter_and_cli_help_stay_aligned`、`agyrs-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants`、`agyrs-mcp::contract_tests::mcp_schema_fields_are_covered_by_cli_help`、`agyrs-mcp::contract_tests::mcp_schema_byte_budgets_stay_bounded`、`agyrs-mcp::contract_tests::mcp_tool_schemas_forbid_one_of_any_of_and_ref`、`agyrs-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly`、`agyrs-mcp::contract_tests::mcp_tools_expose_complete_annotations_and_read_only_filter`
 - **双纪元 MCP `2026-07-28` 协议与 `--workspace`**：向下兼容 2025-era `initialize` 零破坏，同时支持 MCP `2026-07-28` 的 `server/discover`（顺序执行并带 `supportedVersions`/`resultType`/`ttlMs`/`cacheScope`）、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]` 解析与未知版本 `-32022`（附 `data: { supported, requested }`）、结果装饰（`resultType: "complete"`，静态目录/技能资源 `cacheScope: "public"`，动态 `agyrs://snapshot` 设 `cacheScope: "private"` 与 `ttlMs: 0`）；`2026-07-28` 模式下禁止反向发起 `roots/list`，并支持 `--workspace <DIR>` / `AGYRS_WORKSPACE` 指定默认工作区。
   - 挂钩测试：`agyrs-mcp::protocol::tests::supports_mcp_2026_07_28_discover_stateless_meta_caching_and_no_roots`
 - **运行时形态、立即退出与可选 IPC 桥接不变量**：同步 `fn main()` 对 `--version`/`--build-info`/`--help`/`schema`/用法错误零 Tokio 启动；`session-start` 与 CLI 子命令用 `current_thread` + 本地回退 `workspace_engine: None`；`mcp` 用有界 `multi_thread`（`2..=8` 线程）+ `WorkspaceEngine::global()`；退出前先排空可选 IPC 在途任务并刷新 stdio，再调 `std::process::exit(...)`。
   - 挂钩测试：`agyrs-mcp::help_version_and_unknown_subcommand_exit_codes`（`crates/agyrs-mcp/tests/cli_integration.rs`）、`agyrs-mcp::verify_pass_and_fail_exit_codes`（`crates/agyrs-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S1`、`S8`、`S12`）
-- **单源 CLI Schema 自省（`agyrs schema`）**：零 Tokio 同步读取 `TOOL_SPECS` 单一真源，支持 `agyrs schema [TOOL] [--pretty]`（同时兼容 MCP 工具名与 CLI 子命令别名，未知工具/多余参数返回退出码 `2` 并列出有效名称）。
+- **单源 CLI Schema 自省（`agyrs schema`）**：零 Tokio 同步读取 Windows 统一注册表（便携代码入口读取 `TOOL_SPECS`），支持 `agyrs schema [TOOL] [--pretty]`（同时兼容 MCP 工具名与 CLI 子命令别名，未知工具/多余参数返回退出码 `2` 并列出有效名称）。
   - 挂钩测试：`agyrs-mcp::cli::schema::tests::schema_lists_all_tools_in_order_as_compact_json`、`agyrs-mcp::cli::schema::tests::schema_resolves_both_mcp_tool_name_and_cli_subcommand`、`agyrs-mcp::cli::schema::tests::schema_rejects_unknown_name_extra_args_and_unknown_flags`、`node tests/run-blackbox-stress.mjs`（`S12`）
 - **只读 MCP `resources` 协议**：`initialize` 宣告 `capabilities.resources: { subscribe: false, listChanged: false }`；`resources/list` 暴露 3 份内嵌 `skill://`（附 `size` 与 `_meta.sha256`）及动态 `agyrs://snapshot`（`<= 2,800 B`、`800 ms` Git 超时、拦截不安全目录）；未知/遍历 URI 返 `-32002`，缺省/空白 `uri` 返 `-32602`。
   - 挂钩测试：`agyrs-mcp::resources::tests::list_resources_exposes_three_skills_with_size_sha256_and_snapshot`、`agyrs-mcp::resources::tests::read_resource_serves_skills_and_rejects_unknown_or_traversal_uris`、`agyrs-mcp::resources::tests::snapshot_resource_builds_bounded_briefing_and_guards_unsafe_cwds`、`agyrs-mcp::contract_snapshot_tests::public_contract_snapshot_resources_wire_protocol`、`agyrs-mcp::mcp_resources_protocol_end_to_end`（`crates/agyrs-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S12`）
@@ -47,7 +45,7 @@
   - 挂钩测试：`agyrs-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants`、`agyrs-mcp::protocol::tests::tools_call_enforces_call_budget_timeout_and_keeps_serving`
 
 ### 独立与共享校验器（`agyrs-verify`）
-- **通过日志保留、Cargo 多目标汇总、执行底座加固与失败根因压噪**：统一经 `agyrs-core` 进程模块保头+环形真尾捕获（`8 MiB`）与 UTF-8 → GB18030 防乱码解码、`-c --` 防短横线误判、Windows `CREATE_NO_WINDOW`、5 秒 TTL 缓存的 `HKLM`/`HKCU` 注册表 `PATH` 刷新（纯 Safe Rust 零 `unsafe`）及伴随 Git Bash `PATH` 注入；Windows 下无论 Git Bash 还是 `cmd.exe` 回退分支均缺省注入 `PYTHONUTF8=1` 与 `CI=1 NO_COLOR=1`；短通过日志原样保留；长 Cargo workspace 通过日志汇总所有 `test result:` 并排除 `Doc-tests` 标题；非 Cargo 通过摘要可扩展至 `maxChars.min(1_200)`；失败时优先保留 panic/根因行并折叠绿灯阶段（含 pytest 嵌套括号 `PASSED` 与纯点号 `.py .... [N%]` 行，不折叠 `F`/`E`/`x`/`s`）。
+- **通过日志保留、Cargo 多目标汇总、执行底座加固与失败根因压噪**：Windows 统一入口的独立和内联验证共用 `ExecutionService`，便携回退使用 `agyrs-core` 进程模块。两者均采用保头+环形真尾捕获（`8 MiB`）与 UTF-8 → GB18030 防乱码解码、`-c --` 防短横线误判、Windows `CREATE_NO_WINDOW`、5 秒 TTL 缓存的 `HKLM`/`HKCU` 注册表 `PATH` 刷新（纯 Safe Rust 零 `unsafe`）及伴随 Git Bash `PATH` 注入；Windows 下无论 Git Bash 还是 `cmd.exe` 回退分支均缺省注入 `PYTHONUTF8=1` 与 `CI=1 NO_COLOR=1`；短通过日志原样保留；长 Cargo workspace 通过日志汇总所有 `test result:` 并排除 `Doc-tests` 标题；非 Cargo 通过摘要可扩展至 `maxChars.min(1_200)`；失败时优先保留 panic/根因行并折叠绿灯阶段（含 pytest 嵌套括号 `PASSED` 与纯点号 `.py .... [N%]` 行，不折叠 `F`/`E`/`x`/`s`）。
   - 挂钩测试：`agyrs-core::process::tests::windows_registry_path_parses_expands_dedupes_and_decodes_gb18030`、`agyrs-core::process::tests::windows_registry_path_cache_reads_real_entries_on_windows`、`agyrs-verify::compactor::tests::short_multiline_passing_output_is_preserved_verbatim`、`agyrs-verify::compactor::tests::cargo_workspace_test_output_aggregates_targets_and_ignores_doc_test_headers`、`agyrs-verify::compactor::tests::non_cargo_long_test_outputs_keep_full_summaries_beyond_320_chars`、`agyrs-verify::compactor::tests::root_cause_panic_takes_priority_over_earlier_test_failed_progress_tick`、`agyrs-verify::compactor::tests::pass_verbatim_boundaries_and_node_test_summary_are_accurate`、`agyrs-verify::log_rules::tests::folds_pytest_dot_and_nested_verbose_passes_while_preserving_failures`、`agyrs-verify::runner::tests::standalone_verify_reports_pass_fail_and_validation_errors`、`agyrs-verify::runner::tests::execute_verify_shell_uses_dash_dash_separator_so_leading_dash_is_not_option`、`agyrs-verify::runner::tests::verify_shell_invocation_sets_pythonutf8_and_refreshed_path_on_windows_branches`、`node tests/run-blackbox-stress.mjs`（`S10`）
 
 ### 工作区启动快照（`agyrs-snapshot`）
@@ -65,4 +63,4 @@
 - **单次调用超时上限**：MCP 工具单次调用预算上限 `MCP_CALL_BUDGET_SEC = 150`。
 - **单二进制零运行依赖交付**：MCP 服务、全部 CLI 子命令、`session-start` 与 `verify` 编译为单一静态可执行文件交付，无需外部运行时。
 
-Windows 会话验证器与跨平台回退共同使用压噪和字节解码规则。挂钩测试 `agyrs-mcp::edit_services::tests::windows_session_and_portable_verifier_render_the_same_capture`；融合 CLI、宿主 IPC 和旧版直接 IPC 写入的权限见 `node tests/run-blackbox-stress.mjs`（`unifiedExecutionPermissions`）。
+Windows 会话验证器与跨平台回退共同使用压噪和字节解码规则；独立 CLI 审计来源为 `verify`，内联为 `apply_edits.verify`。挂钩测试 `agyrs-shell::session::inline_verify::tests::standalone_verify_records_its_own_audit_source_without_retaining_an_unreachable_log`、`agyrs-mcp::edit_services::tests::windows_session_and_portable_verifier_render_the_same_capture`；融合 CLI、宿主 IPC 和旧版直接 IPC 写入的权限见 `node tests/run-blackbox-stress.mjs`（`unifiedExecutionPermissions`）。

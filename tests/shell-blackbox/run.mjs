@@ -1,4 +1,4 @@
-// End-to-end blackbox verification of the compiled Rust `agyrs-shell.exe` binary
+// End-to-end blackbox verification of the Windows terminal tools through the unified Rust binary
 // driven by a zero-dependency native Node stdio JSON-RPC 2.0 MCP client.
 // Run: node --test tests/shell-blackbox/run.mjs
 import test from 'node:test'
@@ -13,8 +13,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '..', '..')
-const binPath = process.env.AGYRS_SHELL_BIN || join(repoRoot, 'target', 'debug', 'agyrs-shell.exe')
+const binPath = process.env.AGYRS_SHELL_BIN || join(repoRoot, 'target', 'debug', 'agyrs.exe')
 assert.ok(existsSync(binPath), `Missing compiled binary at ${binPath}. Run cargo build first.`)
+
+const unified = !/agyrs-shell(?:\.exe)?$/i.test(binPath)
+const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill,doctor,wsl_doctor,port_listeners,file_locks'
+const legacySurface = ['--tools', shellNames, '--eager-tools', 'exec,exec_batch,log_read']
+function shellProfile(args = []) {
+  if (!unified) return args
+  return ['--profile', 'shell', ...(args.length ? args : legacySurface)]
+}
 
 const LIST_ROOTS_METHOD = 'roots/list'
 
@@ -30,7 +38,7 @@ async function openClient(extraEnv = {}, clientOpts = {}, extraArgs = []) {
     ...extraEnv,
   }
   const client = new NativeStdioMcpClient({ name: 'agyrs-shell-blackbox', version: '1.0.0' }, clientOpts)
-  await client.connect({ command: binPath, args: extraArgs, cwd: repoRoot, env })
+  await client.connect({ command: binPath, args: shellProfile(extraArgs), cwd: repoRoot, env })
   const call = async (name, args = {}, reqOpts = {}) => {
     const res = await client.callTool({ name, arguments: args }, undefined, reqOpts)
     const text = res.content?.[0]?.text ?? ''
@@ -49,7 +57,7 @@ test('1. MCP stdio handshake, 11 tools, eager _meta, inline schemas, and prompt'
   const session = await openClient()
   try {
     const info = session.client.getServerVersion()
-    assert.equal(info?.name, 'agyrs-shell')
+    assert.equal(info?.name, unified ? 'agyrs' : 'agyrs-shell')
     const instructions = session.client.getInstructions() || ''
     assert.match(instructions, /Windows native shell/)
     assert.doesNotMatch(instructions, /default shell/i)
@@ -726,7 +734,7 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
   })
   assert.equal(buildInfoRes.status, 0, buildInfoRes.stderr)
   const buildInfo = JSON.parse(buildInfoRes.stdout.trim())
-  assert.equal(buildInfo.name, 'agyrs-shell')
+  assert.equal(buildInfo.name, unified ? 'agyrs' : 'agyrs-shell')
   assert.match(buildInfo.version || '', /^\d+\.\d+\.\d+$/)
   assert.ok(typeof buildInfo.git_sha === 'string' && buildInfo.git_sha.length > 0)
   assert.ok(typeof buildInfo.profile === 'string' && buildInfo.profile.length > 0)
@@ -735,11 +743,11 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
   for (const badArgs of [
     ['--tools', ''],
     ['--tools', 'doctor', '--eager-tools', 'exec'],
-    ['--tools', 'exec', 'doctor'],
+    unified ? ['mcp', '--tools', 'exec', 'unexpected'] : ['--tools', 'exec', 'doctor'],
     ['--build-info', '--tools', 'exec'],
   ]) {
     const res = spawnSync(binPath, badArgs, { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
-    assert.equal(res.status, 1, `expected exit 1 for args ${JSON.stringify(badArgs)}, got ${res.status}`)
+    assert.equal(res.status, unified ? 2 : 1, `expected usage error for args ${JSON.stringify(badArgs)}, got ${res.status}`)
   }
 })
 
@@ -753,10 +761,11 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     await session.close()
   }
 
-  const allSchema = spawnSync(binPath, ['schema'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+  const allSchema = spawnSync(binPath, [...shellProfile(), 'schema'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
   assert.equal(allSchema.status, 0, allSchema.stderr)
   const parsedAll = JSON.parse(allSchema.stdout)
-  assert.deepEqual(parsedAll.tools, mcpTools, 'CLI schema output must match MCP tools/list')
+  const definitions = parsedAll.tools.map(({ cli_subcommand, ...tool }) => tool)
+  assert.deepEqual(definitions, mcpTools, 'CLI schema output must match MCP tools/list')
 
   const aliasSchema = spawnSync(binPath, ['schema', 'job-wait', '--pretty'], {
     encoding: 'utf8',
@@ -772,7 +781,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     windowsHide: true,
     timeout: 10_000,
   })
-  assert.equal(unknownSchema.status, 1)
+  assert.equal(unknownSchema.status, unified ? 2 : 1)
   assert.match(unknownSchema.stderr, /exec_batch/)
 
   // 2) `agyrs-shell exec` named flags, positional JSON, and --stdin-json execute equivalently.

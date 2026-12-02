@@ -23,7 +23,7 @@ A high-performance Rust **dual-engine (MCP + CLI)** AI coding workbench built in
 
 ## Tool Reference
 
-### Code Engine (`agyrs` — `mcpServers.code`)
+### Code Engine (`agyrs` — `mcpServers.agyrs`)
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
@@ -35,11 +35,11 @@ A high-performance Rust **dual-engine (MCP + CLI)** AI coding workbench built in
 | `agyrs verify` | Noise-compacted build/test runner | 8 MiB capture (`CI=1 NO_COLOR=1`), verbatim short passes, multi-target Cargo test aggregation, failure root-cause extraction |
 | `session-start` / `agyrs snapshot` | Instant workspace briefing (`<50 ms`, `2800 B` cap) | `gix-odb` recent commits + concurrent `git status` (`Modified`/`Untracked`) + single-pass manifests & 2-level tree + 24 KB rule-cap warning |
 
-### Windows Shell & Diagnostics Engine (`agyrs-shell` — `mcpServers.shell`)
+### Windows Shell & Diagnostics Engine (`agyrs-shell` — `mcpServers.agyrs`)
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `exec` / `agyrs-shell exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; 1 MiB stdin; automatic foreground-to-background handoff; CLI supports named flags, positional JSON, or `--stdin-json` |
+| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; 1 MiB stdin; automatic foreground-to-background handoff; CLI supports named flags, positional JSON, or `--stdin-json` |
 | `exec_batch` | 1–8 parallel or sequential commands | Up to 4 concurrent or sequential gates (`concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`) |
 | `log_read` | Snapshot, byte paging & RE2 regex filtering | 64 MiB spill-backed logs, 4 KiB compact screen fit, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
@@ -49,7 +49,7 @@ A high-performance Rust **dual-engine (MCP + CLI)** AI coding workbench built in
 
 ### Option 1: Prebuilt Binaries (Recommended)
 
-Download the archive for your platform from [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) (`windows-x86_64.zip` includes both `agyrs.exe` and `agyrs-shell.exe`; Linux/macOS `.tar.gz` includes `agyrs`). Extract and run the bundled installer script or add the binaries to `PATH`.
+Download the archive for your platform from [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) (`windows-x86_64.zip` includes `agyrs.exe`; Linux/macOS `.tar.gz` includes `agyrs`). Extract and run the bundled installer script or add the binaries to `PATH`.
 
 ### Option 2: Build from Source & Install as Antigravity Plugin
 
@@ -60,7 +60,7 @@ git clone https://github.com/sbtxdy/agyrs.git
 cd agyrs
 ```
 
-**Windows (PowerShell)** — verifies version alignment, builds & lock-safe hot-swaps both `agyrs.exe` and `agyrs-shell.exe`, renders `mcp_config.json` / `hooks.json`, and syncs `rules/` & 4 `skills/` into `~/.gemini/config/plugins/agyrs/`:
+**Windows (PowerShell)** — verifies version alignment, builds & lock-safe hot-swaps `agyrs.exe`, renders `mcp_config.json` / `hooks.json`, and syncs `rules/` & 4 `skills/` into `~/.gemini/config/plugins/agyrs/`:
 
 ```powershell
 pwsh -File scripts/sync-plugin.ps1
@@ -76,37 +76,17 @@ bash scripts/install-plugin.sh
 
 ## MCP Client Configuration
 
-Windows dual-engine configuration (macOS/Linux uses only the `code` entry):
+The Windows MCP configuration exposes 12 tools, including 3 eager tools.
 
 ```json
 {
   "mcpServers": {
-    "code": {
-      "command": "/abs/path/to/agyrs",
-      "args": ["--tools", "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"],
-      "env": {
-        "AGYRS_MAX_INLINE_BYTES": "9800"
-      },
+    "agyrs": {
+      "command": "C:/path/to/agyrs.exe",
+      "args": ["mcp"],
       "tools": {
         "batch_search": { "eager": true },
-        "apply_edits": { "eager": true }
-      }
-    },
-    "shell": {
-      "command": "/abs/path/to/agyrs-shell.exe",
-      "args": [
-        "--tools",
-        "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
-        "--eager-tools",
-        "exec"
-      ],
-      "env": {
-        "AGYRS_SHELL_COMPACT_DEFAULT": "1",
-        "AGYRS_SHELL_STRUCTURED_CONTENT": "0",
-        "AGYRS_SHELL_REQUIRE_CWD": "1",
-        "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES": "4096"
-      },
-      "tools": {
+        "apply_edits": { "eager": true },
         "exec": { "eager": true }
       }
     }
@@ -128,18 +108,18 @@ agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both
 agyrs verify --timeout 120 cargo test --workspace
 
 # Windows shell & diagnostics CLI
-agyrs-shell doctor --json
-agyrs-shell port-listeners 8080 --check-excluded --json
-agyrs-shell file-locks "D:\path\to\file.lock" --json
-printf '%s' '{"command":"echo ok"}' | agyrs-shell exec --stdin-json
+agyrs doctor --json
+agyrs port-listeners 8080 --check-excluded --json
+agyrs file-locks "D:\path\to\file.lock" --json
+printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
 
 ## Workspace Architecture
 
 9-crate Cargo workspace with strict safety boundaries (see [`AGENTS.md`](AGENTS.md) and [`specs/`](specs/)):
 
-- **Code engine (`unsafe_code = "forbid"`, zero `#[allow(...)]`)**: `crates/agyrs-core` (L0), `crates/agyrs-verify` (L1), `crates/agyrs-search`, `crates/agyrs-outline`, `crates/agyrs-edits`, `crates/agyrs-analyze`, `crates/agyrs-snapshot`, `crates/agyrs-mcp` (binary `agyrs`).
-- **Windows shell engine (`unsafe_code = "deny"`, `unsafe` quarantined to `src/win32/`, 7-tier DAG)**: `crates/agyrs-shell` (binary `agyrs-shell`, cleanly gated under `#[cfg(windows)]` so Linux/macOS workspace builds succeed with zero Windows deps).
+- **Code engine (`unsafe_code = "forbid"`, zero `#[allow(...)]`)**: `crates/agyrs-core` (L0), `crates/agyrs-verify` (L1), `crates/agyrs-search`, `crates/agyrs-outline`, `crates/agyrs-edits`, `crates/agyrs-analyze`, `crates/agyrs-snapshot`, `crates/agyrs-mcp` (portable binary `agyrs-code`).
+- The Windows host `agyrs-app` combines the code engine with `agyrs-shell`. Win32 FFI is isolated in `agyrs-win32/src/win32/`.
 - **Distribution & SDD**: `plugin/` (manifest, templates, OS routing rules), `skills/` (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`), `scripts/` (Windows/Unix installers), `specs/` (`code/`, `shell/`, `plugin-packaging.md`), `tests/` (code S1–S12 + shell 17-case black-box suites).
 
 ## Verification Commands
@@ -151,7 +131,7 @@ cargo test --workspace
 cargo build --release
 node tests/run-blackbox-stress.mjs
 # Windows:
-AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
+AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
 ```
 
 ## Security & Trust Boundary

@@ -946,7 +946,7 @@ function checkReachableExitsAndProvenance() {
           addError(
             "UNREACHABLE_EXIT_HINT",
             `${rel}:${lineNo}: ${trimmed}`,
-            "Guide callers to the always-reachable CLI `agyrs-shell <diag> --json` instead of a hidden default MCP diagnostic tool."
+            "Guide callers to the always-reachable CLI `agyrs <diag> --json` instead of a hidden default MCP diagnostic tool."
           );
         }
       }
@@ -980,14 +980,9 @@ function checkReachableExitsAndProvenance() {
           .map((s) => s.trim())
           .filter((s) => s && s.toLowerCase() !== "none")
       );
-      const mcpIntroLine =
-        splitFileLines(ruleRaw).find((l) => l.includes("`agyrs_shell` MCP")) ?? "";
-      const shellSpecMatch = mcpIntroLine.match(
-        /`agyrs_shell`\s+MCP\s*\(eager:\s*([^;)]+);\s*lazy:\s*([^)]+)\)/
-      );
-      const ruleEager = shellSpecMatch
-        ? new Set([...shellSpecMatch[1].matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]))
-        : new Set();
+      const mcpIntroLine = splitFileLines(ruleRaw).find((l) => l.includes("single `agyrs` MCP")) ?? "";
+      const eagerClause = mcpIntroLine.match(/Eager tools are ([^.]+)\./)?.[1] ?? "";
+      const ruleEager = new Set([...eagerClause.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]));
       for (const tool of defaultTools) {
         if (!mcpIntroLine.includes(`\`${tool}\``)) {
           addError(
@@ -998,11 +993,11 @@ function checkReachableExitsAndProvenance() {
         }
       }
       for (const tool of defaultEager) {
-        if (shellSpecMatch && !ruleEager.has(tool)) {
+        if (!ruleEager.has(tool)) {
           addError(
             "RULE_EAGER_DRIFT",
             `plugin/rules/AGENTS.windows.md does not mark default eager shell tool \`${tool}\` as eager`,
-            "Keep `agyrs_shell` MCP `(eager: ...; lazy: ...)` in plugin/rules/AGENTS.windows.md aligned with scripts/sync-plugin.ps1 -ShellEagerTools."
+            "Keep the eager tool list in plugin/rules/AGENTS.windows.md aligned with scripts/sync-plugin.ps1 -ShellEagerTools."
           );
         }
       }
@@ -1017,14 +1012,14 @@ function checkReachableExitsAndProvenance() {
             addError(
               "UNREACHABLE_RULE_TOOL",
               `plugin/rules/AGENTS.windows.md advertises hidden default MCP tool \`${diagMcp}\``,
-              `Route \`${diagMcp}\` to CLI \`agyrs-shell ${diagCli} --json\` unless enabled in default -ShellTools.`
+              `Route \`${diagMcp}\` to CLI \`agyrs ${diagCli} --json\` unless enabled in default -ShellTools.`
             );
           }
           if (!ruleRaw.includes(diagCli)) {
             addError(
               "MISSING_CLI_DIAG_ROUTE",
               `plugin/rules/AGENTS.windows.md omits CLI diagnostic subcommand \`${diagCli}\``,
-              `Document CLI \`agyrs-shell ${diagCli} --json\` in plugin/rules/AGENTS.windows.md.`
+              `Document CLI \`agyrs ${diagCli} --json\` in plugin/rules/AGENTS.windows.md.`
             );
           }
         }

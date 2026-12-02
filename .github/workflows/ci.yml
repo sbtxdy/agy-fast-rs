@@ -89,6 +89,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         env:
-          AGYRS_SHELL_BIN: "./target/release/agyrs-shell.exe"
+          AGYRS_SHELL_BIN: "./target/release/agyrs.exe"
           AGYRS_SHELL_SKIP_WSL_TESTS: "1"
-        run: node --test tests/shell-blackbox/run.mjs
+        run: node --test tests/shell-blackbox/run.mjs && node --test tests/unified-blackbox.mjs

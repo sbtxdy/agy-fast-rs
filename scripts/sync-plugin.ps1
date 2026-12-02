@@ -1,27 +1,14 @@
 <#
 .SYNOPSIS
-    Installs or syncs the unified `agyrs` Antigravity plugin on Windows
-    (`agyrs.exe` code engine + `agyrs-shell.exe` native Windows shell & diagnostics).
-
+    Install the Windows agyrs plugin and migrate its code and shell MCP entries.
 .DESCRIPTION
-    Verifies Cargo.toml vs plugin/plugin.json version alignment, runs quality gates
-    (unless -SkipChecks), builds release `agyrs.exe` and `agyrs-shell.exe` (or uses
-    -BinaryPath / -ShellBinaryPath, or auto-detects sibling prebuilt binaries in a
-    release archive without Cargo.toml), safely hot-swaps installed Windows binaries
-    even while older MCP processes hold file locks, syncs `plugin.json`, `assets/`,
-    `LICENSE`, `skills/`, and `rules/AGENTS.md` (preserving locally customized rules
-    via `.rules-sha256` unless -ForceRules), renders `mcp_config.json` and `hooks.json`
-    on first install (preserving existing user configs unless -ForceTemplates), and
-    runs smoke checks against installed binaries.
-
-    Pass -SkipShell to install code-only (`agyrs.exe` + `plugin/rules/AGENTS.unix.md`,
-    omitting `mcpServers.shell` and `skills/agyrs-shell`).
+    Hot-swap bin/agyrs.exe, render the session hook, and sync skills and routing rules.
+    -SkipShell selects the code profile. -Verify checks an existing install.
 #>
 [CmdletBinding()]
 param(
     [string]$PluginDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\agyrs"),
     [string]$BinaryPath = "",
-    [string]$ShellBinaryPath = "",
     [string]$ShellTools = "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
     [string]$ShellEagerTools = "exec",
     [string]$ShellBashPath = "",
@@ -89,9 +76,6 @@ $PluginDir = Resolve-CallerAbsolutePath -InputPath $PluginDir -BaseDir $CallerCw
 if ($BinaryPath) {
     $BinaryPath = Resolve-CallerAbsolutePath -InputPath $BinaryPath -BaseDir $CallerCwd
 }
-if ($ShellBinaryPath) {
-    $ShellBinaryPath = Resolve-CallerAbsolutePath -InputPath $ShellBinaryPath -BaseDir $CallerCwd
-}
 if ($ShellBashPath) {
     $ShellBashPath = Resolve-CallerAbsolutePath -InputPath $ShellBashPath -BaseDir $CallerCwd
 }
@@ -108,7 +92,6 @@ $SourceUnixRulePath = Join-Path $SourceRulesDir "AGENTS.unix.md"
 $SourceWindowsRulePath = Join-Path $SourceRulesDir "AGENTS.windows.md"
 $SourceLicensePath = Join-Path $RepoRoot "LICENSE"
 $SiblingReleaseExe = Join-Path $RepoRoot "agyrs.exe"
-$SiblingShellExe = Join-Path $RepoRoot "agyrs-shell.exe"
 
 $HasCargoToml = Test-Path -LiteralPath $CargoTomlPath -PathType Leaf
 $AutoDetectedSiblingBinary = $false
@@ -119,26 +102,6 @@ if ($BinaryPath) {
     $AutoDetectedSiblingBinary = $true
 } else {
     $ReleaseExe = Join-Path $RepoRoot "target\release\agyrs.exe"
-}
-
-$AutoDetectedSiblingShell = $false
-$SourceShellExe = ""
-$NeedCargoBuild = (-not $BinaryPath) -and (-not $AutoDetectedSiblingBinary)
-if (-not $SkipShell) {
-    if ($ShellBinaryPath) {
-        $SourceShellExe = $ShellBinaryPath
-    } elseif ($NeedCargoBuild -and $HasCargoToml) {
-        $SourceShellExe = Join-Path $RepoRoot "target\release\agyrs-shell.exe"
-    } elseif (-not $HasCargoToml -and (Test-Path -LiteralPath $SiblingShellExe -PathType Leaf)) {
-        $SourceShellExe = $SiblingShellExe
-        $AutoDetectedSiblingShell = $true
-    } elseif ($BinaryPath) {
-        $binSiblingShell = Join-Path (Split-Path -Parent $BinaryPath) "agyrs-shell.exe"
-        if (Test-Path -LiteralPath $binSiblingShell -PathType Leaf) {
-            $SourceShellExe = $binSiblingShell
-            $AutoDetectedSiblingShell = $true
-        }
-    }
 }
 
 $PluginBinDir = Join-Path $PluginDir "bin"
@@ -178,11 +141,6 @@ if ($Verify) {
 if ($BinaryPath -and -not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
     throw "Expected agyrs binary not found: $BinaryPath"
 }
-$InstallingShell = (-not $SkipShell) -and (-not [string]::IsNullOrWhiteSpace($SourceShellExe))
-if ($ShellBinaryPath -and (-not $SkipShell) -and -not (Test-Path -LiteralPath $ShellBinaryPath -PathType Leaf)) {
-    throw "Expected agyrs-shell binary not found: $ShellBinaryPath"
-}
-
 $ShellToolList = Split-UniqueCsv -Csv $ShellTools
 if ($PSBoundParameters.ContainsKey("ShellTools") -and $ShellToolList.Count -eq 0) {
     throw "-ShellTools requires at least one valid tool name (got '$ShellTools'). Valid tools: $($ValidShellTools -join ', ')"
@@ -207,7 +165,7 @@ if ($ShellEagerTrimmed -and ($ShellEagerTrimmed.ToLowerInvariant() -ne "none")) 
     }
 }
 
-$HasShell = (-not $SkipShell) -and ($InstallingShell -or (Test-Path -LiteralPath $TargetShellExe -PathType Leaf))
+$HasShell = -not $SkipShell
 
 function Invoke-Step {
     param(
@@ -498,112 +456,181 @@ function Install-BinaryWithHotSwap {
         throw
     }
 
-    if ($backupExe -and (Test-Path -LiteralPath $backupExe)) {
-        Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $backupExe) {
-            Write-Host "Note: previous binary ($leaf) is still held by a running process and will be cleaned on the next sync." -ForegroundColor DarkYellow
-        }
+    return $backupExe
+}
+
+function Get-ConfigField {
+    param($Document, [string]$Name)
+    if ($null -ne $Document) {
+        $field = $Document.PSObject.Properties[$Name]
+        if ($null -ne $field) { return $field.Value }
     }
 }
 
-function Format-ShellMcpServerJson {
-    param(
-        [string]$BinPath,
-        [string[]]$ToolsFilter,
-        [string[]]$EagerTools,
-        [string]$BashPath
-    )
-    $escapedBin = ConvertTo-JsonStringContent -Value $BinPath
-
-    $argsList = New-Object System.Collections.Generic.List[string]
-    if ($ToolsFilter.Count -gt 0) {
-        $argsList.Add("--tools")
-        $argsList.Add(($ToolsFilter -join ","))
+function Read-ToolSelection {
+    param($Server, [string[]]$DefaultTools, [string[]]$DefaultEager)
+    $enabled = $DefaultTools
+    $eager = $DefaultEager
+    $toolSettings = Get-ConfigField $Server tools
+    if ($null -ne $toolSettings) {
+        $eager = @($toolSettings.PSObject.Properties | Where-Object { (Get-ConfigField $_.Value eager) -eq $true } | ForEach-Object { $_.Name })
     }
-    $argsList.Add("--eager-tools")
-    if ($EagerTools.Count -gt 0) {
-        $argsList.Add(($EagerTools -join ","))
-    } else {
-        $argsList.Add("none")
-    }
-
-    $argsLines = @($argsList | ForEach-Object { "        `"$(ConvertTo-JsonStringContent -Value $_)`"" }) -join ",`n"
-
-    $envEntries = New-Object System.Collections.Generic.List[string]
-    $envEntries.Add('        "AGYRS_SHELL_COMPACT_DEFAULT": "1"')
-    $envEntries.Add('        "AGYRS_SHELL_STRUCTURED_CONTENT": "0"')
-    $envEntries.Add('        "AGYRS_SHELL_REQUIRE_CWD": "1"')
-    $envEntries.Add('        "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES": "4096"')
-    if ($BashPath) {
-        $envEntries.Add("        `"AGYRS_SHELL_BASH`": `"$(ConvertTo-JsonStringContent -Value $BashPath)`"")
-    }
-    $envBlock = ($envEntries.ToArray()) -join ",`n"
-
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('    "shell": {')
-    $lines.Add("      `"command`": `"$escapedBin`",")
-    $lines.Add('      "args": [')
-    $lines.Add($argsLines)
-    $lines.Add('      ],')
-    $lines.Add('      "env": {')
-    $lines.Add($envBlock)
-    if ($EagerTools.Count -gt 0) {
-        $lines.Add('      },')
-        $lines.Add('      "tools": {')
-        $toolBlocks = New-Object System.Collections.Generic.List[string]
-        foreach ($toolName in $EagerTools) {
-            $toolBlocks.Add("        `"$toolName`": {`n          `"eager`": true`n        }")
+    $profile = "all"
+    $remaining = @()
+    $workspace = $null
+    $readOnly = $false
+    $argv = @((Get-ConfigField $Server args) | Where-Object { $null -ne $_ })
+    for ($i = 0; $i -lt $argv.Count; $i++) {
+        $option, $value = $argv[$i] -split "=", 2
+        if ($option -in @("--tools", "--eager-tools", "--profile", "--workspace")) {
+            if ($null -eq $value) {
+                $i++
+                if ($i -ge $argv.Count) { throw "Missing value for $option in mcp_config.json" }
+                $value = $argv[$i]
+            }
+            if ($option -eq "--workspace") { $workspace = $value }
+            if ($option -eq "--profile") { $profile = $value }
+            if ($option -eq "--tools") { $enabled = [string[]](Split-UniqueCsv $value) }
+            if ($option -eq "--eager-tools") {
+                $eager = if ($value -ne "none") { Split-UniqueCsv $value } else { @() }
+            }
+        } elseif ($option -eq "--read-only") {
+            $readOnly = $true
+        } elseif ($option -ne "mcp") {
+            $remaining += $argv[$i]
         }
-        $lines.Add(($toolBlocks.ToArray()) -join ",`n")
-        $lines.Add('      }')
-    } else {
-        $lines.Add('      }')
     }
-    $lines.Add('    }')
-    return ($lines.ToArray()) -join "`n"
+    if ($readOnly) {
+        $enabled = @($enabled | Where-Object { $_ -notin @("apply_edits", "exec", "exec_batch", "job_start", "job_kill") })
+    }
+    return @{ Enabled = $enabled; Eager = $eager; OtherArgs = $remaining; Profile = $profile; ReadOnly = $readOnly; Workspace = $workspace }
 }
 
 function Render-McpConfigJson {
-    param(
-        [string]$TemplateContent,
-        [string]$CodeBinPath,
-        [bool]$IncludeShell,
-        [string]$ShellBinPath,
-        [string[]]$ToolsFilter,
-        [string[]]$EagerTools,
-        [string]$BashPath
-    )
-    $jsonCodeBin = ConvertTo-JsonStringContent -Value $CodeBinPath
-    $rendered = $TemplateContent.Replace("__AGYRS_BIN__", $jsonCodeBin)
-    if (-not $IncludeShell) {
-        return $rendered
+    param($Template, $Existing, [switch]$ReplaceTemplates)
+    $doc = if ($Existing) { $Existing } else { $Template }
+    if ($null -eq (Get-ConfigField $doc mcpServers)) {
+        $doc | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([pscustomobject]@{}) -Force
+    }
+    $servers = $doc.mcpServers
+    $base = $Template.mcpServers.agyrs
+    $code = Get-ConfigField $servers code
+    $shell = Get-ConfigField $servers shell
+    $legacy = $null -ne $code -or $null -ne $shell
+    $unified = Get-ConfigField $servers agyrs
+    $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $SkipShell
+    if ($Existing -and $unified -and -not $legacy -and -not $ReplaceTemplates -and -not $override) {
+        return $null
+    }
+    $defaultCode = Read-ToolSelection $base @() @($base.tools.PSObject.Properties.Name)
+    $defaultCode.Enabled = @($defaultCode.Enabled | Where-Object { $_ -notin $ValidShellTools })
+    $defaultCode.Eager = @($defaultCode.Eager | Where-Object { $_ -notin $ValidShellTools })
+    $codeChoice = Read-ToolSelection $code $defaultCode.Enabled $defaultCode.Eager
+    $shellChoice = Read-ToolSelection $shell $ShellToolList $ShellEagerList
+    $sourceEntries = @($code, $shell)
+    if ($Existing -and $unified -and -not $ReplaceTemplates) {
+        $current = Read-ToolSelection $unified (@($defaultCode.Enabled) + $ShellToolList) (@($defaultCode.Eager) + $ShellEagerList)
+        $codeChoice.Enabled = @($current.Enabled | Where-Object { $_ -in $defaultCode.Enabled -and $current.Profile -ne "shell" })
+        $shellChoice.Enabled = @($current.Enabled | Where-Object { $_ -in $ValidShellTools -and $current.Profile -ne "code" })
+        $codeChoice.Eager = @($current.Eager | Where-Object { $_ -in $defaultCode.Enabled })
+        $shellChoice.Eager = @($current.Eager | Where-Object { $_ -in $ValidShellTools })
+        $codeChoice.OtherArgs = @($current.OtherArgs)
+        $codeChoice.Workspace = $current.Workspace
+        if ($current.ReadOnly) { $codeChoice.OtherArgs += "--read-only" }
+        $shellChoice.OtherArgs = @()
+        $sourceEntries = @($unified)
+        if ($SkipShell -and $current.Profile -eq "code" -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy) { return $null }
+    }
+    if ($legacy -and -not $code -and -not $ReplaceTemplates -and -not $unified) { $codeChoice.Enabled = @() }
+    if ($legacy -and -not $shell -and -not $ReplaceTemplates -and -not $unified) { $shellChoice.Enabled = @() }
+    if ($ExplicitShellTools) { $shellChoice.Enabled = $ShellToolList }
+    if ($ExplicitShellEager) { $shellChoice.Eager = $ShellEagerList }
+    if ($SkipShell) { $shellChoice.Enabled = @() }
+    $enabled = @($codeChoice.Enabled) + @($shellChoice.Enabled) | Where-Object { $_ } | Select-Object -Unique
+    if (-not $enabled) { throw "Migrated tool filter has no enabled tools." }
+    $eager = @(@($codeChoice.Eager) + @($shellChoice.Eager) | Where-Object { $_ -in $enabled } | Select-Object -Unique)
+    $extras = @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs)
+    $roots = @(@($codeChoice.Workspace, $shellChoice.Workspace) | Where-Object { $_ } | Select-Object -Unique)
+    if ($roots.Count -gt 1) { throw "The two legacy MCP entries set different --workspace roots ($($roots -join ', ')). Select a shared workspace in mcp_config.json before migrating." }
+    if ($roots.Count) { $extras += @("--workspace", $roots[0]) }
+    $profile = if ($SkipShell -or -not $shellChoice.Enabled) { "code" } elseif (-not $codeChoice.Enabled) { "shell" } else { "all" }
+    $eagerValue = if ($eager.Count) { $eager -join "," } else { "none" }
+    $argsList = @("--profile", $profile, "--tools", ($enabled -join ","), "--eager-tools", $eagerValue) + $extras
+
+    $envMap = [ordered]@{}
+    if (-not $SkipShell) {
+        $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
+        $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
+        $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
+        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "4096"
+    }
+    foreach ($entry in (@($base) + $sourceEntries)) {
+        if ($null -ne (Get-ConfigField $entry env)) {
+            foreach ($property in $entry.env.PSObject.Properties) { $envMap[$property.Name] = $property.Value }
+        }
+    }
+    if ($envMap.Contains("AGYRS_SHELL_BASH")) {
+        if (-not $envMap.Contains("AGYRS_BASH")) { $envMap["AGYRS_BASH"] = $envMap["AGYRS_SHELL_BASH"] }
+        $envMap.Remove("AGYRS_SHELL_BASH")
+    }
+    if ($ShellBashPath) { $envMap["AGYRS_BASH"] = $ShellBashPath }
+    elseif (-not $SkipShell -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
+        $envMap["AGYRS_BASH"] = $DefaultGitBash
     }
 
-    $shellBlock = Format-ShellMcpServerJson -BinPath $ShellBinPath -ToolsFilter $ToolsFilter -EagerTools $EagerTools -BashPath $BashPath
-    $normalized = $rendered.Replace("`r`n", "`n")
-    $closingMatch = [regex]::Match($normalized, '(?m)\n  \}\n\}\s*$')
-    if ($closingMatch.Success) {
-        # Splice by index rather than [regex]::Replace so `$` sequences (e.g. `$$`, `$&`) in Windows paths stay literal.
-        $combined = $normalized.Substring(0, $closingMatch.Index) + ",`n$shellBlock`n  }`n}`n"
-        $null = $combined | ConvertFrom-Json
-        return $combined
+    $server = [ordered]@{ command = $TargetExe; args = $argsList; env = $envMap }
+    foreach ($entry in $sourceEntries) {
+        if ($null -ne $entry) {
+            foreach ($property in $entry.PSObject.Properties) {
+                if ($property.Name -notin @("command", "args", "env", "tools")) { $server[$property.Name] = $property.Value }
+            }
+        }
     }
-
-    $doc = $normalized | ConvertFrom-Json
-    $shellObj = ("{$shellBlock}" | ConvertFrom-Json).shell
-    $doc.mcpServers | Add-Member -NotePropertyName "shell" -NotePropertyValue $shellObj -Force
-    $fallback = ($doc | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
-    $null = $fallback | ConvertFrom-Json
-    return $fallback
+    $toolMap = [ordered]@{}
+    foreach ($entry in $sourceEntries) {
+        if ($null -ne (Get-ConfigField $entry tools)) {
+            foreach ($property in $entry.tools.PSObject.Properties) {
+                if ($property.Name -in $enabled) {
+                    $metadata = [ordered]@{}
+                    foreach ($setting in $property.Value.PSObject.Properties) {
+                        if ($setting.Name -ne "eager") { $metadata[$setting.Name] = $setting.Value }
+                    }
+                    if ($metadata.Count) { $toolMap[$property.Name] = $metadata }
+                }
+            }
+        }
+    }
+    foreach ($name in $eager) {
+        if (-not $toolMap.Contains($name)) { $toolMap[$name] = [ordered]@{} }
+        $toolMap[$name]["eager"] = $true
+    }
+    if ($toolMap.Count) { $server["tools"] = $toolMap }
+    $servers.PSObject.Properties.Remove("code")
+    $servers.PSObject.Properties.Remove("shell")
+    $servers | Add-Member -NotePropertyName agyrs -NotePropertyValue $server -Force
+    return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
 }
 
-$ResolvedShellBash = $ShellBashPath
-if ($HasShell -and -not $ResolvedShellBash) {
-    $defaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
-    if (Test-Path -LiteralPath $defaultGitBash -PathType Leaf) {
-        $ResolvedShellBash = $defaultGitBash
+function Retire-ShellBinary {
+    # Windows permits renaming a mapped executable while its previous MCP session drains.
+    if (Test-Path -LiteralPath $TargetShellExe -PathType Leaf) {
+        $retired = "$TargetShellExe.old.$(Get-Date -Format yyyyMMddHHmmssfff)-$PID"
+        Move-Item -LiteralPath $TargetShellExe -Destination $retired
+    }
+    Get-ChildItem -LiteralPath $PluginBinDir -Filter "agyrs-shell.exe.old.*" -File | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
     }
 }
+
+$ExplicitShellTools = $PSBoundParameters.ContainsKey("ShellTools")
+$ExplicitShellEager = $PSBoundParameters.ContainsKey("ShellEagerTools")
+$ExplicitShellBash = $PSBoundParameters.ContainsKey("ShellBashPath")
+$DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
+$template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
+$existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
+    Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+$renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
 
 Push-Location -LiteralPath $RepoRoot
 try {
@@ -645,16 +672,16 @@ try {
             if (-not $SkipChecks) {
                 Write-Host "[DryRun] Would run cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace" -ForegroundColor Yellow
             }
-            $buildCmd = if ($SkipShell) { "cargo build --release -p agyrs-mcp" } else { "cargo build --release" }
+            $buildCmd = "cargo build --release -p agyrs-app"
             Write-Host "[DryRun] Would run $buildCmd" -ForegroundColor Yellow
         }
         Write-Host "[DryRun] Would swap $ReleaseExe -> $TargetExe" -ForegroundColor Yellow
-        if ($InstallingShell) {
-            Write-Host "[DryRun] Would swap $SourceShellExe -> $TargetShellExe" -ForegroundColor Yellow
+        if (Test-Path -LiteralPath $TargetShellExe -PathType Leaf) {
+            Write-Host "[DryRun] Would retire legacy $TargetShellExe" -ForegroundColor Yellow
         }
         Write-Host "[DryRun] Would sync plugin manifest/assets/LICENSE -> $PluginDir" -ForegroundColor Yellow
-        if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetMcpConfig)) {
-            $modeNote = if ($HasShell) { " (code + shell)" } else { " (code only)" }
+        if ($null -ne $renderedConfig) {
+            $modeNote = if ($HasShell) { " (unified)" } else { " (code only)" }
             Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
         }
         if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)) {
@@ -704,14 +731,8 @@ try {
                 $env:AGYRS_BUILD_GIT_DIRTY = if ($buildGit.git_dirty) { "true" } else { "false" }
                 $injectedBuildDirty = $true
             }
-            if ($SkipShell) {
-                Invoke-Step "cargo build --release -p agyrs-mcp" {
-                    cargo build --release -p agyrs-mcp
-                }
-            } else {
-                Invoke-Step "cargo build --release" {
-                    cargo build --release
-                }
+            Invoke-Step "cargo build --release -p agyrs-app" {
+                cargo build --release -p agyrs-app
             }
         } finally {
             if ($injectedBuildSha) {
@@ -727,23 +748,53 @@ try {
         throw "Expected release binary not found: $ReleaseExe"
     }
 
-    if ($AutoDetectedSiblingShell) {
-        Write-Host "==> Auto-detected sibling agyrs-shell binary: $SourceShellExe" -ForegroundColor Cyan
+    # Check the input image and its actual tool filters before replacing an installed image.
+    $candidateVersion = (& $ReleaseExe --version) -join " "
+    $pluginVersion = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
+        throw "The candidate binary version does not match plugin.json ($pluginVersion)."
     }
-    if ($InstallingShell -and -not (Test-Path -LiteralPath $SourceShellExe -PathType Leaf)) {
-        throw "Expected agyrs-shell release binary not found: $SourceShellExe"
-    }
+    $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
+    $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs @() @()
+    # The profile flag is specific to the unified host. An older code-only image must fail here.
+    $probeArgs = @("--profile", $candidateSelection.Profile)
+    if ($candidateSelection.Enabled) { $probeArgs += @("--tools", ($candidateSelection.Enabled -join ",")) }
+    $probeArgs += "schema"
+    $candidateSchema = (& $ReleaseExe @probeArgs) -join ""
+    if ($LASTEXITCODE -ne 0 -or -not $candidateSchema) { throw "The candidate cannot serve the configured MCP tool selection." }
+    $null = $candidateSchema | ConvertFrom-Json
 
     [System.IO.Directory]::CreateDirectory($PluginBinDir) | Out-Null
 
-    Install-BinaryWithHotSwap -SourceExe $ReleaseExe -TargetPath $TargetExe -BinDir $PluginBinDir
-    if ($InstallingShell) {
-        Install-BinaryWithHotSwap -SourceExe $SourceShellExe -TargetPath $TargetShellExe -BinDir $PluginBinDir
-    } elseif ($HasShell) {
-        Get-ChildItem -LiteralPath $PluginBinDir -Filter "agyrs-shell.exe.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    $previousExe = Install-BinaryWithHotSwap -SourceExe $ReleaseExe -TargetPath $TargetExe -BinDir $PluginBinDir
+    if ($null -ne $renderedConfig) {
+        Write-Host "==> Updating MCP configuration -> $TargetMcpConfig" -ForegroundColor Cyan
+        $pending = "$TargetMcpConfig.tmp.$PID"
+        $savedConfig = "$TargetMcpConfig.old.$PID"
+        try {
+            Write-Utf8NoBom -Path $pending -Content $renderedConfig
+            if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
+                [System.IO.File]::Replace($pending, $TargetMcpConfig, $savedConfig)
+            } else {
+                [System.IO.File]::Move($pending, $TargetMcpConfig)
+            }
+        } catch {
+            if ($previousExe) {
+                Move-Item -LiteralPath $previousExe -Destination $TargetExe -Force
+            } else {
+                Remove-Item -LiteralPath $TargetExe -Force
+            }
+            if ((Test-Path -LiteralPath $savedConfig) -and -not (Test-Path -LiteralPath $TargetMcpConfig)) {
+                Move-Item -LiteralPath $savedConfig -Destination $TargetMcpConfig
+            }
+            throw
+        } finally {
+            if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
         }
+        if (Test-Path -LiteralPath $savedConfig) { Remove-Item -LiteralPath $savedConfig -Force }
     }
+    if ($previousExe) { Remove-Item -LiteralPath $previousExe -Force -ErrorAction SilentlyContinue }
+    Retire-ShellBinary
 
     if (Test-Path -LiteralPath $SourceManifestPath) {
         Copy-Item -LiteralPath $SourceManifestPath -Destination $TargetManifestPath -Force
@@ -757,25 +808,6 @@ try {
 
     $hookCmdBin = if ($TargetExe -match '\s') { "`"$TargetExe`"" } else { $TargetExe }
     $jsonHookBin = ConvertTo-JsonStringContent -Value $hookCmdBin
-
-    if ((Test-Path -LiteralPath $SourceMcpTemplate) -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetMcpConfig))) {
-        Write-Host "==> Rendering mcp_config.json -> $TargetMcpConfig" -ForegroundColor Cyan
-        $tplRaw = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8
-        $rendered = Render-McpConfigJson `
-            -TemplateContent $tplRaw `
-            -CodeBinPath $TargetExe `
-            -IncludeShell $HasShell `
-            -ShellBinPath $TargetShellExe `
-            -ToolsFilter $ShellToolList `
-            -EagerTools $ShellEagerList `
-            -BashPath $ResolvedShellBash
-        Write-Utf8NoBom -Path $TargetMcpConfig -Content $rendered
-    } elseif ($InstallingShell -and (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf)) {
-        $existingMcpRaw = Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8
-        if ($existingMcpRaw -notmatch '"shell"\s*:') {
-            Write-Host "Note: existing mcp_config.json preserved (missing 'shell' entry); pass -ForceTemplates to re-render with shell." -ForegroundColor Yellow
-        }
-    }
 
     if ((Test-Path -LiteralPath $SourceHooksTemplate) -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig))) {
         Write-Host "==> Rendering hooks.json -> $TargetHooksConfig" -ForegroundColor Cyan
@@ -868,7 +900,7 @@ try {
         }
     }
 
-    Write-Host "==> Running smoke checks against installed binaries" -ForegroundColor Cyan
+    Write-Host "==> Running smoke checks against installed binary" -ForegroundColor Cyan
     $ver = (& $TargetExe --version) -join " "
     if ($LASTEXITCODE -ne 0) {
         throw "Smoke check failed: agyrs --version exited with $LASTEXITCODE"
@@ -880,18 +912,6 @@ try {
     $null = & $TargetExe snapshot $RepoRoot --max-bytes 1200
     if ($LASTEXITCODE -ne 0) {
         throw "Smoke check failed: agyrs snapshot exited with $LASTEXITCODE"
-    }
-
-    $shellVer = $null
-    $shellBuildInfo = $null
-    if ($HasShell -and (Test-Path -LiteralPath $TargetShellExe -PathType Leaf)) {
-        $shellVerRaw = & $TargetShellExe --version
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($shellVerRaw -join ""))) {
-            throw "Smoke check failed: agyrs-shell --version exited with $LASTEXITCODE"
-        }
-        $shellVer = ($shellVerRaw -join " ").Trim()
-        Write-Host "    $shellVer" -ForegroundColor Green
-        $shellBuildInfo = Try-GetBinaryBuildInfo -ExePath $TargetShellExe
     }
 
     $pluginVerForManifest = $null
@@ -909,15 +929,6 @@ try {
             bytes = (Get-Item -LiteralPath $TargetExe).Length
             version = $ver
             build_info = $codeBuildInfo
-        }
-    }
-    if ($HasShell -and (Test-Path -LiteralPath $TargetShellExe -PathType Leaf)) {
-        $binariesMap["agyrs_shell"] = [ordered]@{
-            path = "bin/agyrs-shell.exe"
-            sha256 = Get-FileSha256Hex -Path $TargetShellExe
-            bytes = (Get-Item -LiteralPath $TargetShellExe).Length
-            version = $shellVer
-            build_info = $shellBuildInfo
         }
     }
     $bundleFp = Collect-ManagedFileFingerprints -InstallDir $PluginDir
