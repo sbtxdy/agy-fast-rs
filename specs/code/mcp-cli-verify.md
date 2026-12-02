@@ -1,5 +1,7 @@
 # 模块规格：双壳入口、校验与启动快照（MCP / CLI / `verify` / `snapshot`）
 
+> 本轮变更范围见[单二进制增量规格](../changes/unified-single-binary.md)第 4 节第 2、3、9、10、12、13 项。
+
 > 负责目录：`crates/agyrs-mcp/src/`、`crates/agyrs-verify/src/`、`crates/agyrs-snapshot/src/`
 
 ## 1. 解决什么问题（Problem）

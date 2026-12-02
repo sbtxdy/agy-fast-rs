@@ -1,5 +1,7 @@
 # 模块规格：AI 接口与命令行入口（mcp-and-cli）
 
+> 本轮变更范围见[单二进制增量规格](../changes/unified-single-binary.md)第 4 节第 2、9、10、12、13 项。
+
 > 归属代码与资产：`crates/agyrs-shell/src/mcp/`、`crates/agyrs-shell/src/cli/`、`crates/agyrs-shell/src/main.rs`、`skills/agyrs-shell/SKILL.md`
 
 ## 1. 解决什么问题（Problem）

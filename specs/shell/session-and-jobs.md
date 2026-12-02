@@ -1,5 +1,7 @@
 # 模块规格：并发排队与后台任务（session-and-jobs）
 
+> 本轮变更范围见[单二进制增量规格](../changes/unified-single-binary.md)第 4 节第 4、6–8、10 项。
+
 > 归属代码目录：`crates/agyrs-shell/src/session/`、`crates/agyrs-shell/src/jobs/`
 
 ## 1. 解决什么问题（Problem）

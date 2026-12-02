@@ -1,5 +1,7 @@
 # 模块规格：插件打包、配置模板与本机同步（`plugin/`、`scripts/`、`skills/`）
 
+> 本轮变更范围见[单二进制增量规格](changes/unified-single-binary.md)第 4 节第 1、12、13 项。
+
 > 负责目录：`plugin/`、`scripts/sync-plugin.ps1`、`scripts/install-plugin.sh`、`scripts/verify-install.mjs`、`skills/*/SKILL.md`、`.github/workflows/{ci,release}.yml`
 
 ## 1. 解决什么问题（Problem）
