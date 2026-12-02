@@ -4,11 +4,13 @@ mod cli;
 #[cfg(test)]
 mod contract_tests;
 mod framing;
+mod ipc;
 mod protocol;
+mod resources;
 mod tools;
 
 use crate::cli::{
-    CliOutcome, is_cli_subcommand, root_help_text, run_cli_subcommand, split_flag,
+    CliOutcome, is_cli_subcommand, root_help_text, run_cli_subcommand, run_schema_cli, split_flag,
     subcommand_help_text,
 };
 use crate::framing::serve_stdio;
@@ -147,6 +149,9 @@ fn main() {
                     env!("CARGO_PKG_VERSION")
                 )));
             }
+            "schema" => {
+                emit_cli_outcome_sync(run_schema_cli(&args[1..]));
+            }
             "session-start" => {
                 if args.get(1).is_some_and(|a| a == "-h" || a == "--help") {
                     emit_cli_outcome_sync(CliOutcome::ok(
@@ -188,12 +193,21 @@ fn main() {
     };
 
     let mut tool_filter: Option<HashSet<String>> = None;
+    let mut enable_ipc = crate::ipc::env_flag_enabled(crate::ipc::ENV_SESSION_IPC);
     let mut i = 0;
     while i < mcp_args.len() {
         let (flag, inline_val) = split_flag(&mcp_args[i]);
         match flag {
             "-h" | "--help" => {
                 emit_cli_outcome_sync(CliOutcome::ok(subcommand_help_text("mcp").unwrap_or("")));
+            }
+            "--ipc" => {
+                if inline_val.is_some() {
+                    emit_cli_outcome_sync(CliOutcome::usage_err(
+                        "Error: --ipc does not take a value. Run `agyrs mcp --help`.",
+                    ));
+                }
+                enable_ipc = true;
             }
             "--tools" => {
                 let val = match inline_val {
@@ -228,10 +242,24 @@ fn main() {
 
     let rt = build_mcp_runtime();
     rt.block_on(async {
-        let registered =
-            register_default_tools(tool_filter.as_ref(), detect_plugin_root_from_exe());
-        let server = Arc::new(McpServer::new(registered));
+        let plugin_root = detect_plugin_root_from_exe();
+        let registered = register_default_tools(tool_filter.as_ref(), plugin_root.clone());
+        let server = Arc::new(McpServer::new(registered).with_plugin_root(plugin_root.clone()));
+        let ipc_handle = if enable_ipc {
+            match crate::ipc::start_ipc_server(Arc::clone(&server), plugin_root.as_deref()).await {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!("Warning: failed to start agyrs session IPC listener: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         serve_stdio(server, tokio::io::stdin(), tokio::io::stdout()).await;
+        if let Some(handle) = ipc_handle {
+            handle.shutdown().await;
+        }
     });
     // All in-flight requests and stdout frames are already flushed; exit immediately so an
     // orphaned grandchild process from a prior `verify` call cannot stall Tokio Runtime::drop.
@@ -278,6 +306,10 @@ mod contract_snapshot_tests {
         let init = &lines[0]["result"];
         assert_eq!(init["serverInfo"]["name"], "agyrs");
         assert_eq!(init["protocolVersion"], "2025-03-26");
+        assert_eq!(
+            init["capabilities"]["resources"],
+            json!({ "subscribe": false, "listChanged": false })
+        );
 
         let tools = lines[1]["result"]["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools
@@ -324,5 +356,58 @@ mod contract_snapshot_tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["error"]["code"], -32700);
         assert_eq!(msgs[1]["id"], 99);
+    }
+
+    #[tokio::test]
+    async fn public_contract_snapshot_resources_wire_protocol() {
+        let wire = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://agyrs-cli/SKILL.md"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":""}}"#,
+            "\n",
+        );
+        let out = run_wire_exchange(wire.as_bytes()).await;
+        let text = String::from_utf8(out).expect("utf8 output");
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json line"))
+            .collect();
+        assert_eq!(lines.len(), 6);
+
+        let by_id = |id: i64| -> &Value {
+            lines
+                .iter()
+                .find(|v| v["id"] == json!(id))
+                .unwrap_or_else(|| panic!("missing response for id {id}"))
+        };
+
+        assert_eq!(
+            by_id(1)["result"]["capabilities"]["resources"],
+            json!({ "subscribe": false, "listChanged": false })
+        );
+        let listed = by_id(2)["result"]["resources"]
+            .as_array()
+            .expect("resources array");
+        assert_eq!(listed.len(), 4);
+        assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
+        assert_eq!(
+            by_id(4)["result"]["contents"][0]["uri"],
+            "skill://agyrs-cli/SKILL.md"
+        );
+        assert!(
+            by_id(4)["result"]["contents"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("agyrs"))
+        );
+        assert_eq!(by_id(5)["error"]["code"], -32002);
+        assert_eq!(by_id(6)["error"]["code"], -32602);
     }
 }

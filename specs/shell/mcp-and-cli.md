@@ -18,7 +18,8 @@
 
 1. **MCP 握手、按需过滤与实时协同**：客户端无参或带 `--tools`/`--eager-tools` 拉起 `agyrs-shell.exe` 走 stdio NDJSON JSON-RPC 2.0，支持并发请求、`prompts/get` 获取内嵌使用指南 `agyrs-shell-guide`、反向 `roots/list` 获取工作区、节流进度心跳与取消转后台（经 `job_list` 找回）。
 2. **严格入参防错**：所有工具在占用并发槽前完成参数校验；允许可选字段传 JSON `null`，严格拒绝未知字段、已下线字段（`request_id`、`compact_mode`）、非法类型、越界数值及退役工具名（`job_output`、`request_status`），统一返回 `-32602` 错误文本。
-3. **一次性终端执行、本地诊断与审计**：`exec --stdin-json [--log-dir]` 复用与 MCP 一致的执行引擎并可将完整原始输出实时落盘；本地子命令支持 `doctor`、`wsl-doctor`、`port-listeners`、`file-locks` 与 `audit`（含 `audit clean`）。
+3. **一次性终端执行、Schema 自省、本地诊断与审计**：`exec` 支持三种严格互斥入参模式（`--stdin-json`/`-`、位置 JSON 参数、具名标志 `--command`/`--shell`/`--cwd` 等，及 `--pretty` 美化输出）复用与 MCP 一致的执行引擎并支持 `--log-dir` 全量落盘；`schema [TOOL] [--pretty]` 直读 Tier 0 `src/shared/schemas.rs` 输出单源内联 Schema；本地子命令支持 `doctor`、`wsl-doctor`、`port-listeners`、`file-locks` 与 `audit`（含 `audit clean`）。
+4. **只读 MCP `resources` 暴露**：通过 `resources/list`、`resources/templates/list` 与 `resources/read` 提供内嵌 `skill://agyrs-shell/SKILL.md`（含 `size` 与 `_meta.sha256`）及模板 `agyrs-shell://logs/{id}`（仅限会话内句柄、支持 `stream`/`offset`/`limit` 且严格封顶 `1 MiB`）。
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 
@@ -47,12 +48,23 @@
   - `mcp::workspace::tests::collects_ready_later_root_when_earlier_root_stalls_past_deadline`
   - `mcp::server::tests::roots_list_changed_capability_controls_workspace_cache_ttl`
   - `tests/shell-blackbox/run.mjs`（Case 9）
-- [x] **CLI 子命令解析（含 `--tools`/`--eager-tools` 与拒绝已下线 `init`/`uninstall`/`update`）、一次性 `exec --stdin-json` 与 `--log-dir` 全量落盘**：
+- [x] **CLI 子命令解析（含 `schema`、`--tools`/`--eager-tools` 与拒绝已下线 `init`/`uninstall`/`update`）、一次性 `exec` 三模式互斥（`--stdin-json`/`-`/位置 JSON/具名参数 + `--pretty`）与 `--log-dir` 全量落盘**：
   - `cli::tests::parses_all_subcommands_aliases_version_and_mcp_filter_flags`
   - `cli::tests::run_cli_routes_mcp_tool_filter_and_rejects_invalid_combinations`
+  - `cli::schema_cmd::tests::renders_all_tools_compact_and_pretty`
+  - `cli::schema_cmd::tests::resolves_canonical_names_and_hyphenated_aliases`
+  - `cli::schema_cmd::tests::rejects_unknown_tool_name_listing_all_11_valid_tools`
+  - `cli::exec_args::tests::named_args_build_exact_equivalent_execute_request_to_json`
+  - `cli::exec_args::tests::rejects_missing_mode_mutual_exclusion_conflicts_and_invalid_values`
+  - `cli::exec_cmd::tests::real_bash_exec_all_three_input_modes_pretty_and_options_match`
   - `cli::exec_cmd::tests::real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir`
   - `cli::exec_cmd::tests::rejects_missing_flag_unknown_fields_oversized_and_blank_log_dir`
   - `cli::audit_cmd::tests::audit_query_jsonl_filters_id_miss_and_clean`
+  - `tests/shell-blackbox/run.mjs`（Case 16）
+- [x] **MCP `resources` 协议（内嵌 `skill://agyrs-shell/SKILL.md` + `agyrs-shell://logs/{id}` 模板与安全错误码）**：
+  - `mcp::resources::tests::parses_valid_and_invalid_log_queries_and_validates_ids`
+  - `mcp::server::tests::resources_expose_embedded_skill_and_bounded_session_logs_with_strict_error_codes`
+  - `tests/shell-blackbox/run.mjs`（Case 17）
 - [x] **一次性 CLI 收到真实 `Ctrl-C`（`SIGINT`）清理整树并返回退出码 `130`**：
   - `tests/shell-blackbox/run.mjs`（Case 14）
 

@@ -66,6 +66,7 @@ pub(crate) struct CommonCliFlags {
     pub timeout_secs: u64,
     pub json_file: Option<String>,
     pub json_stdin: bool,
+    pub no_ipc: bool,
 }
 
 impl CommonCliFlags {
@@ -78,6 +79,7 @@ impl CommonCliFlags {
             timeout_secs: MCP_CALL_BUDGET_SEC,
             json_file: None,
             json_stdin: false,
+            no_ipc: false,
         }
     }
 
@@ -148,6 +150,15 @@ impl CommonCliFlags {
             }
             "--json-stdin" => {
                 self.json_stdin = true;
+                Ok(true)
+            }
+            "--no-ipc" => {
+                if inline_val.is_some() {
+                    return Err(CliOutcome::usage_err(
+                        "Error: option '--no-ipc' does not take a value.",
+                    ));
+                }
+                self.no_ipc = true;
                 Ok(true)
             }
             _ => Ok(false),

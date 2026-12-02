@@ -6,8 +6,7 @@ use crate::shared::settings::is_strip_ansi_default;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_TAIL_LINES: usize = 1_000;
-pub const MAX_CONTEXT_LINES: usize = 20;
+pub use crate::shared::limits::{MAX_CONTEXT_LINES, MAX_TAIL_LINES};
 
 /// Per-execution output decoding, preview, line selection and stderr-merging options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

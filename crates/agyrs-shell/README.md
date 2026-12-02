@@ -8,7 +8,7 @@ Windows 原生终端执行与系统诊断引擎 crate（编译产出 `agyrs-shel
 - 内部由 `tests/architecture.rs` 物理强守卫 7 层严格单向无环 DAG（`shared(T0) ← win32(T1) ← env/output/audit(T2) ← exec(T3) ← jobs/diag(T4) ← session(T5) ← mcp/cli(T6) ← main`）、仅 `win32/` 允许 `unsafe`、单生产文件 ≤700 行与 `docs/REPO_MAP.md` 1:1 映射。
 
 ## 对外入口（`src/lib.rs` / `src/main.rs`）
-- 二进制入口：`agyrs-shell`（默认 stdio MCP 11 工具服务，支持 `--tools`/`--eager-tools` 过滤，以及 `exec` / `doctor` / `wsl-doctor` / `port-listeners` / `file-locks` / `audit` 子命令）。
+- 二进制入口：`agyrs-shell`（默认 stdio MCP 11 工具与只读 `resources` 服务，支持 `--tools`/`--eager-tools` 过滤，以及 `exec` / `schema` / `doctor` / `wsl-doctor` / `port-listeners` / `file-locks` / `audit` 子命令）。
 - 库门面模块：`shared`、`win32`、`env`、`output`、`audit`、`exec`、`jobs`、`diag`、`session`、`mcp`、`cli`。
 
 ## 依赖关系

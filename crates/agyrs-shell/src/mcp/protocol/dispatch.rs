@@ -106,6 +106,23 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                 "prompts/get requires an object params.",
             )),
         },
+        "resources/list" => check_optional_object_params(params.as_ref(), "resources/list")
+            .map(|()| handler.list_resources()),
+        "resources/templates/list" => {
+            check_optional_object_params(params.as_ref(), "resources/templates/list")
+                .map(|()| handler.list_resource_templates())
+        }
+        "resources/read" => match params.as_ref().and_then(Value::as_object) {
+            Some(obj) => match obj.get("uri").and_then(Value::as_str) {
+                Some(uri) if !uri.trim().is_empty() => handler.read_resource(uri),
+                _ => Err(RpcError::invalid_params(
+                    "resources/read requires a non-empty string params.uri.",
+                )),
+            },
+            None => Err(RpcError::invalid_params(
+                "resources/read requires an object params.",
+            )),
+        },
         "tools/call" => match parse_tool_call_params(params) {
             Ok((name, arguments, progress_token)) => {
                 let ctx = RequestContext {
@@ -156,6 +173,7 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
         "capabilities": {
             "tools": { "listChanged": false },
             "prompts": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
         },
         "serverInfo": {
             "name": PACKAGE_NAME,

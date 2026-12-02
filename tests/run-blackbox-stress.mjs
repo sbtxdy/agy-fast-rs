@@ -76,11 +76,12 @@ function writeFile(root, rel, content) {
   return abs;
 }
 
-function runBin(args, { cwd = RUST_ROOT, input = undefined, timeout = 60_000 } = {}) {
+function runBin(args, { cwd = RUST_ROOT, input = undefined, timeout = 60_000, env = undefined } = {}) {
   try {
     const stdout = execFileSync(RUST_BIN, args, {
       cwd,
       input,
+      env: env ? { ...process.env, ...env } : process.env,
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
       timeout,
@@ -759,12 +760,181 @@ async function s9RegressionsAndNewFeatures(client) {
   }
 }
 
+async function s12SchemaResourcesAndIpcBridge(client) {
+  const t0 = performance.now();
+  const wsDir = makeTmpDir("s12-ws");
+  const ipcDir = makeTmpDir("s12-ipc");
+  try {
+    writeFile(wsDir, "README.md", "# S12 Workspace\n");
+    writeFile(wsDir, "src/app.rs", "pub fn initial_symbol() -> i32 { 1 }\n");
+
+    // 1) Phase A1: `agyrs schema` matches MCP `tools/list` single-source definitions.
+    const listedTools = await client.request("tools/list", {});
+    const mcpTools = listedTools.result?.tools || [];
+    const schemaAll = runBin(["schema"], { cwd: wsDir });
+    assert.equal(schemaAll.status, 0, schemaAll.stderr);
+    const parsedAll = JSON.parse(schemaAll.stdout);
+    const expectedSubcmds = ["search", "apply", "outline", "diff-impact", "dep-graph"];
+    assert.deepEqual(
+      parsedAll.tools.map((t) => t.cli_subcommand),
+      expectedSubcmds,
+      "CLI schema must include expected cli_subcommand aliases",
+    );
+    const strippedCliTools = parsedAll.tools.map(({ cli_subcommand: _ignored, ...rest }) => rest);
+    assert.deepEqual(strippedCliTools, mcpTools, "CLI schema must match MCP tools/list");
+
+    const schemaByAlias = runBin(["schema", "search", "--pretty"], { cwd: wsDir });
+    assert.equal(schemaByAlias.status, 0, schemaByAlias.stderr);
+    assert.ok(schemaByAlias.stdout.includes("\n  "), "expected pretty-printed JSON");
+    assert.equal(JSON.parse(schemaByAlias.stdout).name, "batch_search");
+
+    const schemaUnknown = runBin(["schema", "no_such_tool"], { cwd: wsDir });
+    assert.equal(schemaUnknown.status, 2);
+    assert.ok(schemaUnknown.stderr.includes("batch_search"));
+
+    // 2) Phase B1: MCP `resources/*` protocol for skills + bounded snapshot.
+    const resList = await client.request("resources/list", {});
+    const resources = resList.result?.resources || [];
+    assert.equal(resources.length, 4, JSON.stringify(resources));
+    const resTpls = await client.request("resources/templates/list", {});
+    assert.deepEqual(resTpls.result?.resourceTemplates, []);
+
+    const skillMeta = resources.find((r) => r.uri === "skill://agyrs-cli/SKILL.md");
+    assert.ok(skillMeta, JSON.stringify(resources));
+    assert.ok(skillMeta.size > 0, "expected non-zero skill size");
+    assert.match(skillMeta?._meta?.sha256 || "", /^[0-9a-f]{64}$/);
+    const skillRead = await client.request("resources/read", {
+      uri: "skill://agyrs-cli/SKILL.md",
+    });
+    const skillEntry = skillRead.result?.contents?.[0];
+    assert.ok(skillEntry?.text?.includes("agyrs"), "expected agyrs-cli skill text");
+
+    const badUri = await client.request("resources/read", { uri: "file:///etc/passwd" });
+    assert.equal(badUri.error?.code, -32002);
+    const emptyUri = await client.request("resources/read", { uri: "" });
+    assert.equal(emptyUri.error?.code, -32602);
+
+    // Verify `agyrs://snapshot` on a fresh client whose cwd is wsDir.
+    const snapChild = spawn(RUST_BIN, ["mcp"], {
+      cwd: wsDir,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const snapWire =
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "s12", version: "1.0" },
+        },
+      }) +
+      "\n" +
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "resources/read",
+        params: { uri: "agyrs://snapshot" },
+      }) +
+      "\n";
+    let snapOut = "";
+    snapChild.stdout.setEncoding("utf8");
+    snapChild.stdout.on("data", (d) => (snapOut += d));
+    snapChild.stdin.end(snapWire);
+    await new Promise((resolve) => snapChild.once("close", resolve));
+    const snapReplies = snapOut
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    assert.deepEqual(snapReplies[0].result?.capabilities?.resources, {
+      subscribe: false,
+      listChanged: false,
+    });
+    const snapText = snapReplies[1].result?.contents?.[0]?.text || "";
+    assert.ok(Buffer.byteLength(snapText, "utf8") <= 2800, "snapshot must stay <= 2800 B");
+    assert.ok(snapText.includes("Docs: README.md"), snapText);
+
+    // 3) Phase C: Opt-in `--ipc` host bridge, write-through invalidation, fallback, and cleanup.
+    const host = spawn(RUST_BIN, ["mcp", "--ipc"], {
+      cwd: wsDir,
+      env: { ...process.env, AGYRS_IPC_DIR: ipcDir },
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const discPath = path.join(ipcDir, `session-${host.pid}.json`);
+    const deadline = performance.now() + 5000;
+    while (!fs.existsSync(discPath) && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(fs.existsSync(discPath), `missing IPC discovery file ${discPath}`);
+    const discRecord = JSON.parse(fs.readFileSync(discPath, "utf8"));
+    assert.ok(discRecord.endpoint && discRecord.token.length === 32);
+
+    const searchBefore = runBin(["search", "initial_symbol"], {
+      cwd: wsDir,
+      env: { AGYRS_IPC_DIR: ipcDir },
+    });
+    assert.equal(searchBefore.status, 0, searchBefore.stderr);
+    assert.ok(searchBefore.stdout.includes("initial_symbol"));
+
+    const applyPatch = JSON.stringify({
+      edits: [
+        {
+          path: "src/app.rs",
+          hunks: [{ target: "initial_symbol", replacement: "updated_symbol" }],
+        },
+      ],
+    });
+    const applyRes = runBin(["apply", "--json-stdin"], {
+      cwd: wsDir,
+      input: applyPatch,
+      env: { AGYRS_IPC_DIR: ipcDir },
+    });
+    assert.equal(applyRes.status, 0, applyRes.stderr);
+
+    const searchAfter = runBin(["search", "updated_symbol"], {
+      cwd: wsDir,
+      env: { AGYRS_IPC_DIR: ipcDir },
+    });
+    assert.equal(searchAfter.status, 0, searchAfter.stderr);
+    assert.ok(searchAfter.stdout.includes("updated_symbol"));
+
+    const badTokenFallback = runBin(["search", "updated_symbol"], {
+      cwd: wsDir,
+      env: {
+        AGYRS_IPC_DIR: ipcDir,
+        AGYRS_IPC_ENDPOINT: discRecord.endpoint,
+        AGYRS_IPC_TOKEN: "00000000000000000000000000000000",
+      },
+    });
+    assert.equal(badTokenFallback.status, 0, badTokenFallback.stderr);
+    assert.ok(badTokenFallback.stdout.includes("updated_symbol"));
+
+    const noIpcRes = runBin(["search", "--no-ipc", "updated_symbol"], {
+      cwd: wsDir,
+      env: { AGYRS_IPC_DIR: ipcDir },
+    });
+    assert.equal(noIpcRes.status, 0, noIpcRes.stderr);
+
+    host.stdin.end();
+    await new Promise((resolve) => host.once("close", resolve));
+    assert.ok(!fs.existsSync(discPath), "IPC discovery file must be deleted on host exit");
+
+    return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(1) };
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+    fs.rmSync(ipcDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const totalStart = performance.now();
   const s1 = await s1McpFramingAndConcurrency();
 
   const client = new McpClient(RUST_BIN);
-  let s2, s3, s4, s5, s6, s9, s10;
+  let s2, s3, s4, s5, s6, s9, s10, s12;
   try {
     await client.init();
     s2 = await s2BatchSearchAndAstNoise(client);
@@ -774,6 +944,7 @@ async function main() {
     s6 = await s6DepGraphCyclesAndNonCodeExclusion(client);
     s9 = await s9RegressionsAndNewFeatures(client);
     s10 = await s10Audit20261201(client, { makeTmpDir, writeFile, runBin });
+    s12 = await s12SchemaResourcesAndIpcBridge(client);
   } finally {
     await client.close();
   }
@@ -807,13 +978,14 @@ async function main() {
       s9_regressions_and_new_features: s9,
       s10_audit_2026_12_01: s10,
       s11_plugin_packaging_and_sync: s11,
+      s12_schema_resources_and_ipc: s12,
     },
   };
 
   if (JSON_MODE) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`PASS: all 11 self-contained black-box scenarios succeeded in ${report.totalElapsedSec}s`);
+    console.log(`PASS: all 12 self-contained black-box scenarios succeeded in ${report.totalElapsedSec}s`);
     console.log(`  S1 MCP 40-way concurrent ping : ${s1.concurrent40Ms} ms`);
     console.log(`  S2 batch_search 20q + AST     : ${s2.batch20Ms} ms`);
     console.log(`  S3 outline 12 langs / 6k body : ${s3.multi12Ms} ms / ${s3.hugeBodyMs} ms`);
@@ -825,6 +997,7 @@ async function main() {
     console.log(`  S9 regressions B1-B11/U1-6/F1-5: ok`);
     console.log(`  S10 audit 2026-12-01 #1-#19+NF: ok`);
     console.log(`  S11 plugin sync (${s11.platform}${s11.lockedHotSwapTested ? ", locked hot-swap" : ""}): ${s11.elapsedMs} ms`);
+    console.log(`  S12 schema + resources + IPC  : ${s12.elapsedMs} ms`);
   }
 }
 

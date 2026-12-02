@@ -10,7 +10,7 @@ use agyrs_edits::{
     SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json, run_apply_edits_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub(crate) async fn run_apply_cli(
@@ -95,7 +95,7 @@ pub(crate) async fn run_apply_cli(
         ));
     }
 
-    let (payload, json_cwd) = common
+    let (mut ipc_payload, json_cwd) = common
         .load_json_object(
             stdin_override,
             "apply",
@@ -106,27 +106,47 @@ pub(crate) async fn run_apply_cli(
         .await?;
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
 
-    let mut request = match parse_apply_edits_from_json(&Value::Object(payload), common.max_bytes) {
-        Ok(req) => req,
-        Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
-    };
+    let mut request =
+        match parse_apply_edits_from_json(&Value::Object(ipc_payload.clone()), common.max_bytes) {
+            Ok(req) => req,
+            Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
+        };
 
     if dry_run {
         request.dry_run = true;
+        ipc_payload.insert("dryRun".to_string(), json!(true));
     }
     if best_effort {
         request.best_effort = true;
+        ipc_payload.insert("bestEffort".to_string(), json!(true));
     }
     if show_diff {
         request.show_diff = true;
+        ipc_payload.insert("showDiff".to_string(), json!(true));
     }
     if let Some(mode) = syntax_check {
         request.syntax_check = mode;
+        let mode_str = match mode {
+            SyntaxCheckMode::Off => "off",
+            SyntaxCheckMode::Warn => "warn",
+            SyntaxCheckMode::Strict => "strict",
+        };
+        ipc_payload.insert("syntaxCheck".to_string(), json!(mode_str));
     }
     if rollback_on_verify_fail {
         request.rollback_on_verify_fail = true;
+        ipc_payload.insert("rollbackOnVerifyFail".to_string(), json!(true));
     }
     if let Some(cmd) = verify_cmd {
+        let mut verify_obj = Map::new();
+        verify_obj.insert("command".to_string(), json!(cmd));
+        if let Some(ref vc) = verify_cwd {
+            verify_obj.insert("cwd".to_string(), json!(vc));
+        }
+        if let Some(vt) = verify_timeout {
+            verify_obj.insert("timeoutSec".to_string(), json!(vt));
+        }
+        ipc_payload.insert("verify".to_string(), Value::Object(verify_obj));
         request.verify = Some(VerifySpec {
             command: cmd,
             cwd: verify_cwd,
@@ -135,19 +155,42 @@ pub(crate) async fn run_apply_cli(
     }
     if let Some(t) = verify_timeout {
         request.verify_timeout_sec = Some(t);
+        ipc_payload.insert("verifyTimeoutSec".to_string(), json!(t));
         if let Some(ref mut v) = request.verify {
             v.timeout_sec = Some(t);
+        }
+        if let Some(Value::Object(v_map)) = ipc_payload.get_mut("verify") {
+            v_map.insert("timeoutSec".to_string(), json!(t));
         }
     }
     if let Some(mvc) = max_verify_chars {
         request.max_verify_chars = Some(mvc);
-        common.raise_default_max_bytes(mvc.saturating_add(1024));
+        ipc_payload.insert("maxVerifyChars".to_string(), json!(mvc));
+        common.raise_default_max_bytes(mvc.saturating_add(1_300));
+    }
+
+    let runtime_cfg = common.runtime_config();
+    ipc_payload.insert(
+        "cwd".to_string(),
+        Value::String(base_cwd.to_string_lossy().into_owned()),
+    );
+    if let Some(out) = crate::ipc::try_forward_tool(
+        "apply_edits",
+        &ipc_payload,
+        &base_cwd,
+        runtime_cfg.inline_max_bytes,
+        runtime_cfg.call_timeout_secs,
+        common.no_ipc,
+    )
+    .await
+    {
+        return Ok(CliOutcome::from_tool_output(out));
     }
 
     let out = run_apply_edits_request(
         request,
         &base_cwd,
-        common.runtime_config(),
+        runtime_cfg,
         Some(Arc::new(TreeSitterAstAnalyzer)),
     )
     .await;

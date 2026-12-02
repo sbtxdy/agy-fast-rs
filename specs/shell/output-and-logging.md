@@ -59,6 +59,10 @@
   - `output::spill::tests::background_orphan_spill_gc_skips_current_pid_and_reclaims_dead_owner`
   - `output::spill::tests::clean_spill_dir_refuses_symlink_or_junction_root`
 
+- [x] **MCP 资源有界日志读取（`agyrs-shell://logs/{id}` 仅限会话句柄、`<= 1 MiB` UTF-8 字符边界截断与分页续读）**：
+  - `jobs::registry::resources::tests::lists_and_reads_retained_logs_with_stream_offset_limit_and_1mib_cap`
+  - `tests/shell-blackbox/run.mjs`（Case 17）
+
 ## 5. 明确不做什么（Non-Goals）
 
 - **不内置构建/测试压噪或 JSON 结构摘要**：已移除 `compact_mode: "verify"` / `"json"`（避免与插件内其他验证/压噪工具重叠）；只做通用原始流解码、过滤、分页与 4 KiB 首屏拟合。

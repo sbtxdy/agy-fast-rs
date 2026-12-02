@@ -1,6 +1,6 @@
 //! Public MCP tool schema definitions, single-source tool registry, and unified dispatch wiring.
 
-use crate::protocol::RegisteredTool;
+use crate::protocol::{RegisteredTool, ToolCallOverrides};
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
     MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, run_dep_graph, run_diff_impact,
@@ -443,24 +443,35 @@ fn register_tool(
     RegisteredTool {
         name: spec.name.to_string(),
         definition: (spec.build_definition)(inline_max_bytes),
-        handler: Arc::new(move |args: Map<String, Value>, default_root| {
-            let analyzer = Arc::clone(&analyzer);
-            let pr = Arc::clone(&plugin_root);
-            Box::pin(async move {
-                let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let resolved = match resolve_tool_cwd(
-                    &args,
-                    default_root.as_deref(),
-                    &proc_cwd,
-                    pr.as_deref(),
-                    spec.extract_absolute_targets,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => return ToolOutput::err(e),
+        handler: Arc::new(
+            move |args: Map<String, Value>, default_root, overrides: ToolCallOverrides| {
+                let analyzer = Arc::clone(&analyzer);
+                let pr = Arc::clone(&plugin_root);
+                let effective_config = ToolRuntimeConfig {
+                    inline_max_bytes: overrides
+                        .inline_max_bytes
+                        .unwrap_or(config.inline_max_bytes),
+                    call_timeout_secs: overrides
+                        .call_timeout_secs
+                        .unwrap_or(config.call_timeout_secs),
+                    workspace_engine: config.workspace_engine,
                 };
-                (spec.dispatch)(Value::Object(args), resolved, config, analyzer).await
-            })
-        }),
+                Box::pin(async move {
+                    let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    let resolved = match resolve_tool_cwd(
+                        &args,
+                        default_root.as_deref(),
+                        &proc_cwd,
+                        pr.as_deref(),
+                        spec.extract_absolute_targets,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => return ToolOutput::err(e),
+                    };
+                    (spec.dispatch)(Value::Object(args), resolved, effective_config, analyzer).await
+                })
+            },
+        ),
     }
 }
 

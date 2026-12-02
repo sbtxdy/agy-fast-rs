@@ -5,8 +5,8 @@ pub fn root_help_text() -> String {
         "agyrs (Rust dual-shell core) {}\n\
          \n\
          Usage:\n\
-           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph]  Start MCP stdio server\n\
-           agyrs mcp [--tools ...]                                  Start MCP stdio server explicitly\n\
+           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--ipc]  Start MCP stdio server\n\
+           agyrs mcp [--tools ...] [--ipc]                          Start MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
@@ -15,6 +15,7 @@ pub fn root_help_text() -> String {
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
+           agyrs schema [TOOL] [--pretty]                           Print single-source MCP tool JSON schemas\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
          Exit codes:\n\
@@ -28,10 +29,15 @@ pub fn root_help_text() -> String {
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     match subcmd {
         "mcp" => Some(
-            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph]\n\
+            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--ipc]\n\
              \n\
              Runs the resident MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
-             Equivalent to invoking `agyrs` with no subcommand.",
+             Equivalent to invoking `agyrs` with no subcommand.\n\
+             \n\
+             Options:\n\
+               --tools <CSV>            Comma-separated subset of MCP tools to expose\n\
+               --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
+               -h, --help               Show this help",
         ),
         "session-start" => Some(
             "Usage: agyrs session-start\n\
@@ -72,6 +78,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --json-file <FILE>       Read JSON object {paths,...} or string array from file\n\
                --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
         "search" => Some(
@@ -111,6 +118,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --timeout <SEC>          Query timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read batch JSON ({queries,...} or query array/object) from file\n\
                --json-stdin             Read batch JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
         "apply" => Some(
@@ -138,6 +146,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --verify-timeout <SEC>   Inline verify timeout in seconds (1..=150)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
         "verify" => Some(
@@ -174,6 +183,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
         "dep-graph" => Some(
@@ -193,7 +203,24 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read JSON payload ({paths,...} or string array) from file\n\
                --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
+        ),
+        "schema" => Some(
+            "Usage: agyrs schema [TOOL] [--pretty]\n\
+             \n\
+             Prints single-source MCP tool JSON schemas without starting Tokio.\n\
+             Accepts an MCP tool name (e.g. batch_search) or a CLI subcommand name (e.g. search).\n\
+             With no [TOOL], prints {\"tools\":[...]} for all tools in registration order.\n\
+             \n\
+             Options:\n\
+               --pretty                 Pretty-print indented JSON (default: compact single-line JSON)\n\
+               -h, --help               Show this help\n\
+             \n\
+             Examples:\n\
+               agyrs schema\n\
+               agyrs schema batch_search\n\
+               agyrs schema search --pretty",
         ),
         _ => None,
     }

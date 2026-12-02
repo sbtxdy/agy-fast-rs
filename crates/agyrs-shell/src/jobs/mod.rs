@@ -19,8 +19,9 @@ pub use port_wait::{PortWaitOutcome, ReadyPortSpec, wait_for_port};
 pub use read::{PreparedRead, ReadJobRequest, prepare_read, read_job, read_prepared_job};
 pub use registry::{
     AuditTarget, EXITED_KILL_FAILED_HINT, JobMode, JobRecord, JobRegistration, JobRegistry,
-    JobStateSnapshot, JobStatus, OutputSnapshot, RegistryLimits, RetainedLogRecord,
-    RetainedLogRegistration, wait_for_job_event, wait_for_job_event_since,
+    JobStateSnapshot, JobStatus, OutputSnapshot, RegistryLimits, ResourceLogHandle,
+    ResourceLogReadResult, RetainedLogRecord, RetainedLogRegistration, wait_for_job_event,
+    wait_for_job_event_since,
 };
 pub use service::{
     ReadOptions, ReadTarget, ReadySpec, StreamSelection, directory_key, job_payload,

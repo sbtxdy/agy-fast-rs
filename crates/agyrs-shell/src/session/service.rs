@@ -13,8 +13,8 @@ use crate::exec::{
 };
 use crate::jobs::{
     AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead,
-    ReadJobRequest, StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read,
-    read_prepared_job, stop_job, stop_jobs,
+    ReadJobRequest, ResourceLogHandle, ResourceLogReadResult, StopJobRequest, StopJobsRequest,
+    StreamSelection, list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs,
 };
 use crate::output::RawByteTap;
 use crate::session::admission::{
@@ -264,6 +264,22 @@ impl ExecutionService {
     /// Paginated `job_list` query against this session's jobs and retained foreground logs.
     pub fn list_jobs(&self, req: &JobListRequest, compact_screen_budget: Option<usize>) -> Value {
         list_job_summaries(&self.jobs, req, compact_screen_budget)
+    }
+
+    /// List read-only descriptors for all jobs and retained logs held in this session.
+    pub fn list_resource_log_handles(&self) -> Vec<ResourceLogHandle> {
+        self.jobs.list_resource_handles()
+    }
+
+    /// Read a bounded UTF-8 slice from a registered session job or retained log handle.
+    pub fn read_resource_log(
+        &self,
+        id: &str,
+        stream: StreamSelection,
+        offset: usize,
+        limit: usize,
+    ) -> Option<ResourceLogReadResult> {
+        self.jobs.read_resource_log(id, stream, offset, limit)
     }
 
     /// Stop one job's owned process tree in this session.

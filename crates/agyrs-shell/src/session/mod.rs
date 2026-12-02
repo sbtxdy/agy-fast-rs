@@ -13,6 +13,7 @@ mod semaphore;
 mod service;
 mod validate;
 
+pub use crate::jobs::{ResourceLogHandle, ResourceLogReadResult, StreamSelection};
 pub use admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceDefault,
     WorkspaceError, WorkspaceFuture, WorkspaceProvider, admit_execution,

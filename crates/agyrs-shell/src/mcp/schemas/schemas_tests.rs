@@ -1,5 +1,6 @@
 use super::*;
-use crate::shared::tools::TOOL_NAMES;
+use crate::shared::tools::{TOOL_NAMES, ToolFilter};
+use serde_json::{Map, Value, json};
 
 fn assert_closed_inline_objects(val: &Value, path: &str) {
     if let Some(obj) = val.as_object() {

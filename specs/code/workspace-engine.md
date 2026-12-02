@@ -39,7 +39,7 @@
 
 ## 5. 明确不做什么（Non-Goals）
 
-- **命令行模式不启监听或后台常驻**：一次性 CLI 调用必须保持 `ToolRuntimeConfig::workspace_engine = None`，严禁悄悄拉起后台守护进程或目录监听。
+- **命令行模式不启监听或后台常驻**：一次性 CLI 调用本地执行路径必须保持 `ToolRuntimeConfig::workspace_engine = None`，严禁悄悄拉起后台守护进程或目录监听（仅允许通过显式 opt-in 的本机 IPC 复用已运行的宿主 MCP `WorkspaceEngine`，发现文件仅写用户私有运行目录）。
 - **不在用户仓库落盘缓存文件**：所有目录表、三元组与 AST 缓存仅存于进程内存，严禁往用户项目写入 `.agyrs` 等隐藏缓存文件。
 - **L0 零语法树与零上层工具耦合**：`agyrs-core` 绝不直接解析源码，也不存放具体工具名、Schema 或示例。
 

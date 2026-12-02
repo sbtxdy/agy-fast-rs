@@ -10,7 +10,7 @@ use agyrs_analyze::{
     MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub(crate) async fn run_dep_graph_cli(
@@ -126,10 +126,46 @@ pub(crate) async fn run_dep_graph_cli(
     }
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
+    let runtime_cfg = common.runtime_config();
+    if !common.no_ipc {
+        let mut ipc_args = Map::new();
+        ipc_args.insert(
+            "cwd".to_string(),
+            Value::String(base_cwd.to_string_lossy().into_owned()),
+        );
+        ipc_args.insert("paths".to_string(), json!(request.paths));
+        let dir_str = match request.direction {
+            DepDirection::Both => "both",
+            DepDirection::Deps => "deps",
+            DepDirection::Rdeps => "rdeps",
+        };
+        ipc_args.insert("direction".to_string(), json!(dir_str));
+        ipc_args.insert("depth".to_string(), json!(request.depth));
+        ipc_args.insert("detectCycles".to_string(), json!(request.detect_cycles));
+        ipc_args.insert(
+            "includeExternal".to_string(),
+            json!(request.include_external),
+        );
+        if let Some(mc) = request.max_chars {
+            ipc_args.insert("maxChars".to_string(), json!(mc));
+        }
+        if let Some(out) = crate::ipc::try_forward_tool(
+            "dep_graph",
+            &ipc_args,
+            &base_cwd,
+            runtime_cfg.inline_max_bytes,
+            runtime_cfg.call_timeout_secs,
+            common.no_ipc,
+        )
+        .await
+        {
+            return Ok(CliOutcome::from_tool_output(out));
+        }
+    }
     let out = run_dep_graph_request(
         request,
         &base_cwd,
-        common.runtime_config(),
+        runtime_cfg,
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;

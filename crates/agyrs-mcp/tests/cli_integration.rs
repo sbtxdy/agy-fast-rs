@@ -96,6 +96,7 @@ fn help_version_and_unknown_subcommand_exit_codes() {
         "verify",
         "diff-impact",
         "dep-graph",
+        "schema",
         "mcp",
     ] {
         assert!(out.contains(sub), "help missing {sub}: {out}");
@@ -1253,5 +1254,306 @@ pub fn gamma() {
         stderr_str(&camel_err).contains("--start-line"),
         "{}",
         stderr_str(&camel_err)
+    );
+}
+
+#[test]
+fn schema_subcommand_end_to_end() {
+    let all = run_bin(&["schema"], None, None);
+    assert_eq!(all.status.code(), Some(0), "stderr: {}", stderr_str(&all));
+    let all_stdout = stdout_str(&all);
+    let trimmed_all = all_stdout.trim_end_matches(['\r', '\n']);
+    assert!(
+        !trimmed_all.contains('\n'),
+        "default `agyrs schema` must emit single-line compact JSON: {all_stdout}"
+    );
+    let parsed_all: Value = serde_json::from_str(trimmed_all).expect("valid schema json");
+    let tools = parsed_all["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 5);
+    assert_eq!(tools[0]["name"], "batch_search");
+    assert_eq!(tools[0]["cli_subcommand"], "search");
+
+    let by_mcp = run_bin(&["schema", "batch_search"], None, None);
+    assert_eq!(
+        by_mcp.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&by_mcp)
+    );
+    let parsed_mcp: Value = serde_json::from_str(stdout_str(&by_mcp).trim()).expect("mcp json");
+    assert_eq!(parsed_mcp, tools[0]);
+
+    let by_cli_pretty = run_bin(&["schema", "search", "--pretty"], None, None);
+    assert_eq!(
+        by_cli_pretty.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&by_cli_pretty)
+    );
+    let pretty_stdout = stdout_str(&by_cli_pretty);
+    assert!(
+        pretty_stdout.lines().count() > 5,
+        "--pretty must emit multi-line indented JSON: {pretty_stdout}"
+    );
+    let parsed_cli: Value = serde_json::from_str(&pretty_stdout).expect("pretty json");
+    assert_eq!(parsed_cli, tools[0]);
+
+    let help = run_bin(&["schema", "--help"], None, None);
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = stdout_str(&help);
+    assert!(help_out.contains("Usage: agyrs schema"), "{help_out}");
+    assert!(help_out.contains("--pretty"), "{help_out}");
+
+    let unk = run_bin(&["schema", "unknown_tool_xyz"], None, None);
+    assert_eq!(unk.status.code(), Some(2));
+    let unk_err = stderr_str(&unk);
+    for token in [
+        "batch_search",
+        "search",
+        "apply_edits",
+        "apply",
+        "quick_outline",
+        "outline",
+        "diff_impact",
+        "diff-impact",
+        "dep_graph",
+        "dep-graph",
+    ] {
+        assert!(
+            unk_err.contains(token),
+            "unknown tool error missing valid name '{token}': {unk_err}"
+        );
+    }
+
+    let extra = run_bin(&["schema", "search", "outline"], None, None);
+    assert_eq!(extra.status.code(), Some(2));
+    assert!(
+        stderr_str(&extra).contains("unexpected extra argument"),
+        "{}",
+        stderr_str(&extra)
+    );
+
+    let bad_flag = run_bin(&["schema", "--unknown"], None, None);
+    assert_eq!(bad_flag.status.code(), Some(2));
+}
+
+#[test]
+fn mcp_resources_protocol_end_to_end() {
+    let ws = TempDirGuard::new("mcp-resources");
+    std::fs::write(ws.path().join("README.md"), "# MCP Resources E2E\n").expect("write readme");
+
+    let wire = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"it","version":"1.0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://agyrs-recon/SKILL.md"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"agyrs://snapshot"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"skill://../AGENTS.md"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}}"#,
+        "\n",
+    );
+
+    let out = run_bin(&["mcp"], Some(ws.path()), Some(wire.as_bytes()));
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
+    let replies: Vec<Value> = stdout_str(&out)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json line"))
+        .collect();
+    assert_eq!(replies.len(), 7, "replies: {replies:?}");
+
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .unwrap_or_else(|| panic!("missing reply id {id}"))
+    };
+
+    assert_eq!(
+        by_id(1)["result"]["capabilities"]["resources"],
+        json!({ "subscribe": false, "listChanged": false })
+    );
+    assert_eq!(
+        by_id(2)["result"]["resources"]
+            .as_array()
+            .expect("resources")
+            .len(),
+        4
+    );
+    assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
+    assert!(
+        by_id(4)["result"]["contents"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("agyrs-recon"))
+    );
+    let snap_text = by_id(5)["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("snapshot text");
+    assert!(snap_text.len() <= 2_800, "snapshot exceeded 2800 B");
+    assert!(snap_text.contains("Docs: README.md"), "snap: {snap_text}");
+    assert_eq!(by_id(6)["error"]["code"], -32002);
+    assert_eq!(by_id(7)["error"]["code"], -32602);
+}
+
+#[test]
+fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
+    use std::time::{Duration, Instant};
+
+    let ws = TempDirGuard::new("ipc-bridge-ws");
+    let ipc_dir = TempDirGuard::new("ipc-bridge-rt");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn alpha_marker() -> i32 { 1 }\n",
+    )
+    .expect("write lib.rs");
+
+    // 1. Default `agyrs mcp` (without --ipc) must NOT create any discovery files.
+    let quiet_out = Command::new(BIN)
+        .args(["mcp"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .env_remove("AGYRS_SESSION_IPC")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn quiet mcp");
+    let quiet_res = quiet_out.wait_with_output().expect("wait quiet mcp");
+    assert!(quiet_res.status.success());
+    let files_after_quiet: Vec<_> = std::fs::read_dir(ipc_dir.path())
+        .expect("read ipc dir")
+        .flatten()
+        .collect();
+    assert!(
+        files_after_quiet.is_empty(),
+        "default MCP without --ipc must stay opt-in off"
+    );
+
+    // 2. Start live `agyrs mcp --ipc` and wait for session-<pid>.json to appear.
+    let mut host = Command::new(BIN)
+        .args(["mcp", "--ipc"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ipc mcp host");
+
+    let expected_discovery = ipc_dir.path().join(format!("session-{}.json", host.id()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !expected_discovery.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        expected_discovery.is_file(),
+        "expected discovery file {}",
+        expected_discovery.display()
+    );
+
+    // Warm the host cache and verify CLI search + outline + apply write-through via IPC.
+    let search1 = Command::new(BIN)
+        .args(["search", "alpha_marker"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .output()
+        .expect("run cli search 1");
+    assert_eq!(search1.status.code(), Some(0), "{}", stderr_str(&search1));
+    assert!(stdout_str(&search1).contains("alpha_marker"));
+
+    let outline = Command::new(BIN)
+        .args(["outline", "src/lib.rs"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .output()
+        .expect("run cli outline");
+    assert_eq!(outline.status.code(), Some(0), "{}", stderr_str(&outline));
+    assert!(stdout_str(&outline).contains("alpha_marker"));
+
+    // Apply edit through IPC; host WorkspaceEngine must invalidate immediately.
+    let patch = r#"{"edits":[{"path":"src/lib.rs","hunks":[{"target":"alpha_marker","replacement":"beta_marker"}]}]}"#;
+    let mut apply_child = Command::new(BIN)
+        .args(["apply", "--json-stdin"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cli apply");
+    apply_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(patch.as_bytes())
+        .expect("write patch");
+    let apply_out = apply_child.wait_with_output().expect("wait apply");
+    assert_eq!(
+        apply_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&apply_out)
+    );
+
+    let search2 = Command::new(BIN)
+        .args(["search", "beta_marker"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .output()
+        .expect("run cli search 2");
+    assert_eq!(search2.status.code(), Some(0), "{}", stderr_str(&search2));
+    assert!(
+        stdout_str(&search2).contains("beta_marker"),
+        "expected write-through search hit, got: {}",
+        stdout_str(&search2)
+    );
+
+    // 3. Wrong explicit token and `--no-ipc` must both silently fall back and still succeed.
+    let disc_raw = std::fs::read_to_string(&expected_discovery).expect("read discovery json");
+    let disc_json: Value = serde_json::from_str(&disc_raw).expect("parse discovery json");
+    let endpoint = disc_json["endpoint"].as_str().expect("endpoint");
+
+    let bad_tok_out = Command::new(BIN)
+        .args(["search", "beta_marker"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .env("AGYRS_IPC_ENDPOINT", endpoint)
+        .env("AGYRS_IPC_TOKEN", "wrong-token-0000000000000000000000")
+        .output()
+        .expect("run search with wrong token");
+    assert_eq!(
+        bad_tok_out.status.code(),
+        Some(0),
+        "bad token must silently fall back: {}",
+        stderr_str(&bad_tok_out)
+    );
+    assert!(stdout_str(&bad_tok_out).contains("beta_marker"));
+
+    let no_ipc_out = Command::new(BIN)
+        .args(["search", "--no-ipc", "beta_marker"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .output()
+        .expect("run search --no-ipc");
+    assert_eq!(no_ipc_out.status.code(), Some(0));
+    assert!(stdout_str(&no_ipc_out).contains("beta_marker"));
+
+    // 4. Close host MCP stdin and verify graceful exit removes session-<pid>.json.
+    drop(host.stdin.take());
+    let host_out = host.wait_with_output().expect("wait host shutdown");
+    assert!(
+        host_out.status.success(),
+        "host stderr: {}",
+        stderr_str(&host_out)
+    );
+    assert!(
+        !expected_discovery.exists(),
+        "discovery file must be cleaned up on host exit"
     );
 }

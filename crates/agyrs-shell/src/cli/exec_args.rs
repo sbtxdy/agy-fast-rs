@@ -1,0 +1,422 @@
+//! Argument parsing, mutual-exclusion validation, and `ExecuteRequest` assembly for `agyrs-shell exec`.
+
+use crate::exec::{ExecOptions, Runtime};
+use crate::output::StreamEncoding;
+use crate::session::{ExecuteRequest, OneShotExecInput, validate_execute_request};
+use crate::shared::limits::{MAX_CLI_REQUEST_BYTES, RUNTIME_NAMES};
+use clap::Args;
+use serde_json::Value;
+
+/// CLI flags and positional input for `agyrs-shell exec` (alias: `run`).
+#[derive(Debug, Clone, Default, Args)]
+pub struct ExecArgs {
+    /// Positional JSON request object, or `-` to read one UTF-8 JSON request from stdin
+    #[arg(value_name = "JSON|-")]
+    pub input: Option<String>,
+    /// Read one UTF-8 JSON request object from stdin until EOF
+    #[arg(long)]
+    pub stdin_json: bool,
+    /// Save complete raw stdout and stderr bytes in a new per-run directory
+    #[arg(long, value_name = "DIR")]
+    pub log_dir: Option<String>,
+    /// Pretty-print JSON output
+    #[arg(long)]
+    pub pretty: bool,
+    /// Command source to execute (named mode)
+    #[arg(long, value_name = "CMD")]
+    pub command: Option<String>,
+    /// Target runtime: bash, pwsh, python, or wsl
+    #[arg(long, value_name = "SHELL")]
+    pub shell: Option<String>,
+    /// Working directory path
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<String>,
+    /// Execution lifetime timeout in milliseconds (1000-3600000)
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+    /// Start Bash/WSL as a login shell (`-lc`)
+    #[arg(long)]
+    pub login: bool,
+    /// UTF-8 stdin text supplied to the child process (<= 1 MiB)
+    #[arg(long, value_name = "TEXT")]
+    pub stdin: Option<String>,
+    /// Merge stderr into stdout
+    #[arg(long)]
+    pub merge_stderr: bool,
+    /// Preserve ANSI escape sequences in decoded output (`strip_ansi: false`)
+    #[arg(long)]
+    pub no_strip_ansi: bool,
+    /// Output decoder: auto, utf-16le, or gb18030
+    #[arg(long, value_name = "ENC")]
+    pub output_encoding: Option<String>,
+    /// Return only the last N lines per stream (1-1000)
+    #[arg(long, value_name = "N")]
+    pub tail_lines: Option<usize>,
+    /// Filter output lines with an RE2 regular expression
+    #[arg(long, value_name = "RE")]
+    pub filter_regex: Option<String>,
+    /// Surrounding context lines for `--filter-regex` (0-20)
+    #[arg(long, value_name = "N")]
+    pub context_lines: Option<usize>,
+    /// Ignore case in `--filter-regex`
+    #[arg(long)]
+    pub case_insensitive: bool,
+    /// Maximum head preview bytes per stream (1-65536)
+    #[arg(long, value_name = "N")]
+    pub max_output_bytes: Option<usize>,
+}
+
+impl ExecArgs {
+    /// Returns `true` if any flag belonging exclusively to named execution mode was supplied.
+    pub fn has_named_exec_args(&self) -> bool {
+        self.command.is_some()
+            || self.shell.is_some()
+            || self.cwd.is_some()
+            || self.timeout_ms.is_some()
+            || self.login
+            || self.stdin.is_some()
+            || self.merge_stderr
+            || self.no_strip_ansi
+            || self.output_encoding.is_some()
+            || self.tail_lines.is_some()
+            || self.filter_regex.is_some()
+            || self.context_lines.is_some()
+            || self.case_insensitive
+            || self.max_output_bytes.is_some()
+    }
+}
+
+/// Origin label used for JSON request parsing error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonOrigin {
+    Stdin,
+    PositionalArg,
+}
+
+impl JsonOrigin {
+    fn expected_object_error(self) -> &'static str {
+        match self {
+            Self::Stdin => "Expected one UTF-8 JSON object on stdin.",
+            Self::PositionalArg => "Expected one UTF-8 JSON object argument.",
+        }
+    }
+}
+
+/// Validated input source for `agyrs-shell exec`.
+#[derive(Debug)]
+pub(crate) enum ResolvedExecInput {
+    /// Caller must read bounded UTF-8 JSON from stdin (`--stdin-json` or positional `-`).
+    StdinJson,
+    /// Request already parsed and validated from positional JSON or named flags.
+    Ready(Box<ExecuteRequest>),
+}
+
+fn parse_output_encoding(raw: &str) -> Result<StreamEncoding, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(StreamEncoding::Auto),
+        "utf-16le" => Ok(StreamEncoding::Utf16Le),
+        "gb18030" => Ok(StreamEncoding::Gb18030),
+        _ => Err(format!(
+            "Invalid --output-encoding `{raw}`. Expected one of: auto, utf-16le, gb18030."
+        )),
+    }
+}
+
+/// Parse and validate one UTF-8 JSON execution request (optional BOM, <= 16 MiB, strict fields).
+pub(crate) fn parse_request_bytes(
+    bytes: &[u8],
+    origin: JsonOrigin,
+) -> Result<ExecuteRequest, String> {
+    if bytes.len() > MAX_CLI_REQUEST_BYTES {
+        return Err("The JSON request exceeds 16 MiB.".to_string());
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = std::str::from_utf8(body).map_err(|_| origin.expected_object_error().to_string())?;
+    let raw_val: Value =
+        serde_json::from_str(text).map_err(|_| origin.expected_object_error().to_string())?;
+    if !raw_val.is_object() {
+        return Err(origin.expected_object_error().to_string());
+    }
+    let parsed: OneShotExecInput = serde_json::from_value(raw_val).map_err(|e| e.to_string())?;
+    let req = parsed.into_execute_request();
+    let _ = validate_execute_request(&req)?;
+    Ok(req)
+}
+
+fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
+    let Some(command) = args.command.clone() else {
+        return Err("Named execution mode requires --command <CMD>.".to_string());
+    };
+    let shell = match args.shell.as_deref() {
+        None => Runtime::Bash,
+        Some(raw) => Runtime::parse(raw).ok_or_else(|| {
+            format!(
+                "Invalid --shell `{raw}`. Expected one of: {}.",
+                RUNTIME_NAMES.join(", ")
+            )
+        })?,
+    };
+    let output_encoding = args
+        .output_encoding
+        .as_deref()
+        .map(parse_output_encoding)
+        .transpose()?;
+
+    let options = ExecOptions {
+        output_encoding,
+        stdout_encoding: None,
+        stderr_encoding: None,
+        max_output_bytes: args.max_output_bytes,
+        tail_bytes: None,
+        tail_lines: args.tail_lines,
+        filter_regex: args.filter_regex.clone(),
+        context_lines: args.context_lines,
+        case_insensitive: args.case_insensitive.then_some(true),
+        strip_ansi: args.no_strip_ansi.then_some(false),
+        merge_stderr: args.merge_stderr.then_some(true),
+    };
+
+    let req = ExecuteRequest {
+        command,
+        shell,
+        cwd: args.cwd.clone(),
+        stdin: args.stdin.clone(),
+        login: args.login,
+        timeout_ms: args.timeout_ms,
+        foreground_wait_ms: None,
+        options,
+        run_in_background: false,
+        ready: None,
+        compact: None,
+        one_shot: true,
+    };
+    let _ = validate_execute_request(&req)?;
+    Ok(req)
+}
+
+/// Validate mutual exclusion across `--stdin-json`, positional JSON/`-`, and named flags,
+/// check `--log-dir`, and construct the validated request when stdin is not needed.
+pub(crate) fn resolve_exec_input(args: &ExecArgs) -> Result<ResolvedExecInput, String> {
+    let has_stdin_flag = args.stdin_json;
+    let has_positional = args.input.is_some();
+    let has_named = args.has_named_exec_args();
+
+    let mode_count =
+        usize::from(has_stdin_flag) + usize::from(has_positional) + usize::from(has_named);
+    if mode_count == 0 {
+        return Err(
+            "Specify one input mode: --stdin-json (or positional '-'), a positional JSON request object, or --command <CMD>."
+                .to_string(),
+        );
+    }
+    if mode_count > 1 {
+        return Err(
+            "Cannot combine --stdin-json, positional JSON/'-', and named execution flags (--command / options). Choose exactly one input mode."
+                .to_string(),
+        );
+    }
+    if args.log_dir.as_deref().is_some_and(|d| d.trim().is_empty()) {
+        return Err("--log-dir requires a non-empty directory path.".to_string());
+    }
+
+    if has_stdin_flag {
+        return Ok(ResolvedExecInput::StdinJson);
+    }
+    if let Some(ref positional) = args.input {
+        if positional == "-" {
+            return Ok(ResolvedExecInput::StdinJson);
+        }
+        let req = parse_request_bytes(positional.as_bytes(), JsonOrigin::PositionalArg)?;
+        return Ok(ResolvedExecInput::Ready(Box::new(req)));
+    }
+    Ok(ResolvedExecInput::Ready(Box::new(build_named_request(
+        args,
+    )?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn named_args_build_exact_equivalent_execute_request_to_json() {
+        let named_args = ExecArgs {
+            command: Some("echo hi".to_string()),
+            shell: Some("pwsh".to_string()),
+            cwd: Some(r"D:\agyrs".to_string()),
+            timeout_ms: Some(12_000),
+            login: false,
+            stdin: Some("payload".to_string()),
+            merge_stderr: true,
+            no_strip_ansi: true,
+            output_encoding: Some("gb18030".to_string()),
+            tail_lines: Some(25),
+            filter_regex: Some("hi".to_string()),
+            context_lines: Some(2),
+            case_insensitive: true,
+            max_output_bytes: Some(2048),
+            ..ExecArgs::default()
+        };
+        let ResolvedExecInput::Ready(named_req) = resolve_exec_input(&named_args).unwrap() else {
+            panic!("expected Ready request");
+        };
+
+        let raw_json = json!({
+            "command": "echo hi",
+            "shell": "pwsh",
+            "cwd": r"D:\agyrs",
+            "timeout_ms": 12_000,
+            "login": false,
+            "stdin": "payload",
+            "options": {
+                "merge_stderr": true,
+                "strip_ansi": false,
+                "output_encoding": "gb18030",
+                "tail_lines": 25,
+                "filter_regex": "hi",
+                "context_lines": 2,
+                "case_insensitive": true,
+                "max_output_bytes": 2048
+            }
+        })
+        .to_string();
+        let pos_args = ExecArgs {
+            input: Some(raw_json),
+            ..ExecArgs::default()
+        };
+        let ResolvedExecInput::Ready(pos_req) = resolve_exec_input(&pos_args).unwrap() else {
+            panic!("expected Ready request");
+        };
+
+        assert_eq!(
+            serde_json::to_value(&named_req).unwrap(),
+            serde_json::to_value(&pos_req).unwrap()
+        );
+        assert!(named_req.one_shot);
+        assert_eq!(named_req.options.strip_ansi, Some(false));
+    }
+
+    #[test]
+    fn rejects_missing_mode_mutual_exclusion_conflicts_and_invalid_values() {
+        // No mode at all -> error without touching stdin.
+        let empty = resolve_exec_input(&ExecArgs::default()).unwrap_err();
+        assert!(empty.contains("--stdin-json"));
+        assert!(empty.contains("--command"));
+
+        // --stdin-json + --command -> conflict.
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                stdin_json: true,
+                command: Some("echo hi".to_string()),
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+
+        // Positional JSON + --command -> conflict.
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                input: Some(r#"{"command":"echo a"}"#.to_string()),
+                command: Some("echo b".to_string()),
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+
+        // --stdin-json + positional JSON -> conflict.
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                stdin_json: true,
+                input: Some(r#"{"command":"echo a"}"#.to_string()),
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+
+        // --stdin-json + positional '-' -> conflict.
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                stdin_json: true,
+                input: Some("-".to_string()),
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+
+        // Positional '-' + named flag -> conflict.
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                input: Some("-".to_string()),
+                shell: Some("bash".to_string()),
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+
+        // Named flag without --command -> error.
+        let missing_cmd = resolve_exec_input(&ExecArgs {
+            shell: Some("bash".to_string()),
+            ..ExecArgs::default()
+        })
+        .unwrap_err();
+        assert!(missing_cmd.contains("--command"));
+
+        // Invalid shell / output-encoding -> error.
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                command: Some("echo hi".to_string()),
+                shell: Some("cmd".to_string()),
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                command: Some("echo hi".to_string()),
+                output_encoding: Some("latin1".to_string()),
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+
+        // Positional '-' alone resolves to StdinJson.
+        assert!(matches!(
+            resolve_exec_input(&ExecArgs {
+                input: Some("-".to_string()),
+                ..ExecArgs::default()
+            })
+            .unwrap(),
+            ResolvedExecInput::StdinJson
+        ));
+
+        // Positional JSON with BOM succeeds; unknown field & >16 MiB fail.
+        let mut with_bom = String::from('\u{feff}');
+        with_bom.push_str(r#"{"command":"echo bom"}"#);
+        assert!(matches!(
+            resolve_exec_input(&ExecArgs {
+                input: Some(with_bom),
+                ..ExecArgs::default()
+            })
+            .unwrap(),
+            ResolvedExecInput::Ready(_)
+        ));
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                input: Some(r#"{"command":"echo ok","bogus":1}"#.to_string()),
+                ..ExecArgs::default()
+            })
+            .unwrap_err()
+            .contains("bogus")
+        );
+        let huge = format!("{{\"command\":\"{}\"}}", "a".repeat(MAX_CLI_REQUEST_BYTES));
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                input: Some(huge),
+                ..ExecArgs::default()
+            })
+            .unwrap_err()
+            .contains("16 MiB")
+        );
+    }
+}

@@ -321,7 +321,7 @@ mod framing_tests {
         let panicking_tool = RegisteredTool {
             name: "boom".to_string(),
             definition: json!({ "name": "boom", "inputSchema": { "type": "object" } }),
-            handler: Arc::new(|_args, _root| {
+            handler: Arc::new(|_args, _root, _overrides| {
                 Box::pin(async {
                     panic!("simulated tool panic");
                 })
@@ -372,7 +372,7 @@ mod framing_tests {
         let echo_tool = RegisteredTool {
             name: "echo_root".to_string(),
             definition: json!({ "name": "echo_root", "inputSchema": { "type": "object" } }),
-            handler: Arc::new(|_args, root| {
+            handler: Arc::new(|_args, root, _overrides| {
                 Box::pin(async move {
                     ToolOutput::ok(
                         root.map(|p| p.to_string_lossy().into_owned())

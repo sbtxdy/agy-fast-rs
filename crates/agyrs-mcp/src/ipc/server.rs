@@ -1,0 +1,596 @@
+//! Local IPC listener (Windows Named Pipe / Unix Domain Socket) attached to a resident `McpServer`.
+
+use super::{
+    FrameReadError, IPC_PROTOCOL_VERSION, IPC_SERVER_READ_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS,
+    MAX_IPC_FRAME_BYTES, SessionDiscoveryRecord, constant_time_eq, ensure_private_dir,
+    generate_session_token, is_forwardable_tool, now_unix_ms, read_bounded_ndjson_line_buf,
+    resolve_ipc_runtime_dir, write_discovery_file_atomic, write_ndjson_value,
+};
+use crate::protocol::{IpcDispatchRejection, McpServer, ToolCallOverrides};
+use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
+use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, timeout};
+
+const MAX_IPC_CALL_MAX_BYTES: usize = 1_048_576;
+const MAX_IPC_CALL_TIMEOUT_SECS: u64 = 600;
+const IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 15;
+
+/// Options for configuring an IPC server instance (supports isolated directories in tests).
+#[derive(Debug, Clone, Default)]
+pub struct IpcServerOptions {
+    pub runtime_dir: Option<PathBuf>,
+    pub initial_roots: Option<Vec<PathBuf>>,
+    pub plugin_root: Option<PathBuf>,
+}
+
+/// Active IPC listener handle. Call `shutdown().await` before `std::process::exit` so the
+/// discovery file and Unix socket are deterministically cleaned up.
+pub struct IpcServerHandle {
+    #[cfg(test)]
+    endpoint: String,
+    #[cfg(test)]
+    token: String,
+    discovery_path: PathBuf,
+    #[cfg(unix)]
+    unix_socket_path: PathBuf,
+    #[cfg(unix)]
+    unix_fallback_dir: Option<PathBuf>,
+    sem: Arc<Semaphore>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl IpcServerHandle {
+    #[cfg(test)]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    #[cfg(test)]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    #[cfg(test)]
+    pub fn discovery_path(&self) -> &Path {
+        &self.discovery_path
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = timeout(Duration::from_secs(2), task).await;
+        }
+        // Remove discovery and listener files immediately so no new clients can connect, then
+        // wait (up to the drain cap) for all in-flight IPC tool calls to release their permits.
+        self.cleanup_files();
+        let _ = timeout(
+            Duration::from_secs(IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS),
+            self.sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
+        )
+        .await;
+    }
+
+    fn cleanup_files(&self) {
+        let _ = fs::remove_file(&self.discovery_path);
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&self.unix_socket_path);
+            if let Some(ref dir) = self.unix_fallback_dir {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
+impl Drop for IpcServerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.cleanup_files();
+    }
+}
+
+struct AcceptLoopContext {
+    server: Arc<McpServer>,
+    token: Arc<str>,
+    sem: Arc<Semaphore>,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
+    discovery_path: PathBuf,
+    record: SessionDiscoveryRecord,
+    shutdown_rx: oneshot::Receiver<()>,
+}
+
+fn is_safe_initial_root(dir: &Path, plugin_root: Option<&Path>) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if detect_unsafe_fallback_cwd(dir, plugin_root).is_some() {
+        return false;
+    }
+    if let Some(pr) = plugin_root {
+        let canon_dir = canonicalize_best_effort(dir);
+        let canon_pr = canonicalize_best_effort(pr);
+        if rel_posix_under(&canon_pr, &canon_dir).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_initial_roots(options: &IpcServerOptions) -> Vec<String> {
+    if let Some(explicit) = &options.initial_roots {
+        return explicit
+            .iter()
+            .filter(|p| p.is_dir())
+            .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
+            .collect();
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && is_safe_initial_root(&cwd, options.plugin_root.as_deref())
+    {
+        return vec![
+            canonicalize_best_effort(&cwd)
+                .to_string_lossy()
+                .into_owned(),
+        ];
+    }
+    Vec::new()
+}
+
+/// Starts the opt-in local IPC listener backed by `server` using default runtime discovery dir.
+pub async fn start_ipc_server(
+    server: Arc<McpServer>,
+    plugin_root: Option<&Path>,
+) -> std::io::Result<IpcServerHandle> {
+    start_ipc_server_with_options(
+        server,
+        IpcServerOptions {
+            runtime_dir: None,
+            initial_roots: None,
+            plugin_root: plugin_root.map(Path::to_path_buf),
+        },
+    )
+    .await
+}
+
+/// Starts the local IPC listener with explicit options (used by production and integration tests).
+pub async fn start_ipc_server_with_options(
+    server: Arc<McpServer>,
+    options: IpcServerOptions,
+) -> std::io::Result<IpcServerHandle> {
+    let runtime_dir = options
+        .runtime_dir
+        .clone()
+        .or_else(resolve_ipc_runtime_dir)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "unable to resolve private IPC runtime directory",
+            )
+        })?;
+    ensure_private_dir(&runtime_dir)?;
+
+    let token = generate_session_token();
+    let short_id = &token[..16];
+    let pid = std::process::id();
+    let discovery_path = runtime_dir.join(format!("session-{pid}.json"));
+    let created_at_ms = now_unix_ms();
+    let initial_roots = collect_initial_roots(&options);
+
+    #[cfg(windows)]
+    let (endpoint, first_pipe) = {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let pipe_name = format!(r"\\.\pipe\agyrs-ipc-{pid}-{short_id}");
+        let pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)?;
+        (pipe_name, pipe)
+    };
+
+    #[cfg(unix)]
+    let (endpoint, unix_socket_path, unix_fallback_dir, listener) = {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::UnixListener;
+
+        let candidate = runtime_dir.join(format!("agyrs-ipc-{pid}-{short_id}.sock"));
+        let (sock_path, fallback_dir) = if candidate.as_os_str().len() > 96 {
+            let fallback = std::env::temp_dir().join(format!("agyrs-ipc-{pid}-{short_id}"));
+            ensure_private_dir(&fallback)?;
+            let sp = fallback.join("s.sock");
+            (sp, Some(fallback))
+        } else {
+            (candidate, None)
+        };
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+        let ep = sock_path.to_string_lossy().into_owned();
+        (ep, sock_path, fallback_dir, listener)
+    };
+
+    let base_record = SessionDiscoveryRecord {
+        version: IPC_PROTOCOL_VERSION,
+        pid,
+        endpoint: endpoint.clone(),
+        token: token.clone(),
+        roots: initial_roots,
+        created_at_ms,
+    };
+    write_discovery_file_atomic(&discovery_path, &base_record)?;
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
+    let ctx = AcceptLoopContext {
+        roots_rx: server.subscribe_roots(),
+        server,
+        token: Arc::from(token.as_str()),
+        sem: Arc::clone(&sem),
+        discovery_path: discovery_path.clone(),
+        record: base_record,
+        shutdown_rx,
+    };
+
+    #[cfg(windows)]
+    let task = tokio::spawn(run_windows_accept_loop(endpoint.clone(), first_pipe, ctx));
+
+    #[cfg(unix)]
+    let task = tokio::spawn(run_unix_accept_loop(listener, ctx));
+
+    Ok(IpcServerHandle {
+        #[cfg(test)]
+        endpoint,
+        #[cfg(test)]
+        token,
+        discovery_path,
+        #[cfg(unix)]
+        unix_socket_path,
+        #[cfg(unix)]
+        unix_fallback_dir,
+        sem,
+        shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
+    })
+}
+
+fn update_discovery_roots(ctx: &mut AcceptLoopContext) {
+    let latest = ctx.roots_rx.borrow_and_update().clone();
+    let formatted: Vec<String> = latest
+        .iter()
+        .filter(|p| p.is_dir())
+        .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
+        .collect();
+    if ctx.record.roots != formatted {
+        ctx.record.roots = formatted;
+        let _ = write_discovery_file_atomic(&ctx.discovery_path, &ctx.record);
+    }
+}
+
+fn spawn_connection_handler<S>(
+    stream: S,
+    server: Arc<McpServer>,
+    token: Arc<str>,
+    sem: Arc<Semaphore>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match sem.try_acquire_owned() {
+        Ok(permit) => {
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_ipc_connection(stream, server, token).await;
+            });
+        }
+        Err(_) => {
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ = write_ndjson_value(
+                    &mut stream,
+                    &fallback_error("IPC server concurrency limit reached"),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn run_windows_accept_loop(
+    pipe_name: String,
+    mut current_pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    mut ctx: AcceptLoopContext,
+) {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    loop {
+        tokio::select! {
+            _ = &mut ctx.shutdown_rx => break,
+            changed = ctx.roots_rx.changed() => {
+                if changed.is_ok() {
+                    update_discovery_roots(&mut ctx);
+                }
+            }
+            connect_res = current_pipe.connect() => {
+                match connect_res {
+                    Ok(()) => {
+                        let connected = current_pipe;
+                        match ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&pipe_name)
+                        {
+                            Ok(next_pipe) => {
+                                current_pipe = next_pipe;
+                                spawn_connection_handler(
+                                    connected,
+                                    Arc::clone(&ctx.server),
+                                    Arc::clone(&ctx.token),
+                                    Arc::clone(&ctx.sem),
+                                );
+                            }
+                            Err(_) => {
+                                spawn_connection_handler(
+                                    connected,
+                                    Arc::clone(&ctx.server),
+                                    Arc::clone(&ctx.token),
+                                    Arc::clone(&ctx.sem),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        match ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&pipe_name)
+                        {
+                            Ok(next_pipe) => current_pipe = next_pipe,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_unix_accept_loop(listener: tokio::net::UnixListener, mut ctx: AcceptLoopContext) {
+    loop {
+        tokio::select! {
+            _ = &mut ctx.shutdown_rx => break,
+            changed = ctx.roots_rx.changed() => {
+                if changed.is_ok() {
+                    update_discovery_roots(&mut ctx);
+                }
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        spawn_connection_handler(
+                            stream,
+                            Arc::clone(&ctx.server),
+                            Arc::clone(&ctx.token),
+                            Arc::clone(&ctx.sem),
+                        );
+                    }
+                    Err(_) => {
+                        // Brief backoff avoids tight-spinning on transient EMFILE/ENFILE errors.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fallback_error(msg: &str) -> Value {
+    json!({
+        "v": IPC_PROTOCOL_VERSION,
+        "ok": false,
+        "fallback": true,
+        "error": msg,
+    })
+}
+
+fn protocol_error(msg: &str) -> Value {
+    json!({
+        "v": IPC_PROTOCOL_VERSION,
+        "ok": false,
+        "fallback": false,
+        "error": msg,
+    })
+}
+
+fn validate_version_and_token(obj: &Map<String, Value>, expected_token: &str) -> Result<(), Value> {
+    let version = obj.get("v").and_then(Value::as_u64).unwrap_or(0);
+    if version != u64::from(IPC_PROTOCOL_VERSION) {
+        return Err(fallback_error("IPC protocol version mismatch"));
+    }
+    let Some(token) = obj.get("token").and_then(Value::as_str) else {
+        return Err(fallback_error("IPC authentication failed: missing token"));
+    };
+    if !constant_time_eq(token, expected_token) {
+        return Err(fallback_error("IPC authentication failed: invalid token"));
+    }
+    Ok(())
+}
+
+async fn read_frame_with_timeout<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Value>, Value> {
+    let read_res = timeout(
+        Duration::from_secs(IPC_SERVER_READ_TIMEOUT_SECS),
+        read_bounded_ndjson_line_buf(reader, MAX_IPC_FRAME_BYTES),
+    )
+    .await;
+
+    let line = match read_res {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return Ok(None),
+        Ok(Err(FrameReadError::TooLarge)) => {
+            return Err(protocol_error("IPC frame exceeds 4 MiB limit"));
+        }
+        Ok(Err(FrameReadError::InvalidUtf8)) => {
+            return Err(protocol_error("IPC frame is not valid UTF-8"));
+        }
+        Ok(Err(FrameReadError::Io)) => return Ok(None),
+        Err(_) => return Err(fallback_error("IPC request read timed out")),
+    };
+
+    serde_json::from_str::<Value>(&line)
+        .map(Some)
+        .map_err(|_| protocol_error("IPC frame is not valid JSON"))
+}
+
+async fn dispatch_call_frame(
+    obj: &Map<String, Value>,
+    server: &McpServer,
+    authenticated: bool,
+    expected_token: &str,
+) -> Value {
+    if !authenticated && let Err(err_val) = validate_version_and_token(obj, expected_token) {
+        return err_val;
+    }
+
+    let Some(tool_name) = obj.get("tool").and_then(Value::as_str) else {
+        return protocol_error("IPC call missing string field 'tool'");
+    };
+    if !is_forwardable_tool(tool_name) {
+        return fallback_error(&format!("Tool '{tool_name}' is not eligible for IPC"));
+    }
+    if !server.has_tool(tool_name) {
+        return fallback_error(&format!("Tool '{tool_name}' is disabled on host server"));
+    }
+
+    let args = match obj.get("arguments") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => return protocol_error("IPC call requires object field 'arguments'"),
+    };
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let max_bytes = obj
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(MIN_INLINE_MAX_BYTES, MAX_IPC_CALL_MAX_BYTES));
+    let timeout_secs = obj
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, MAX_IPC_CALL_TIMEOUT_SECS));
+
+    match server
+        .call_tool_for_ipc(
+            tool_name,
+            args,
+            cwd,
+            ToolCallOverrides {
+                inline_max_bytes: max_bytes,
+                call_timeout_secs: timeout_secs,
+            },
+        )
+        .await
+    {
+        Ok(out) => json!({
+            "v": IPC_PROTOCOL_VERSION,
+            "ok": true,
+            "is_error": out.is_error,
+            "text": out.text,
+        }),
+        Err(IpcDispatchRejection::ToolNotEnabled) => {
+            fallback_error(&format!("Tool '{tool_name}' is disabled on host server"))
+        }
+    }
+}
+
+/// Handles a single IPC client connection.
+/// Supports both:
+/// 1. Two-phase handshake (`{"v":1,"op":"hello","token":...,"tool":...}` -> ack -> `{"v":1,"op":"call",...}`),
+///    used by CLI clients so connect+auth+availability check fits inside the 50 ms budget without
+///    risking non-idempotent replay of `apply_edits`.
+/// 2. Single-frame direct call (`{"v":1,"token":...,"tool":...,"arguments":...,"cwd":...}`),
+///    for simple direct protocol callers and tests.
+pub(crate) async fn handle_ipc_connection<S>(stream: S, server: Arc<McpServer>, token: Arc<str>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let first_val = match read_frame_with_timeout(&mut reader).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return,
+        Err(err_val) => {
+            let _ = write_ndjson_value(&mut write_half, &err_val).await;
+            return;
+        }
+    };
+
+    let Some(first_obj) = first_val.as_object() else {
+        let _ =
+            write_ndjson_value(&mut write_half, &protocol_error("IPC frame must be object")).await;
+        return;
+    };
+
+    let op = first_obj.get("op").and_then(Value::as_str);
+    if op == Some("hello") {
+        if let Err(err_val) = validate_version_and_token(first_obj, &token) {
+            let _ = write_ndjson_value(&mut write_half, &err_val).await;
+            return;
+        }
+        if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)
+            && (!is_forwardable_tool(tool_name) || !server.has_tool(tool_name))
+        {
+            let _ = write_ndjson_value(
+                &mut write_half,
+                &fallback_error(&format!("Tool '{tool_name}' is not available on host IPC")),
+            )
+            .await;
+            return;
+        }
+        if write_ndjson_value(
+            &mut write_half,
+            &json!({ "v": IPC_PROTOCOL_VERSION, "ok": true }),
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+
+        let call_val = match read_frame_with_timeout(&mut reader).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(err_val) => {
+                let _ = write_ndjson_value(&mut write_half, &err_val).await;
+                return;
+            }
+        };
+        let Some(call_obj) = call_val.as_object() else {
+            let _ = write_ndjson_value(&mut write_half, &protocol_error("IPC call must be object"))
+                .await;
+            return;
+        };
+        let resp = dispatch_call_frame(call_obj, &server, true, &token).await;
+        let _ = write_ndjson_value(&mut write_half, &resp).await;
+        return;
+    }
+
+    let resp = dispatch_call_frame(first_obj, &server, false, &token).await;
+    let _ = write_ndjson_value(&mut write_half, &resp).await;
+}

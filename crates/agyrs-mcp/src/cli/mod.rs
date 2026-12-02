@@ -12,16 +12,18 @@ mod diff_impact;
 mod help;
 mod options;
 mod outline;
+mod schema;
 mod search;
 mod snapshot;
 mod verify;
 
 pub use help::{root_help_text, subcommand_help_text};
 pub use options::{CliOutcome, split_flag};
+pub use schema::run_schema_cli;
 
 use crate::tools::TOOL_SPECS;
 
-pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &["snapshot", "verify", "help"];
+pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &["snapshot", "verify", "schema", "help"];
 
 pub fn is_cli_subcommand(arg: &str) -> bool {
     EXTRA_CLI_SUBCOMMANDS.contains(&arg) || TOOL_SPECS.iter().any(|spec| spec.cli_subcommand == arg)
@@ -53,6 +55,7 @@ pub async fn run_cli_subcommand(
             }
         }
         "snapshot" => unwrap_outcome(snapshot::run_snapshot_cli(args).await),
+        "schema" => run_schema_cli(args),
         "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
         "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),
         "apply" => unwrap_outcome(apply::run_apply_cli(args, stdin_override).await),

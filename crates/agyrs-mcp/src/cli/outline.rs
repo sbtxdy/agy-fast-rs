@@ -10,7 +10,7 @@ use agyrs_outline::{
     OutlineRenderMode, QuickOutlineRequest, parse_quick_outline_from_json,
     run_quick_outline_request,
 };
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 pub(crate) async fn run_outline_cli(
     args: &[String],
@@ -106,7 +106,9 @@ pub(crate) async fn run_outline_cli(
         Some(raw) => Some(parse_encoding_flag(raw)?.0),
     };
 
-    let (mut request, json_cwd) = if common.wants_json(!paths.is_empty(), stdin_override) {
+    let (mut request, json_cwd, mut ipc_payload) = if common
+        .wants_json(!paths.is_empty(), stdin_override)
+    {
         if !paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: do not mix positional file paths with --json-file / --json-stdin.",
@@ -121,17 +123,19 @@ pub(crate) async fn run_outline_cli(
                 "Error: `outline` JSON input must be an object ({paths,...}) or array of paths.",
             )
             .await?;
-        let req = match parse_quick_outline_from_json(&Value::Object(payload)) {
+        let req = match parse_quick_outline_from_json(&Value::Object(payload.clone())) {
             Ok(req) => req,
             Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
         };
-        (req, json_cwd)
+        (req, json_cwd, payload)
     } else {
         if paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: provide at least one file path or directory (or --json-file / --json-stdin). Run `agyrs outline --help`.",
             ));
         }
+        let mut map = Map::new();
+        map.insert("paths".to_string(), json!(paths));
         (
             QuickOutlineRequest {
                 paths,
@@ -146,19 +150,24 @@ pub(crate) async fn run_outline_cli(
                 max_chars: None,
             },
             None,
+            map,
         )
     };
 
     if let Some(f) = filter {
+        ipc_payload.insert("filter".to_string(), json!(f));
         request.filter = Some(f);
     }
     if !kinds.is_empty() {
+        ipc_payload.insert("kinds".to_string(), json!(kinds.join(",")));
         request.kinds = Some(kinds);
     }
     if let Some(s) = start_line {
+        ipc_payload.insert("startLine".to_string(), json!(s));
         request.start_line = Some(s);
     }
     if let Some(e) = end_line {
+        ipc_payload.insert("endLine".to_string(), json!(e));
         request.end_line = Some(e);
     }
     if let (Some(s), Some(e)) = (request.start_line, request.end_line)
@@ -169,17 +178,58 @@ pub(crate) async fn run_outline_cli(
         )));
     }
     if let Some(exp) = exported_only {
+        ipc_payload.insert("exportedOnly".to_string(), json!(exp));
         request.exported_only = Some(exp);
+    }
+    if include_body {
+        ipc_payload.insert("includeBody".to_string(), json!(true));
+    }
+    if signatures {
+        ipc_payload.insert("signatures".to_string(), json!(true));
+    }
+    if let Some(v) = view {
+        let view_str = match v {
+            OutlineRenderMode::Auto => "auto",
+            OutlineRenderMode::Names => "names",
+            OutlineRenderMode::Standard => "standard",
+            OutlineRenderMode::Signatures => "standard",
+            OutlineRenderMode::IncludeBody => "standard",
+        };
+        ipc_payload.insert("view".to_string(), json!(view_str));
     }
     request.apply_mode_flags(include_body, signatures, view);
     if let Some(enc) = parsed_encoding {
+        if let Some(ref raw_enc) = encoding {
+            ipc_payload.insert(
+                "encoding".to_string(),
+                json!(raw_enc.trim().to_ascii_lowercase()),
+            );
+        }
         request.encoding = enc;
     }
     if let Some(mc) = common.max_chars {
+        ipc_payload.insert("maxChars".to_string(), json!(mc));
         request.max_chars = Some(mc);
     }
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
-    let out = run_quick_outline_request(request, &base_cwd, common.runtime_config()).await;
+    let runtime_cfg = common.runtime_config();
+    ipc_payload.insert(
+        "cwd".to_string(),
+        Value::String(base_cwd.to_string_lossy().into_owned()),
+    );
+    if let Some(out) = crate::ipc::try_forward_tool(
+        "quick_outline",
+        &ipc_payload,
+        &base_cwd,
+        runtime_cfg.inline_max_bytes,
+        runtime_cfg.call_timeout_secs,
+        common.no_ipc,
+    )
+    .await
+    {
+        return Ok(CliOutcome::from_tool_output(out));
+    }
+    let out = run_quick_outline_request(request, &base_cwd, runtime_cfg).await;
     Ok(CliOutcome::from_tool_output(out))
 }

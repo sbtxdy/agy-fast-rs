@@ -18,6 +18,7 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 | AST git diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | Symbol-level `+`/`-`/`[SIG CHANGED]` diff summary + cross-file caller scan (`--base ref\|a..b\|a...b\|main...WORKTREE`) |
 | Static module dependency graph | `agyrs dep-graph [FLAGS] <PATHS...>` | Zero-LSP deps/rdeps & focus-scoped cycles (TS/JS workspaces + tsconfig refs/extends, Rust, Py, Go, C/C++, Vue/Svelte; `-d deps` parses reachable subgraph only) |
 | Noise-compacted build/test check | `agyrs verify [FLAGS] [--] <COMMAND...>` | Captures up to 8 MiB, folds green noise, extracts failure lines (`CI=1 NO_COLOR=1`) |
+| Inspect MCP tool JSON schemas | `agyrs schema [TOOL] [--pretty]` | Sync zero-Tokio single-source JSON schema dump (accepts MCP tool name or CLI alias like `search`) |
 
 ## Core Usage Patterns
 
@@ -66,8 +67,10 @@ EOF
 agyrs diff-impact --base main...WORKTREE                              # fork-point merge-base to current worktree (also: ref, a..b, a...b)
 agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both --depth 2 # use -d deps to parse only forward-reachable subgraph
 
-# 7. Noise-compacted TDD / lint verification
+# 7. Noise-compacted TDD / lint verification & schema introspection
 agyrs verify --timeout 120 cargo test -p agyrs-mcp
+agyrs schema batch_search --pretty                                     # inspect exact JSON schema without MCP
+# Optional warm-index reuse: when host runs `agyrs mcp --ipc`, code CLI subcommands auto-reuse it (pass `--no-ipc` or `AGYRS_NO_IPC=1` to bypass).
 ```
 
 ## Exit Code & Stream Contract
