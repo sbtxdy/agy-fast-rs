@@ -485,3 +485,51 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
         budget_out.text
     );
 }
+
+#[tokio::test]
+async fn empty_search_results_emit_actionable_hints() {
+    let ws = TempWorkspace::new("empty-hints");
+    ws.write_file("src/app.rs", "pub fn AlphaFeature() {}\n");
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "alphafeature", "caseSensitive": true },
+                { "type": "text", "pattern": "missing_token", "caseSensitive": false, "path": "src", "fileType": "rs" },
+                { "type": "glob", "pattern": "**/dist/*.js" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..];
+
+    assert!(
+        q1.contains("(no matches)")
+            && q1.contains("Hint:")
+            && q1.contains("try caseSensitive: false")
+            && q1.contains("includeIgnored: true"),
+        "q1 missing actionable hint:\n{q1}"
+    );
+    assert!(
+        q2.contains("(no matches)")
+            && q2.contains("Hint:")
+            && q2.contains("widen 'glob'/'fileType'")
+            && q2.contains("broaden 'path'"),
+        "q2 missing actionable hint:\n{q2}"
+    );
+    assert!(
+        q3.contains("Hint: set includeIgnored: true to include gitignored/build paths."),
+        "q3 missing glob includeIgnored hint:\n{q3}"
+    );
+}

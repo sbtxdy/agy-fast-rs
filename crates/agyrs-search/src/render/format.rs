@@ -5,7 +5,8 @@ use super::summary::{
     format_summary_mode, resolve_base_display, summarize_omitted_dirs_for_base,
 };
 use crate::parse::types::{
-    ContentSectionData, ExecutedQuerySection, OutputMode, SearchLine, SearchQuery, TextSearchResult,
+    ContentSectionData, EnclosingRole, ExecutedQuerySection, OutputMode, SearchLine, SearchQuery,
+    TextSearchResult,
 };
 use agyrs_core::budget::{slice_safe_chars, slice_utf8_bytes};
 use std::collections::HashMap;
@@ -334,7 +335,38 @@ fn format_file_matches(res: &TextSearchResult, max_line_chars: usize) -> String 
     format!("{base_header}{}{footer}", blocks.join("\n"))
 }
 
-pub(crate) fn format_empty_body(res: &TextSearchResult) -> String {
+fn build_actionable_empty_hint(query: &SearchQuery) -> Option<String> {
+    let mut tips: Vec<&'static str> = Vec::with_capacity(3);
+    if query.case_sensitive && query.pattern.bytes().any(|b| b.is_ascii_alphabetic()) {
+        tips.push("try caseSensitive: false");
+    }
+    if !query.include_ignored {
+        tips.push("set includeIgnored: true to search gitignored/build dirs");
+    }
+    if query.glob.is_some() || query.file_type.is_some() {
+        tips.push("widen 'glob'/'fileType'");
+    }
+    if query.path.is_some() && tips.len() < 3 {
+        tips.push("broaden 'path'");
+    }
+    if query.word_boundary && tips.len() < 3 {
+        tips.push("disable wordBoundary");
+    }
+    if (query.exclude_comments || query.exclude_strings) && tips.len() < 3 {
+        tips.push("disable excludeComments/excludeStrings");
+    }
+    if query.enclosing_role != EnclosingRole::All && tips.len() < 3 {
+        tips.push("set enclosingRole: \"all\"");
+    }
+    tips.truncate(3);
+    if tips.is_empty() {
+        None
+    } else {
+        Some(format!("Hint: {}.", tips.join("; ")))
+    }
+}
+
+pub(crate) fn format_empty_body(query: &SearchQuery, res: &TextSearchResult) -> String {
     if let Some(note) = res.single_file_skip_note.as_deref() {
         return note.to_string();
     }
@@ -345,10 +377,16 @@ pub(crate) fn format_empty_body(res: &TextSearchResult) -> String {
     } else {
         "(no matches)"
     };
-    match res.empty_hint.as_deref() {
-        Some(hint) => format!("{base}\n{hint}"),
-        None => base.to_string(),
+    if let Some(hint) = res.empty_hint.as_deref() {
+        return format!("{base}\n{hint}");
     }
+    if !res.budget_exceeded
+        && !res.truncated
+        && let Some(hint) = build_actionable_empty_hint(query)
+    {
+        return format!("{base}\n{hint}");
+    }
+    base.to_string()
 }
 
 pub fn format_text_or_regex_section(
@@ -357,7 +395,7 @@ pub fn format_text_or_regex_section(
     res: TextSearchResult,
 ) -> ExecutedQuerySection {
     if query.output_mode == OutputMode::Summary {
-        let body = format_summary_mode(&res);
+        let body = format_summary_mode(query, &res);
         return ExecutedQuerySection::ok(header, &body);
     }
 
@@ -388,7 +426,7 @@ pub fn format_text_or_regex_section(
         OutputMode::Count | OutputMode::FilesWithMatches
     ) {
         let (body, stripped_sub) = if res.files.is_empty() {
-            (format_empty_body(&res), None)
+            (format_empty_body(query, &res), None)
         } else {
             let raw_paths: Vec<&str> = res.files.iter().map(|fm| fm.file.as_str()).collect();
             let resolved = resolve_base_display(&raw_paths, res.external_base.as_deref());
@@ -454,7 +492,7 @@ pub fn format_text_or_regex_section(
     }
 
     let formatted_body = if res.files.is_empty() {
-        format_empty_body(&res)
+        format_empty_body(query, &res)
     } else {
         let base = format_file_matches(&res, query.max_line_chars);
         if res.budget_exceeded {

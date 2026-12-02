@@ -2,8 +2,8 @@
 
 use super::format::format_empty_body;
 use crate::parse::types::{
-    DIR_PER_FILE_CAP, FileMatches, MAX_SKIP_SAMPLES, SkipNotesInfo, TextCost, TextSearchResult,
-    measure_cost,
+    DIR_PER_FILE_CAP, FileMatches, MAX_SKIP_SAMPLES, SearchQuery, SkipNotesInfo, TextCost,
+    TextSearchResult, measure_cost,
 };
 use agyrs_core::paths::{extract_common_base_dir, parent_posix};
 use std::collections::HashMap;
@@ -299,7 +299,7 @@ fn file_match_count(fm: &FileMatches) -> usize {
     }
 }
 
-pub fn format_summary_mode(res: &TextSearchResult) -> String {
+pub fn format_summary_mode(query: &SearchQuery, res: &TextSearchResult) -> String {
     let incomplete_banner = format_incomplete_scan_banner(
         res.budget_exceeded,
         res.discovery_truncated,
@@ -313,7 +313,7 @@ pub fn format_summary_mode(res: &TextSearchResult) -> String {
     };
 
     if res.files.is_empty() {
-        let empty = format_empty_body(res);
+        let empty = format_empty_body(query, res);
         return match incomplete_banner {
             Some(banner) => format!("{banner}\n{empty}{skip_suffix}"),
             None => format!("{empty}{skip_suffix}"),

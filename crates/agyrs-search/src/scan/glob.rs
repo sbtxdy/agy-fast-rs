@@ -210,6 +210,11 @@ pub(crate) fn finalize_glob_walk_output(
     });
     match empty_hint {
         Some(hint) => format!("{base_empty}\n{hint}"),
+        None if !query.include_ignored && !base_empty.contains("hint:") => {
+            format!(
+                "{base_empty}\nHint: set includeIgnored: true to include gitignored/build paths."
+            )
+        }
         None => base_empty,
     }
 }
