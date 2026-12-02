@@ -16,6 +16,7 @@ set -euo pipefail
 #   --force-templates     Overwrite existing mcp_config.json and hooks.json
 #   --force-rules         Overwrite locally customized rules/ files
 #   --dry-run             Print planned actions without writing files
+#   --verify              Verify installed plugin fingerprints without modifying files
 
 PLUGIN_DIR="${HOME}/.gemini/config/plugins/agyrs"
 BINARY_PATH=""
@@ -25,6 +26,7 @@ SKIP_RULES=0
 FORCE_TEMPLATES=0
 FORCE_RULES=0
 DRY_RUN=0
+VERIFY_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -68,8 +70,12 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN=1
       shift
       ;;
+    --verify)
+      VERIFY_ONLY=1
+      shift
+      ;;
     -h|--help)
-      sed -n '4,18p' "$0"
+      sed -n '4,19p' "$0"
       exit 0
       ;;
     *)
@@ -171,6 +177,24 @@ TARGET_BIN="${PLUGIN_BIN_DIR}/agyrs"
 TARGET_MCP="${PLUGIN_DIR}/mcp_config.json"
 TARGET_HOOKS="${PLUGIN_DIR}/hooks.json"
 RULES_MANIFEST="${PLUGIN_DIR}/.rules-sha256"
+INSTALL_MANIFEST="${PLUGIN_DIR}/.install-manifest.json"
+VERIFY_SCRIPT="${SCRIPT_DIR}/verify-install.mjs"
+
+if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
+  if [[ ! -f "${VERIFY_SCRIPT}" ]]; then
+    echo "Error: install verification script not found: ${VERIFY_SCRIPT}" >&2
+    exit 1
+  fi
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Error: Node.js (node) is required for --verify" >&2
+    exit 1
+  fi
+  verify_args=("${VERIFY_SCRIPT}" "--plugin-dir" "${PLUGIN_DIR}" "--mode" "code-only")
+  if [[ -f "${CARGO_TOML}" ]]; then
+    verify_args+=("--check-source")
+  fi
+  exec node "${verify_args[@]}"
+fi
 
 AUTO_DETECTED_SIBLING=0
 NEED_BUILD=0
@@ -213,6 +237,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
       echo "[DryRun] Would sync ${SOURCE_RULE} -> ${PLUGIN_DIR}/rules/AGENTS.md (preserving customized rules via .rules-sha256)"
     fi
   fi
+  echo "[DryRun] Would write dual-fingerprint install manifest -> ${INSTALL_MANIFEST}"
   exit 0
 fi
 
@@ -226,7 +251,31 @@ elif [[ "${NEED_BUILD}" -eq 1 ]]; then
     cargo test --workspace
   fi
   echo "==> cargo build --release -p agyrs-mcp"
-  cargo build --release -p agyrs-mcp
+  build_git_sha="${AGYRS_BUILD_GIT_SHA:-}"
+  build_git_dirty="${AGYRS_BUILD_GIT_DIRTY:-}"
+  if [[ -z "${build_git_sha}" || -z "${build_git_dirty}" ]] && command -v git >/dev/null 2>&1; then
+    if git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      if [[ -z "${build_git_sha}" ]]; then
+        build_git_sha="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || true)"
+      fi
+      if [[ -z "${build_git_dirty}" ]]; then
+        if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
+          build_git_dirty="true"
+        else
+          build_git_dirty="false"
+        fi
+      fi
+    fi
+  fi
+  if [[ -n "${build_git_sha}" && -n "${build_git_dirty}" ]]; then
+    AGYRS_BUILD_GIT_SHA="${build_git_sha}" AGYRS_BUILD_GIT_DIRTY="${build_git_dirty}" cargo build --release -p agyrs-mcp
+  elif [[ -n "${build_git_sha}" ]]; then
+    AGYRS_BUILD_GIT_SHA="${build_git_sha}" cargo build --release -p agyrs-mcp
+  elif [[ -n "${build_git_dirty}" ]]; then
+    AGYRS_BUILD_GIT_DIRTY="${build_git_dirty}" cargo build --release -p agyrs-mcp
+  else
+    cargo build --release -p agyrs-mcp
+  fi
 fi
 
 if [[ ! -f "${RELEASE_BIN}" ]]; then
@@ -326,6 +375,80 @@ lookup_recorded_rule_hash() {
   ' "${manifest}"
 }
 
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print tolower($1)}'
+  else
+    echo "Error: neither sha256sum nor shasum is available to compute checksums" >&2
+    exit 1
+  fi
+}
+
+is_normalized_text_file() {
+  local base
+  base="$(basename "$1")"
+  case "${base}" in
+    LICENSE|README)
+      return 0
+      ;;
+  esac
+  local ext="${base##*.}"
+  if [[ "${ext}" == "${base}" ]]; then
+    return 1
+  fi
+  ext="$(printf '%s' "${ext}" | tr '[:upper:]' '[:lower:]')"
+  case "${ext}" in
+    md|json|txt|toml|yml|yaml|sh|bash|ps1|py|js|mjs|cjs|ts|rs|svg)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+sha256_normalized_file() {
+  if is_normalized_text_file "$1"; then
+    if command -v node >/dev/null 2>&1; then
+      node -e '
+        const fs = require("node:fs");
+        const crypto = require("node:crypto");
+        const raw = fs.readFileSync(process.argv[1]);
+        const out = Buffer.allocUnsafe(raw.length);
+        let j = 0;
+        for (let i = 0; i < raw.length; i++) {
+          if (raw[i] === 0x0d && i + 1 < raw.length && raw[i + 1] === 0x0a) continue;
+          out[j++] = raw[i];
+        }
+        process.stdout.write(crypto.createHash("sha256").update(out.subarray(0, j)).digest("hex") + "\n");
+      ' "$1"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -c '
+import hashlib, sys
+data = open(sys.argv[1], "rb").read().replace(b"\r\n", b"\n")
+print(hashlib.sha256(data).hexdigest())
+' "$1"
+    elif command -v perl >/dev/null 2>&1; then
+      perl -e '
+        open my $fh, "<:raw", $ARGV[0] or die $!;
+        local $/;
+        my $data = <$fh>;
+        close $fh;
+        $data =~ s/\r\n/\n/g;
+        binmode STDOUT;
+        print $data;
+      ' "$1" | sha256_stdin
+    else
+      awk '{ sub(/\r$/, ""); printf "%s%s", (NR > 1 ? "\n" : ""), $0 } END { if (NR > 0) printf "\n" }' "$1" | sha256_stdin
+    fi
+  else
+    sha256_file "$1"
+  fi
+}
+
+RULES_CUSTOMIZED="false"
 if [[ "${SKIP_RULES}" -eq 0 && -f "${SOURCE_RULE}" ]]; then
   echo "==> Syncing rules/ -> ${PLUGIN_DIR}/rules"
   mkdir -p "${PLUGIN_DIR}/rules"
@@ -363,6 +486,7 @@ if [[ "${SKIP_RULES}" -eq 0 && -f "${SOURCE_RULE}" ]]; then
       printf '%s  %s\n' "${src_hash}" "${name}" >> "${TMP_MANIFEST}"
     else
       echo "    Preserving customized rule: ${name} (pass --force-rules to overwrite)"
+      RULES_CUSTOMIZED="true"
       if [[ -n "${old_hash}" ]]; then
         printf '%s  %s\n' "${old_hash}" "${name}" >> "${TMP_MANIFEST}"
       fi
@@ -381,11 +505,124 @@ if [[ "${SKIP_RULES}" -eq 0 && -f "${SOURCE_RULE}" ]]; then
   LC_ALL=C sort -k2 "${TMP_MANIFEST}" > "${TMP_MANIFEST}.sorted"
   mv -f "${TMP_MANIFEST}.sorted" "${RULES_MANIFEST}"
   rm -f "${TMP_MANIFEST}"
+elif [[ "${SKIP_RULES}" -eq 1 && -f "${PLUGIN_DIR}/rules/AGENTS.md" ]]; then
+  if [[ -f "${SOURCE_RULE}" ]]; then
+    dst_norm="$(sha256_normalized_file "${PLUGIN_DIR}/rules/AGENTS.md")"
+    src_norm="$(sha256_normalized_file "${SOURCE_RULE}")"
+    if [[ "${dst_norm}" != "${src_norm}" ]]; then
+      RULES_CUSTOMIZED="true"
+    fi
+  elif [[ -f "${TARGET_INSTALL_MANIFEST}" ]] && grep -q '"rules_customized":[[:space:]]*true' "${TARGET_INSTALL_MANIFEST}" 2>/dev/null; then
+    RULES_CUSTOMIZED="true"
+  fi
 fi
 
 echo "==> Running smoke checks against installed binary"
 VER="$("${TARGET_BIN}" --version)"
 echo "    ${VER}"
 "${TARGET_BIN}" snapshot "${REPO_ROOT}" --max-bytes 1200 > /dev/null
+
+BUILD_INFO_JSON="null"
+if raw_bi="$("${TARGET_BIN}" --build-info 2>/dev/null)"; then
+  raw_bi_trimmed="$(printf '%s' "${raw_bi}" | tr -d '\r\n')"
+  if [[ "${raw_bi_trimmed}" == \{*\} ]]; then
+    BUILD_INFO_JSON="${raw_bi_trimmed}"
+  fi
+fi
+
+BIN_SHA="$(sha256_file "${TARGET_BIN}")"
+BIN_BYTES="$(wc -c < "${TARGET_BIN}" | tr -d '[:space:]')"
+SYNCED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+SRC_KIND="archive"
+SRC_GIT_SHA="null"
+SRC_GIT_DIRTY="null"
+if [[ -f "${CARGO_TOML}" ]]; then
+  SRC_KIND="repo"
+  if command -v git >/dev/null 2>&1; then
+    if git_sha="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null)"; then
+      if [[ -n "${git_sha}" ]]; then
+        SRC_GIT_SHA="\"$(json_escape "${git_sha}")\""
+      fi
+    fi
+    if git_status="$(git -C "${REPO_ROOT}" status --porcelain 2>/dev/null)"; then
+      if [[ -z "${git_status}" ]]; then
+        SRC_GIT_DIRTY="false"
+      else
+        SRC_GIT_DIRTY="true"
+      fi
+    fi
+  fi
+fi
+
+MANIFEST_PLUGIN_VER="null"
+if [[ -f "${PLUGIN_DIR}/plugin.json" ]]; then
+  parsed_pver="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${PLUGIN_DIR}/plugin.json" | head -n 1)"
+  if [[ -n "${parsed_pver}" ]]; then
+    MANIFEST_PLUGIN_VER="\"$(json_escape "${parsed_pver}")\""
+  fi
+fi
+
+TMP_REL_LIST="${INSTALL_MANIFEST}.files.$$"
+TMP_BUNDLE_LINES="${INSTALL_MANIFEST}.bundle.$$"
+: > "${TMP_REL_LIST}"
+[[ -f "${PLUGIN_DIR}/plugin.json" ]] && printf '%s\n' "plugin.json" >> "${TMP_REL_LIST}"
+[[ -f "${PLUGIN_DIR}/LICENSE" ]] && printf '%s\n' "LICENSE" >> "${TMP_REL_LIST}"
+[[ -f "${PLUGIN_DIR}/rules/AGENTS.md" ]] && printf '%s\n' "rules/AGENTS.md" >> "${TMP_REL_LIST}"
+for sub in assets skills; do
+  if [[ -d "${PLUGIN_DIR}/${sub}" ]]; then
+    (cd "${PLUGIN_DIR}" && find "${sub}" -type f | sed 's|^\./||') >> "${TMP_REL_LIST}"
+  fi
+done
+LC_ALL=C sort -u "${TMP_REL_LIST}" > "${TMP_REL_LIST}.sorted"
+
+: > "${TMP_BUNDLE_LINES}"
+MANAGED_JSON_ENTRIES=""
+while IFS= read -r rel_path; do
+  [[ -z "${rel_path}" ]] && continue
+  file_sha="$(sha256_normalized_file "${PLUGIN_DIR}/${rel_path}")"
+  printf '%s  %s\n' "${rel_path}" "${file_sha}" >> "${TMP_BUNDLE_LINES}"
+  if [[ -n "${MANAGED_JSON_ENTRIES}" ]]; then
+    MANAGED_JSON_ENTRIES="${MANAGED_JSON_ENTRIES},"$'\n'
+  fi
+  MANAGED_JSON_ENTRIES="${MANAGED_JSON_ENTRIES}    \"$(json_escape "${rel_path}")\": \"${file_sha}\""
+done < "${TMP_REL_LIST}.sorted"
+
+BUNDLE_SHA="$(sha256_file "${TMP_BUNDLE_LINES}")"
+rm -f "${TMP_REL_LIST}" "${TMP_REL_LIST}.sorted" "${TMP_BUNDLE_LINES}"
+
+TMP_INSTALL_MANIFEST="${INSTALL_MANIFEST}.tmp.$$"
+{
+  printf '{\n'
+  printf '  "schema_version": 1,\n'
+  printf '  "plugin_name": "agyrs",\n'
+  printf '  "plugin_version": %s,\n' "${MANIFEST_PLUGIN_VER}"
+  printf '  "mode": "code-only",\n'
+  printf '  "synced_at": "%s",\n' "${SYNCED_AT}"
+  printf '  "source": {\n'
+  printf '    "kind": "%s",\n' "${SRC_KIND}"
+  printf '    "git_sha": %s,\n' "${SRC_GIT_SHA}"
+  printf '    "git_dirty": %s\n' "${SRC_GIT_DIRTY}"
+  printf '  },\n'
+  printf '  "binaries": {\n'
+  printf '    "agyrs": {\n'
+  printf '      "path": "bin/agyrs",\n'
+  printf '      "sha256": "%s",\n' "${BIN_SHA}"
+  printf '      "bytes": %s,\n' "${BIN_BYTES}"
+  printf '      "version": "%s",\n' "$(json_escape "${VER}")"
+  printf '      "build_info": %s\n' "${BUILD_INFO_JSON}"
+  printf '    }\n'
+  printf '  },\n'
+  printf '  "bundle_sha256": "%s",\n' "${BUNDLE_SHA}"
+  printf '  "rules_customized": %s,\n' "${RULES_CUSTOMIZED}"
+  if [[ -n "${MANAGED_JSON_ENTRIES}" ]]; then
+    printf '  "managed_files": {\n%s\n  }\n' "${MANAGED_JSON_ENTRIES}"
+  else
+    printf '  "managed_files": {}\n'
+  fi
+  printf '}\n'
+} > "${TMP_INSTALL_MANIFEST}"
+mv -f "${TMP_INSTALL_MANIFEST}" "${INSTALL_MANIFEST}"
+echo "==> Wrote install manifest -> ${INSTALL_MANIFEST} (bundle=${BUNDLE_SHA:0:12})"
 
 echo "Plugin install completed cleanly."

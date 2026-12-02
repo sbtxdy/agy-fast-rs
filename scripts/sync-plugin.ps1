@@ -31,7 +31,8 @@ param(
     [switch]$SkipRules,
     [switch]$ForceTemplates,
     [switch]$ForceRules,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$Verify
 )
 
 Set-StrictMode -Version Latest
@@ -151,6 +152,27 @@ $SourceSkillsDir = Join-Path $RepoRoot "skills"
 $TargetSkillsDir = Join-Path $PluginDir "skills"
 $TargetRulesDir = Join-Path $PluginDir "rules"
 $TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
+$TargetInstallManifest = Join-Path $PluginDir ".install-manifest.json"
+$VerifyScriptPath = Join-Path $PSScriptRoot "verify-install.mjs"
+
+if ($Verify) {
+    if (-not (Test-Path -LiteralPath $VerifyScriptPath -PathType Leaf)) {
+        throw "Install verification script not found: $VerifyScriptPath"
+    }
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) {
+        throw "Node.js (`node`) is required for -Verify."
+    }
+    $verifyArgs = @($VerifyScriptPath, "--plugin-dir", $PluginDir)
+    if ($HasCargoToml) {
+        $verifyArgs += "--check-source"
+    }
+    if ($SkipShell) {
+        $verifyArgs += @("--mode", "code-only")
+    }
+    & $nodeCmd.Source @verifyArgs
+    exit $LASTEXITCODE
+}
 
 # Validate explicit binary and shell inputs upfront before mutating disk state.
 if ($BinaryPath -and -not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
@@ -216,6 +238,166 @@ function Write-Utf8NoBom {
 function Get-FileSha256Hex {
     param([string]$Path)
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Test-IsNormalizedTextFile {
+    param([string]$Path)
+    $leaf = [System.IO.Path]::GetFileName($Path)
+    if ($leaf -eq "LICENSE" -or $leaf -eq "README") {
+        return $true
+    }
+    $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
+    $textExts = @(
+        ".md", ".json", ".txt", ".toml", ".yml", ".yaml",
+        ".sh", ".bash", ".ps1", ".py", ".js", ".mjs", ".cjs", ".ts", ".rs", ".svg"
+    )
+    return ($textExts -contains $ext)
+}
+
+function Get-BytesSha256Hex {
+    param([byte[]]$Bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($Bytes)
+        return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-NormalizedFileSha256Hex {
+    param([string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ((Test-IsNormalizedTextFile -Path $Path) -and ([System.Array]::IndexOf($bytes, [byte]13) -ge 0)) {
+        $buf = New-Object byte[] $bytes.Length
+        $w = 0
+        for ($i = 0; $i -lt $bytes.Length; $i++) {
+            if ($bytes[$i] -eq 13 -and ($i + 1) -lt $bytes.Length -and $bytes[$i + 1] -eq 10) {
+                continue
+            }
+            $buf[$w] = $bytes[$i]
+            $w++
+        }
+        $trimmed = New-Object byte[] $w
+        [System.Buffer]::BlockCopy($buf, 0, $trimmed, 0, $w)
+        return Get-BytesSha256Hex -Bytes $trimmed
+    }
+    return Get-BytesSha256Hex -Bytes $bytes
+}
+
+function Get-RelativePosixPath {
+    param(
+        [string]$BaseDir,
+        [string]$FullPath
+    )
+    $baseNorm = $BaseDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    if ($FullPath.StartsWith($baseNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $FullPath.Substring($baseNorm.Length).Replace('\', '/')
+    }
+    return $FullPath.Replace('\', '/')
+}
+
+function Collect-ManagedFileFingerprints {
+    param([string]$InstallDir)
+    $map = @{}
+    $topFiles = @("plugin.json", "LICENSE")
+    foreach ($name in $topFiles) {
+        $p = Join-Path $InstallDir $name
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            $map[$name] = Get-NormalizedFileSha256Hex -Path $p
+        }
+    }
+    $ruleFile = Join-Path $InstallDir "rules\AGENTS.md"
+    if (Test-Path -LiteralPath $ruleFile -PathType Leaf) {
+        $map["rules/AGENTS.md"] = Get-NormalizedFileSha256Hex -Path $ruleFile
+    }
+    foreach ($sub in @("assets", "skills")) {
+        $subDir = Join-Path $InstallDir $sub
+        if (-not (Test-Path -LiteralPath $subDir -PathType Container)) {
+            continue
+        }
+        Get-ChildItem -LiteralPath $subDir -Recurse -File -Force | ForEach-Object {
+            $rel = Get-RelativePosixPath -BaseDir $InstallDir -FullPath $_.FullName
+            $map[$rel] = Get-NormalizedFileSha256Hex -Path $_.FullName
+        }
+    }
+    $sortedKeys = [string[]]@($map.Keys)
+    [System.Array]::Sort($sortedKeys, [System.StringComparer]::Ordinal)
+    $ordered = [ordered]@{}
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($k in $sortedKeys) {
+        $h = $map[$k]
+        $ordered[$k] = $h
+        [void]$sb.Append("$k  $h`n")
+    }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $bundleSha = Get-BytesSha256Hex -Bytes ($utf8.GetBytes($sb.ToString()))
+    return @{
+        files = $ordered
+        bundle_sha256 = $bundleSha
+    }
+}
+
+function Try-GetBinaryBuildInfo {
+    param([string]$ExePath)
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $raw = & $ExePath --build-info 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            return $null
+        }
+        $joined = ($raw -join "`n").Trim()
+        if ([string]::IsNullOrWhiteSpace($joined)) {
+            return $null
+        }
+        return ($joined | ConvertFrom-Json)
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
+function Get-SourceGitInfo {
+    param(
+        [string]$RootDir,
+        [bool]$IsRepo,
+        [switch]$TrackedOnly
+    )
+    $info = [ordered]@{
+        kind = if ($IsRepo) { "repo" } else { "archive" }
+        git_sha = $null
+        git_dirty = $null
+    }
+    if (-not $IsRepo) {
+        return $info
+    }
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if (-not $gitCmd) {
+        return $info
+    }
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $sha = (& $gitCmd.Source -C $RootDir rev-parse --short=12 HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($sha -join ""))) {
+            $info["git_sha"] = ($sha -join "").Trim()
+        }
+        $porcelainArgs = @("-C", $RootDir, "status", "--porcelain")
+        if ($TrackedOnly) {
+            $porcelainArgs += "--untracked-files=no"
+        }
+        $porcelain = (& $gitCmd.Source @porcelainArgs 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            $info["git_dirty"] = -not [string]::IsNullOrWhiteSpace(($porcelain -join ""))
+        }
+    } catch {
+        # Keep null provenance outside git repositories.
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    return $info
 }
 
 function Read-RulesHashManifest {
@@ -489,6 +671,7 @@ try {
                 Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (preserving customized rules via .rules-sha256)" -ForegroundColor Yellow
             }
         }
+        Write-Host "[DryRun] Would write dual-fingerprint install manifest -> $TargetInstallManifest" -ForegroundColor Yellow
         return
     }
 
@@ -507,13 +690,35 @@ try {
             }
         }
 
-        if ($SkipShell) {
-            Invoke-Step "cargo build --release -p agyrs-mcp" {
-                cargo build --release -p agyrs-mcp
+        $buildGit = Get-SourceGitInfo -RootDir $RepoRoot -IsRepo $HasCargoToml -TrackedOnly
+        $prevBuildSha = $env:AGYRS_BUILD_GIT_SHA
+        $prevBuildDirty = $env:AGYRS_BUILD_GIT_DIRTY
+        $injectedBuildSha = $false
+        $injectedBuildDirty = $false
+        try {
+            if (-not $prevBuildSha -and $buildGit.git_sha) {
+                $env:AGYRS_BUILD_GIT_SHA = $buildGit.git_sha
+                $injectedBuildSha = $true
             }
-        } else {
-            Invoke-Step "cargo build --release" {
-                cargo build --release
+            if (-not $prevBuildDirty -and $null -ne $buildGit.git_dirty) {
+                $env:AGYRS_BUILD_GIT_DIRTY = if ($buildGit.git_dirty) { "true" } else { "false" }
+                $injectedBuildDirty = $true
+            }
+            if ($SkipShell) {
+                Invoke-Step "cargo build --release -p agyrs-mcp" {
+                    cargo build --release -p agyrs-mcp
+                }
+            } else {
+                Invoke-Step "cargo build --release" {
+                    cargo build --release
+                }
+            }
+        } finally {
+            if ($injectedBuildSha) {
+                Remove-Item Env:AGYRS_BUILD_GIT_SHA -ErrorAction SilentlyContinue
+            }
+            if ($injectedBuildDirty) {
+                Remove-Item Env:AGYRS_BUILD_GIT_DIRTY -ErrorAction SilentlyContinue
             }
         }
     }
@@ -598,6 +803,7 @@ try {
         }
     }
 
+    $RulesCustomized = $false
     if (-not $SkipRules -and (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf)) {
         Write-Host "==> Syncing rules/ -> $TargetRulesDir" -ForegroundColor Cyan
         [System.IO.Directory]::CreateDirectory($TargetRulesDir) | Out-Null
@@ -628,6 +834,7 @@ try {
                 $newHashes[$ruleName] = $srcHash
             } else {
                 Write-Host "    Preserving customized rule: $ruleName (pass -ForceRules to overwrite)" -ForegroundColor Yellow
+                $RulesCustomized = $true
                 if ($oldHashes.ContainsKey($ruleName)) {
                     $newHashes[$ruleName] = $oldHashes[$ruleName]
                 }
@@ -641,27 +848,94 @@ try {
             }
         }
         Write-RulesHashManifest -Path $TargetRulesManifest -Hashes $newHashes
+    } elseif ($SkipRules) {
+        $destRule = Join-Path $TargetRulesDir "AGENTS.md"
+        if (Test-Path -LiteralPath $destRule -PathType Leaf) {
+            if (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf) {
+                $dstNorm = Get-NormalizedFileSha256Hex -Path $destRule
+                $srcNorm = Get-NormalizedFileSha256Hex -Path $EffectiveRulePath
+                if ($dstNorm -ne $srcNorm) {
+                    $RulesCustomized = $true
+                }
+            } elseif (Test-Path -LiteralPath $TargetInstallManifest -PathType Leaf) {
+                try {
+                    $prevManifest = Get-Content -LiteralPath $TargetInstallManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ($prevManifest.rules_customized -eq $true) {
+                        $RulesCustomized = $true
+                    }
+                } catch {}
+            }
+        }
     }
 
     Write-Host "==> Running smoke checks against installed binaries" -ForegroundColor Cyan
-    $ver = & $TargetExe --version
+    $ver = (& $TargetExe --version) -join " "
     if ($LASTEXITCODE -ne 0) {
         throw "Smoke check failed: agyrs --version exited with $LASTEXITCODE"
     }
+    $ver = $ver.Trim()
     Write-Host "    $ver" -ForegroundColor Green
+    $codeBuildInfo = Try-GetBinaryBuildInfo -ExePath $TargetExe
 
     $null = & $TargetExe snapshot $RepoRoot --max-bytes 1200
     if ($LASTEXITCODE -ne 0) {
         throw "Smoke check failed: agyrs snapshot exited with $LASTEXITCODE"
     }
 
-    if ($InstallingShell) {
-        $shellVer = & $TargetShellExe --version
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($shellVer -join ""))) {
+    $shellVer = $null
+    $shellBuildInfo = $null
+    if ($HasShell -and (Test-Path -LiteralPath $TargetShellExe -PathType Leaf)) {
+        $shellVerRaw = & $TargetShellExe --version
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($shellVerRaw -join ""))) {
             throw "Smoke check failed: agyrs-shell --version exited with $LASTEXITCODE"
         }
-        Write-Host "    $($shellVer -join ' ')" -ForegroundColor Green
+        $shellVer = ($shellVerRaw -join " ").Trim()
+        Write-Host "    $shellVer" -ForegroundColor Green
+        $shellBuildInfo = Try-GetBinaryBuildInfo -ExePath $TargetShellExe
     }
+
+    $pluginVerForManifest = $null
+    if (Test-Path -LiteralPath $TargetManifestPath -PathType Leaf) {
+        try {
+            $pluginVerForManifest = [string](Get-Content -LiteralPath $TargetManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        } catch {
+            $pluginVerForManifest = $null
+        }
+    }
+    $binariesMap = [ordered]@{
+        agyrs = [ordered]@{
+            path = "bin/agyrs.exe"
+            sha256 = Get-FileSha256Hex -Path $TargetExe
+            bytes = (Get-Item -LiteralPath $TargetExe).Length
+            version = $ver
+            build_info = $codeBuildInfo
+        }
+    }
+    if ($HasShell -and (Test-Path -LiteralPath $TargetShellExe -PathType Leaf)) {
+        $binariesMap["agyrs_shell"] = [ordered]@{
+            path = "bin/agyrs-shell.exe"
+            sha256 = Get-FileSha256Hex -Path $TargetShellExe
+            bytes = (Get-Item -LiteralPath $TargetShellExe).Length
+            version = $shellVer
+            build_info = $shellBuildInfo
+        }
+    }
+    $bundleFp = Collect-ManagedFileFingerprints -InstallDir $PluginDir
+    $installManifestObj = [ordered]@{
+        schema_version = 1
+        plugin_name = "agyrs"
+        plugin_version = $pluginVerForManifest
+        mode = if ($HasShell) { "unified" } else { "code-only" }
+        synced_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        source = Get-SourceGitInfo -RootDir $RepoRoot -IsRepo $HasCargoToml
+        binaries = $binariesMap
+        bundle_sha256 = $bundleFp.bundle_sha256
+        rules_customized = $RulesCustomized
+        managed_files = $bundleFp.files
+    }
+    $manifestJson = ($installManifestObj | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
+    Write-Utf8NoBom -Path $TargetInstallManifest -Content $manifestJson
+    Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
 
     Write-Host "Plugin sync completed cleanly." -ForegroundColor Green
 } finally {
