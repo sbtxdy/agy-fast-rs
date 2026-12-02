@@ -165,8 +165,6 @@ if ($ShellEagerTrimmed -and ($ShellEagerTrimmed.ToLowerInvariant() -ne "none")) 
     }
 }
 
-$HasShell = -not $SkipShell
-
 function Invoke-Step {
     param(
         [string]$Label,
@@ -519,8 +517,11 @@ function Render-McpConfigJson {
     $legacy = $null -ne $code -or $null -ne $shell
     $unified = Get-ConfigField $servers agyrs
     $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $SkipShell
+    $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
     if ($Existing -and $unified -and -not $legacy -and -not $ReplaceTemplates -and -not $override) {
-        return $null
+        if ($correctCommand) { return $null }
+        $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
+        return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
     }
     $defaultCode = Read-ToolSelection $base @() @($base.tools.PSObject.Properties.Name)
     $defaultCode.Enabled = @($defaultCode.Enabled | Where-Object { $_ -notin $ValidShellTools })
@@ -539,7 +540,7 @@ function Render-McpConfigJson {
         if ($current.ReadOnly) { $codeChoice.OtherArgs += "--read-only" }
         $shellChoice.OtherArgs = @()
         $sourceEntries = @($unified)
-        if ($SkipShell -and $current.Profile -eq "code" -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy) { return $null }
+        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy) { return $null }
     }
     if ($legacy -and -not $code -and -not $ReplaceTemplates -and -not $unified) { $codeChoice.Enabled = @() }
     if ($legacy -and -not $shell -and -not $ReplaceTemplates -and -not $unified) { $shellChoice.Enabled = @() }
@@ -631,6 +632,9 @@ $existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
     Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
+$configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
+$candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs @() @()
+$HasShell = $candidateSelection.Profile -ne "code"
 
 Push-Location -LiteralPath $RepoRoot
 try {
@@ -754,11 +758,11 @@ try {
     if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
         throw "The candidate binary version does not match plugin.json ($pluginVersion)."
     }
-    $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
-    $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs @() @()
     # The profile flag is specific to the unified host. An older code-only image must fail here.
     $probeArgs = @("--profile", $candidateSelection.Profile)
     if ($candidateSelection.Enabled) { $probeArgs += @("--tools", ($candidateSelection.Enabled -join ",")) }
+    if ($candidateSelection.Eager) { $probeArgs += @("--eager-tools", ($candidateSelection.Eager -join ",")) }
+    if ($candidateSelection.ReadOnly) { $probeArgs += "--read-only" }
     $probeArgs += "schema"
     $candidateSchema = (& $ReleaseExe @probeArgs) -join ""
     if ($LASTEXITCODE -ne 0 -or -not $candidateSchema) { throw "The candidate cannot serve the configured MCP tool selection." }

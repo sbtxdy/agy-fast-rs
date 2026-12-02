@@ -49,7 +49,7 @@
 
 ### 方式一：下载预编译包（推荐）
 
-前往 [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) 下载对应平台压缩包（`windows-x86_64.zip` 内含 `agyrs.exe`；Linux/macOS `.tar.gz` 内含 `agyrs`），解压后运行自带安装脚本或加入 `PATH`。
+Windows x86_64 插件 ZIP 内含 `agyrs.exe` 和安装脚本。Linux 与 macOS 使用下方的脚本从源码安装代码引擎。[GitHub Releases](https://github.com/sbtxdy/agyrs/releases)
 
 ### 方式二：源码编译并安装为 Antigravity 插件
 

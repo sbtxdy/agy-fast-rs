@@ -49,7 +49,7 @@ A high-performance Rust **dual-engine (MCP + CLI)** AI coding workbench built in
 
 ### Option 1: Prebuilt Binaries (Recommended)
 
-Download the archive for your platform from [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) (`windows-x86_64.zip` includes `agyrs.exe`; Linux/macOS `.tar.gz` includes `agyrs`). Extract and run the bundled installer script or add the binaries to `PATH`.
+The Windows x86_64 release ZIP contains `agyrs.exe` and the plugin installer. Linux and macOS users can build the code engine from source with the script below. [GitHub Releases](https://github.com/sbtxdy/agyrs/releases)
 
 ### Option 2: Build from Source & Install as Antigravity Plugin
 

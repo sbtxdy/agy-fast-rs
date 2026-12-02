@@ -803,7 +803,7 @@ export async function s11PluginPackagingAndSync({
               repoRoot,
               pluginDir: unifiedDir,
               binPath,
-                  shellTools: badTools,
+              shellTools: badTools,
             });
           } catch (err) {
             invalidToolErr = err;
@@ -811,6 +811,16 @@ export async function s11PluginPackagingAndSync({
           assert.ok(invalidToolErr, `Invalid -ShellTools (${badTools}) should fail fast`);
           assert.notEqual(invalidToolErr.status, 0);
         }
+
+        // A normal resync preserves the effective code-only profile in both the manifest and skills.
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
+        const codeOnlyConfig = fs.readFileSync(unifiedMcpPath, "utf8");
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(fs.readFileSync(unifiedMcpPath, "utf8"), codeOnlyConfig);
+        assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
+        assert.equal(fs.existsSync(unifiedSkillPath), false);
+        const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
+        assert.deepEqual(codeOnlyTools.slice(0, 4), ["--profile", "code", "--tools", "batch_search,apply_edits"]);
 
         windowsUnifiedTested = true;
       } finally {
