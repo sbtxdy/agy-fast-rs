@@ -13,18 +13,156 @@ pub(super) struct TopPackContext<'a> {
     pub header_bytes: usize,
     pub char_budget: usize,
     pub byte_budget: usize,
+    pub current_start_line: Option<usize>,
 }
 
-fn format_nested_omission_footer(omitted_nested: usize, compact: bool) -> String {
-    if compact {
-        format!("\n... (+{omitted_nested} nested)")
-    } else {
-        format!("\n... (+{omitted_nested} nested symbols omitted)")
+/// Returns true only when following `startLine = next_start` will strictly advance past any
+/// current `startLine` AND exclude at least one already-shown symbol (freeing budget ahead of
+/// the omitted item instead of looping on the same container set).
+fn can_advance_start_line(
+    symbols: &[FlatSymbol],
+    shown_indices: impl IntoIterator<Item = usize>,
+    current_start_line: Option<usize>,
+    next_start: usize,
+) -> bool {
+    if current_start_line.is_some_and(|cur| next_start <= cur) {
+        return false;
     }
+    shown_indices
+        .into_iter()
+        .any(|idx| symbols[idx].end_line < next_start)
+}
+
+#[derive(Clone, Copy)]
+enum StartLineHintMode {
+    StartLine { required: bool },
+    NarrowOnly { required: bool },
+}
+
+fn footer_has_actionable_hint(footer: &str) -> bool {
+    footer.contains("startLine=") || footer.contains("filter")
+}
+
+fn pick_nested_omission_footer(
+    omitted_nested: usize,
+    min_start: usize,
+    max_end: usize,
+    avail_chars: usize,
+    avail_bytes: usize,
+    hint_mode: StartLineHintMode,
+) -> Option<String> {
+    match hint_mode {
+        StartLineHintMode::StartLine { required } => {
+            let with_hint = [
+                format!(
+                    "\n... (+{omitted_nested} nested symbols omitted in L{min_start}-L{max_end}; pass startLine={min_start})"
+                ),
+                format!(
+                    "\n... (+{omitted_nested} nested, L{min_start}-L{max_end}; startLine={min_start})"
+                ),
+            ];
+            if let Some(found) = with_hint
+                .into_iter()
+                .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
+            {
+                return Some(found);
+            }
+            if required {
+                return None;
+            }
+        }
+        StartLineHintMode::NarrowOnly { required } => {
+            let narrow_hint = [
+                format!(
+                    "\n... (+{omitted_nested} nested symbols omitted in L{min_start}-L{max_end}; narrow with 'filter' or 'endLine')"
+                ),
+                format!(
+                    "\n... (+{omitted_nested} nested, L{min_start}-L{max_end}; use filter/endLine)"
+                ),
+            ];
+            if let Some(found) = narrow_hint
+                .into_iter()
+                .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
+            {
+                return Some(found);
+            }
+            if required {
+                return None;
+            }
+        }
+    }
+    [
+        format!("\n... (+{omitted_nested} nested symbols omitted)"),
+        format!("\n... (+{omitted_nested} nested)"),
+    ]
+    .into_iter()
+    .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
 }
 
 pub(super) fn fits_budget(s: &str, avail_chars: usize, avail_bytes: usize) -> bool {
     s.chars().count() <= avail_chars && s.len() <= avail_bytes
+}
+
+fn pick_top_level_omission_footer_inner(
+    omitted_top: usize,
+    min_start: usize,
+    max_end: usize,
+    nested_total_count: usize,
+    avail_chars: usize,
+    avail_bytes: usize,
+    hint_mode: StartLineHintMode,
+) -> Option<String> {
+    let nested_tag = if nested_total_count > 0 {
+        ", plus nested"
+    } else {
+        ""
+    };
+    match hint_mode {
+        StartLineHintMode::StartLine { required } => {
+            let full = format!(
+                "\n... (+{omitted_top} more top-level symbols in L{min_start}-L{max_end} omitted{nested_tag}; pass startLine={min_start} or filter)"
+            );
+            let compact_with_next = if nested_total_count > 0 {
+                format!(
+                    "\n... (+{omitted_top} more + {nested_total_count} nested, L{min_start}-L{max_end}; startLine={min_start})"
+                )
+            } else {
+                format!(
+                    "\n... (+{omitted_top} more in L{min_start}-L{max_end}; startLine={min_start})"
+                )
+            };
+            if let Some(found) = [full, compact_with_next]
+                .into_iter()
+                .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
+            {
+                return Some(found);
+            }
+            if required {
+                return None;
+            }
+        }
+        StartLineHintMode::NarrowOnly { required } => {
+            let full = format!(
+                "\n... (+{omitted_top} more top-level symbols in L{min_start}-L{max_end} omitted{nested_tag}; narrow with 'filter' or 'endLine')"
+            );
+            if fits_budget(&full, avail_chars, avail_bytes) {
+                return Some(full);
+            }
+            if required {
+                return None;
+            }
+        }
+    }
+    let compact = if nested_total_count > 0 {
+        format!(
+            "\n... (+{omitted_top} more + {nested_total_count} nested, L{min_start}-L{max_end})"
+        )
+    } else {
+        format!("\n... (+{omitted_top} more in L{min_start}-L{max_end})")
+    };
+    [compact, "\n...".to_string()]
+        .into_iter()
+        .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
 }
 
 pub(super) fn pick_top_level_omission_footer(
@@ -35,24 +173,15 @@ pub(super) fn pick_top_level_omission_footer(
     avail_chars: usize,
     avail_bytes: usize,
 ) -> Option<String> {
-    let nested_tag = if nested_total_count > 0 {
-        ", plus nested"
-    } else {
-        ""
-    };
-    let full = format!(
-        "\n... (+{omitted_top} more top-level symbols in L{min_start}-L{max_end} omitted{nested_tag}; use batch_search or read_file)"
-    );
-    let compact = if nested_total_count > 0 {
-        format!(
-            "\n... (+{omitted_top} more + {nested_total_count} nested, L{min_start}-L{max_end})"
-        )
-    } else {
-        format!("\n... (+{omitted_top} more in L{min_start}-L{max_end})")
-    };
-    [full, compact, "\n...".to_string()]
-        .into_iter()
-        .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
+    pick_top_level_omission_footer_inner(
+        omitted_top,
+        min_start,
+        max_end,
+        nested_total_count,
+        avail_chars,
+        avail_bytes,
+        StartLineHintMode::NarrowOnly { required: false },
+    )
 }
 
 fn pick_exported_priority_footer(
@@ -71,11 +200,11 @@ fn pick_exported_priority_footer(
     };
     let full = if only_private_omitted {
         format!(
-            "\n... (+{omitted_top} non-exported top-level symbols omitted across L{min_start}-L{max_end}{nested_tag}; pass 'filter' to narrow)"
+            "\n... (+{omitted_top} non-exported top-level symbols omitted across L{min_start}-L{max_end}{nested_tag}; pass startLine/endLine or 'filter')"
         )
     } else {
         format!(
-            "\n... (+{omitted_top} top-level symbols omitted across L{min_start}-L{max_end}{nested_tag}; exported prioritized; pass 'filter' to narrow)"
+            "\n... (+{omitted_top} top-level symbols omitted across L{min_start}-L{max_end}{nested_tag}; exported prioritized; pass startLine/endLine or 'filter')"
         )
     };
     let compact = if only_private_omitted {
@@ -96,63 +225,122 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
     top_chars: usize,
     top_bytes: usize,
 ) -> Option<String> {
-    let full_footer = format_nested_omission_footer(ctx.nested_total_count, false);
-    let compact_footer = format_nested_omission_footer(ctx.nested_total_count, true);
-    let fits_full = top_chars + full_footer.len() <= ctx.char_budget
-        && top_bytes + full_footer.len() <= ctx.byte_budget;
-    let fits_compact = !fits_full
-        && top_chars + compact_footer.len() <= ctx.char_budget
-        && top_bytes + compact_footer.len() <= ctx.byte_budget;
-    if !fits_full && !fits_compact {
+    if top_chars > ctx.char_budget || top_bytes > ctx.byte_budget {
         return None;
     }
 
-    let use_compact = !fits_full;
+    let mut nested_order: Vec<usize> = Vec::with_capacity(ctx.nested_total_count);
+    for (&depth, indices) in by_depth {
+        if depth != top_depth {
+            nested_order.extend(indices.iter().copied());
+        }
+    }
+    let n = nested_order.len();
+    if n == 0 {
+        let body = ctx
+            .top_indices
+            .iter()
+            .map(|&idx| ctx.items[idx].line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(format!("{header}\n{body}"));
+    }
+
+    // Track suffix bounds per depth tier so `startLine` always advances past shown items at the
+    // shallowest omitted depth instead of jumping backward to an earlier deeper-nested symbol.
+    let mut suffix_min_start = vec![0usize; n];
+    let mut suffix_max_end = vec![0usize; n];
+    for pos in (0..n).rev() {
+        let sym = &ctx.symbols[nested_order[pos]];
+        if pos + 1 < n && ctx.symbols[nested_order[pos + 1]].depth == sym.depth {
+            suffix_min_start[pos] = sym.start_line.min(suffix_min_start[pos + 1]);
+            suffix_max_end[pos] = sym.end_line.max(suffix_max_end[pos + 1]);
+        } else {
+            suffix_min_start[pos] = sym.start_line;
+            suffix_max_end[pos] = sym.end_line;
+        }
+    }
+
     let mut selected: HashSet<usize> = ctx.top_indices.iter().copied().collect();
+    let init_mode = if can_advance_start_line(
+        ctx.symbols,
+        selected.iter().copied(),
+        ctx.current_start_line,
+        suffix_min_start[0],
+    ) {
+        StartLineHintMode::StartLine { required: false }
+    } else {
+        StartLineHintMode::NarrowOnly { required: false }
+    };
+    let mut chosen_footer = pick_nested_omission_footer(
+        n,
+        suffix_min_start[0],
+        suffix_max_end[0],
+        ctx.char_budget - top_chars,
+        ctx.byte_budget - top_bytes,
+        init_mode,
+    )?;
+    let mut keep_hint = footer_has_actionable_hint(&chosen_footer);
+
     let mut used_chars = top_chars;
     let mut used_bytes = top_bytes;
-    let mut omitted_nested = ctx.nested_total_count;
-    let mut stopped = false;
 
-    for (&depth, indices) in by_depth {
-        if depth == top_depth || stopped {
-            continue;
+    for (pos, &idx) in nested_order.iter().enumerate() {
+        let item = &ctx.items[idx];
+        let cand_chars = used_chars + item.chars;
+        let cand_bytes = used_bytes + item.bytes;
+        if cand_chars > ctx.char_budget || cand_bytes > ctx.byte_budget {
+            break;
         }
-        for &idx in indices {
-            let item = &ctx.items[idx];
-            let next_omitted = omitted_nested.saturating_sub(1);
-            let next_footer_len = if next_omitted > 0 {
-                format_nested_omission_footer(next_omitted, use_compact).len()
-            } else {
-                0
-            };
-            if used_chars + item.chars + next_footer_len <= ctx.char_budget
-                && used_bytes + item.bytes + next_footer_len <= ctx.byte_budget
-            {
-                selected.insert(idx);
-                used_chars += item.chars;
-                used_bytes += item.bytes;
-                omitted_nested = next_omitted;
-            } else {
-                stopped = true;
-                break;
+        let next_omitted = n - (pos + 1);
+        if next_omitted == 0 {
+            selected.insert(idx);
+            chosen_footer.clear();
+            break;
+        }
+        let next_start = suffix_min_start[pos + 1];
+        let hint_mode = if can_advance_start_line(
+            ctx.symbols,
+            selected.iter().copied().chain(std::iter::once(idx)),
+            ctx.current_start_line,
+            next_start,
+        ) {
+            StartLineHintMode::StartLine {
+                required: keep_hint,
             }
+        } else {
+            StartLineHintMode::NarrowOnly {
+                required: keep_hint,
+            }
+        };
+        if let Some(footer) = pick_nested_omission_footer(
+            next_omitted,
+            next_start,
+            suffix_max_end[pos + 1],
+            ctx.char_budget - cand_chars,
+            ctx.byte_budget - cand_bytes,
+            hint_mode,
+        ) {
+            selected.insert(idx);
+            used_chars = cand_chars;
+            used_bytes = cand_bytes;
+            if footer_has_actionable_hint(&footer) {
+                keep_hint = true;
+            }
+            chosen_footer = footer;
+        } else {
+            break;
         }
     }
 
     let mut ordered: Vec<usize> = selected.into_iter().collect();
     ordered.sort_unstable();
-    let footer = if omitted_nested > 0 {
-        format_nested_omission_footer(omitted_nested, use_compact)
-    } else {
-        String::new()
-    };
     let body = ordered
         .iter()
         .map(|&idx| ctx.items[idx].line.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    Some(format!("{header}\n{body}{footer}"))
+    Some(format!("{header}\n{body}{chosen_footer}"))
 }
 
 pub(super) fn build_top_suffix_line_bounds(
@@ -282,10 +470,11 @@ pub(super) fn try_pack_exported_priority_sample(
     Some((picked, footer))
 }
 
-pub(super) fn try_pack_top_prefix(
+fn pack_top_prefix_pass(
     ctx: &TopPackContext<'_>,
     suffix_min_start: &[usize],
     suffix_max_end: &[usize],
+    require_hint: bool,
 ) -> (usize, String) {
     let m = ctx.top_indices.len();
     let (mut used_chars, mut used_bytes, mut picked_count) =
@@ -298,13 +487,29 @@ pub(super) fn try_pack_top_prefix(
         if used_chars + item.chars > ctx.char_budget || used_bytes + item.bytes > ctx.byte_budget {
             break;
         }
-        if let Some(f) = pick_top_level_omission_footer(
+        let next_start = suffix_min_start[k + 1];
+        let hint_mode = if can_advance_start_line(
+            ctx.symbols,
+            ctx.top_indices[..=k].iter().copied(),
+            ctx.current_start_line,
+            next_start,
+        ) {
+            StartLineHintMode::StartLine {
+                required: require_hint,
+            }
+        } else {
+            StartLineHintMode::NarrowOnly {
+                required: require_hint,
+            }
+        };
+        if let Some(f) = pick_top_level_omission_footer_inner(
             next_omitted,
-            suffix_min_start[k + 1],
+            next_start,
             suffix_max_end[k + 1],
             ctx.nested_total_count,
             ctx.char_budget - (used_chars + item.chars),
             ctx.byte_budget - (used_bytes + item.bytes),
+            hint_mode,
         ) {
             used_chars += item.chars;
             used_bytes += item.bytes;
@@ -315,4 +520,16 @@ pub(super) fn try_pack_top_prefix(
         }
     }
     (picked_count, chosen_footer)
+}
+
+pub(super) fn try_pack_top_prefix(
+    ctx: &TopPackContext<'_>,
+    suffix_min_start: &[usize],
+    suffix_max_end: &[usize],
+) -> (usize, String) {
+    let preferred = pack_top_prefix_pass(ctx, suffix_min_start, suffix_max_end, true);
+    if preferred.0 > 0 {
+        return preferred;
+    }
+    pack_top_prefix_pass(ctx, suffix_min_start, suffix_max_end, false)
 }

@@ -4,7 +4,7 @@ Tree-sitter 多语言 AST 解析与轻量结构大纲 crate（对应 `quick_outl
 
 ## 职责边界
 - 唯一允许引入 `tree-sitter-*` C 语法库的 crate，通过 `TreeSitterAstAnalyzer` 实现 `agyrs_core::AstAnalyzer`。
-- 负责 30 种格式（18 Tree-sitter + 12 轻量）的文件/目录大纲（含紧凑 `names` 视图与 `kinds` 过滤）、函数签名骨架、源码体裁剪、语法检查、注释/字符串噪声区间与静态导入提取。
+- 负责 30 种格式（18 Tree-sitter + 12 轻量）的文件/目录大纲（含紧凑 `names` 视图、`kinds` 过滤与文件 `startLine`/`endLine` 切片续翻）、函数签名骨架、源码体裁剪、语法检查、注释/字符串噪声区间与静态导入提取。
 
 ## 对外入口（`src/lib.rs`）
 - AST 提供者：`TreeSitterAstAnalyzer`。

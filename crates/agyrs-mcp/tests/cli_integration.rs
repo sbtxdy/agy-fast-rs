@@ -1159,3 +1159,99 @@ fn non_tty_missing_positionals_return_usage_error_instead_of_reading_stdin() {
         }
     }
 }
+
+#[test]
+fn outline_line_range_subcommand_and_validation() {
+    let ws = TempDirGuard::new("outline-line-range");
+    let root = ws.path();
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::write(
+        root.join("src/big.rs"),
+        "\
+pub fn alpha() {
+    let a = 1;
+}
+
+pub fn beta() {
+    let b = 2;
+}
+
+pub fn gamma() {
+    let g = 3;
+}
+",
+    )
+    .expect("write big.rs");
+
+    let sliced = run_bin(
+        &[
+            "outline",
+            "src/big.rs",
+            "--start-line",
+            "5",
+            "--end-line",
+            "8",
+        ],
+        Some(root),
+        None,
+    );
+    assert_eq!(
+        sliced.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&sliced)
+    );
+    let sliced_out = stdout_str(&sliced);
+    assert!(sliced_out.contains("L5-L8)"), "{sliced_out}");
+    assert!(sliced_out.contains("beta"), "{sliced_out}");
+    assert!(!sliced_out.contains("alpha"), "{sliced_out}");
+    assert!(!sliced_out.contains("gamma"), "{sliced_out}");
+
+    // Directory + --start-line fails cleanly with business error (exit 1).
+    let dir_err = run_bin(&["outline", "src", "--start-line", "1"], Some(root), None);
+    assert_eq!(dir_err.status.code(), Some(1));
+    assert!(
+        stderr_str(&dir_err).contains("only supports file paths, not directory"),
+        "{}",
+        stderr_str(&dir_err)
+    );
+
+    // Invalid CLI flag bounds and MCP camelCase flags return usage error (exit 2).
+    let zero_err = run_bin(
+        &["outline", "src/big.rs", "--start-line", "0"],
+        Some(root),
+        None,
+    );
+    assert_eq!(zero_err.status.code(), Some(2));
+
+    let inv_err = run_bin(
+        &[
+            "outline",
+            "src/big.rs",
+            "--start-line",
+            "10",
+            "--end-line",
+            "5",
+        ],
+        Some(root),
+        None,
+    );
+    assert_eq!(inv_err.status.code(), Some(2));
+    assert!(
+        stderr_str(&inv_err).contains("cannot be greater than --end-line"),
+        "{}",
+        stderr_str(&inv_err)
+    );
+
+    let camel_err = run_bin(
+        &["outline", "src/big.rs", "--startLine", "5"],
+        Some(root),
+        None,
+    );
+    assert_eq!(camel_err.status.code(), Some(2));
+    assert!(
+        stderr_str(&camel_err).contains("--start-line"),
+        "{}",
+        stderr_str(&camel_err)
+    );
+}

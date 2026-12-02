@@ -4,6 +4,7 @@ mod ast_analysis;
 mod audit_regressions;
 mod dir_and_kinds;
 mod lightweight;
+mod line_range;
 mod outline_enhancements;
 mod rich_filter_and_fields;
 mod tool_and_render;

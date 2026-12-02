@@ -324,7 +324,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "quick_outline",
         "description": format!(
-            "Fast AST/section outlines for files (>800L; 30 langs/formats; max {MAX_OUTLINES}) & dirs (auto names view, max {MAX_DIR_OUTLINE_FILES}). Supports view (auto|names|standard), kinds (e.g. struct,fn), filter (Parent.member/Parent::member), exportedOnly, signatures (compact type fields), includeBody, encoding & UTF-16 BOM. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
+            "AST outlines for files (>800L; 30 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds, filter (Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "inputSchema": {
             "type": "object",
@@ -339,6 +339,8 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
                 "view": { "type": "string", "enum": ["auto", "names", "standard"] },
                 "kinds": { "type": "string" },
                 "filter": { "type": "string" },
+                "startLine": { "type": "integer", "minimum": 1 },
+                "endLine": { "type": "integer", "minimum": 1 },
                 "exportedOnly": { "type": "boolean" },
                 "signatures": { "type": "boolean" },
                 "includeBody": { "type": "boolean" },

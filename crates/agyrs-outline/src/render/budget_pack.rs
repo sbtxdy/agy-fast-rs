@@ -90,6 +90,7 @@ pub(crate) enum RenderedSection {
         lazy_sigs: Option<LazySignatureSource>,
         full_text: String,
         is_filtered: bool,
+        current_start_line: Option<usize>,
     },
     Body {
         header: String,
@@ -202,6 +203,13 @@ fn build_hybrid_signature_items(symbols: &[FlatSymbol], compact: &[String]) -> O
     )
 }
 
+#[derive(Clone, Copy)]
+struct TopPackBudget {
+    chars: usize,
+    bytes: usize,
+    current_start_line: Option<usize>,
+}
+
 fn try_pack_all_top_for_items(
     header: &str,
     symbols: &[FlatSymbol],
@@ -209,9 +217,9 @@ fn try_pack_all_top_for_items(
     top_depth: usize,
     top_indices: &[usize],
     by_depth: &BTreeMap<usize, Vec<usize>>,
-    budget: (usize, usize),
+    budget: TopPackBudget,
 ) -> Option<String> {
-    let (char_budget, byte_budget) = budget;
+    let (char_budget, byte_budget) = (budget.chars, budget.bytes);
     let header_chars = header.chars().count();
     let header_bytes = header.len();
     let nested_total_count = symbols.len().saturating_sub(top_indices.len());
@@ -247,6 +255,7 @@ fn try_pack_all_top_for_items(
         header_bytes,
         char_budget,
         byte_budget,
+        current_start_line: budget.current_start_line,
     };
     try_pack_all_top_and_backfill_nested(&ctx, header, top_depth, by_depth, top_chars, top_bytes)
 }
@@ -258,6 +267,7 @@ fn pack_outline_to_budget(
     char_budget: usize,
     byte_budget: usize,
     is_filtered: bool,
+    current_start_line: Option<usize>,
 ) -> String {
     let mut by_depth: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (idx, sym) in symbols.iter().enumerate() {
@@ -273,7 +283,11 @@ fn pack_outline_to_budget(
     // 3) compact single-line signatures
     // 4) hybrid (exported compact, private bare)
     // 5) bare outline + explicit `[signatures omitted due to budget]` notice
-    let budget = (char_budget, byte_budget);
+    let budget = TopPackBudget {
+        chars: char_budget,
+        bytes: byte_budget,
+        current_start_line,
+    };
     let primary_items = build_formatted_items(symbols, sigs.formatted);
     if let Some(packed) = try_pack_all_top_for_items(
         header,
@@ -370,6 +384,7 @@ fn pack_outline_to_budget(
         header_bytes,
         char_budget,
         byte_budget,
+        current_start_line,
     };
 
     // Branch B0: Prioritize exported top-level APIs over private helpers.
@@ -608,6 +623,7 @@ pub(crate) fn assemble_budgeted_sections(
                 lazy_sigs,
                 full_text: _,
                 is_filtered,
+                current_start_line,
             } if char_sizes[idx] > char_budgets[idx] || byte_sizes[idx] > byte_budgets[idx] => {
                 let no_fields = lazy_sigs.as_ref().and_then(|lazy| {
                     formatted_items
@@ -626,6 +642,7 @@ pub(crate) fn assemble_budgeted_sections(
                     char_budgets[idx],
                     byte_budgets[idx],
                     *is_filtered,
+                    *current_start_line,
                 )
             }
             RenderedSection::Body {

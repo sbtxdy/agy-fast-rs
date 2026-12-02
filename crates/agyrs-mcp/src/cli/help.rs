@@ -61,6 +61,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --view <VIEW>            Output view: auto (default: standard for files, names for dirs) | names | standard\n\
                -k, --kinds <KINDS>      Filter by comma-separated symbol kinds (alias: --type; e.g. struct,enum,fn)\n\
                -f, --filter <STR>       Filter by name/detail, Parent.member/Parent::member, or /regex/\n\
+               --start-line <N>         Filter symbols overlapping lines >= N (1-based; files only)\n\
+               --end-line <N>           Filter symbols overlapping lines <= N (1-based; files only)\n\
                -e, --exported           Show exported/public symbols only\n\
                --no-exported            Include private/internal symbols (overrides directory exported default)\n\
                --signatures             API skeleton mode: docs, declaration signatures, and compact type fields\n\

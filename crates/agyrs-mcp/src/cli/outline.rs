@@ -2,8 +2,8 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, parse_encoding_flag, resolve_cli_cwd, split_flag, take_value,
-    unknown_option_error,
+    CliOutcome, CommonCliFlags, parse_encoding_flag, parse_int_flag, resolve_cli_cwd, split_flag,
+    take_value, unknown_option_error,
 };
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_outline::{
@@ -20,6 +20,8 @@ pub(crate) async fn run_outline_cli(
     let mut filter: Option<String> = None;
     let mut kinds: Vec<String> = Vec::new();
     let mut view: Option<OutlineRenderMode> = None;
+    let mut start_line: Option<usize> = None;
+    let mut end_line: Option<usize> = None;
     let mut exported_only: Option<bool> = None;
     let mut signatures = false;
     let mut include_body = false;
@@ -77,6 +79,14 @@ pub(crate) async fn run_outline_cli(
                     }
                 });
             }
+            "--start-line" => {
+                let raw = take_value(args, &mut i, inline_val, "--start-line")?;
+                start_line = Some(parse_int_flag(&raw, "--start-line", 1usize, usize::MAX)?);
+            }
+            "--end-line" => {
+                let raw = take_value(args, &mut i, inline_val, "--end-line")?;
+                end_line = Some(parse_int_flag(&raw, "--end-line", 1usize, usize::MAX)?);
+            }
             "-e" | "--exported" | "--exported-only" => exported_only = Some(true),
             "--no-exported" => exported_only = Some(false),
             "--signatures" => signatures = true,
@@ -127,6 +137,8 @@ pub(crate) async fn run_outline_cli(
                 paths,
                 filter: None,
                 kinds: None,
+                start_line: None,
+                end_line: None,
                 exported_only: None,
                 mode: OutlineRenderMode::Auto,
                 precedence_note: None,
@@ -142,6 +154,19 @@ pub(crate) async fn run_outline_cli(
     }
     if !kinds.is_empty() {
         request.kinds = Some(kinds);
+    }
+    if let Some(s) = start_line {
+        request.start_line = Some(s);
+    }
+    if let Some(e) = end_line {
+        request.end_line = Some(e);
+    }
+    if let (Some(s), Some(e)) = (request.start_line, request.end_line)
+        && s > e
+    {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: --start-line ({s}) cannot be greater than --end-line ({e})."
+        )));
     }
     if let Some(exp) = exported_only {
         request.exported_only = Some(exp);

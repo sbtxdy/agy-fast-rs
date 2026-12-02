@@ -54,6 +54,7 @@ fn collect_names_by_kind(
 pub(crate) fn format_names_section(
     display_path: &str,
     line_count: usize,
+    range_label: Option<&str>,
     symbols: &[FlatSymbol],
     include_nested_matches: bool,
 ) -> Option<String> {
@@ -63,7 +64,10 @@ pub(crate) fn format_names_section(
     }
 
     let mut lines = Vec::with_capacity(groups.len() + 1);
-    lines.push(format!("## {display_path} ({line_count}L)"));
+    match range_label {
+        Some(label) => lines.push(format!("## {display_path} ({line_count}L, {label})")),
+        None => lines.push(format!("## {display_path} ({line_count}L)")),
+    }
     for (kind, names) in groups {
         if names.len() > MAX_NAMES_PER_KIND_LINE {
             let shown = names[..MAX_NAMES_PER_KIND_LINE].join(", ");

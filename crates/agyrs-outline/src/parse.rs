@@ -1,5 +1,6 @@
 //! JSON argument parsing and strict schema validation for `quick_outline`.
 
+use crate::render::filter::LineRange;
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{
     PathListOptions, collect_unknown_key_errors, describe_value_type, format_unknown_keys_error,
@@ -28,6 +29,8 @@ pub struct QuickOutlineRequest {
     pub paths: Vec<String>,
     pub filter: Option<String>,
     pub kinds: Option<Vec<String>>,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
     pub exported_only: Option<bool>,
     pub mode: OutlineRenderMode,
     pub precedence_note: Option<&'static str>,
@@ -185,6 +188,8 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         "paths",
         "filter",
         "kinds",
+        "startLine",
+        "endLine",
         "exportedOnly",
         "view",
         "signatures",
@@ -199,6 +204,11 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         ("kind", "kinds"),
         ("type", "kinds"),
         ("types", "kinds"),
+        ("start_line", "startLine"),
+        ("end_line", "endLine"),
+        ("fromLine", "startLine"),
+        ("toLine", "endLine"),
+        ("lines", "startLine"),
     ];
     let unknown = collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, EXTRA_ALLOWED, ALIAS_HINTS, "");
     if !unknown.is_empty() {
@@ -241,6 +251,12 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
 
     let max_chars =
         parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
+    let start_line =
+        parse_strict_optional_usize(obj.get("startLine"), "startLine").map_err(ToolOutput::err)?;
+    let end_line =
+        parse_strict_optional_usize(obj.get("endLine"), "endLine").map_err(ToolOutput::err)?;
+    LineRange::from_bounds(start_line, end_line)
+        .map_err(|err| ToolOutput::err(format!("Error: {err}")))?;
     let exported_only = parse_strict_optional_bool(obj.get("exportedOnly"), "exportedOnly")
         .map_err(ToolOutput::err)?;
     let signatures = parse_strict_optional_bool(obj.get("signatures"), "signatures")
@@ -284,6 +300,8 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         paths,
         filter,
         kinds,
+        start_line,
+        end_line,
         exported_only,
         mode,
         precedence_note,
