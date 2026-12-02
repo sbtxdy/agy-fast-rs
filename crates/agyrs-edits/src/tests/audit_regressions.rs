@@ -110,6 +110,77 @@ async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn external_unc_paths_rejected_lexically_without_smb_stat() {
+    let dir = TestDir::new("unc-lexical-guard");
+    let local = dir.path().join("ok.txt");
+    fs::write(&local, "v = 1\n").expect("seed ok.txt");
+
+    // RFC 5737 TEST-NET-1 blackhole IP: any real SMB stat/canonicalize would stall for many seconds.
+    let blackhole_file = r"\\192.0.2.1\share\secret.txt";
+    let blackhole_dir = r"\\192.0.2.1\share\dir";
+    let start = std::time::Instant::now();
+
+    let edit_out = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": blackhole_file, "create": "nope\n" }]
+        }),
+        dir.path(),
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        edit_out.is_error
+            && edit_out.text.contains("outside workspace cwd")
+            && edit_out.text.contains("[effects: none]"),
+        "expected lexical UNC rejection for path, got: {}",
+        edit_out.text
+    );
+
+    let rename_out = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": "ok.txt", "renameTo": blackhole_file }]
+        }),
+        dir.path(),
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        rename_out.is_error && rename_out.text.contains("outside workspace cwd"),
+        "expected lexical UNC rejection for renameTo, got: {}",
+        rename_out.text
+    );
+
+    let verify_out = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": "ok.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }],
+            "verify": { "command": "echo hi", "cwd": blackhole_dir }
+        }),
+        dir.path(),
+        default_cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        verify_out.is_error
+            && verify_out
+                .text
+                .contains("'verify.cwd' cannot escape workspace cwd"),
+        "expected lexical UNC rejection for verify.cwd, got: {}",
+        verify_out.text
+    );
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "external UNC rejection must stay lexical without SMB stat stalls (elapsed {:?})",
+        start.elapsed()
+    );
+    assert_eq!(fs::read_to_string(&local).expect("read"), "v = 1\n");
+}
+
 #[tokio::test]
 async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
     assert!(parse_outside_cwd_env_value("1"));

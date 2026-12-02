@@ -260,6 +260,32 @@ pub fn is_windows_drive_relative_path(p: &str) -> bool {
         && (b.len() == 2 || (b[2] != b'\\' && b[2] != b'/'))
 }
 
+pub fn is_windows_unc_path(path: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let starts_double_sep =
+        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
+    if !starts_double_sep || bytes[2] == b'\\' || bytes[2] == b'/' {
+        return false;
+    }
+    if (bytes[2] == b'?' || bytes[2] == b'.')
+        && bytes.len() >= 4
+        && (bytes[3] == b'\\' || bytes[3] == b'/')
+    {
+        let rest = &path[4..];
+        return rest
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC"))
+            && matches!(rest.as_bytes().get(3), Some(b'\\' | b'/'));
+    }
+    true
+}
+
 pub fn is_windows_reserved_device_path(file_path: &str) -> bool {
     if !cfg!(windows) {
         return false;
@@ -281,10 +307,12 @@ pub fn is_windows_reserved_device_path(file_path: &str) -> bool {
         let cleaned = no_stream.trim_end_matches(['.', ' ']);
         let stem = cleaned.split('.').next().unwrap_or(cleaned);
         let lower = stem.to_ascii_lowercase();
-        let reserved = matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
-            || (lower.len() == 4
-                && (lower.starts_with("com") || lower.starts_with("lpt"))
-                && matches!(lower.as_bytes()[3], b'1'..=b'9'));
+        let reserved = matches!(
+            lower.as_str(),
+            "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+        ) || (lower.len() == 4
+            && (lower.starts_with("com") || lower.starts_with("lpt"))
+            && matches!(lower.as_bytes()[3], b'1'..=b'9'));
         if reserved {
             return true;
         }
@@ -731,7 +759,15 @@ mod tests {
             assert!(is_windows_reserved_device_path("C:\\repo\\CON.txt"));
             assert!(is_windows_reserved_device_path("D:CON.txt"));
             assert!(is_windows_reserved_device_path("nul"));
+            assert!(is_windows_reserved_device_path("C:\\repo\\CONIN$"));
+            assert!(is_windows_reserved_device_path("C:\\repo\\conout$.log"));
             assert!(!is_windows_reserved_device_path("C:\\repo\\config.ts"));
+            assert!(is_windows_unc_path(r"\\server\share\repo"));
+            assert!(is_windows_unc_path("//server/share/repo"));
+            assert!(is_windows_unc_path(r"\\?\UNC\server\share\file"));
+            assert!(!is_windows_unc_path(r"\\?\C:\repo\file"));
+            assert!(!is_windows_unc_path(r"\\.\pipe\demo"));
+            assert!(!is_windows_unc_path(r"C:\repo\file"));
             assert!(is_windows_drive_relative_path("C:foo"));
             assert!(is_windows_drive_relative_path("\\foo"));
             assert!(is_windows_drive_relative_path("/foo/bar"));

@@ -19,7 +19,9 @@ use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
     compute_max_verify_chars_upper,
 };
-use agyrs_core::paths::{resolve_checked_path, to_posix_path, validate_existing_dir};
+use agyrs_core::paths::{
+    is_windows_unc_path, resolve_checked_path, to_posix_path, validate_existing_dir,
+};
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -379,6 +381,17 @@ pub(crate) fn prepare_request_batch(
                 }
             };
             if !allow_outside_cwd {
+                if is_windows_unc_path(&resolved.to_string_lossy())
+                    && !is_path_within_dir(&resolved, &norm_base)
+                {
+                    let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+                    return Err(clamp_output_to_bytes(
+                        ToolOutput::err(format!(
+                            "Validation failed (0 files modified) [effects: none]:\n- Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}). Pass a directory inside 'cwd', or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+                        )),
+                        max_bytes,
+                    ));
+                }
                 let canon_verify = canonicalize_target_path(&resolved);
                 let canon_ok = is_path_within_dir(&canon_verify, &canon_base);
                 let lexical_ok =

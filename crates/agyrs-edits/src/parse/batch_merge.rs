@@ -6,8 +6,8 @@ use crate::commit::fs_ops::{
 };
 use crate::types::{FileEditInput, MergedEditEntry};
 use agyrs_core::paths::{
-    is_windows_reserved_device_path, normalize_lexical, rel_posix_under, resolve_checked_path,
-    to_posix_path,
+    is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical, rel_posix_under,
+    resolve_checked_path, to_posix_path,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -126,6 +126,18 @@ fn resolve_safe_paths(
         let dev_verb = if is_rename { "rename into" } else { "access" };
         return Err(format!(
             "{rel_path}: refusing to {dev_verb} Windows reserved device name path"
+        ));
+    }
+    // Fail closed lexically before any symlink_metadata/canonicalize I/O on external UNC shares
+    // so out-of-workspace SMB paths never trigger network stalls or NTLM auth probes.
+    if let Some(bound) = boundary
+        && is_windows_unc_path(&abs_path.to_string_lossy())
+        && !is_path_within_dir(abs_path, bound.norm)
+    {
+        let verb = if is_rename { "rename into" } else { "modify" };
+        let cwd_display = to_posix_path(&bound.norm.to_string_lossy());
+        return Err(format!(
+            "{rel_path}: refusing to {verb} outside workspace cwd ({cwd_display}). Pass 'cwd' pointing to the target workspace, or set AGYRS_ALLOW_OUTSIDE_CWD=1 to allow cross-workspace writes."
         ));
     }
     let is_leaf_symlink = fs::symlink_metadata(abs_path).is_ok_and(|m| m.file_type().is_symlink());
