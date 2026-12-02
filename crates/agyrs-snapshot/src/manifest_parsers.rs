@@ -78,10 +78,19 @@ pub(crate) fn parse_package_json(raw: &str, prefix: &str) -> Option<String> {
 }
 
 pub(crate) fn parse_pyproject_toml(raw: &str, prefix: &str) -> String {
+    const PYPROJECT_TOOLS: [(&str, &str); 6] = [
+        ("tool.pytest", "pytest"),
+        ("tool.ruff", "ruff"),
+        ("tool.mypy", "mypy"),
+        ("tool.ty", "ty"),
+        ("tool.poetry", "poetry"),
+        ("tool.uv", "uv"),
+    ];
+
     let mut section = String::new();
     let mut pkg_name: Option<String> = None;
     let mut tools = Vec::new();
-    let mut seen_tools = [false; 5];
+    let mut seen_tools = [false; PYPROJECT_TOOLS.len()];
 
     for line in raw.lines() {
         let cleaned = strip_toml_comment(line).trim();
@@ -89,24 +98,21 @@ pub(crate) fn parse_pyproject_toml(raw: &str, prefix: &str) -> String {
             continue;
         }
         if let Some(inner) = cleaned.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if inner.starts_with('[') && inner.ends_with(']') {
+            let table_name = if let Some(array_table) =
+                inner.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            {
                 section.clear();
-                continue;
-            }
-            if !inner.starts_with('[') {
+                array_table.trim()
+            } else if !inner.starts_with('[') {
                 section = inner.trim().to_string();
-                for (idx, (prefix_key, label)) in [
-                    ("tool.pytest", "pytest"),
-                    ("tool.ruff", "ruff"),
-                    ("tool.mypy", "mypy"),
-                    ("tool.poetry", "poetry"),
-                    ("tool.uv", "uv"),
-                ]
-                .iter()
-                .enumerate()
-                {
+                section.as_str()
+            } else {
+                continue;
+            };
+            if !table_name.starts_with('[') {
+                for (idx, (prefix_key, label)) in PYPROJECT_TOOLS.iter().enumerate() {
                     if !seen_tools[idx]
-                        && section
+                        && table_name
                             .strip_prefix(prefix_key)
                             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
                     {
@@ -190,5 +196,23 @@ mod tests {
             parse_go_mod("module github.com/acme/demo\n\ngo 1.22\n", ""),
             "go.mod (github.com/acme/demo)"
         );
+    }
+
+    #[test]
+    fn parses_pyproject_ty_sections_without_false_prefix_matches() {
+        let py_ty = "[project]\nname = \"typed-app\"\n[tool.ty]\n[tool.ty.rules]\n[tool.typer]\n[tool.uv]\n";
+        assert_eq!(
+            parse_pyproject_toml(py_ty, ""),
+            "pyproject.toml (typed-app; ty, uv)"
+        );
+
+        let py_ty_overrides = "[project]\ndynamic = [\"name\"]\n[[project.authors]]\nname = \"Bob\"\n[[tool.ty.overrides]]\n";
+        assert_eq!(
+            parse_pyproject_toml(py_ty_overrides, ""),
+            "pyproject.toml (ty)"
+        );
+
+        let py_similar = "[project]\nname = \"cli\"\n[tool.typer]\n[tool.typedoc]\n";
+        assert_eq!(parse_pyproject_toml(py_similar, ""), "pyproject.toml (cli)");
     }
 }
