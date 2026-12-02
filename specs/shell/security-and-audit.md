@@ -50,9 +50,11 @@
   - `win32::tcp::tests::enumerates_and_identifies_ephemeral_loopback_listener`
   - `win32::reparse::tests::parses_v3_app_exec_link_payload`
   - `win32::registry::tests::expands_environment_strings_and_preserves_plain_paths`
-- [x] **全局设置布尔解析、凭据名白名单、错误码与路径词法边界**：
+- [x] **全局设置布尔解析、凭据名白名单、URL 内嵌凭据值脱敏、错误码与路径词法边界**：
   - `shared::settings::tests::parses_bools_symmetrically`
   - `shared::credentials::tests::filters_known_secret_patterns_and_allows_safe_cloud_config`
+  - `shared::credentials::tests::detects_url_embedded_credentials_without_false_positives`
+  - `env::child_env::tests::scrubs_url_credential_values_and_dev_tokens_without_touching_safe_names`
   - `shared::error_code::tests::serializes_as_screaming_snake_case`
   - `shared::win_path::tests::handles_non_ascii_utf8_msys_and_device_prefix_matrix_without_panicking`
   - `tests/shell-blackbox/run.mjs`（Case 4、Case 11）

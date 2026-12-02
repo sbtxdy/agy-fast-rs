@@ -51,6 +51,7 @@
 - [x] **失败智能提示与非改写路径告警**：
   - `exec::failure_hint::tests::diagnoses_windows_dll_init_and_msys_shared_section_crashes`
   - `exec::failure_hint::tests::diagnoses_store_python_wsl_crlf_and_encoding_override`
+  - `exec::failure_hint::tests::diagnoses_access_denied_os_error_5_with_av_and_icacls_guidance`
   - `exec::runner::tests::launch_reports_enoent_and_invalidates_missing_executable`
   - `exec::pathconv::tests::warns_when_direct_cmd_switch_conflicts_with_session_pathconv`
 - [x] **WSL 2 会话级常驻守卫协议（含 `CWD` 探测后复位 `/` 防锁目录）、崩溃回退与超时清理**：

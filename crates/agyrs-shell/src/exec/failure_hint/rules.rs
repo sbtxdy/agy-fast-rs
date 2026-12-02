@@ -53,8 +53,10 @@ static LISTENER_OP_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static ACCESS_DENIED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bEACCES\b|(?i:Access is denied|Permission denied|拒绝访问|对路径的访问被拒绝)")
-        .expect("valid access denied regex")
+    Regex::new(
+        r"\bEACCES\b|(?i:\b(?:WinError|os error) 5\b|Access is denied|Permission denied|拒绝访问|对路径的访问被拒绝)",
+    )
+    .expect("valid access denied regex")
 });
 
 static PATH_TOO_LONG_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -212,7 +214,7 @@ pub(super) fn match_permission_lock_path_hint(
 
     if ACCESS_DENIED_RE.is_match(detail) {
         return Some(
-            "Windows refused access to that path. Check the file's permissions and whether the directory is protected."
+            "Windows refused access to that path. Check file/directory permissions, whether antivirus blocked execution, or if the directory carries a Low Mandatory Level integrity label (inspect with icacls)."
                 .to_string(),
         );
     }

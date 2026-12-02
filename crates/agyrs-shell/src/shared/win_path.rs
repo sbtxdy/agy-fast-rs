@@ -246,6 +246,24 @@ pub fn remove_file_with_retry(path: &std::path::Path) -> std::io::Result<()> {
     })
 }
 
+/// Returns `true` if `meta` (from `fs::symlink_metadata`) represents a symlink or Windows NTFS
+/// reparse point (including directory junctions created via `mklink /J`).
+pub fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

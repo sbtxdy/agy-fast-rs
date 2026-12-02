@@ -306,3 +306,25 @@ fn detects_only_long_standalone_sleep_commands() {
     ));
     assert!(!is_long_standalone_sleep("sleep 30", Runtime::Python));
 }
+
+#[tokio::test]
+async fn diagnoses_access_denied_os_error_5_with_av_and_icacls_guidance() {
+    let ctx = base_ctx("cargo test", "error: failed to run binary (os error 5)\n");
+    let hint = diagnose_failure_hint(&ctx).expect("os error 5 should match access denied hint");
+    assert!(hint.contains("antivirus"));
+    assert!(hint.contains("Low Mandatory Level"));
+    assert!(hint.contains("icacls"));
+
+    let spawn_err = io::Error::from_raw_os_error(5);
+    let desc = describe_spawn_failure(
+        &spawn_err,
+        Path::new(r"C:\work"),
+        Path::new(r"C:\Git\usr\bin\bash.exe"),
+        Runtime::Bash,
+        false,
+    )
+    .await;
+    assert!(desc.hint.contains("os error 5"));
+    assert!(desc.hint.contains("antivirus"));
+    assert!(desc.hint.contains("icacls"));
+}

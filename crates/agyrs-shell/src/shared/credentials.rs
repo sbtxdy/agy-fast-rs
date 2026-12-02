@@ -47,18 +47,23 @@ const EXPLICIT_SECRET_NAMES: &[&str] = &[
 ];
 
 static SECRET_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(^|_)(API_?KEYS?|TOKENS?|SECRETS?|PASSWORDS?|PASSWD|CREDENTIALS?|PRIVATE_?KEYS?|CLIENT_?SECRETS?|DATABASE_URL|REDIS_URL)($|_)")
+    Regex::new(r"(^|_)(API_?KEYS?|TOKENS?|SECRETS?|PASSWORDS?|PASSWD|CREDENTIALS?|PRIVATE_?KEYS?|CLIENT_?SECRETS?|DATABASE_URL|REDIS_URL|PAT|AUTH|OAUTH)($|_)")
         .expect("valid static secret name regex")
 });
 
 static SECRET_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|_)PASS$|PASSPHRASE|(?:PASSWORD|PASSWD|APIKEY|AUTHTOKEN|ACCESSTOKEN|REFRESHTOKEN|CLIENTSECRET|PRIVATEKEY)$")
+    Regex::new(r"(?:^|_)PASS$|_PWD$|PASSPHRASE|(?:PASSWORD|PASSWD|APIKEY|AUTHTOKEN|ACCESSTOKEN|REFRESHTOKEN|CLIENTSECRET|PRIVATEKEY)$")
         .expect("valid static secret suffix regex")
 });
 
 static SECRET_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(AWS|OPENAI|ANTHROPIC|GEMINI|GOOGLE|GCP|AZURE|DEEPSEEK|COHERE|MISTRAL|GROQ|PERPLEXITY|REPLICATE|HF)_")
         .expect("valid static secret prefix regex")
+});
+
+static URL_CREDENTIALS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^ \t\r\n'"/?#@]+@[^ \t\r\n'"/?#]+"#)
+        .expect("valid static URL credentials regex")
 });
 
 fn to_screaming_snake(name: &str) -> String {
@@ -100,6 +105,10 @@ pub fn is_credential_name(name: &str) -> bool {
         || SECRET_PREFIX_RE.is_match(&upper)
 }
 
+pub fn has_url_credentials(value: &str) -> bool {
+    value.contains("://") && value.contains('@') && URL_CREDENTIALS_RE.is_match(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,8 +130,38 @@ mod tests {
         assert!(is_credential_name("SESSION_COOKIE"));
         assert!(is_credential_name("PROXY_AUTHORIZATION"));
         assert!(is_credential_name("myAuthToken"));
+        assert!(is_credential_name("GITHUB_PAT"));
+        assert!(is_credential_name("NPM_CONFIG__AUTH"));
+        assert!(is_credential_name("OAUTH_CLIENT_ID"));
+        assert!(is_credential_name("DB_PWD"));
+        assert!(!is_credential_name("GIT_AUTHOR_NAME"));
+        assert!(!is_credential_name("GIT_AUTHOR_EMAIL"));
+        assert!(!is_credential_name("NODE_PATH"));
+        assert!(!is_credential_name("PATHEXT"));
+        assert!(!is_credential_name("PWD"));
+        assert!(!is_credential_name("OLDPWD"));
         assert!(!is_credential_name("COOKIE_DOMAIN"));
         assert!(!is_credential_name("AWS_REGION"));
         assert!(!is_credential_name("OPENAI_MODEL"));
+    }
+
+    #[test]
+    fn detects_url_embedded_credentials_without_false_positives() {
+        assert!(has_url_credentials("http://user:pass@proxy.internal:8080"));
+        assert!(has_url_credentials(
+            "postgres://admin:s3cr3t@db.local:5432/app"
+        ));
+        assert!(has_url_credentials(
+            "https://ghp_token@github.com/org/repo.git"
+        ));
+        assert!(!has_url_credentials("http://proxy.internal:8080"));
+        assert!(!has_url_credentials(
+            "https://example.com/users/alice@example.com"
+        ));
+        assert!(!has_url_credentials(
+            "https://example.com?email=alice@example.com"
+        ));
+        assert!(!has_url_credentials("alice@example.com"));
+        assert!(!has_url_credentials("mailto:alice@example.com"));
     }
 }

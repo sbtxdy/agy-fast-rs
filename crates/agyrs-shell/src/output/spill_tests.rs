@@ -280,3 +280,53 @@ fn remove_file_with_retry_recovers_from_transient_windows_sharing_lock() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clean_spill_dir_refuses_symlink_or_junction_root() {
+    let base = temp_test_dir("spill-link-root");
+    let target = base.join("real-target");
+    let link = base.join("link-spill");
+    fs::create_dir_all(&target).unwrap();
+
+    let now = now_epoch_ms();
+    let dead_pid = std::process::id().saturating_add(300_000);
+    let victim = target.join(format!("{dead_pid}-{now}-feedface.log"));
+    fs::write(&victim, b"must-not-be-deleted").unwrap();
+
+    #[cfg(windows)]
+    let created = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&target, &link).is_ok();
+
+    if created {
+        let report = clean_spill_dir_at_with(
+            &link,
+            true,
+            now + SPILL_MAX_AGE_MS + 60_000,
+            0,
+            |_| false,
+            |_| None,
+        );
+        assert_eq!(report.removed, 0);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.message.contains("symlinked or reparse")),
+            "expected symlink/reparse rejection, got: {:?}",
+            report.errors
+        );
+        assert!(
+            victim.exists(),
+            "spill GC must never follow a symlinked or junction root directory"
+        );
+        let _ = fs::remove_dir(&link);
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

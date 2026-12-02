@@ -70,6 +70,12 @@ fn is_name_too_long_spawn_error(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(206)) || err.to_string().contains("ENAMETOOLONG")
 }
 
+fn is_access_denied_spawn_error(err: &io::Error) -> bool {
+    // Win32 ERROR_ACCESS_DENIED (5), ERROR_VIRUS_INFECTED (225), ERROR_VIRUS_DELETED (226).
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 225 | 226))
+}
+
 /// Produce a bounded diagnostic detail & repair hint when spawning a child process fails.
 ///
 /// On `ENOENT` / Win32 path-not-found errors, concurrently re-checks `cwd` and `executable`
@@ -94,6 +100,13 @@ pub async fn describe_spawn_failure(
         return SpawnFailureDescription {
             detail: format!("{raw_msg}\nWrite the command to a script file and execute that file instead."),
             hint: "The command line is too long for Windows (32767 characters). Write it to a script file and execute that file instead.".to_string(),
+        };
+    }
+
+    if is_access_denied_spawn_error(err) {
+        return SpawnFailureDescription {
+            detail: raw_msg,
+            hint: "The executable could not be started due to Windows access denial (os error 5 / AV block). Verify permissions, check antivirus quarantine/exclusions, and inspect directory integrity labels (Low Mandatory Level) with icacls.".to_string(),
         };
     }
 

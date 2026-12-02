@@ -5,7 +5,7 @@
 use super::detect::{BashDetection, is_windowsapps_dir};
 use super::registry_path::{missing_registry_path_entries_for_process, normalize_path_dir_key};
 use super::windows_tools::{cmd_executable_from, system32_dir_from};
-use crate::shared::credentials::is_credential_name;
+use crate::shared::credentials::{has_url_credentials, is_credential_name};
 use crate::shared::settings::{
     DEFAULT_PATHEXT, SETTING_DESCRIPTIONS, is_pathconv_enabled_from, parse_bool_str,
 };
@@ -296,7 +296,10 @@ pub fn build_child_env_from(
         {
             continue;
         }
-        if scrub_enabled && !preserve_set.contains(&upper) && is_credential_name(k) {
+        if scrub_enabled
+            && !preserve_set.contains(&upper)
+            && (is_credential_name(k) || has_url_credentials(v))
+        {
             if scrubbed_seen.insert(upper) {
                 scrubbed_credentials.push(k.clone());
             }

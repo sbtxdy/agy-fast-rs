@@ -2,7 +2,7 @@
 //! `.log` and script files.
 
 use crate::shared::limits::SPILL_TOTAL_CAP_BYTES;
-use crate::shared::win_path::{remove_file_with_retry, retry_sharing};
+use crate::shared::win_path::{is_symlink_or_reparse_point, remove_file_with_retry, retry_sharing};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -560,7 +560,7 @@ fn clean_spill_dir_at_with_policy<FAlive: Fn(u32) -> bool, FStart: Fn(u32) -> Op
         errors: Vec::new(),
     };
 
-    let dir_meta = match fs::metadata(dir) {
+    let dir_meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return report,
         Err(e) => {
@@ -568,6 +568,10 @@ fn clean_spill_dir_at_with_policy<FAlive: Fn(u32) -> bool, FStart: Fn(u32) -> Op
             return report;
         }
     };
+    if is_symlink_or_reparse_point(&dir_meta) {
+        report.push_error(dir, "refusing to clean symlinked or reparse spill dir");
+        return report;
+    }
     if !dir_meta.is_dir() {
         report.push_error(dir, "spill directory is not a directory");
         return report;

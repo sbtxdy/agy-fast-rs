@@ -120,6 +120,53 @@ fn scrubs_credentials_only_when_enabled_and_honors_preserve_and_public_names() {
 }
 
 #[test]
+fn scrubs_url_credential_values_and_dev_tokens_without_touching_safe_names() {
+    let host = vec![
+        pair("AGYRS_SHELL_SCRUB_ENV", "1"),
+        pair("AGYRS_SHELL_PRESERVE_ENV", "KEPT_PROXY"),
+        pair("HTTP_PROXY", "http://alice:s3cr3t@proxy.corp:8080"),
+        pair("HTTPS_PROXY", "http://proxy.corp:8080"),
+        pair("KEPT_PROXY", "http://bob:pw@proxy.corp:8080"),
+        pair("CUSTOM_DSN", "postgres://admin:pw@db.internal:5432/app"),
+        pair("GITHUB_PAT", "ghp_secret"),
+        pair("NPM_CONFIG__AUTH", "base64-auth"),
+        pair("DB_PWD", "db-secret"),
+        pair("GIT_AUTHOR_NAME", "Alice"),
+        pair("NODE_PATH", r"C:\node_modules"),
+        pair("PWD", r"D:\repo"),
+    ];
+    let built = build_child_env_from(&host, None, None, false);
+
+    assert_eq!(built.get("HTTP_PROXY"), None);
+    assert_eq!(built.get("CUSTOM_DSN"), None);
+    assert_eq!(built.get("GITHUB_PAT"), None);
+    assert_eq!(built.get("NPM_CONFIG__AUTH"), None);
+    assert_eq!(built.get("DB_PWD"), None);
+    for key in [
+        "HTTP_PROXY",
+        "CUSTOM_DSN",
+        "GITHUB_PAT",
+        "NPM_CONFIG__AUTH",
+        "DB_PWD",
+    ] {
+        assert!(
+            built.scrubbed_credentials.iter().any(|n| n == key),
+            "expected {key} in scrubbed_credentials: {:?}",
+            built.scrubbed_credentials
+        );
+    }
+
+    assert_eq!(built.get("HTTPS_PROXY"), Some("http://proxy.corp:8080"));
+    assert_eq!(
+        built.get("KEPT_PROXY"),
+        Some("http://bob:pw@proxy.corp:8080")
+    );
+    assert_eq!(built.get("GIT_AUTHOR_NAME"), Some("Alice"));
+    assert_eq!(built.get("NODE_PATH"), Some(r"C:\node_modules"));
+    assert_eq!(built.get("PWD"), Some(r"D:\repo"));
+}
+
+#[test]
 fn inserts_companion_dirs_before_system32_and_demotes_windowsapps_behind_real_python() {
     let det = BashDetection {
         path: PathBuf::from(r"C:\Git\usr\bin\bash.exe"),

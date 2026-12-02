@@ -57,6 +57,7 @@
   - `output::spill::tests::clean_spill_dir_enforces_multi_session_global_cap_protecting_live_owners`
   - `output::spill::tests::remove_file_with_retry_recovers_from_transient_windows_sharing_lock`
   - `output::spill::tests::background_orphan_spill_gc_skips_current_pid_and_reclaims_dead_owner`
+  - `output::spill::tests::clean_spill_dir_refuses_symlink_or_junction_root`
 
 ## 5. 明确不做什么（Non-Goals）
 
