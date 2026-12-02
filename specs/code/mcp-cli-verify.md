@@ -11,7 +11,7 @@
 - **MCP Schema 字节预算（由 `contract_tests` 硬校验，含 4-hint `ToolAnnotations`）**：
   - Eager 工具：`batch_search <= 1680 B`、`apply_edits <= 1770 B`（含 `verify` 字符串/对象双形态定义）（Eager 总计 `<= 3450 B`）。
   - Lazy 工具：`quick_outline <= 990 B`、`diff_impact <= 760 B`、`dep_graph <= 840 B`（Lazy 总计 `<= 2550 B`）。
-- **启动速度与无挂死退出**：`--version`、`--help` 与参数用法错误完全不初始化 Tokio；CLI 与 `session-start` 刷新输出后立即退出；`session-start` 严格 `<= 2,800 B` UTF-8（`MAX_SNAPSHOT_BYTES`）且 Git 超时默认 `800 ms`（`DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS`）。
+- **启动速度与无挂死退出**：`--version`、`--build-info`、`--help` 与参数用法错误完全不初始化 Tokio；`--build-info` 输出含 `name`/`version`/`git_sha`/`git_dirty`/`profile`/`target` 的编译期来源 JSON（保持 `--version` 纯 semver 契约）；CLI 与 `session-start` 刷新输出后立即退出；`session-start` 严格 `<= 2,800 B` UTF-8（`MAX_SNAPSHOT_BYTES`）且 Git 超时默认 `800 ms`（`DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS`）。
 - **校验日志捕获与原样保留**：`agyrs-verify` 捕获上限 `8 MiB`（`VERIFY_MAX_CAPTURE_BYTES`），缺省注入 `CI=1 NO_COLOR=1`；短通过日志（`<= 20` 行且 `<= 2,000` 字符）原样保留（`PassVerbatim`）。
 
 ## 3. 使用场景（User Stories）
@@ -27,7 +27,7 @@
   - 挂钩测试：`agyrs-mcp::contract_tests::registry_tools_filter_and_cli_help_stay_aligned`、`agyrs-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants`、`agyrs-mcp::contract_tests::mcp_schema_fields_are_covered_by_cli_help`、`agyrs-mcp::contract_tests::mcp_schema_byte_budgets_stay_bounded`、`agyrs-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly`、`agyrs-mcp::contract_tests::mcp_tools_expose_complete_annotations_and_read_only_filter`
 - **双纪元 MCP `2026-07-28` 协议与 `--workspace`**：向下兼容 2025-era `initialize` 零破坏，同时支持 MCP `2026-07-28` 的 `server/discover`（顺序执行并带 `supportedVersions`/`resultType`/`ttlMs`/`cacheScope`）、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]` 解析与未知版本 `-32022`（附 `data: { supported, requested }`）、结果装饰（`resultType: "complete"`，静态目录/技能资源 `cacheScope: "public"`，动态 `agyrs://snapshot` 设 `cacheScope: "private"` 与 `ttlMs: 0`）；`2026-07-28` 模式下禁止反向发起 `roots/list`，并支持 `--workspace <DIR>` / `AGYRS_WORKSPACE` 指定默认工作区。
   - 挂钩测试：`agyrs-mcp::protocol::tests::supports_mcp_2026_07_28_discover_stateless_meta_caching_and_no_roots`
-- **运行时形态、立即退出与可选 IPC 桥接不变量**：同步 `fn main()` 对 `--version`/`--help`/`schema`/用法错误零 Tokio 启动；`session-start` 与 CLI 子命令用 `current_thread` + 本地回退 `workspace_engine: None`；`mcp` 用有界 `multi_thread`（`2..=8` 线程）+ `WorkspaceEngine::global()`；退出前先排空可选 IPC 在途任务并刷新 stdio，再调 `std::process::exit(...)`。
+- **运行时形态、立即退出与可选 IPC 桥接不变量**：同步 `fn main()` 对 `--version`/`--build-info`/`--help`/`schema`/用法错误零 Tokio 启动；`session-start` 与 CLI 子命令用 `current_thread` + 本地回退 `workspace_engine: None`；`mcp` 用有界 `multi_thread`（`2..=8` 线程）+ `WorkspaceEngine::global()`；退出前先排空可选 IPC 在途任务并刷新 stdio，再调 `std::process::exit(...)`。
   - 挂钩测试：`agyrs-mcp::help_version_and_unknown_subcommand_exit_codes`（`crates/agyrs-mcp/tests/cli_integration.rs`）、`agyrs-mcp::verify_pass_and_fail_exit_codes`（`crates/agyrs-mcp/tests/cli_integration.rs`）、`node tests/run-blackbox-stress.mjs`（`S1`、`S8`、`S12`）
 - **单源 CLI Schema 自省（`agyrs schema`）**：零 Tokio 同步读取 `TOOL_SPECS` 单一真源，支持 `agyrs schema [TOOL] [--pretty]`（同时兼容 MCP 工具名与 CLI 子命令别名，未知工具/多余参数返回退出码 `2` 并列出有效名称）。
   - 挂钩测试：`agyrs-mcp::cli::schema::tests::schema_lists_all_tools_in_order_as_compact_json`、`agyrs-mcp::cli::schema::tests::schema_resolves_both_mcp_tool_name_and_cli_subcommand`、`agyrs-mcp::cli::schema::tests::schema_rejects_unknown_name_extra_args_and_unknown_flags`、`node tests/run-blackbox-stress.mjs`（`S12`）

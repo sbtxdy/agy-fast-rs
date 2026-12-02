@@ -8,7 +8,7 @@ mod exec_cmd;
 mod schema_cmd;
 
 use crate::shared::tools::ToolFilter;
-use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION};
+use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION, build_info_json};
 use audit_cmd::{AuditQueryArgs, run_audit_clean, run_audit_query};
 use clap::{ArgAction, Args, Parser, Subcommand, error::ErrorKind};
 use doctor_cmd::{
@@ -48,6 +48,10 @@ struct Cli {
     /// Print version information (`agyrs-shell <version>`)
     #[arg(short = 'v', short_alias = 'V', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
+
+    /// Print compile-time build provenance JSON
+    #[arg(long = "build-info")]
+    build_info: bool,
 
     /// Comma-separated subset of MCP tools to expose when running as an MCP stdio server
     #[arg(long = "tools", value_name = "LIST")]
@@ -216,6 +220,17 @@ pub async fn run_cli(args: Vec<String>) -> CliAction {
         || parsed.read_only
         || parsed.workspace.is_some();
 
+    if parsed.build_info {
+        if has_mcp_flags || parsed.command.is_some() {
+            return CliAction::Exit(emit_cli_error(
+                &args,
+                "--build-info cannot be combined with subcommands or MCP server flags.",
+            ));
+        }
+        println!("{}", build_info_json());
+        return CliAction::Exit(0);
+    }
+
     let Some(command) = parsed.command else {
         if has_mcp_flags {
             let workspace = match parsed.workspace.as_deref() {
@@ -286,6 +301,16 @@ mod tests {
                 format!("{PACKAGE_NAME} {PACKAGE_VERSION}")
             );
         }
+
+        let bi = parse(&["--build-info"]).unwrap();
+        assert!(bi.build_info);
+        assert!(bi.command.is_none());
+        let bi_json = build_info_json();
+        assert_eq!(bi_json["name"], PACKAGE_NAME);
+        assert_eq!(bi_json["version"], PACKAGE_VERSION);
+        assert!(bi_json["git_sha"].is_string());
+        assert!(bi_json["profile"].is_string());
+        assert!(bi_json["target"].is_string());
 
         // Top-level MCP --tools / --eager-tools flags
         let mcp_flags = parse(&["--tools", "exec,log_read", "--eager-tools", "none"]).unwrap();

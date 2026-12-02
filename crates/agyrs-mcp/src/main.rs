@@ -149,6 +149,22 @@ fn main() {
                     env!("CARGO_PKG_VERSION")
                 )));
             }
+            "--build-info" => {
+                let git_dirty: serde_json::Value = match env!("AGYRS_BUILD_GIT_DIRTY") {
+                    "true" => serde_json::Value::Bool(true),
+                    "false" => serde_json::Value::Bool(false),
+                    _ => serde_json::Value::Null,
+                };
+                let payload = serde_json::json!({
+                    "name": "agyrs",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "git_sha": env!("AGYRS_BUILD_GIT_SHA"),
+                    "git_dirty": git_dirty,
+                    "profile": env!("AGYRS_BUILD_PROFILE"),
+                    "target": env!("AGYRS_BUILD_TARGET"),
+                });
+                emit_cli_outcome_sync(CliOutcome::ok(payload.to_string()));
+            }
             "schema" => {
                 emit_cli_outcome_sync(run_schema_cli(&args[1..]));
             }
