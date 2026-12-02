@@ -12,6 +12,7 @@ use crate::session::service::ExecutionService;
 use crate::session::validate::ExecuteRequest;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{MAX_CONCURRENCY, QUEUE_FLOOR_MS};
+use crate::shared::tools::ReachableExits;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +32,7 @@ impl ExecutionService {
         cancel: &CancellationToken,
         heartbeat: Option<&dyn Heartbeat>,
         one_shot: bool,
+        reachable_exits: ReachableExits,
     ) -> Result<AcquiredForegroundSlot, Value> {
         if let Some(hb) = heartbeat {
             hb.beat("queued", None);
@@ -93,7 +95,7 @@ impl ExecutionService {
             Err(AcquireError::Timeout) => {
                 let queued_ms = elapsed_ms_since(gate_enter);
                 let elapsed = elapsed_ms_since(admitted.call_start);
-                let out = queue_timeout_outcome(admitted, queued_ms, elapsed, one_shot);
+                let out = queue_timeout_outcome(admitted, queued_ms, elapsed, reachable_exits);
                 return Err(self.record_post_admit_failure(admitted, req, out, "queue-timeout"));
             }
         };
@@ -157,7 +159,7 @@ impl ExecutionService {
                     "preflight-timeout",
                 ));
             }
-            let out = queue_timeout_outcome(admitted, queued_ms, elapsed, one_shot);
+            let out = queue_timeout_outcome(admitted, queued_ms, elapsed, reachable_exits);
             return Err(self.record_post_admit_failure(admitted, req, out, "queue-timeout"));
         }
 
@@ -240,12 +242,12 @@ fn queue_timeout_outcome(
     admitted: &AdmittedLaunch,
     queued_ms: u64,
     elapsed_ms: u64,
-    one_shot: bool,
+    reachable_exits: ReachableExits,
 ) -> ExecOutcome {
-    let tail = if one_shot {
-        "Retry when a slot is available."
-    } else {
+    let tail = if reachable_exits.job_start {
         "Start it with job_start, or wait for a slot to free up."
+    } else {
+        "Retry when a slot is available."
     };
     let hint = format!(
         "The concurrency gate ({MAX_CONCURRENCY} at a time) held this call for {queued_ms}ms. Too little foreground time remained to start it. {tail}"
@@ -319,7 +321,14 @@ mod tests {
         // 1. Freshly verified CWD + unqueued fast path skips post-queue stat.
         let verified = test_admitted(missing.clone(), true);
         let slot = svc
-            .acquire_foreground_slot(&req, &verified, &CancellationToken::new(), None, false)
+            .acquire_foreground_slot(
+                &req,
+                &verified,
+                &CancellationToken::new(),
+                None,
+                false,
+                ReachableExits::all_mcp(),
+            )
             .await
             .expect("verified unqueued call should skip redundant stat");
         assert_eq!(slot.queued_ms, 0);
@@ -328,7 +337,14 @@ mod tests {
         // 2. Unverified CWD still checks and rejects missing directory with INVALID_CWD.
         let unverified = test_admitted(missing.clone(), false);
         let err_unverified = svc
-            .acquire_foreground_slot(&req, &unverified, &CancellationToken::new(), None, false)
+            .acquire_foreground_slot(
+                &req,
+                &unverified,
+                &CancellationToken::new(),
+                None,
+                false,
+                ReachableExits::all_mcp(),
+            )
             .await
             .err()
             .expect("unverified missing cwd must fail with INVALID_CWD");
@@ -356,6 +372,7 @@ mod tests {
                 &CancellationToken::new(),
                 None,
                 false,
+                ReachableExits::all_mcp(),
             )
             .await
             .err()

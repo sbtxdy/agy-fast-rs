@@ -106,6 +106,17 @@ fn help_version_and_unknown_subcommand_exit_codes() {
     assert_eq!(ver.status.code(), Some(0));
     assert!(stdout_str(&ver).starts_with("agyrs "));
 
+    let build_info = run_bin(&["--build-info"], None, None);
+    assert_eq!(build_info.status.code(), Some(0));
+    let bi_json: serde_json::Value =
+        serde_json::from_str(stdout_str(&build_info).trim()).expect("valid --build-info JSON");
+    assert_eq!(bi_json["name"], "agyrs");
+    assert_eq!(bi_json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(bi_json["git_sha"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(bi_json["profile"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(bi_json["target"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(bi_json["git_dirty"].is_boolean() || bi_json["git_dirty"].is_null());
+
     let sub_help = run_bin(&["help", "search"], None, None);
     assert_eq!(sub_help.status.code(), Some(0));
     assert!(stdout_str(&sub_help).contains("--enclosing"));

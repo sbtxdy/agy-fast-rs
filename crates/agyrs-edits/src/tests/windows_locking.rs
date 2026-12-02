@@ -500,7 +500,7 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     );
     assert_no_temp_residue(dir.path());
 
-    // Verify Windows lock diagnostics surface `file_locks` hint when lock persists.
+    // Verify Windows lock diagnostics surface reachable CLI `agyrs-shell file-locks` hint when lock persists.
     let persistent = OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -520,8 +520,8 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     drop(persistent);
     assert!(out.is_error);
     assert!(
-        out.text.contains("file_locks"),
-        "persistent Windows lock error should guide caller to file_locks: {}",
+        out.text.contains("agyrs-shell file-locks"),
+        "persistent Windows lock error should guide caller to reachable CLI `agyrs-shell file-locks`: {}",
         out.text
     );
     assert_no_temp_residue(dir.path());

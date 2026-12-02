@@ -16,6 +16,7 @@ pub fn root_help_text() -> String {
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
            agyrs schema [TOOL] [--pretty]                           Print single-source MCP tool JSON schemas\n\
+           agyrs --build-info                                       Print compile-time build provenance JSON\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
          Exit codes:\n\

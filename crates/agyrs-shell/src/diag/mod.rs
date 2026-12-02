@@ -35,6 +35,12 @@ pub struct ServerIdentity {
     pub started_at: String,
     pub entry: String,
     pub package_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_profile: Option<String>,
 }
 
 static SERVER_IDENTITY: LazyLock<ServerIdentity> = LazyLock::new(|| {
@@ -47,11 +53,18 @@ static SERVER_IDENTITY: LazyLock<ServerIdentity> = LazyLock::new(|| {
     let entry = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| std::env::args().next().unwrap_or_default());
+    let git_sha = (crate::shared::BUILD_GIT_SHA != "unknown")
+        .then(|| crate::shared::BUILD_GIT_SHA.to_string());
+    let build_profile = (crate::shared::BUILD_PROFILE != "unknown")
+        .then(|| crate::shared::BUILD_PROFILE.to_string());
     ServerIdentity {
         pid,
         started_at,
         entry,
         package_version: crate::shared::PACKAGE_VERSION.to_string(),
+        git_sha,
+        git_dirty: crate::shared::build_git_dirty_bool(),
+        build_profile,
     }
 });
 
@@ -127,5 +140,10 @@ mod tests {
         assert_eq!(json["started_at"], a.started_at);
         assert_eq!(json["entry"], a.entry);
         assert_eq!(json["package_version"], a.package_version);
+        assert_eq!(
+            json.get("build_profile")
+                .and_then(serde_json::Value::as_str),
+            a.build_profile.as_deref()
+        );
     }
 }

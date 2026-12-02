@@ -13,6 +13,7 @@ use crate::exec::runtimes::Runtime;
 use crate::output::StreamEncoding;
 use crate::output::{OutputChannel, decode_bytes, read_retained_tail_text, strip_ansi};
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES, SPAWN_PATH_CHECK_MS};
+use crate::shared::tools::ReachableExits;
 use regex::Regex;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ pub struct FailureHintContext<'a> {
     pub stderr_tail: Option<&'a str>,
     pub stdout_channel: Option<&'a OutputChannel>,
     pub stderr_channel: Option<&'a OutputChannel>,
-    pub one_shot: bool,
+    pub exits: ReachableExits,
     pub known_python_dir: Option<&'a Path>,
 }
 
@@ -86,7 +87,7 @@ pub async fn describe_spawn_failure(
     working_directory: &Path,
     executable: &Path,
     runtime: Runtime,
-    one_shot: bool,
+    exits: ReachableExits,
 ) -> SpawnFailureDescription {
     let raw_msg = err.to_string();
     if let Some(script_detail) = raw_msg.strip_prefix("SCRIPT_UNAVAILABLE: ") {
@@ -133,7 +134,7 @@ pub async fn describe_spawn_failure(
             invalidate_runtime_by_path(executable);
         }
 
-        let doctor = runtime.doctor_command(one_shot);
+        let doctor = runtime.doctor_command_for(exits);
         let label = runtime.label();
         let setting = runtime.setting_name();
         let cwd_disp = cwd_path.display();
@@ -293,7 +294,7 @@ pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
     rules::match_windows_crash_hint(ctx, &detail)
         .or_else(|| rules::match_runtime_hint(ctx, &detail, &programs))
         .or_else(|| rules::match_permission_lock_path_hint(ctx, &detail))
-        .or_else(|| rules::match_port_conflict_hint(&detail, ctx.one_shot))
+        .or_else(|| rules::match_port_conflict_hint(&detail, ctx.exits))
         .or_else(|| rules::match_encoding_hint(ctx, &detail))
 }
 
@@ -303,7 +304,7 @@ pub fn diagnose_handle_failure_hint(
     handle: &ProcessHandle,
     exit_code: i32,
     command: &str,
-    one_shot: bool,
+    exits: ReachableExits,
     tail_bytes: usize,
     known_python_dir: Option<&Path>,
 ) -> Option<String> {
@@ -344,7 +345,7 @@ pub fn diagnose_handle_failure_hint(
         stderr_tail: stderr_tail.as_deref(),
         stdout_channel: Some(handle.stdout()),
         stderr_channel: Some(handle.stderr()),
-        one_shot,
+        exits,
         known_python_dir,
     };
     diagnose_failure_hint(&ctx)

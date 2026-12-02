@@ -887,12 +887,159 @@ function checkCrossPlatformScripts() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Reachable failure-hint exits, default tool-profile lockstep & build provenance
+// ---------------------------------------------------------------------------
+function checkReachableExitsAndProvenance() {
+  // 5a. Both binary crates must embed compile-time build provenance via build.rs.
+  const requiredBuildEnvs = [
+    "AGYRS_BUILD_GIT_SHA",
+    "AGYRS_BUILD_GIT_DIRTY",
+    "AGYRS_BUILD_PROFILE",
+    "AGYRS_BUILD_TARGET",
+  ];
+  for (const crateRel of ["crates/agyrs-mcp", "crates/agyrs-shell"]) {
+    const buildRs = path.join(ROOT, ...crateRel.split("/"), "build.rs");
+    if (!fs.existsSync(buildRs)) {
+      addError(
+        "BUILD_PROVENANCE_MISSING",
+        `${crateRel}/build.rs is missing`,
+        `Add ${crateRel}/build.rs emitting ${requiredBuildEnvs.join(", ")} for --build-info verification.`
+      );
+      continue;
+    }
+    const content = readUtf8(buildRs);
+    for (const envKey of requiredBuildEnvs) {
+      if (!content.includes(`cargo:rustc-env=${envKey}=`)) {
+        addError(
+          "BUILD_PROVENANCE_ENV",
+          `${crateRel}/build.rs does not emit ${envKey}`,
+          `Emit cargo:rustc-env=${envKey}=... in ${crateRel}/build.rs so both binaries expose identical provenance.`
+        );
+      }
+    }
+  }
+
+  // 5b. Code engine production string literals must never point at MCP diagnostic tools hidden by default.
+  const codeEngineCrates = [
+    "agyrs-core",
+    "agyrs-search",
+    "agyrs-outline",
+    "agyrs-edits",
+    "agyrs-analyze",
+    "agyrs-mcp",
+    "agyrs-verify",
+    "agyrs-snapshot",
+  ];
+  const hiddenDiagHintRe =
+    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:file_locks|port_listeners|wsl_doctor)`?\b[^"\n]*"/i;
+  for (const crateName of codeEngineCrates) {
+    const srcDir = path.join(ROOT, "crates", crateName, "src");
+    for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
+      if (isTestOnlyRs(rs, srcDir)) continue;
+      const rel = toPosix(rs);
+      const prodEntries = extractProdEntries(readUtf8(rs));
+      for (const { lineNo, rawLine } of prodEntries) {
+        const trimmed = rawLine.trim();
+        if (trimmed.startsWith("//")) continue;
+        if (hiddenDiagHintRe.test(rawLine)) {
+          addError(
+            "UNREACHABLE_EXIT_HINT",
+            `${rel}:${lineNo}: ${trimmed}`,
+            "Guide callers to the always-reachable CLI `agyrs-shell <diag> --json` instead of a hidden default MCP diagnostic tool."
+          );
+        }
+      }
+    }
+  }
+
+  // 5c. sync-plugin.ps1 default -ShellTools/-ShellEagerTools must stay aligned with plugin/rules/AGENTS.windows.md.
+  const syncPs1Path = path.join(ROOT, "scripts", "sync-plugin.ps1");
+  const winRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.windows.md");
+  if (fs.existsSync(syncPs1Path) && fs.existsSync(winRulePath)) {
+    const syncRaw = readUtf8(syncPs1Path);
+    const ruleRaw = readUtf8(winRulePath);
+    const toolsMatch = syncRaw.match(/\[string\]\$ShellTools\s*=\s*"([^"]+)"/);
+    const eagerMatch = syncRaw.match(/\[string\]\$ShellEagerTools\s*=\s*"([^"]+)"/);
+    if (!toolsMatch || !eagerMatch) {
+      addError(
+        "SYNC_SHELL_TOOLS_PARSE",
+        "scripts/sync-plugin.ps1 missing default $ShellTools / $ShellEagerTools parameter",
+        "Keep default [string]$ShellTools and [string]$ShellEagerTools literals in scripts/sync-plugin.ps1."
+      );
+    } else {
+      const defaultTools = new Set(
+        toolsMatch[1]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      const defaultEager = new Set(
+        eagerMatch[1]
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s && s.toLowerCase() !== "none")
+      );
+      const mcpIntroLine =
+        splitFileLines(ruleRaw).find((l) => l.includes("`agyrs_shell` MCP")) ?? "";
+      const shellSpecMatch = mcpIntroLine.match(
+        /`agyrs_shell`\s+MCP\s*\(eager:\s*([^;)]+);\s*lazy:\s*([^)]+)\)/
+      );
+      const ruleEager = shellSpecMatch
+        ? new Set([...shellSpecMatch[1].matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]))
+        : new Set();
+      for (const tool of defaultTools) {
+        if (!mcpIntroLine.includes(`\`${tool}\``)) {
+          addError(
+            "RULE_TOOL_DRIFT",
+            `plugin/rules/AGENTS.windows.md does not list default MCP shell tool \`${tool}\``,
+            "Keep plugin/rules/AGENTS.windows.md synchronized with scripts/sync-plugin.ps1 default -ShellTools."
+          );
+        }
+      }
+      for (const tool of defaultEager) {
+        if (shellSpecMatch && !ruleEager.has(tool)) {
+          addError(
+            "RULE_EAGER_DRIFT",
+            `plugin/rules/AGENTS.windows.md does not mark default eager shell tool \`${tool}\` as eager`,
+            "Keep `agyrs_shell` MCP `(eager: ...; lazy: ...)` in plugin/rules/AGENTS.windows.md aligned with scripts/sync-plugin.ps1 -ShellEagerTools."
+          );
+        }
+      }
+      for (const [diagMcp, diagCli] of [
+        ["doctor", "doctor"],
+        ["wsl_doctor", "wsl-doctor"],
+        ["port_listeners", "port-listeners"],
+        ["file_locks", "file-locks"],
+      ]) {
+        if (!defaultTools.has(diagMcp)) {
+          if (mcpIntroLine.includes(`\`${diagMcp}\``)) {
+            addError(
+              "UNREACHABLE_RULE_TOOL",
+              `plugin/rules/AGENTS.windows.md advertises hidden default MCP tool \`${diagMcp}\``,
+              `Route \`${diagMcp}\` to CLI \`agyrs-shell ${diagCli} --json\` unless enabled in default -ShellTools.`
+            );
+          }
+          if (!ruleRaw.includes(diagCli)) {
+            addError(
+              "MISSING_CLI_DIAG_ROUTE",
+              `plugin/rules/AGENTS.windows.md omits CLI diagnostic subcommand \`${diagCli}\``,
+              `Document CLI \`agyrs-shell ${diagCli} --json\` in plugin/rules/AGENTS.windows.md.`
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
 const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
 const members = parseWorkspaceMembers(rootCargo);
 checkDocsAndManifests(members);
 checkMarkdownLinksAndSpecs(members);
 checkCratesAndRustHygiene(members);
 checkCrossPlatformScripts();
+checkReachableExitsAndProvenance();
 checkStaleExemptions();
 
 if (errors.length > 0) {

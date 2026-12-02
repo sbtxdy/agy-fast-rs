@@ -21,6 +21,14 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
             std::env::consts::ARCH
         ),
         format!("version  : {}", doc.server.package_version),
+        format!(
+            "build    : {} (dirty={}, profile={})",
+            doc.server.git_sha.as_deref().unwrap_or("unknown"),
+            doc.server
+                .git_dirty
+                .map_or("unknown", |d| if d { "true" } else { "false" }),
+            doc.server.build_profile.as_deref().unwrap_or("unknown"),
+        ),
         format!("execPath : {}", doc.server.entry),
         format!("cwd      : {}", doc.cwd),
         String::new(),

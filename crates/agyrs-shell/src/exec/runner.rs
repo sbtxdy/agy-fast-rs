@@ -13,6 +13,7 @@ use crate::exec::wsl_spawn::spawn_wsl_process;
 use crate::output::RawByteTap;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::HEARTBEAT_MS;
+use crate::shared::tools::ReachableExits;
 use crate::win32::spawn_process;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,7 +39,7 @@ pub struct LaunchRequest {
     pub stdin: Option<String>,
     pub login: bool,
     pub options: ExecOptions,
-    pub one_shot: bool,
+    pub reachable_exits: ReachableExits,
     pub session_id: Option<u64>,
     pub session_close: Option<CancellationToken>,
     pub spill_dir: Option<PathBuf>,
@@ -81,8 +82,14 @@ fn cleanup_failed_temp_script(temp_script: Option<PathBuf>) {
 }
 
 async fn spawn_failed(err: &std::io::Error, req: &LaunchRequest) -> LaunchError {
-    let desc =
-        describe_spawn_failure(err, &req.cwd, &req.executable, req.runtime, req.one_shot).await;
+    let desc = describe_spawn_failure(
+        err,
+        &req.cwd,
+        &req.executable,
+        req.runtime,
+        req.reachable_exits,
+    )
+    .await;
     LaunchError {
         code: ErrorCode::SpawnFailed,
         message: desc.detail,

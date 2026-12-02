@@ -1,0 +1,690 @@
+#!/usr/bin/env node
+/**
+ * Cross-platform installed-plugin verification & source-tree reconciliation tool for `agyrs`.
+ *
+ * Verifies:
+ *   1. `.install-manifest.json` integrity (UTF-8 no BOM, schema v1, plugin identity/version).
+ *   2. On-disk managed file fingerprints (CRLF->LF normalized SHA-256 + aggregate `bundle_sha256`).
+ *   3. Installed binary raw byte SHA-256, byte length, live `--version` and `--build-info` execution.
+ *   4. Cross-engine provenance lockstep (`agyrs` vs `agyrs-shell` in unified mode).
+ *   5. `mcp_config.json` / `hooks.json` validity & referenced binary existence, plus leftover `.old.*` warnings.
+ *   6. Optional `--check-source`: reconciles installed plugin against repo `Cargo.toml`, `plugin/`, `skills/`,
+ *      `target/release/*` (if built), and current git `HEAD`.
+ */
+
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+const NORMALIZED_TEXT_EXTS = new Set([
+  ".md",
+  ".json",
+  ".txt",
+  ".toml",
+  ".yml",
+  ".yaml",
+  ".sh",
+  ".bash",
+  ".ps1",
+  ".py",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".rs",
+  ".svg",
+]);
+
+function parseArgs(argv) {
+  const opts = {
+    pluginDir: path.join(os.homedir(), ".gemini", "config", "plugins", "agyrs"),
+    mode: "auto",
+    checkSource: false,
+    strictSource: false,
+    json: false,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--plugin-dir") {
+      if (i + 1 >= argv.length || !argv[i + 1]) {
+        throw new Error("--plugin-dir requires a non-empty directory path");
+      }
+      opts.pluginDir = path.resolve(argv[++i]);
+    } else if (arg === "--mode") {
+      if (i + 1 >= argv.length || !argv[i + 1]) {
+        throw new Error("--mode requires one of: auto, unified, code-only");
+      }
+      const mode = argv[++i];
+      if (!["auto", "unified", "code-only"].includes(mode)) {
+        throw new Error(`Invalid --mode '${mode}' (expected auto, unified, or code-only)`);
+      }
+      opts.mode = mode;
+    } else if (arg === "--check-source") {
+      opts.checkSource = true;
+    } else if (arg === "--strict-source") {
+      opts.checkSource = true;
+      opts.strictSource = true;
+    } else if (arg === "--json") {
+      opts.json = true;
+    } else if (arg === "-h" || arg === "--help") {
+      opts.help = true;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function isNormalizedTextFile(filePath) {
+  const base = path.basename(filePath);
+  if (base === "LICENSE" || base === "README") return true;
+  const ext = path.extname(base).toLowerCase();
+  return NORMALIZED_TEXT_EXTS.has(ext);
+}
+
+function normalizeCrlfBytes(buf) {
+  if (!buf.includes(0x0d)) return buf;
+  const out = Buffer.allocUnsafe(buf.length);
+  let w = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) {
+      continue;
+    }
+    out[w++] = buf[i];
+  }
+  return out.subarray(0, w);
+}
+
+function sha256RawFile(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function sha256NormalizedFile(filePath) {
+  const raw = fs.readFileSync(filePath);
+  const effective = isNormalizedTextFile(filePath) ? normalizeCrlfBytes(raw) : raw;
+  return crypto.createHash("sha256").update(effective).digest("hex");
+}
+
+function sha256Utf8(text) {
+  return crypto.createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+}
+
+function ordinalCompare(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function walkFilesRecursive(dir, baseDir, out) {
+  if (!fs.existsSync(dir)) return;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      walkFilesRecursive(full, baseDir, out);
+    } else if (ent.isFile()) {
+      const rel = path.relative(baseDir, full).split(path.sep).join("/");
+      out.push({ rel, full });
+    }
+  }
+}
+
+function collectInstalledManagedFiles(pluginDir) {
+  const entries = [];
+  for (const rel of ["plugin.json", "LICENSE", "rules/AGENTS.md"]) {
+    const full = path.join(pluginDir, ...rel.split("/"));
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      entries.push({ rel, full });
+    }
+  }
+  for (const sub of ["assets", "skills"]) {
+    walkFilesRecursive(path.join(pluginDir, sub), pluginDir, entries);
+  }
+  entries.sort((a, b) => ordinalCompare(a.rel, b.rel));
+  const files = {};
+  let bundleInput = "";
+  for (const item of entries) {
+    const h = sha256NormalizedFile(item.full);
+    files[item.rel] = h;
+    bundleInput += `${item.rel}  ${h}\n`;
+  }
+  return { files, bundle_sha256: sha256Utf8(bundleInput) };
+}
+
+function collectSourceManagedFiles(repoRoot, mode) {
+  const entries = [];
+  const addFile = (rel, full) => {
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      entries.push({ rel, full });
+    }
+  };
+  addFile("plugin.json", path.join(repoRoot, "plugin", "plugin.json"));
+  addFile("LICENSE", path.join(repoRoot, "LICENSE"));
+  const ruleSrc =
+    mode === "unified"
+      ? path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md")
+      : path.join(repoRoot, "plugin", "rules", "AGENTS.unix.md");
+  addFile("rules/AGENTS.md", ruleSrc);
+
+  const assetsDir = path.join(repoRoot, "plugin", "assets");
+  if (fs.existsSync(assetsDir)) {
+    const assetFiles = [];
+    walkFilesRecursive(assetsDir, assetsDir, assetFiles);
+    for (const f of assetFiles) {
+      entries.push({ rel: `assets/${f.rel}`, full: f.full });
+    }
+  }
+
+  const skillsDir = path.join(repoRoot, "skills");
+  if (fs.existsSync(skillsDir)) {
+    for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      if (mode !== "unified" && ent.name === "agyrs-shell") continue;
+      const skillFiles = [];
+      walkFilesRecursive(path.join(skillsDir, ent.name), skillsDir, skillFiles);
+      for (const f of skillFiles) {
+        entries.push({ rel: `skills/${f.rel}`, full: f.full });
+      }
+    }
+  }
+
+  entries.sort((a, b) => ordinalCompare(a.rel, b.rel));
+  const files = {};
+  let bundleInput = "";
+  for (const item of entries) {
+    const h = sha256NormalizedFile(item.full);
+    files[item.rel] = h;
+    bundleInput += `${item.rel}  ${h}\n`;
+  }
+  return { files, bundle_sha256: sha256Utf8(bundleInput) };
+}
+
+function readJsonNoBom(filePath, errors, label) {
+  if (!fs.existsSync(filePath)) {
+    errors.push(`Missing ${label}: ${filePath}`);
+    return null;
+  }
+  const buf = fs.readFileSync(filePath);
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    errors.push(`${label} must be UTF-8 without BOM: ${filePath}`);
+  }
+  try {
+    return JSON.parse(buf.toString("utf8"));
+  } catch (err) {
+    errors.push(`Invalid JSON in ${label} (${filePath}): ${err.message}`);
+    return null;
+  }
+}
+
+function runBinaryCapture(binPath, args) {
+  try {
+    const stdout = execFileSync(binPath, args, {
+      encoding: "utf8",
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { ok: true, stdout: stdout.trim(), stderr: "" };
+  } catch (err) {
+    return {
+      ok: false,
+      status: err.status ?? null,
+      stdout: String(err.stdout || "").trim(),
+      stderr: String(err.stderr || "").trim(),
+      message: err.message,
+    };
+  }
+}
+
+function parseWorkspaceVersion(cargoToml) {
+  const sec = cargoToml.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/);
+  if (!sec) return null;
+  const vm = sec[1].match(/^\s*version\s*=\s*"([^"]+)"/m);
+  return vm ? vm[1] : null;
+}
+
+function getRepoGitState(repoRoot) {
+  const out = { git_sha: null, git_dirty: null };
+  try {
+    const sha = execFileSync("git", ["-C", repoRoot, "rev-parse", "--short=12", "HEAD"], {
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (sha) out.git_sha = sha;
+    const status = execFileSync("git", ["-C", repoRoot, "status", "--porcelain"], {
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    out.git_dirty = status.trim().length > 0;
+  } catch {
+    // Non-git source archive or git unavailable.
+  }
+  return out;
+}
+
+function verifyBinaryEntry({
+  key,
+  expectedName,
+  pluginDir,
+  entry,
+  expectedVersion,
+  errors,
+  warnings,
+}) {
+  if (!entry || typeof entry !== "object") {
+    errors.push(`Install manifest missing binaries.${key}`);
+    return null;
+  }
+  const relPath = entry.path;
+  if (typeof relPath !== "string" || !relPath) {
+    errors.push(`Install manifest binaries.${key}.path is missing`);
+    return null;
+  }
+  const absPath = path.join(pluginDir, ...relPath.split("/"));
+  if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+    errors.push(`Installed binary missing: ${absPath}`);
+    return null;
+  }
+
+  const actualBytes = fs.statSync(absPath).size;
+  const actualSha = sha256RawFile(absPath);
+  if (typeof entry.bytes === "number" && actualBytes !== entry.bytes) {
+    errors.push(
+      `Binary size mismatch for ${relPath}: disk=${actualBytes}, manifest=${entry.bytes}`,
+    );
+  }
+  if (typeof entry.sha256 === "string" && actualSha !== entry.sha256.toLowerCase()) {
+    errors.push(
+      `Binary SHA-256 mismatch for ${relPath}: disk=${actualSha.slice(0, 12)}, manifest=${entry.sha256.slice(0, 12)}`,
+    );
+  }
+
+  const verRes = runBinaryCapture(absPath, ["--version"]);
+  if (!verRes.ok) {
+    errors.push(`Live smoke failed for ${relPath} --version: ${verRes.stderr || verRes.message}`);
+    return { path: relPath, sha256: actualSha, bytes: actualBytes, version: null, build_info: null };
+  }
+  if (entry.version && verRes.stdout !== entry.version) {
+    errors.push(
+      `Live --version mismatch for ${relPath}: live='${verRes.stdout}', manifest='${entry.version}'`,
+    );
+  }
+  const verPrefix = `${expectedName} `;
+  if (expectedVersion && verRes.stdout !== `${verPrefix}${expectedVersion}`) {
+    errors.push(
+      `Installed ${relPath} version '${verRes.stdout}' does not match plugin.json version '${expectedVersion}'`,
+    );
+  }
+
+  let liveBuildInfo = null;
+  const biRes = runBinaryCapture(absPath, ["--build-info"]);
+  if (biRes.ok && biRes.stdout) {
+    try {
+      liveBuildInfo = JSON.parse(biRes.stdout);
+    } catch (err) {
+      errors.push(`Invalid JSON from ${relPath} --build-info: ${err.message}`);
+    }
+  } else if (entry.build_info) {
+    errors.push(
+      `Manifest recorded build_info for ${relPath}, but live --build-info failed: ${biRes.stderr || biRes.message}`,
+    );
+  } else {
+    warnings.push(`${relPath} does not support --build-info (legacy prebuilt binary)`);
+  }
+
+  if (liveBuildInfo) {
+    if (liveBuildInfo.name !== expectedName) {
+      errors.push(
+        `Live --build-info name mismatch for ${relPath}: got '${liveBuildInfo.name}', expected '${expectedName}'`,
+      );
+    }
+    if (expectedVersion && liveBuildInfo.version !== expectedVersion) {
+      errors.push(
+        `Live --build-info version mismatch for ${relPath}: got '${liveBuildInfo.version}', expected '${expectedVersion}'`,
+      );
+    }
+    if (entry.build_info) {
+      for (const field of ["name", "version", "git_sha", "git_dirty", "profile", "target"]) {
+        if (liveBuildInfo[field] !== entry.build_info[field]) {
+          errors.push(
+            `Live --build-info.${field} mismatch for ${relPath}: live=${JSON.stringify(liveBuildInfo[field])}, manifest=${JSON.stringify(entry.build_info[field])}`,
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    path: relPath,
+    sha256: actualSha,
+    bytes: actualBytes,
+    version: verRes.stdout,
+    build_info: liveBuildInfo,
+  };
+}
+
+function main() {
+  let opts;
+  try {
+    opts = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    process.exit(2);
+  }
+
+  if (opts.help) {
+    console.log(
+      [
+        "Usage: node scripts/verify-install.mjs [options]",
+        "",
+        "Options:",
+        "  --plugin-dir <DIR>    Installed plugin directory (default: ~/.gemini/config/plugins/agyrs)",
+        "  --mode <MODE>         auto (default) | unified | code-only",
+        "  --check-source        Reconcile installed files and binaries against this repository",
+        "  --strict-source       Also fail if installed binary git_sha lags current git HEAD",
+        "  --json                Output machine-readable JSON report",
+        "  -h, --help            Show this help",
+      ].join("\n"),
+    );
+    process.exit(0);
+  }
+
+  const errors = [];
+  const warnings = [];
+  const pluginDir = opts.pluginDir;
+
+  if (!fs.existsSync(pluginDir) || !fs.statSync(pluginDir).isDirectory()) {
+    errors.push(`Plugin directory not found: ${pluginDir}`);
+  }
+
+  const manifestPath = path.join(pluginDir, ".install-manifest.json");
+  const pluginJsonPath = path.join(pluginDir, "plugin.json");
+  const manifest = errors.length === 0 ? readJsonNoBom(manifestPath, errors, ".install-manifest.json") : null;
+  const pluginJson = errors.length === 0 ? readJsonNoBom(pluginJsonPath, errors, "plugin.json") : null;
+
+  let resolvedMode = opts.mode;
+  if (manifest) {
+    if (manifest.schema_version !== 1) {
+      errors.push(
+        `Unsupported .install-manifest.json schema_version: ${JSON.stringify(manifest.schema_version)} (expected 1)`,
+      );
+    }
+    if (manifest.plugin_name !== "agyrs") {
+      errors.push(`Unexpected manifest plugin_name: ${JSON.stringify(manifest.plugin_name)}`);
+    }
+    if (resolvedMode === "auto") {
+      resolvedMode = manifest.mode === "unified" ? "unified" : "code-only";
+    } else if (manifest.mode && manifest.mode !== resolvedMode) {
+      errors.push(`Install mode mismatch: manifest='${manifest.mode}', requested='${resolvedMode}'`);
+    }
+  } else if (resolvedMode === "auto") {
+    resolvedMode = fs.existsSync(path.join(pluginDir, "bin", "agyrs-shell.exe"))
+      ? "unified"
+      : "code-only";
+  }
+
+  const expectedVersion = pluginJson?.version ?? manifest?.plugin_version ?? null;
+  if (pluginJson) {
+    if (pluginJson.name !== "agyrs") {
+      errors.push(`Installed plugin.json name is '${pluginJson.name}' (expected 'agyrs')`);
+    }
+    if (manifest?.plugin_version && pluginJson.version !== manifest.plugin_version) {
+      errors.push(
+        `Version mismatch: plugin.json='${pluginJson.version}' != .install-manifest.json='${manifest.plugin_version}'`,
+      );
+    }
+  }
+
+  // 1. Recompute on-disk normalized managed file fingerprints & bundle_sha256.
+  let diskBundle = null;
+  if (manifest && fs.existsSync(pluginDir)) {
+    diskBundle = collectInstalledManagedFiles(pluginDir);
+    const recordedFiles =
+      manifest.managed_files && typeof manifest.managed_files === "object"
+        ? manifest.managed_files
+        : {};
+    const allKeys = new Set([...Object.keys(recordedFiles), ...Object.keys(diskBundle.files)]);
+    for (const rel of [...allKeys].sort(ordinalCompare)) {
+      const rec = recordedFiles[rel];
+      const cur = diskBundle.files[rel];
+      if (!rec) {
+        errors.push(`Untracked managed file added after sync: ${rel}`);
+      } else if (!cur) {
+        errors.push(`Managed file missing on disk: ${rel}`);
+      } else if (rec !== cur) {
+        errors.push(
+          `Managed file tampered/modified since sync: ${rel} (disk=${cur.slice(0, 12)}, manifest=${rec.slice(0, 12)})`,
+        );
+      }
+    }
+    if (typeof manifest.bundle_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.bundle_sha256)) {
+      errors.push("Manifest missing valid 64-char hex bundle_sha256");
+    } else if (diskBundle.bundle_sha256 !== manifest.bundle_sha256) {
+      errors.push(
+        `bundle_sha256 mismatch: disk=${diskBundle.bundle_sha256.slice(0, 12)}, manifest=${manifest.bundle_sha256.slice(0, 12)}`,
+      );
+    }
+  }
+
+  // 2. Verify installed binaries (byte hash + live --version + live --build-info).
+  const liveBinaries = {};
+  if (manifest) {
+    liveBinaries.agyrs = verifyBinaryEntry({
+      key: "agyrs",
+      expectedName: "agyrs",
+      pluginDir,
+      entry: manifest.binaries?.agyrs,
+      expectedVersion,
+      errors,
+      warnings,
+    });
+    if (resolvedMode === "unified") {
+      liveBinaries.agyrs_shell = verifyBinaryEntry({
+        key: "agyrs_shell",
+        expectedName: "agyrs-shell",
+        pluginDir,
+        entry: manifest.binaries?.agyrs_shell,
+        expectedVersion,
+        errors,
+        warnings,
+      });
+      const codeBi = liveBinaries.agyrs?.build_info;
+      const shellBi = liveBinaries.agyrs_shell?.build_info;
+      if (codeBi && shellBi) {
+        if (codeBi.git_sha !== shellBi.git_sha) {
+          errors.push(
+            `Cross-engine build drift: agyrs git_sha=${codeBi.git_sha} != agyrs-shell git_sha=${shellBi.git_sha}`,
+          );
+        }
+        if (codeBi.git_dirty !== shellBi.git_dirty) {
+          errors.push(
+            `Cross-engine dirty-state drift: agyrs git_dirty=${codeBi.git_dirty} != agyrs-shell git_dirty=${shellBi.git_dirty}`,
+          );
+        }
+        if (codeBi.profile !== shellBi.profile) {
+          errors.push(
+            `Cross-engine profile drift: agyrs profile=${codeBi.profile} != agyrs-shell profile=${shellBi.profile}`,
+          );
+        }
+        if (codeBi.target !== shellBi.target) {
+          errors.push(
+            `Cross-engine target drift: agyrs target=${codeBi.target} != agyrs-shell target=${shellBi.target}`,
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Validate mcp_config.json, hooks.json, and check stale .old.* binaries.
+  if (fs.existsSync(pluginDir)) {
+    const mcpPath = path.join(pluginDir, "mcp_config.json");
+    if (fs.existsSync(mcpPath)) {
+      const mcp = readJsonNoBom(mcpPath, errors, "mcp_config.json");
+      const servers = mcp?.mcpServers;
+      if (servers && typeof servers === "object") {
+        for (const [name, cfg] of Object.entries(servers)) {
+          const cmd = cfg?.command;
+          if (typeof cmd === "string" && cmd && !fs.existsSync(cmd)) {
+            errors.push(`mcp_config.json mcpServers.${name}.command does not exist: ${cmd}`);
+          }
+        }
+        if (resolvedMode === "unified" && !servers.shell) {
+          warnings.push("mcp_config.json does not define mcpServers.shell in unified mode");
+        }
+      }
+    }
+    const hooksPath = path.join(pluginDir, "hooks.json");
+    if (fs.existsSync(hooksPath)) {
+      readJsonNoBom(hooksPath, errors, "hooks.json");
+    }
+    const binDir = path.join(pluginDir, "bin");
+    if (fs.existsSync(binDir)) {
+      const staleOld = fs.readdirSync(binDir).filter((n) => n.includes(".old."));
+      if (staleOld.length > 0) {
+        warnings.push(
+          `Locked previous binary backup(s) still in bin/ (${staleOld.join(", ")}); restart host client and re-sync to clean.`,
+        );
+      }
+    }
+  }
+
+  // 4. Optional reconciliation against repository source tree.
+  let sourceSummary = null;
+  if (opts.checkSource) {
+    const cargoPath = path.join(REPO_ROOT, "Cargo.toml");
+    const repoPluginPath = path.join(REPO_ROOT, "plugin", "plugin.json");
+    if (!fs.existsSync(cargoPath) || !fs.existsSync(repoPluginPath)) {
+      errors.push(`--check-source requires a repository checkout at ${REPO_ROOT}`);
+    } else {
+      const wsVer = parseWorkspaceVersion(fs.readFileSync(cargoPath, "utf8"));
+      const repoPlugin = readJsonNoBom(repoPluginPath, errors, "repo plugin/plugin.json");
+      if (wsVer && repoPlugin?.version && wsVer !== repoPlugin.version) {
+        errors.push(`Repo version mismatch: Cargo.toml=${wsVer} != plugin/plugin.json=${repoPlugin.version}`);
+      }
+      if (expectedVersion && wsVer && expectedVersion !== wsVer) {
+        errors.push(`Installed version '${expectedVersion}' != repo version '${wsVer}'`);
+      }
+
+      const sourceBundle = collectSourceManagedFiles(REPO_ROOT, resolvedMode);
+      const customRules = manifest?.rules_customized === true;
+      if (diskBundle) {
+        const allKeys = new Set([
+          ...Object.keys(sourceBundle.files),
+          ...Object.keys(diskBundle.files),
+        ]);
+        for (const rel of [...allKeys].sort(ordinalCompare)) {
+          if (rel === "rules/AGENTS.md" && customRules) {
+            if (diskBundle.files[rel] !== sourceBundle.files[rel]) {
+              warnings.push("rules/AGENTS.md carries preserved user customizations (rules_customized=true)");
+            }
+            continue;
+          }
+          const srcH = sourceBundle.files[rel];
+          const dstH = diskBundle.files[rel];
+          if (!srcH) {
+            errors.push(`Installed managed file no longer exists in repo: ${rel}`);
+          } else if (!dstH) {
+            errors.push(`Repo managed file missing from install: ${rel}`);
+          } else if (srcH !== dstH) {
+            errors.push(
+              `Installed file drifted from repo source: ${rel} (installed=${dstH.slice(0, 12)}, repo=${srcH.slice(0, 12)})`,
+            );
+          }
+        }
+      }
+
+      const repoGit = getRepoGitState(REPO_ROOT);
+      const codeBi = liveBinaries.agyrs?.build_info;
+      const shellBi = liveBinaries.agyrs_shell?.build_info;
+      const installedSha =
+        codeBi?.git_sha && codeBi.git_sha !== "unknown"
+          ? codeBi.git_sha
+          : shellBi?.git_sha && shellBi.git_sha !== "unknown"
+            ? shellBi.git_sha
+            : null;
+      if (repoGit.git_sha && installedSha && installedSha !== repoGit.git_sha) {
+        const msg = `Installed binary git_sha (${installedSha}) differs from current repo HEAD (${repoGit.git_sha})`;
+        if (opts.strictSource) {
+          errors.push(msg);
+        } else {
+          warnings.push(msg);
+        }
+      }
+
+      // If local target/release binaries exist, detect unsynced rebuilds immediately.
+      const exeSuffix = process.platform === "win32" ? ".exe" : "";
+      const releaseChecks = [
+        ["agyrs", path.join(REPO_ROOT, "target", "release", `agyrs${exeSuffix}`)],
+      ];
+      if (resolvedMode === "unified") {
+        releaseChecks.push([
+          "agyrs_shell",
+          path.join(REPO_ROOT, "target", "release", `agyrs-shell${exeSuffix}`),
+        ]);
+      }
+      for (const [key, relBin] of releaseChecks) {
+        if (fs.existsSync(relBin) && liveBinaries[key]?.sha256) {
+          const builtSha = sha256RawFile(relBin);
+          if (builtSha !== liveBinaries[key].sha256) {
+            const msg = `Local release build (${path.relative(REPO_ROOT, relBin)}) differs from installed ${key} binary (re-run sync script)`;
+            if (opts.strictSource) {
+              errors.push(msg);
+            } else {
+              warnings.push(msg);
+            }
+          }
+        }
+      }
+
+      sourceSummary = {
+        repo_version: wsVer,
+        repo_git_sha: repoGit.git_sha,
+        repo_git_dirty: repoGit.git_dirty,
+        source_bundle_sha256: sourceBundle.bundle_sha256,
+      };
+    }
+  }
+
+  const report = {
+    ok: errors.length === 0,
+    plugin_dir: pluginDir,
+    mode: resolvedMode,
+    plugin_version: expectedVersion,
+    bundle_sha256: diskBundle?.bundle_sha256 ?? null,
+    rules_customized: manifest?.rules_customized ?? false,
+    binaries: liveBinaries,
+    source: sourceSummary,
+    warnings,
+    errors,
+  };
+
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else if (report.ok) {
+    const codeSha = liveBinaries.agyrs?.build_info?.git_sha ?? "legacy";
+    const bundleShort = report.bundle_sha256 ? report.bundle_sha256.slice(0, 12) : "none";
+    console.log(
+      `agyrs install verify PASSED (mode=${resolvedMode}, version=${expectedVersion}, git=${codeSha}, bundle=${bundleShort}, warnings=${warnings.length}).`,
+    );
+    for (const w of warnings) {
+      console.log(`  WARN: ${w}`);
+    }
+  } else {
+    console.error(`agyrs install verify FAILED (${errors.length} error(s), ${warnings.length} warning(s)):`);
+    for (const e of errors) {
+      console.error(`  ERROR: ${e}`);
+    }
+    for (const w of warnings) {
+      console.error(`  WARN: ${w}`);
+    }
+  }
+
+  process.exit(report.ok ? 0 : 1);
+}
+
+main();

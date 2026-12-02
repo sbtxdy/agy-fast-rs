@@ -1315,3 +1315,60 @@ async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
+    let filter = ToolFilter::parse(
+        Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"),
+        Some("exec"),
+    )
+    .unwrap();
+    let cfg = McpSessionConfig {
+        tool_filter: filter,
+        default_workspace: Some(std::env::temp_dir()),
+        ..McpSessionConfig::default()
+    };
+
+    run_in_memory_session(cfg, |mut client, _session| async move {
+        let init = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" },
+                }),
+            )
+            .await;
+        let instructions = init["result"]["instructions"].as_str().unwrap_or("");
+        assert!(
+            instructions.contains("agyrs-shell doctor|wsl-doctor|port-listeners|file-locks --json"),
+            "filtered handshake instructions must point to reachable CLI diagnostics: {instructions}"
+        );
+
+        let call_resp = client
+            .request(
+                "tools/call",
+                json!({
+                    "name": "exec",
+                    "arguments": {
+                        "shell": "pwsh",
+                        "command": "[Console]::Error.WriteLine('Error: EBUSY: resource busy'); exit 1",
+                        "cwd": std::env::temp_dir().to_string_lossy().into_owned(),
+                    }
+                }),
+            )
+            .await;
+        let body: Value =
+            serde_json::from_str(call_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let hint = body["hint"].as_str().unwrap_or("");
+        assert!(
+            hint.contains("agyrs-shell file-locks FILE --json"),
+            "exec failure hint must route to reachable CLI when file_locks MCP tool is hidden: {body}"
+        );
+        assert!(!hint.contains("Use file_locks"));
+        drop(client);
+    })
+    .await;
+}

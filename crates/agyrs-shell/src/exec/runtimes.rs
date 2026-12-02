@@ -1,5 +1,6 @@
 //! Canonical execution runtime enum and metadata helpers.
 
+use crate::shared::tools::ReachableExits;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -73,6 +74,16 @@ impl Runtime {
             (_, false) => "doctor",
         }
     }
+
+    /// Diagnostic command routed to the caller's actually reachable MCP tool or CLI subcommand.
+    pub const fn doctor_command_for(self, exits: ReachableExits) -> &'static str {
+        match self {
+            Self::Wsl if exits.wsl_doctor => "wsl_doctor",
+            Self::Wsl => "agyrs-shell wsl-doctor --json",
+            _ if exits.doctor => "doctor",
+            _ => "agyrs-shell doctor --json",
+        }
+    }
 }
 
 impl fmt::Display for Runtime {
@@ -119,6 +130,22 @@ mod tests {
         assert_eq!(
             Runtime::Wsl.doctor_command(true),
             "agyrs-shell doctor --check-wsl --json"
+        );
+        assert_eq!(
+            Runtime::Bash.doctor_command_for(ReachableExits::all_mcp()),
+            "doctor"
+        );
+        assert_eq!(
+            Runtime::Bash.doctor_command_for(ReachableExits::cli_only()),
+            "agyrs-shell doctor --json"
+        );
+        assert_eq!(
+            Runtime::Wsl.doctor_command_for(ReachableExits::all_mcp()),
+            "wsl_doctor"
+        );
+        assert_eq!(
+            Runtime::Wsl.doctor_command_for(ReachableExits::cli_only()),
+            "agyrs-shell wsl-doctor --json"
         );
     }
 }

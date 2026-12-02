@@ -6,7 +6,6 @@ use super::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 use crate::mcp::resources::SKILL_RESOURCE_URI;
-use crate::shared::tools::INSTRUCTIONS;
 use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -275,7 +274,7 @@ fn handle_server_discover<H: McpHandler>(
                 "version": PACKAGE_VERSION,
             }
         },
-        "instructions": INSTRUCTIONS,
+        "instructions": handler.instructions(),
         "ttlMs": DEFAULT_CACHE_TTL_MS,
         "cacheScope": "public",
     }))
@@ -319,7 +318,7 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
             "name": PACKAGE_NAME,
             "version": PACKAGE_VERSION,
         },
-        "instructions": INSTRUCTIONS,
+        "instructions": handler.instructions(),
     }))
 }
 

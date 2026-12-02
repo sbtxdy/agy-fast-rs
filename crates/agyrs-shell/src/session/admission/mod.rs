@@ -26,6 +26,7 @@ use crate::shared::limits::{
     CWD_PROBE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
     QUEUE_FLOOR_MS,
 };
+use crate::shared::tools::ReachableExits;
 use serde_json::Value;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ pub struct AdmissionRequest {
     pub cwd: Option<String>,
     pub timeout_ms: Option<u64>,
     pub run_in_background: bool,
-    pub one_shot: bool,
+    pub reachable_exits: ReachableExits,
     pub audit_id: String,
     pub batch_deadline: Option<Instant>,
     pub session_id: Option<u64>,
@@ -323,7 +324,7 @@ impl<'a> AdmissionAuditCtx<'a> {
     fn reject_wsl_timeout(&self) -> AdmissionOutcome {
         let hint = format!(
             "WSL startup exceeded the request budget. Run {} or allow a longer timeout.",
-            Runtime::Wsl.doctor_command(self.req.one_shot)
+            Runtime::Wsl.doctor_command_for(self.req.reachable_exits)
         );
         let mut out = ExecOutcome::failure(ErrorCode::WslDetectionTimeout, hint)
             .with_audit_id(&self.req.audit_id)
@@ -374,7 +375,7 @@ impl<'a> AdmissionAuditCtx<'a> {
                 if self.req.runtime == Runtime::Bash {
                     hint.push_str(&format!(
                         "\n3. Run {} for detailed diagnostics.",
-                        Runtime::Bash.doctor_command(self.req.one_shot)
+                        Runtime::Bash.doctor_command_for(self.req.reachable_exits)
                     ));
                 }
                 let out =
@@ -694,9 +695,6 @@ pub async fn admit_execution(
         batch_deadline: req.batch_deadline,
     }))
 }
-
-#[cfg(test)]
-use crate::shared::win_path::is_msys_drive_path;
 
 #[cfg(test)]
 #[path = "admission_tests.rs"]

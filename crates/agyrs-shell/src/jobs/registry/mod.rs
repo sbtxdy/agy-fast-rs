@@ -17,6 +17,7 @@ use crate::shared::limits::{
     EXIT_DRAIN_MS, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_RETAINED_JOBS,
     MAX_RETAINED_SPILL_BYTES,
 };
+use crate::shared::tools::ReachableExits;
 use chrono::Utc;
 use lifecycle::{
     EvictionPostAction, RegistryInner, RegistryState, SpillEntry, SpillKind, enforce_spill_budget,
@@ -53,6 +54,7 @@ pub struct RegistryLimits {
     pub max_background_jobs: usize,
     pub max_active_processes: usize,
     pub audit_target: AuditTarget,
+    pub reachable_exits: ReachableExits,
 }
 
 impl Default for RegistryLimits {
@@ -63,6 +65,7 @@ impl Default for RegistryLimits {
             max_background_jobs: MAX_BACKGROUND_JOBS,
             max_active_processes: MAX_ACTIVE_PROCESSES,
             audit_target: AuditTarget::Default,
+            reachable_exits: ReachableExits::all_mcp(),
         }
     }
 }

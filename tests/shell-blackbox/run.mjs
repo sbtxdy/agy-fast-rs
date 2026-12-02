@@ -879,10 +879,27 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
     const { tools } = await session.client.listTools()
     assert.deepEqual(tools.map(t => t.name), ['exec', 'log_read'])
     assert.ok(tools.every(t => t._meta === undefined), 'expected --eager-tools none to clear _meta')
+    assert.match(
+      session.client.getInstructions() || '',
+      /agyrs-shell doctor\|wsl-doctor\|port-listeners\|file-locks --json/,
+      'filtered handshake instructions must route hidden diagnostics to CLI',
+    )
 
     const allowed = await session.call('exec', { cwd: repoRoot, command: 'printf "subset-ok"' })
     assert.equal(allowed.raw.isError, undefined)
     assert.equal(allowed.json.stdout, 'subset-ok')
+
+    const lockFail = await session.call('exec', {
+      shell: 'pwsh',
+      cwd: repoRoot,
+      command: "[Console]::Error.WriteLine('Error: EBUSY: resource busy'); exit 1",
+    })
+    assert.match(
+      lockFail.json.hint || '',
+      /agyrs-shell file-locks FILE --json/,
+      `expected reachable CLI file-locks hint when file_locks MCP tool is hidden: ${JSON.stringify(lockFail.json)}`,
+    )
+    assert.doesNotMatch(lockFail.json.hint || '', /Use file_locks/)
 
     const hidden = await session.call('doctor', { cwd: repoRoot })
     assert.equal(hidden.raw.isError, true)
@@ -902,11 +919,25 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
     await customEager.close()
   }
 
-  // 3) Invalid CLI flag combinations exit non-zero cleanly
+  // 3) `--build-info` exposes compile-time provenance JSON and invalid CLI flag combinations fail cleanly
+  const buildInfoRes = spawnSync(binPath, ['--build-info'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+  })
+  assert.equal(buildInfoRes.status, 0, buildInfoRes.stderr)
+  const buildInfo = JSON.parse(buildInfoRes.stdout.trim())
+  assert.equal(buildInfo.name, 'agyrs-shell')
+  assert.match(buildInfo.version || '', /^\d+\.\d+\.\d+$/)
+  assert.ok(typeof buildInfo.git_sha === 'string' && buildInfo.git_sha.length > 0)
+  assert.ok(typeof buildInfo.profile === 'string' && buildInfo.profile.length > 0)
+  assert.ok(typeof buildInfo.target === 'string' && buildInfo.target.length > 0)
+
   for (const badArgs of [
     ['--tools', ''],
     ['--tools', 'doctor', '--eager-tools', 'exec'],
     ['--tools', 'exec', 'doctor'],
+    ['--build-info', '--tools', 'exec'],
   ]) {
     const res = spawnSync(binPath, badArgs, { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
     assert.equal(res.status, 1, `expected exit 1 for args ${JSON.stringify(badArgs)}, got ${res.status}`)

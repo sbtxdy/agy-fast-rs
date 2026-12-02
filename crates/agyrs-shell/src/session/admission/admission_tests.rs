@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::win_path::is_msys_drive_path;
 use uuid::Uuid;
 
 fn sample_req(command: &str, cwd: Option<&str>) -> AdmissionRequest {
@@ -8,7 +9,7 @@ fn sample_req(command: &str, cwd: Option<&str>) -> AdmissionRequest {
         cwd: cwd.map(str::to_string),
         timeout_ms: None,
         run_in_background: false,
-        one_shot: false,
+        reachable_exits: ReachableExits::all_mcp(),
         audit_id: "audit-test-1".to_string(),
         batch_deadline: None,
         session_id: None,

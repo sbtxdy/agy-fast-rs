@@ -31,6 +31,7 @@ function runSyncScript({
   shellBashPath = "",
   skipShell = false,
   skipChecks = true,
+  skipRules = false,
   dryRun = false,
   forceTemplates = false,
   forceRules = false,
@@ -63,6 +64,7 @@ function runSyncScript({
     }
     if (skipShell) args.push("-SkipShell");
     if (skipChecks) args.push("-SkipChecks");
+    if (skipRules) args.push("-SkipRules");
     if (dryRun) args.push("-DryRun");
     if (forceTemplates) args.push("-ForceTemplates");
     if (forceRules) args.push("-ForceRules");
@@ -81,6 +83,7 @@ function runSyncScript({
     args.push("--binary", binPath);
   }
   if (skipChecks) args.push("--skip-checks");
+  if (skipRules) args.push("--skip-rules");
   if (dryRun) args.push("--dry-run");
   if (forceTemplates) args.push("--force-templates");
   if (forceRules) args.push("--force-rules");
@@ -295,10 +298,35 @@ export async function s11PluginPackagingAndSync({
       dryOut.includes(".rules-sha256"),
       `Expected [DryRun] rules preservation hint, got:\n${dryOut}`,
     );
+    assert.ok(
+      dryOut.includes(".install-manifest.json"),
+      `Expected [DryRun] install manifest hint, got:\n${dryOut}`,
+    );
     assert.equal(fs.existsSync(pluginDir), false, "DryRun must not create target pluginDir");
 
     // 2. First code-only install into spaced path: renders valid UTF-8 (no BOM) JSON & syncs assets/rules/skills.
     runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true });
+
+    const verifyScript = path.join(repoRoot, "scripts", "verify-install.mjs");
+    const installManifestPath = path.join(pluginDir, ".install-manifest.json");
+    assert.ok(fs.existsSync(installManifestPath), "Missing .install-manifest.json");
+    const { parsed: codeInstallManifest } = readJsonNoBom(installManifestPath);
+    assert.equal(codeInstallManifest.schema_version, 1);
+    assert.equal(codeInstallManifest.plugin_name, "agyrs");
+    assert.equal(codeInstallManifest.mode, "code-only");
+    assert.equal(codeInstallManifest.rules_customized, false);
+    assert.match(codeInstallManifest.bundle_sha256 || "", /^[0-9a-f]{64}$/);
+    assert.equal(codeInstallManifest.binaries?.agyrs?.sha256, sha256File(targetBin));
+    assert.equal(codeInstallManifest.binaries?.agyrs?.build_info?.name, "agyrs");
+
+    const codeVerifyRaw = execFileSync(
+      process.execPath,
+      [verifyScript, "--plugin-dir", pluginDir, "--mode", "code-only", "--check-source", "--json"],
+      { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const codeVerify = JSON.parse(codeVerifyRaw);
+    assert.equal(codeVerify.ok, true, `Code-only install verify failed: ${codeVerifyRaw}`);
+    assert.equal(codeVerify.errors.length, 0);
 
     assert.ok(fs.existsSync(targetBin), `Missing installed binary: ${targetBin}`);
     assert.ok(fs.existsSync(path.join(pluginDir, "plugin.json")), "Missing plugin.json");
@@ -362,6 +390,43 @@ export async function s11PluginPackagingAndSync({
     }
 
     const upgradeOut = runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true });
+
+    const { parsed: customRuleManifest } = readJsonNoBom(installManifestPath);
+    assert.equal(
+      customRuleManifest.rules_customized,
+      true,
+      "Manifest must record rules_customized=true when preserving user-edited AGENTS.md",
+    );
+    const customVerifyRaw = execFileSync(
+      process.execPath,
+      [verifyScript, "--plugin-dir", pluginDir, "--mode", "code-only", "--check-source", "--json"],
+      { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const customVerify = JSON.parse(customVerifyRaw);
+    assert.equal(
+      customVerify.ok,
+      true,
+      `Install verify must allow preserved customized rules: ${customVerifyRaw}`,
+    );
+    assert.ok(
+      customVerify.warnings.some((w) => w.includes("rules_customized=true")),
+      `Expected custom rule warning in verify output: ${customVerifyRaw}`,
+    );
+
+    // Re-syncing with -SkipRules / --skip-rules must keep rules_customized=true.
+    runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true, skipRules: true });
+    const { parsed: skipRulesManifest } = readJsonNoBom(installManifestPath);
+    assert.equal(
+      skipRulesManifest.rules_customized,
+      true,
+      "-SkipRules / --skip-rules must preserve rules_customized=true for existing customized rules",
+    );
+    const skipRulesVerifyRaw = execFileSync(
+      process.execPath,
+      [verifyScript, "--plugin-dir", pluginDir, "--mode", "code-only", "--check-source", "--json"],
+      { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    assert.equal(JSON.parse(skipRulesVerifyRaw).ok, true);
 
     assert.equal(
       fs.readFileSync(mcpConfigPath, "utf8"),
@@ -655,6 +720,63 @@ export async function s11PluginPackagingAndSync({
         assert.deepEqual(unifiedMcp.mcpServers.shell.tools, {
           exec: { eager: true },
         });
+
+        // Verify unified dual-fingerprint manifest, sync-plugin -Verify, and tamper detection.
+        const unifiedManifestPath = path.join(unifiedDir, ".install-manifest.json");
+        assert.ok(fs.existsSync(unifiedManifestPath), "Missing unified .install-manifest.json");
+        const { parsed: unifiedManifest } = readJsonNoBom(unifiedManifestPath);
+        assert.equal(unifiedManifest.mode, "unified");
+        assert.equal(unifiedManifest.binaries?.agyrs?.sha256, sha256File(unifiedCodeBin));
+        assert.equal(unifiedManifest.binaries?.agyrs_shell?.sha256, sha256File(unifiedShellBin));
+        assert.equal(unifiedManifest.binaries?.agyrs?.build_info?.name, "agyrs");
+        assert.equal(unifiedManifest.binaries?.agyrs_shell?.build_info?.name, "agyrs-shell");
+
+        const psExe = findWindowsShell();
+        const verifySwitchOut = execFileSync(
+          psExe,
+          [
+            "-NoProfile",
+            ...(psExe === "powershell" ? ["-ExecutionPolicy", "Bypass"] : []),
+            "-File",
+            path.join(repoRoot, "scripts", "sync-plugin.ps1"),
+            "-Verify",
+            "-PluginDir",
+            unifiedDir,
+          ],
+          { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        );
+        assert.ok(
+          verifySwitchOut.includes("agyrs install verify PASSED"),
+          `Expected sync-plugin.ps1 -Verify to pass, got:\n${verifySwitchOut}`,
+        );
+
+        const cliSkillInUnified = path.join(unifiedDir, "skills", "agyrs-cli", "SKILL.md");
+        const origCliSkill = fs.readFileSync(cliSkillInUnified, "utf8");
+        fs.writeFileSync(cliSkillInUnified, `${origCliSkill}\n<!-- tampered -->\n`, "utf8");
+        let tamperErr = null;
+        try {
+          execFileSync(
+            process.execPath,
+            [verifyScript, "--plugin-dir", unifiedDir, "--json"],
+            { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+          );
+        } catch (err) {
+          tamperErr = err;
+        } finally {
+          fs.writeFileSync(cliSkillInUnified, origCliSkill, "utf8");
+        }
+        assert.ok(tamperErr, "verify-install.mjs must fail when a synced skill is tampered");
+        assert.notEqual(tamperErr.status, 0);
+        const tamperReport = JSON.parse(String(tamperErr.stdout || "{}"));
+        assert.equal(tamperReport.ok, false);
+        assert.ok(
+          tamperReport.errors.some((e) => e.includes("skills/agyrs-cli/SKILL.md")),
+          `Expected tampered file path in verify errors: ${JSON.stringify(tamperReport.errors)}`,
+        );
+        assert.ok(
+          tamperReport.errors.some((e) => e.includes("bundle_sha256 mismatch")),
+          `Expected bundle_sha256 mismatch in verify errors: ${JSON.stringify(tamperReport.errors)}`,
+        );
 
         // Hot-swap locked agyrs-shell.exe and verify --tools + --eager-tools none rendering.
         shellLockHolder = await spawnLockedMcpProcess(unifiedShellBin, []);
