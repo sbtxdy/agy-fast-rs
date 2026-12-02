@@ -519,7 +519,7 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     });
     let batch = prepare_batch_entries_with_outside_cwd(&args, &workspace, default_cfg(), true)
         .expect("prepare");
-    let (plans, errs) = plan_batch_entries(&batch.all_entries);
+    let (plans, errs) = plan_batch_entries(&batch.all_entries, &Default::default());
     assert!(errs.is_empty(), "plan errs: {errs:?}");
     fs::write(&file_a, "export const a = 99;\n").expect("mutate a");
     fs::write(&file_b, "export const b = 99;\n").expect("mutate b");
@@ -553,7 +553,7 @@ async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_fi
         ]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errs) = plan_batch_entries(&batch.all_entries);
+    let (plans, errs) = plan_batch_entries(&batch.all_entries, &Default::default());
     assert!(errs.is_empty(), "plan errors: {errs:?}");
 
     let err = commit_planned_writes_with_hook(&plans, |target| {
@@ -1316,7 +1316,7 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
         }]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errs) = plan_batch_entries(&batch.all_entries);
+    let (plans, errs) = plan_batch_entries(&batch.all_entries, &Default::default());
     assert!(errs.is_empty(), "plan errs: {errs:?}");
 
     let (norm_ws, canon_ws) = anchor_workspace_boundary(dir.path());

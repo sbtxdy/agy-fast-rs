@@ -19,7 +19,7 @@
 ## 2. 硬红线与熔断纪律
 
 - **文件与规范**：UTF-8（无 BOM）+ LF 换行；本文件严格 **≤150 行**（且 `< 24,000 B`），各 crate `README.md` **≤40 行**；`Cargo.toml` 与 `plugin/plugin.json` 版本号严格锁步；Windows / Linux / macOS 全仓零警告编测通过。
-- **Rust 结构红线**：生产代码零 `#[allow(clippy::...)]`、零裸 `.unwrap()`、零 `pub use *` 及非 prelude `use *`、严禁 `utils`/`helpers`/`common`/`misc` 垃圾桶命名、单 crate `src/` 深度 ≤3 层、生产文件严禁 >1000 行（`agyrs-shell`、`agyrs-win32` 由 `tests/architecture.rs` 强锁 ≤700 行）；严禁作弊凑绿灯、套壳糊弄、机械拆碎或顺手扩范围。
+- **Rust 结构红线**：生产代码零 `#[allow(clippy::...)]`、零裸 `.unwrap()`、零 `pub use *` 及非 prelude `use *`、严禁 `utils`/`helpers`/`common`/`misc` 垃圾桶命名、单 crate `src/` 深度 ≤3 层、生产文件严禁 >1000 行（`agyrs-shell`、`agyrs-win32`、`agyrs-app` 由 `tests/architecture.rs` 强锁 ≤700 行）；严禁作弊凑绿灯、套壳糊弄、机械拆碎或顺手扩范围。
 - **双引擎不可变契约**（完整细则见 [`docs/maintenance.md`](docs/maintenance.md)）：
   - **代码引擎（8 crate）**：零 `unsafe`；`agyrs-core` 禁引入 Tree-sitter；`search`/`edits`/`analyze` 禁直接依赖 `agyrs-outline`（统一经 `Arc<dyn AstAnalyzer>`）；`apply_edits` 默认拒绝逃逸 `cwd` 且保留提交后 `rollbackOnVerifyFail == false` 返回 `is_error == false` 语义；输出 `<= inline_max_bytes`；`agyrs-mcp` 退出前刷新 stdio 并 `std::process::exit(...)`。
   - **终端引擎（`agyrs-shell`）**：7 层无环 DAG 与仅独立 `agyrs-win32/src/win32/` FFI 模块允许 `unsafe` 由 `tests/architecture.rs` 强守卫；命令干净冷启；审计走 `audit::redaction` + `spawn_audit_append`；11 工具手写内联 Schema 守住 `8,500 B / 16,500 B` 预算；禁 `#[serde(flatten)]` 叠加 `#[serde(deny_unknown_fields)]`。
@@ -41,6 +41,8 @@
 ---
 
 ## 4. 模块与规格导航表（改前必读对应 Spec + Crate README）
+
+Windows 统一装配入口为 [`agyrs-app`](crates/agyrs-app/README.md)，合并 5 个代码工具和 7 个默认终端工具。跨平台 8 个代码 crate 保留，Win32 FFI 独立在 [`agyrs-win32`](crates/agyrs-win32/README.md)。
 
 ### 代码引擎（`agyrs`）
 

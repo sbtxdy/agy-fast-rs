@@ -8,6 +8,8 @@ pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const FOREGROUND_MS: u64 = 45_000;
 pub const QUEUE_FLOOR_MS: u64 = 250;
 pub const MAX_CONCURRENCY: usize = 4;
+pub const INLINE_VERIFY_CONCURRENCY: usize = 1;
+pub const MAX_INLINE_VERIFY_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 pub const MAX_BACKGROUND_JOBS: usize = 16;
 pub const MAX_ACTIVE_PROCESSES: usize = 32;

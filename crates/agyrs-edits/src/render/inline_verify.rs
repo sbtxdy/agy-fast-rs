@@ -1,11 +1,10 @@
 //! Post-commit inline `verify` execution, rollback-on-failure glue, and budget-aware rendering.
 
+use crate::commit::RollbackFailure;
 use crate::commit::file_lock::{
     DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout, collect_plan_lock_paths,
 };
-use crate::commit::transaction::{
-    CommitReceipt, RollbackFailure, commit_mutex, rollback_committed_receipt,
-};
+use crate::commit::transaction::{CommitReceipt, commit_mutex, rollback_committed_receipt};
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{

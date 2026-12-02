@@ -1,6 +1,6 @@
 //! Result summary, error bullet packing, best-effort partial output, and write-failure formatting.
 
-use crate::commit::transaction::{CommitWriteError, RollbackFailure};
+use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::plan::syntax_check::{SyntaxWarningEntry, format_issue_line};
 use crate::types::{PlanKind, PlannedWrite};
 use agyrs_core::ToolOutput;

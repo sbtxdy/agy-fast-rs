@@ -21,6 +21,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agyrs-app"
+version = "1.1.0"
+dependencies = [
+ "agyrs-core",
+ "agyrs-edits",
+ "agyrs-mcp",
+ "agyrs-shell",
+ "agyrs-win32",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "agyrs-core"
 version = "1.1.0"
 dependencies = [

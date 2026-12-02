@@ -14,7 +14,7 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
     let verified = doc.bash_version.is_some();
     let candidates = doc.candidates.as_deref().unwrap_or(&[]);
     let mut lines = vec![
-        "agyrs-shell doctor".to_string(),
+        "agyrs doctor".to_string(),
         format!(
             "platform : {} {}",
             std::env::consts::OS,

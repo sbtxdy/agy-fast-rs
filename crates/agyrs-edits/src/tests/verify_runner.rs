@@ -117,3 +117,100 @@ async fn expired_request_skips_local_spawn_and_rolls_back() {
     assert!(!dir.path().join("marker.txt").exists());
     assert_eq!(std::fs::read_to_string(&path).expect("read"), "before");
 }
+
+#[tokio::test]
+async fn disabled_execution_rejects_string_object_and_cwd_before_writing() {
+    let dir = TestDir::new("verify-permission");
+    let file = dir.path().join("sample.txt");
+    std::fs::write(&file, "before").expect("seed");
+    for (key, value) in [
+        ("verify", json!("exit 0")),
+        ("verify", json!({"command":"exit 0"})),
+        ("verifyCwd", json!(".")),
+    ] {
+        let mut args = json!({"edits":[{"path":"sample.txt","hunks":[{"target":"before","replacement":"after"}]}]});
+        args[key] = value;
+        let services = EditServices {
+            command_execution_allowed: false,
+            ..Default::default()
+        };
+        let denied =
+            run_apply_edits_with_services(args.clone(), dir.path(), default_cfg(), None, services)
+                .await;
+        assert!(
+            denied.is_error
+                && denied.text.contains("[effects: none]")
+                && denied.text.contains("Command execution is disabled")
+        );
+        if key == "verify" {
+            args["dryRun"] = json!(true);
+            let dry =
+                run_apply_edits_with_services(args, dir.path(), default_cfg(), None, services)
+                    .await;
+            assert!(!dry.is_error, "{}", dry.text);
+        }
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "before");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sharing_failures_identify_the_locked_file_in_planning_and_parallel_commit() {
+    use crate::{LockDiagnostics, LockOwner};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    struct Owners;
+    impl LockDiagnostics for Owners {
+        fn owners<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>> {
+            assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("held.txt"));
+            Box::pin(async {
+                vec![LockOwner {
+                    pid: std::process::id(),
+                    process_name: "reader".into(),
+                    job_id: Some("my-job".into()),
+                }]
+            })
+        }
+    }
+    let dir = TestDir::new("lock-owner");
+    let held = dir.path().join("held.txt");
+    let other = dir.path().join("other.txt");
+    std::fs::write(&held, "a").expect("write");
+    std::fs::write(&other, "a").expect("write");
+    for share in [0, 1] {
+        let _locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(&held)
+            .expect("lock");
+        let result = run_apply_edits_with_services(
+            json!({"edits":[
+            {"path":"other.txt","hunks":[{"target":"a","replacement":"b"}]},
+            {"path":"held.txt","hunks":[{"target":"a","replacement":"b"}]}]}),
+            dir.path(),
+            default_cfg(),
+            None,
+            EditServices {
+                lock_diagnostics: Some(&Owners),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            result.is_error && result.text.contains("[effects: none]"),
+            "{}",
+            result.text
+        );
+        assert!(result.text.contains(&format!(
+            "reader (PID {}, job_id: my-job)",
+            std::process::id()
+        )));
+        let data = result.structured_content.expect("structured details");
+        assert_eq!(data["file_locks"][0]["job_id"], "my-job");
+        assert_eq!(data["file_locks"][0]["pid"], std::process::id());
+        assert_eq!(std::fs::read_to_string(&other).expect("read"), "a");
+    }
+}

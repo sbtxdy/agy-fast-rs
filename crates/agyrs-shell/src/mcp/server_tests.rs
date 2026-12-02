@@ -1342,7 +1342,7 @@ async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
             .await;
         let instructions = init["result"]["instructions"].as_str().unwrap_or("");
         assert!(
-            instructions.contains("agyrs-shell doctor|wsl-doctor|port-listeners|file-locks --json"),
+            instructions.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"),
             "filtered handshake instructions must point to reachable CLI diagnostics: {instructions}"
         );
 
@@ -1364,7 +1364,7 @@ async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
                 .unwrap();
         let hint = body["hint"].as_str().unwrap_or("");
         assert!(
-            hint.contains("agyrs-shell file-locks FILE --json"),
+            hint.contains("agyrs file-locks FILE --json"),
             "exec failure hint must route to reachable CLI when file_locks MCP tool is hidden: {body}"
         );
         assert!(!hint.contains("Use file_locks"));

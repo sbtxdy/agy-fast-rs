@@ -1,13 +1,13 @@
 //! MCP JSON-RPC 2.0 request/notification dispatch, protocol negotiation, and response emission.
 
 use super::{
-    DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION, InFlightEntry, McpHandler,
-    PROTOCOL_VERSION_2026, PeerHandle, RequestContext, RequestIdKey, RpcError,
+    ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION, InFlightEntry,
+    McpHandler, PROTOCOL_VERSION_2026, PeerHandle, RequestContext, RequestIdKey, RpcError,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 use crate::mcp::resources::SKILL_RESOURCE_URI;
-use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION};
-use serde_json::{Map, Value, json};
+use crate::shared::PACKAGE_VERSION;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -21,12 +21,12 @@ enum ProtocolEra {
     Modern2026,
 }
 
-pub(super) fn send_response(peer: &PeerHandle, id: Value, outcome: Result<Value, RpcError>) {
-    let msg = match outcome {
+pub(super) fn response(id: Value, outcome: Result<Value, RpcError>) -> String {
+    let message = match outcome {
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err.to_json_error() }),
     };
-    let _ = peer.enqueue_value(&msg);
+    message.to_string()
 }
 
 pub(super) fn handle_client_notification<H: McpHandler>(
@@ -59,7 +59,11 @@ pub(super) fn handle_client_notification<H: McpHandler>(
 
 fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     requested
-        .and_then(|v| SUPPORTED_PROTOCOL_VERSIONS.into_iter().find(|&s| s == v))
+        .and_then(|v| {
+            ALL_SUPPORTED_PROTOCOL_VERSIONS
+                .into_iter()
+                .find(|&s| s == v)
+        })
         .unwrap_or(DEFAULT_PROTOCOL_VERSION)
 }
 
@@ -135,17 +139,26 @@ pub(super) async fn handle_client_request<H: McpHandler>(
     method: &str,
     params: Option<Value>,
     cancel: CancellationToken,
-) {
+    entered_at: std::time::Instant,
+) -> Option<String> {
     let era = match resolve_request_era(handler, method, params.as_ref()) {
         Ok(era) => era,
-        Err(err) => {
-            if !cancel.is_cancelled() {
-                send_response(peer, id, Err(err));
-            }
-            return;
-        }
+        Err(err) => return Some(response(id, Err(err))),
     };
 
+    let ctx = |progress_token| RequestContext {
+        cancel: cancel.clone(),
+        peer: peer.clone(),
+        progress_token,
+        modern_2026: era == ProtocolEra::Modern2026,
+        entered_at,
+    };
+    let report_after_cancellation = method == "tools/call"
+        && params
+            .as_ref()
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| handler.report_cancelled_tool(name));
     let outcome: Result<Value, RpcError> = match method {
         "initialize" => handle_initialize(handler, params),
         "server/discover" => handle_server_discover(handler, params.as_ref()),
@@ -157,18 +170,10 @@ pub(super) async fn handle_client_request<H: McpHandler>(
             } else if era == ProtocolEra::Legacy2025
                 && let Some(raw_result) = handler.list_tools_raw_json()
             {
-                if !cancel.is_cancelled()
-                    && let Ok(id_json) = serde_json::to_string(&id)
-                {
-                    let mut frame = String::with_capacity(32 + id_json.len() + raw_result.len());
-                    frame.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
-                    frame.push_str(&id_json);
-                    frame.push_str(",\"result\":");
-                    frame.push_str(raw_result);
-                    frame.push_str("}\n");
-                    let _ = peer.enqueue_raw_frame(frame);
-                }
-                return;
+                let id_json = id.to_string();
+                return Some(format!(
+                    r#"{{"jsonrpc":"2.0","id":{id_json},"result":{raw_result}}}"#
+                ));
             } else {
                 Ok(decorate_result(
                     json!({ "tools": handler.list_tools() }),
@@ -211,13 +216,14 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         "resources/read" => match params.as_ref().and_then(Value::as_object) {
             Some(obj) => match obj.get("uri").and_then(Value::as_str) {
                 Some(uri) if !uri.trim().is_empty() => {
-                    let cache = if uri == SKILL_RESOURCE_URI {
+                    let cache = if uri == SKILL_RESOURCE_URI || uri.starts_with("skill://") {
                         Some((DEFAULT_CACHE_TTL_MS, "public"))
                     } else {
                         Some((0, "private"))
                     };
                     handler
-                        .read_resource(uri)
+                        .read_resource_async(uri, ctx(None))
+                        .await
                         .map(|val| decorate_result(val, era, cache))
                 }
                 _ => Err(RpcError::invalid_params(
@@ -230,26 +236,24 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         },
         "tools/call" => match parse_tool_call_params(params) {
             Ok((name, arguments, progress_token)) => {
-                let ctx = RequestContext {
-                    cancel: cancel.clone(),
-                    progress_token,
-                    peer: peer.clone(),
-                    modern_2026: era == ProtocolEra::Modern2026,
-                };
-                Ok(decorate_result(
-                    handler.call_tool(name, arguments, ctx).await,
-                    era,
-                    None,
-                ))
+                match handler.prepare_arguments(&name, arguments) {
+                    Ok(arguments) => Ok(decorate_result(
+                        handler
+                            .call_tool(name, arguments, ctx(progress_token))
+                            .await,
+                        era,
+                        None,
+                    )),
+                    Err(err) => Err(err),
+                }
             }
             Err(err) => Err(err),
         },
         other => Err(RpcError::method_not_found(other)),
     };
 
-    if !cancel.is_cancelled() {
-        send_response(peer, id, outcome);
-    }
+    (!cancel.is_cancelled() || peer.is_closed() || report_after_cancellation)
+        .then(|| response(id, outcome))
 }
 
 fn handle_server_discover<H: McpHandler>(
@@ -270,7 +274,7 @@ fn handle_server_discover<H: McpHandler>(
         },
         "_meta": {
             META_SERVER_INFO_KEY: {
-                "name": PACKAGE_NAME,
+                "name": handler.server_name(),
                 "version": PACKAGE_VERSION,
             }
         },
@@ -303,10 +307,11 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-    handler.on_protocol_era(false);
-    handler.on_initialize(supports_roots, roots_list_changed);
-
     let negotiated = negotiate_protocol_version(requested_version);
+    let modern = negotiated == PROTOCOL_VERSION_2026;
+    handler.on_protocol_era(modern);
+    handler.on_initialize(supports_roots && !modern, roots_list_changed && !modern);
+
     Ok(json!({
         "protocolVersion": negotiated,
         "capabilities": {
@@ -315,7 +320,7 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
             "resources": { "subscribe": false, "listChanged": false },
         },
         "serverInfo": {
-            "name": PACKAGE_NAME,
+            "name": handler.server_name(),
             "version": PACKAGE_VERSION,
         },
         "instructions": handler.instructions(),
@@ -343,15 +348,7 @@ fn parse_tool_call_params(
         ));
     };
 
-    let arguments = match obj.remove("arguments") {
-        None | Some(Value::Null) => Value::Object(Map::new()),
-        Some(v @ Value::Object(_)) => v,
-        Some(_) => {
-            return Err(RpcError::invalid_params(
-                "tools/call params.arguments must be an object.",
-            ));
-        }
-    };
+    let arguments = obj.remove("arguments").unwrap_or(Value::Null);
 
     let progress_token = obj
         .get("_meta")

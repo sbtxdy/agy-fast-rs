@@ -14,7 +14,7 @@
 
 ## 2. MCP 协议与 11 工具契约（由 `tests/contract_snapshot.rs` 守卫）
 
-- **传输与双纪元协议**：纯 stdio NDJSON JSON-RPC 2.0（单帧硬上限 16 MiB），日志输出严格走 `stderr`，`stdout` 仅用于协议帧；向下兼容 2025-era `initialize`（双向 `roots/list` 查询：已校验根在客户端声明 `capabilities.roots.listChanged: true` 时缓存 `60 s`、回退及未声明时保持 `3 s`，收到 `notifications/roots/list_changed` 立即失效），同时支持 MCP `2026-07-28` 的 `server/discover`、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]`（未知版本返 `-32022`）、`resultType`/`cacheScope`/`ttlMs` 缓存标注与零 `roots/list`（完整保留 `AGYRS_SHELL_REQUIRE_CWD`、`--workspace` 与 `AGYRS_SHELL_DEFAULT_CWD` 语义）；支持请求并发派发、`notifications/cancelled` 取消与 `notifications/progress` 节流心跳。
+- **传输与双纪元协议**：stdio NDJSON / Content-Length JSON-RPC 2.0（响应沿用请求帧格式）（单帧硬上限 16 MiB），日志输出严格走 `stderr`，`stdout` 仅用于协议帧；向下兼容 2025-era `initialize`（双向 `roots/list` 查询：已校验根在客户端声明 `capabilities.roots.listChanged: true` 时缓存 `60 s`、回退及未声明时保持 `3 s`，收到 `notifications/roots/list_changed` 立即失效），同时支持 MCP `2026-07-28` 的 `server/discover`、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]`（未知版本返 `-32022`）、`resultType`/`cacheScope`/`ttlMs` 缓存标注与零 `roots/list`（完整保留 `AGYRS_SHELL_REQUIRE_CWD`、`--workspace` 与 `AGYRS_SHELL_DEFAULT_CWD` 语义）；支持请求并发派发、`notifications/cancelled` 取消与 `notifications/progress` 节流心跳。
 - **工具清单（精确 11 个，完整 4-hint `ToolAnnotations`）**：
   - 默认预加载（`_meta["anthropic/alwaysLoad"]: true`）：`exec`、`exec_batch`、`log_read`
   - 默认按需发现：`job_start`、`job_wait`、`job_list`、`job_kill`、`doctor`、`wsl_doctor`、`port_listeners`、`file_locks`

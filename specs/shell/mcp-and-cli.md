@@ -13,9 +13,9 @@
 - **11 工具公开契约与精简字节预算**（由 `crates/agyrs-shell/tests/contract_snapshot.rs` 锁定）：精确暴露 `11` 个工具，默认仅 `3` 个高频工具（`exec`、`exec_batch`、`log_read`）标记预加载；序列化 Schema 体积严格受 `MAX_EAGER_SCHEMA_BYTES = 8,500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16,500` 守卫。
 - **按需裁剪、只读模式与懒加载开关**：支持顶层启动参数 `--tools <csv>`、`--eager-tools <csv|none>`、`--read-only` 与 `--workspace <DIR>`；11 个工具均输出完整 4-hint `ToolAnnotations`；`--read-only` 仅暴露 7 个 `readOnlyHint: true` 工具（移除 `exec`/`exec_batch`/`job_start`/`job_kill`），与 `--tools` 交集为空时报错退出；未开启工具既不出现在 `tools/list`，调用时也在 `tools/call` 入口直接返回 `-32602` 拦截；`--eager-tools none` 可彻底移除所有 `_meta["anthropic/alwaysLoad"]`；非法工具名、空段或与 CLI 子命令混用均以退出码 `1` 报错退出。
 - **双纪元 MCP `2026-07-28` 协议**：保持 2025-era `initialize` 与既有返回零破坏，同时支持 MCP `2026-07-28` 的 `server/discover`、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]` 解析与未知版本 `-32022`（附 `data: { supported, requested }`）、`resultType: "complete"` 与 `ttlMs`/`cacheScope` 缓存语义（动态会话日志与 `resources/list` 标记 `"private"` + `ttlMs: 0`，静态工具/提示词/内嵌技能标记 `"public"`）；`2026-07-28` 模式下（含无状态 `_meta`、省略或相对 `cwd` 及 `exec_batch` 单项相对 `cwd`）禁止反向发起 `roots/list`，并完整保留 `AGYRS_SHELL_REQUIRE_CWD=1`、`--workspace <DIR>`、`AGYRS_SHELL_DEFAULT_CWD` 与回退告警去重语义。
-- **中立与出口可达握手指引**：`INSTRUCTIONS` 仅客观说明 Windows 多运行时与诊断能力，不包含“覆盖/劫持客户端默认 shell”类指令，避免插件内多服务路由冲突；当 `--tools` 隐藏部分或全部诊断 MCP 工具时，`instructions_for` 与 `ReachableExits` 自动将握手指引和运行时故障 `hint` 路由至始终可达的 `agyrs-shell doctor|wsl-doctor|port-listeners|file-locks --json` CLI 出口。
+- **中立与出口可达握手指引**：`INSTRUCTIONS` 仅客观说明 Windows 多运行时与诊断能力，不包含“覆盖/劫持客户端默认 shell”类指令，避免插件内多服务路由冲突；当 `--tools` 隐藏部分或全部诊断 MCP 工具时，`instructions_for` 与 `ReachableExits` 自动将握手指引和运行时故障 `hint` 路由至始终可达的 `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` CLI 出口。
 - **构建指纹自省**：支持顶层 `--build-info` 输出与 `agyrs --build-info` 同构的编译期来源 JSON（`name`/`version`/`git_sha`/`git_dirty`/`profile`/`target`），保持 `--version` 纯 semver 格式零破坏。
-- **协议帧与一次性输入上限**：MCP 入站单条 NDJSON 帧与 CLI `exec --stdin-json` 输入硬上限均为 `16 MiB`；超限帧返回 JSON-RPC `-32600` 并无缝恢复解析下一帧，不崩溃断连。
+- **协议帧与一次性输入上限**：MCP 入站单条 NDJSON / Content-Length 帧与 CLI `exec --stdin-json` 输入硬上限均为 `16 MiB`；超限帧返回 JSON-RPC `-32600` 并无缝恢复解析下一帧，不崩溃断连。
 - **工作区 `roots` 缓存自适应 TTL**：客户端声明 `capabilities.roots.listChanged: true` 且根已校验时缓存 `60 s`；未声明或回退路径保持 `3 s`；收到 `notifications/roots/list_changed` 立即失效。
 
 ## 3. 核心使用场景（Scenarios）
@@ -26,6 +26,11 @@
 4. **只读 MCP `resources` 暴露**：通过 `resources/list`、`resources/templates/list` 与 `resources/read` 提供内嵌 `skill://agyrs-shell/SKILL.md`（含 `size` 与 `_meta.sha256`）及模板 `agyrs-shell://logs/{id}`（仅限会话内句柄、支持 `stream`/`offset`/`limit` 且严格封顶 `1 MiB`）。
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
+
+- Windows 插件入口 `agyrs mcp` 将 5 个代码工具与 7 个终端工具列在同一服务，显式 `--tools` 可启用其余 4 个诊断。默认按 eager 加载 `batch_search`、`apply_edits`、`exec`，`--profile code|shell` 可独立运行各引擎。原服务前缀仅为已启用工具转发。工具定义与原引擎保持一致，发布时记录默认 `tools/list` 实测字节数。
+  - 挂钩测试：`agyrs-app::registry::tests::unified_catalog_preserves_full_schemas_and_filters_aliases`。
+- 统一会话使用同一执行器、作业日志和工作区解析器。静态 `--workspace` 优先于反向查询。NDJSON 和 Content-Length 可混用，单条及批量请求均以各自帧格式回包。工具 panic 只影响该次调用，连接断开即取消运行中的进程和校验。
+  - 挂钩测试：`agyrs-shell::mcp::protocol::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
 
 - [x] **11 工具清单、3 预加载、中立指引、内联 Schema 无禁用关键字、精简字节预算与 `ToolFilter`**：
   - `locks_public_11_tool_mcp_contract`（`cargo test -p agyrs-shell --test contract_snapshot`）

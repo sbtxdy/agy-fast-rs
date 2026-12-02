@@ -1,0 +1,25 @@
+[package]
+name = "agyrs-app"
+description = "Unified Windows agyrs CLI and MCP host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "agyrs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+agyrs-core.workspace = true
+agyrs-edits.workspace = true
+agyrs-mcp = { path = "../agyrs-mcp" }
+agyrs-shell = { path = "../agyrs-shell" }
+agyrs-win32 = { path = "../agyrs-win32" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }

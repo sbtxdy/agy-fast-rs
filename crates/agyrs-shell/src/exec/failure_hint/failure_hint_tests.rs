@@ -343,24 +343,24 @@ fn routes_failure_hints_to_cli_exits_when_mcp_diag_tools_are_hidden() {
     let mut lock_ctx = base_ctx("rm locked.txt", "Error: EBUSY: resource busy\n");
     lock_ctx.exits = cli_diag_exits;
     let lock_hint = diagnose_failure_hint(&lock_ctx).unwrap();
-    assert!(lock_hint.contains("agyrs-shell file-locks FILE --json"));
+    assert!(lock_hint.contains("agyrs file-locks FILE --json"));
     assert!(!lock_hint.contains("Use file_locks"));
 
     let mut conflict_ctx = base_ctx("go run .", "listen tcp :5173: bind: os error 10048\n");
     conflict_ctx.exits = cli_diag_exits;
     let conflict_hint = diagnose_failure_hint(&conflict_ctx).unwrap();
-    assert!(conflict_hint.contains("agyrs-shell port-listeners 5173 --json"));
+    assert!(conflict_hint.contains("agyrs port-listeners 5173 --json"));
     assert!(!conflict_hint.contains("call port_listeners"));
 
     let mut refused_ctx = base_ctx("node srv.js", "Error: listen EACCES 0.0.0.0:3000\n");
     refused_ctx.exits = cli_diag_exits;
     let refused_hint = diagnose_failure_hint(&refused_ctx).unwrap();
-    assert!(refused_hint.contains("agyrs-shell port-listeners PORT --check-excluded --json"));
+    assert!(refused_hint.contains("agyrs port-listeners PORT --check-excluded --json"));
     assert!(!refused_hint.contains("use port_listeners"));
 
     let mut crash_ctx = base_ctx("git status", "");
     crash_ctx.exit_code = -1_073_741_502;
     crash_ctx.exits = cli_diag_exits;
     let crash_hint = diagnose_failure_hint(&crash_ctx).unwrap();
-    assert!(crash_hint.contains("agyrs-shell doctor --json"));
+    assert!(crash_hint.contains("agyrs doctor --json"));
 }

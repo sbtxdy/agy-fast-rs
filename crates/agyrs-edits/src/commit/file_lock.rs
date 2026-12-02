@@ -1,6 +1,7 @@
 //! Cross-process 256-slot sharded advisory write lock in OS temp directory.
 
-use crate::commit::fs_ops::{canonicalize_link_path, format_io_error, normalize_path_key};
+use crate::commit::fs_ops::{canonicalize_link_path, normalize_path_key};
+use crate::lock_diagnostics::format_io_error;
 use crate::types::PlannedWrite;
 use rayon::prelude::*;
 use std::fs::{self, File, OpenOptions, TryLockError};

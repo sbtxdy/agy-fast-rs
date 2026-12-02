@@ -50,6 +50,7 @@ enum PrepareApplyOutcome {
 async fn prepare_apply_cli(
     args: &[String],
     stdin_override: Option<&str>,
+    command_execution_allowed: bool,
 ) -> Result<PrepareApplyOutcome, CliOutcome> {
     let mut common = CommonCliFlags::new();
     let mut dry_run = false;
@@ -144,6 +145,20 @@ async fn prepare_apply_cli(
             "Error: `apply` JSON input must be an object ({edits:[...],...}) or bare edits array.",
         )
         .await?;
+    let verify_present = verify_cmd.is_some()
+        || verify_cwd.is_some()
+        || ["verify", "verifyCwd"]
+            .iter()
+            .any(|key| ipc_payload.get(*key).is_some_and(|v| !v.is_null()));
+    if let Some(out) = agyrs_edits::check_verify_permission(
+        command_execution_allowed,
+        dry_run || ipc_payload.get("dryRun").and_then(Value::as_bool) == Some(true),
+        verify_present,
+    ) {
+        return Ok(PrepareApplyOutcome::Immediate(
+            CliOutcome::from_tool_output(out),
+        ));
+    }
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
 
     if max_verify_chars.is_none()
@@ -264,7 +279,13 @@ pub(super) async fn run_apply_cli_with_services(
     services: &EditServices,
 ) -> Result<CliOutcome, CliOutcome> {
     let entered_at = Instant::now();
-    let prepared = match prepare_apply_cli(args, stdin_override).await? {
+    let prepared = match prepare_apply_cli(
+        args,
+        stdin_override,
+        services.command_execution_allowed(),
+    )
+    .await?
+    {
         PrepareApplyOutcome::Immediate(outcome) => return Ok(outcome),
         PrepareApplyOutcome::Ready(p) => *p,
     };
@@ -328,9 +349,10 @@ mod tests {
             "30",
         ]);
         let flat_stdin = r#"{"edits":[{"path":"a.txt","create":"hi"}]}"#;
-        let PrepareApplyOutcome::Ready(flat) = prepare_apply_cli(&flat_args, Some(flat_stdin))
-            .await
-            .expect("flat prepare ok")
+        let PrepareApplyOutcome::Ready(flat) =
+            prepare_apply_cli(&flat_args, Some(flat_stdin), true)
+                .await
+                .expect("flat prepare ok")
         else {
             panic!("expected Ready");
         };
@@ -350,7 +372,7 @@ mod tests {
         let json_verify_args = vec_s(&["--cwd", &cwd_str, "--verify-cwd", "sub"]);
         let json_verify_stdin = r#"{"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Ready(from_json_verify) =
-            prepare_apply_cli(&json_verify_args, Some(json_verify_stdin))
+            prepare_apply_cli(&json_verify_args, Some(json_verify_stdin), true)
                 .await
                 .expect("verify-cwd with json verify")
         else {
@@ -371,7 +393,7 @@ mod tests {
 
         let legacy_obj_stdin = r#"{"verify":{"command":"echo ok","cwd":"."},"edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Ready(from_legacy) =
-            prepare_apply_cli(&json_verify_args, Some(legacy_obj_stdin))
+            prepare_apply_cli(&json_verify_args, Some(legacy_obj_stdin), true)
                 .await
                 .expect("verify-cwd overrides legacy verify.cwd")
         else {
@@ -401,6 +423,7 @@ mod tests {
         let PrepareApplyOutcome::Ready(override_legacy) = prepare_apply_cli(
             &vec_s(&["--cwd", &cwd_str, "--verify", "cargo test"]),
             Some(legacy_timeout_stdin),
+            true,
         )
         .await
         .expect("override legacy verify ok") else {
@@ -424,7 +447,7 @@ mod tests {
         );
 
         // 3. CLI --verify-cwd with no verify anywhere still exits 2 with usage error.
-        let no_verify_err = prepare_apply_cli(&json_verify_args, Some(flat_stdin))
+        let no_verify_err = prepare_apply_cli(&json_verify_args, Some(flat_stdin), true)
             .await
             .err()
             .expect("expected usage error when verify missing");
@@ -437,7 +460,7 @@ mod tests {
         // 4. F3: JSON maxVerifyChars raises default max_bytes unless --max-bytes is explicit.
         let big_mvc_stdin = r#"{"maxVerifyChars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Ready(raised) =
-            prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(big_mvc_stdin))
+            prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(big_mvc_stdin), true)
                 .await
                 .expect("json maxVerifyChars prepare ok")
         else {
@@ -450,6 +473,7 @@ mod tests {
         let PrepareApplyOutcome::Ready(capped) = prepare_apply_cli(
             &vec_s(&["--cwd", &cwd_str, "--max-bytes", "9800"]),
             Some(big_mvc_stdin),
+            true,
         )
         .await
         .expect("explicit max-bytes prepare ok") else {

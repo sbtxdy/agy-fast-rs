@@ -11,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [[bin]]
-name = "agyrs"
+name = "agyrs-code"
 path = "src/main.rs"
 
 [lints]

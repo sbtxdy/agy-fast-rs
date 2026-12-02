@@ -24,6 +24,10 @@
 
 ## 4. 验收标准（Acceptance Criteria）
 
+- Windows 统一入口由 `agyrs-app` 构建。跨平台独立代码程序由 `agyrs-mcp` 构建为 `agyrs-code`。Windows 的 `--version`、`schema` 与控制台中断助手直接返回，`session-start` 使用单线程运行时。统一 stdio 与 IPC 共享一套代码处理函数、工具权限和工作区。受限工具面遇带校验的编辑时在写入前终止；IPC 认证后禁用的编辑返回明确拒绝，CLI 保留终态。
+  - 默认工作区索引、作业双流缓冲与内联校验捕获的合计配置上限为 336 MiB。磁盘转存仍单独计量。
+  - 挂钩测试：`agyrs-app::options::tests::preserves_subcommand_arguments_that_resemble_host_switches`、`agyrs-app::registry::tests::combined_default_index_and_output_buffers_stay_bounded`、`agyrs-app::registry::tests::unified_catalog_preserves_full_schemas_and_filters_aliases`、`agyrs-shell::mcp::protocol::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
+
 ### 双壳 MCP 与 CLI（`agyrs-mcp`）
 - **四处防漂移契约、ToolAnnotations 与 `--read-only`**：`TOOL_SPECS`（`crates/agyrs-mcp/src/tools.rs`）、CLI 解析（`crates/agyrs-mcp/src/cli/*.rs`）、CLI 帮助（`crates/agyrs-mcp/src/cli/help.rs`）与 `crates/agyrs-mcp/src/contract_tests.rs` 在工具名、参数名、领域上限常量、`apply_edits` 键白名单与 Schema 字节预算上严格一致；5 个工具均输出完整 4-hint MCP `ToolAnnotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；`agyrs mcp --read-only` 基于 `read_only` 过滤仅注册 4 个只读工具（排除 `apply_edits`），与 `--tools` 交集为空时报退出码 `2`。
   - 挂钩测试：`agyrs-mcp::contract_tests::registry_tools_filter_and_cli_help_stay_aligned`、`agyrs-mcp::contract_tests::mcp_schema_bounds_match_domain_ssot_constants`、`agyrs-mcp::contract_tests::mcp_schema_fields_are_covered_by_cli_help`、`agyrs-mcp::contract_tests::mcp_schema_byte_budgets_stay_bounded`、`agyrs-mcp::contract_tests::mcp_tool_schemas_forbid_one_of_any_of_and_ref`、`agyrs-mcp::contract_tests::apply_edits_schema_keys_match_validator_whitelists_exactly`、`agyrs-mcp::contract_tests::mcp_tools_expose_complete_annotations_and_read_only_filter`
@@ -60,3 +64,5 @@
 - **版本号锁步**：工作区 `Cargo.toml` 版本必须与 `plugin/plugin.json` 严格一致。
 - **单次调用超时上限**：MCP 工具单次调用预算上限 `MCP_CALL_BUDGET_SEC = 150`。
 - **单二进制零运行依赖交付**：MCP 服务、全部 CLI 子命令、`session-start` 与 `verify` 编译为单一静态可执行文件交付，无需外部运行时。
+
+Windows 会话验证器与跨平台回退共同使用压噪和字节解码规则。挂钩测试 `agyrs-mcp::edit_services::tests::windows_session_and_portable_verifier_render_the_same_capture`；融合 CLI、宿主 IPC 和旧版直接 IPC 写入的权限见 `node tests/run-blackbox-stress.mjs`（`unifiedExecutionPermissions`）。

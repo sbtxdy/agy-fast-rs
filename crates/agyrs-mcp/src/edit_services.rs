@@ -69,6 +69,14 @@ impl EditServices {
             entered_at: Some(entered_at),
             log_read_enabled: self.log_read_enabled,
             extra_read_only_dirs: read_only_dirs,
+            command_execution_allowed: self.command_execution_allowed,
+            #[cfg(windows)]
+            lock_diagnostics: self
+                .runner
+                .as_ref()
+                .map(|r| r as &dyn agyrs_edits::LockDiagnostics),
+            #[cfg(not(windows))]
+            lock_diagnostics: None,
         }
     }
 
@@ -124,6 +132,35 @@ impl EditServices {
 struct SessionVerify {
     execution: Arc<ExecutionService>,
     cancel: CancellationToken,
+}
+
+#[cfg(windows)]
+impl agyrs_edits::LockDiagnostics for SessionVerify {
+    fn owners<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<agyrs_edits::LockOwner>> + Send + 'a>>
+    {
+        let path = path.to_owned();
+        let jobs = Arc::clone(self.execution.jobs());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let Ok(info) = agyrs_win32::win32::query_file_locks(&path) else {
+                    return Vec::new();
+                };
+                info.owners
+                    .into_iter()
+                    .map(|owner| agyrs_edits::LockOwner {
+                        pid: owner.pid,
+                        process_name: owner.name,
+                        job_id: jobs.job_id_for_pid(owner.pid),
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        })
+    }
 }
 
 #[cfg(windows)]

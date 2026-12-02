@@ -3,10 +3,8 @@
 use super::{TestDir, default_cfg};
 use crate::commit::file_lock::acquire_for_paths_with_timeout;
 use crate::commit::fs_ops::{CappedReadError, read_file_bytes_capped};
-use crate::commit::transaction::{
-    CommitWriteError, RollbackFailure, clean_backup_files_collect_warnings,
-    restore_regular_file_bytes,
-};
+use crate::commit::transaction::{clean_backup_files_collect_warnings, restore_regular_file_bytes};
+use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::render::format::{format_cleanup_warnings_section, format_write_failure_text};
 use crate::run_apply_edits;
 use agyrs_core::process::find_windows_git_bash;
@@ -420,6 +418,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
 #[test]
 fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     let clean = CommitWriteError {
+        conflicting_path: None,
         primary_message: "disk full".to_string(),
         rollback_failures: Vec::new(),
         cleanup_warnings: Vec::new(),
@@ -431,6 +430,7 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     );
 
     let with_cleanup = CommitWriteError {
+        conflicting_path: None,
         primary_message: "disk full".to_string(),
         rollback_failures: Vec::new(),
         cleanup_warnings: vec!["leftover backup .a.agy-bak: access denied".to_string()],
@@ -442,6 +442,7 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     );
 
     let incomplete = CommitWriteError {
+        conflicting_path: None,
         primary_message: "a".repeat(200),
         rollback_failures: vec![
             RollbackFailure {
@@ -500,7 +501,7 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     );
     assert_no_temp_residue(dir.path());
 
-    // Verify Windows lock diagnostics surface reachable CLI `agyrs-shell file-locks` hint when lock persists.
+    // Verify Windows lock diagnostics surface reachable CLI `agyrs file-locks` hint when lock persists.
     let persistent = OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -520,8 +521,8 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     drop(persistent);
     assert!(out.is_error);
     assert!(
-        out.text.contains("agyrs-shell file-locks"),
-        "persistent Windows lock error should guide caller to reachable CLI `agyrs-shell file-locks`: {}",
+        out.text.contains("agyrs file-locks"),
+        "persistent Windows lock error should guide caller to reachable CLI `agyrs file-locks`: {}",
         out.text
     );
     assert_no_temp_residue(dir.path());

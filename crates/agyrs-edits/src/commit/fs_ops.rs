@@ -1,5 +1,6 @@
 //! Cross-platform filesystem helpers, path safety guards, and Windows lock diagnostics.
 
+use crate::lock_diagnostics::LockConflicts;
 use crate::types::MAX_EDIT_FILE_BYTES;
 use agyrs_core::encoding::is_likely_binary_text_buffer;
 use agyrs_core::paths::{normalize_lexical, rel_posix_under, resolve_path, strip_windows_verbatim};
@@ -73,7 +74,6 @@ pub(crate) fn find_matching_read_only_dir<'a>(
     None
 }
 
-const WINDOWS_FILE_LOCK_HINT: &str = " (Windows file lock suspected; inspect holding processes via `agyrs-shell file-locks <path> --json` before retrying)";
 const WINDOWS_SHARING_RETRY_ATTEMPTS: usize = 5;
 const WINDOWS_SHARING_RETRY_BASE_MS: u64 = 5;
 
@@ -123,7 +123,7 @@ pub(crate) fn read_file_bytes_capped(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, fs::Metadata), CappedReadError> {
-    let mut file = match fs::File::open(path) {
+    let mut file = match retry_windows_sharing(|| fs::File::open(path)) {
         Ok(f) => f,
         Err(err) => {
             if matches!(
@@ -286,18 +286,6 @@ pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn format_io_error(err: &io::Error) -> String {
-    let base = err.to_string();
-    let is_windows_lock = cfg!(windows)
-        && (err.kind() == io::ErrorKind::PermissionDenied
-            || matches!(err.raw_os_error(), Some(5 | 32 | 33)));
-    if is_windows_lock && !base.contains(WINDOWS_FILE_LOCK_HINT) {
-        format!("{base}{WINDOWS_FILE_LOCK_HINT}")
-    } else {
-        base
-    }
-}
-
 pub(crate) fn create_file_symlink(original: &Path, link: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -367,6 +355,7 @@ pub(crate) fn read_overwrite_original(
     write_target_path: &Path,
     size: u64,
     rel_path: &str,
+    conflicts: &LockConflicts,
 ) -> Result<(Vec<u8>, fs::Metadata), String> {
     if size > MAX_EDIT_FILE_BYTES {
         return Err(format!(
@@ -384,7 +373,10 @@ pub(crate) fn read_overwrite_original(
             ));
         }
         Err(CappedReadError::Io(e)) => {
-            return Err(format!("{rel_path}: {}", format_io_error(&e)));
+            return Err(format!(
+                "{rel_path}: {}",
+                conflicts.format(write_target_path, &e)
+            ));
         }
     };
     if is_likely_binary_text_buffer(&buffer, None, Some(buffer.len())) {

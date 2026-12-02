@@ -26,7 +26,7 @@ fn cas_conflict_detection_blocks_stale_disk_writes() {
         }]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries);
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
     assert!(errors.is_empty());
     assert_eq!(plans.len(), 1);
 
@@ -71,7 +71,7 @@ fn real_disk_rollback_restores_modified_created_deleted_and_renamed_files() {
     });
 
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries);
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
     assert!(errors.is_empty(), "plan errors: {errors:?}");
     assert_eq!(plans.len(), 5);
 
@@ -129,7 +129,7 @@ fn failed_rollback_preserves_agy_bak_backup_on_disk_and_reports_incomplete_rollb
         ]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries);
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
     assert!(errors.is_empty(), "plan errors: {errors:?}");
     assert_eq!(plans.len(), 2);
 

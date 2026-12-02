@@ -30,12 +30,50 @@ pub trait VerifyRunner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>>;
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct EditServices<'a> {
     pub verify_runner: Option<&'a dyn VerifyRunner>,
     pub log_read_enabled: bool,
     pub extra_read_only_dirs: &'a [PathBuf],
     pub entered_at: Option<Instant>,
+    pub command_execution_allowed: bool,
+    pub lock_diagnostics: Option<&'a dyn LockDiagnostics>,
+}
+
+impl Default for EditServices<'_> {
+    fn default() -> Self {
+        Self {
+            verify_runner: None,
+            log_read_enabled: false,
+            extra_read_only_dirs: &[],
+            entered_at: None,
+            command_execution_allowed: true,
+            lock_diagnostics: None,
+        }
+    }
+}
+
+pub struct LockOwner {
+    pub pid: u32,
+    pub process_name: String,
+    pub job_id: Option<String>,
+}
+
+pub trait LockDiagnostics: Send + Sync {
+    fn owners<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>>;
+}
+
+pub fn check_verify_permission(
+    command_execution_allowed: bool,
+    dry_run: bool,
+    verify_or_cwd_present: bool,
+) -> Option<agyrs_core::ToolOutput> {
+    (!command_execution_allowed && !dry_run && verify_or_cwd_present).then(|| {
+        agyrs_core::ToolOutput::err("[effects: none] Command execution is disabled for this tool selection. Remove verify and verifyCwd or enable exec, exec_batch, or job_start.")
+    })
 }
 
 pub(crate) struct LocalVerifyRunner;

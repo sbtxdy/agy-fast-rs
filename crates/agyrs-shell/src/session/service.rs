@@ -28,7 +28,8 @@ use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoSemaphore;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    EXIT_DRAIN_MS, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_CONCURRENCY,
+    EXIT_DRAIN_MS, INLINE_VERIFY_CONCURRENCY, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES,
+    MAX_BACKGROUND_JOBS, MAX_CONCURRENCY,
 };
 use crate::shared::tools::ReachableExits;
 use crate::win32::{ServerJob, suppress_wer_dialogs};
@@ -225,7 +226,7 @@ impl ExecutionService {
             .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
             session_id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
-            verify_slots: FifoSemaphore::new(1),
+            verify_slots: FifoSemaphore::new(INLINE_VERIFY_CONCURRENCY),
             jobs: cfg.jobs,
             semaphore: cfg.semaphore,
             shutdown: CancellationToken::new(),

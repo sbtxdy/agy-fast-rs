@@ -8,14 +8,12 @@ use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
 use crate::session::admission::{build_exec_audit, spawn_session_audit};
 use crate::session::semaphore::AcquireError;
 use crate::session::service::{ExecutionService, ensure_server_job_attached, new_audit_id};
+use crate::shared::limits::MAX_INLINE_VERIFY_STREAM_BYTES;
 use crate::shared::tools::ReachableExits;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-
-/// At most one verifier captures two streams at a time. Disk retention uses the standard registry quotas.
-const MAX_CAPTURE_PER_STREAM: usize = 8 * 1024 * 1024;
 
 pub struct InlineVerifyRequest {
     pub command: String,
@@ -151,7 +149,8 @@ impl ExecutionService {
             result = detect_bash(false, req.deadline.saturating_duration_since(Instant::now()), cancel.clone()) => match result {
                 Ok(bash) => Some(bash),
                 Err(DetectError::NotFound { .. }) => None,
-                Err(error) => return InlineVerifyOutput::failure(error.hint()),
+                Err(DetectError::Timeout { .. }) => return InlineVerifyOutput::stopped(KillReason::Timeout),
+                Err(DetectError::Cancelled) => return InlineVerifyOutput::stopped(KillReason::Kill),
             },
         };
         let executable = match &bash {
@@ -169,7 +168,7 @@ impl ExecutionService {
         if !env.iter().any(|(key, _)| key.eq_ignore_ascii_case("CI")) {
             env.push(("CI".to_owned(), "1".to_owned()));
         }
-        let cap = req.capture_bytes.clamp(1, MAX_CAPTURE_PER_STREAM);
+        let cap = req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES);
         let stdout = preview_channel(cap);
         let stderr = preview_channel(cap);
         let audit_id = new_audit_id();

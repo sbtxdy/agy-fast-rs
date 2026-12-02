@@ -1,6 +1,7 @@
 //! Atomic CAS multi-file `apply_edits` engine with rollback and inline verify.
 
 mod commit;
+mod lock_diagnostics;
 mod parse;
 mod plan;
 mod render;
@@ -37,7 +38,10 @@ use std::sync::Arc;
 pub use crate::commit::fs_ops::{ENV_READ_ONLY_DIRS, set_process_read_only_dirs};
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
-pub use crate::services::{EditServices, VerifyRequest, VerifyResult, VerifyRunner};
+pub use crate::services::{
+    EditServices, LockDiagnostics, LockOwner, VerifyRequest, VerifyResult, VerifyRunner,
+    check_verify_permission,
+};
 pub use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,
     MAX_EDITS_PER_CALL, SyntaxCheckMode, VerifySpec,
@@ -80,6 +84,15 @@ pub async fn run_apply_edits_with_services(
     services
         .entered_at
         .get_or_insert_with(std::time::Instant::now);
+    let verify_present = args.get("verify").is_some_and(|value| !value.is_null())
+        || args.get("verifyCwd").is_some_and(|value| !value.is_null());
+    if let Some(out) = check_verify_permission(
+        services.command_execution_allowed,
+        args.get("dryRun").and_then(Value::as_bool) == Some(true),
+        verify_present,
+    ) {
+        return clamp_output_to_bytes(out, config.inline_max_bytes);
+    }
     let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
         Ok(req) => req,
         Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
@@ -171,6 +184,38 @@ async fn run_apply_edits_request_inner(
     allow_outside_cwd: bool,
     services: EditServices<'_>,
 ) -> ToolOutput {
+    if let Some(out) = check_verify_permission(
+        services.command_execution_allowed,
+        request.dry_run,
+        request.verify.is_some(),
+    ) {
+        return clamp_output_to_bytes(out, config.inline_max_bytes);
+    }
+    let conflicts = lock_diagnostics::LockConflicts::default();
+    let out = run_transaction(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        allow_outside_cwd,
+        services,
+        &conflicts,
+    )
+    .await;
+    conflicts
+        .annotate(out, services.lock_diagnostics, config.inline_max_bytes)
+        .await
+}
+
+async fn run_transaction(
+    request: ApplyEditsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    allow_outside_cwd: bool,
+    services: EditServices<'_>,
+    conflicts: &lock_diagnostics::LockConflicts,
+) -> ToolOutput {
     let call_started = services.entered_at.unwrap_or_else(std::time::Instant::now);
     let max_bytes = config.inline_max_bytes;
     let workspace_engine = config.workspace_engine;
@@ -188,7 +233,7 @@ async fn run_apply_edits_request_inner(
     };
 
     // Phase 1: plan every file in memory and capture CAS snapshots.
-    let (plans, mut errors) = plan_batch_entries(&batch.all_entries);
+    let (plans, mut errors) = plan_batch_entries(&batch.all_entries, conflicts);
     if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
         return format_abort_result(&errors, batch.best_effort, max_bytes);
     }
@@ -299,6 +344,9 @@ async fn run_apply_edits_request_inner(
         match commit_planned_writes(&active_plans) {
             Ok(receipt) => commit_receipt = Some(receipt),
             Err(commit_err) => {
+                if let Some(path) = &commit_err.conflicting_path {
+                    conflicts.record(path);
+                }
                 return clamp_output_to_bytes(
                     ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
                     max_bytes,

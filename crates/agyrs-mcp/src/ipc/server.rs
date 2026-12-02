@@ -6,7 +6,7 @@ use super::{
     generate_session_token, is_forwardable_tool, now_unix_ms, read_bounded_ndjson_line_buf,
     resolve_ipc_runtime_dir, write_discovery_file_atomic, write_ndjson_value,
 };
-use crate::protocol::{IpcDispatchRejection, McpServer, ToolCallOverrides};
+use crate::protocol::{CodeTools, IpcDispatchRejection, McpServer, ToolCallOverrides};
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
 use serde_json::{Map, Value, json};
@@ -105,7 +105,7 @@ impl Drop for IpcServerHandle {
 }
 
 struct AcceptLoopContext {
-    server: Arc<McpServer>,
+    server: Arc<CodeTools>,
     token: Arc<str>,
     sem: Arc<Semaphore>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
@@ -180,6 +180,15 @@ pub async fn start_ipc_server_with_options(
     server: Arc<McpServer>,
     options: IpcServerOptions,
 ) -> std::io::Result<IpcServerHandle> {
+    start_ipc_server_for_tools(server.code_tools(), server.subscribe_roots(), options).await
+}
+
+/// Bind the local IPC listener directly to the unified session's registry and workspace updates.
+pub async fn start_ipc_server_for_tools(
+    server: Arc<CodeTools>,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
+    options: IpcServerOptions,
+) -> std::io::Result<IpcServerHandle> {
     let runtime_dir = options
         .runtime_dir
         .clone()
@@ -197,7 +206,6 @@ pub async fn start_ipc_server_with_options(
     let pid = std::process::id();
     let discovery_path = runtime_dir.join(format!("session-{pid}.json"));
     let created_at_ms = now_unix_ms();
-    let roots_rx = server.subscribe_roots();
     let initial_roots = {
         let server_roots = roots_rx.borrow();
         collect_initial_roots(&options, &server_roots)
@@ -290,7 +298,7 @@ fn update_discovery_roots(ctx: &mut AcceptLoopContext) {
 
 fn spawn_connection_handler<S>(
     stream: S,
-    server: Arc<McpServer>,
+    server: Arc<CodeTools>,
     token: Arc<str>,
     sem: Arc<Semaphore>,
 ) where
@@ -414,6 +422,14 @@ fn fallback_error(msg: &str) -> Value {
     })
 }
 
+fn unavailable_tool(name: &str) -> Value {
+    if name == "apply_edits" {
+        protocol_error("apply_edits is disabled on this host. [effects: none]")
+    } else {
+        fallback_error(&format!("Tool '{name}' is disabled on host server"))
+    }
+}
+
 fn protocol_error(msg: &str) -> Value {
     json!({
         "v": IPC_PROTOCOL_VERSION,
@@ -466,7 +482,7 @@ async fn read_frame_with_timeout<R: tokio::io::AsyncBufRead + Unpin>(
 
 async fn dispatch_call_frame(
     obj: &Map<String, Value>,
-    server: &McpServer,
+    server: &CodeTools,
     authenticated: bool,
     expected_token: &str,
 ) -> Value {
@@ -481,7 +497,7 @@ async fn dispatch_call_frame(
         return fallback_error(&format!("Tool '{tool_name}' is not eligible for IPC"));
     }
     if !server.has_tool(tool_name) {
-        return fallback_error(&format!("Tool '{tool_name}' is disabled on host server"));
+        return unavailable_tool(tool_name);
     }
 
     let args = match obj.get("arguments") {
@@ -503,7 +519,7 @@ async fn dispatch_call_frame(
         .map(|n| n.clamp(1, MAX_IPC_CALL_TIMEOUT_SECS));
 
     match server
-        .call_tool_for_ipc(
+        .call(
             tool_name,
             args,
             cwd,
@@ -511,7 +527,8 @@ async fn dispatch_call_frame(
                 inline_max_bytes: max_bytes,
                 call_timeout_secs: timeout_secs,
                 entered_at: Some(std::time::Instant::now()),
-                ..Default::default()
+                #[cfg(windows)]
+                cancel: None,
             },
         )
         .await
@@ -528,9 +545,7 @@ async fn dispatch_call_frame(
             }
             reply
         }
-        Err(IpcDispatchRejection::ToolNotEnabled) => {
-            fallback_error(&format!("Tool '{tool_name}' is disabled on host server"))
-        }
+        Err(IpcDispatchRejection::ToolNotEnabled) => unavailable_tool(tool_name),
     }
 }
 
@@ -541,7 +556,7 @@ async fn dispatch_call_frame(
 ///    risking non-idempotent replay of `apply_edits`.
 /// 2. Single-frame direct call (`{"v":1,"token":...,"tool":...,"arguments":...,"cwd":...}`),
 ///    for simple direct protocol callers and tests.
-pub(crate) async fn handle_ipc_connection<S>(stream: S, server: Arc<McpServer>, token: Arc<str>)
+pub(crate) async fn handle_ipc_connection<S>(stream: S, server: Arc<CodeTools>, token: Arc<str>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -569,19 +584,22 @@ where
             let _ = write_ndjson_value(&mut write_half, &err_val).await;
             return;
         }
+        // v1 clients retry locally after *any* unsuccessful hello. A policy denial for a
+        // write must reach the call response, where those clients honor fallback=false.
         if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)
+            && tool_name != "apply_edits"
             && (!is_forwardable_tool(tool_name) || !server.has_tool(tool_name))
         {
-            let _ = write_ndjson_value(
-                &mut write_half,
-                &fallback_error(&format!("Tool '{tool_name}' is not available on host IPC")),
-            )
-            .await;
+            let _ = write_ndjson_value(&mut write_half, &unavailable_tool(tool_name)).await;
             return;
         }
         if write_ndjson_value(
             &mut write_half,
-            &json!({ "v": IPC_PROTOCOL_VERSION, "ok": true }),
+            &json!({
+                "v": IPC_PROTOCOL_VERSION, "ok": true,
+                "can_apply": server.has_tool("apply_edits"),
+                "can_verify": server.command_execution_allowed(),
+            }),
         )
         .await
         .is_err()

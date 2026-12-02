@@ -101,6 +101,9 @@ fn load_file_target(
     let analyzer = TreeSitterAstAnalyzer;
     let supported = analyzer.is_supported_path(&abs_path);
 
+    let _repo_lease = opts
+        .workspace_engine
+        .and_then(|engine| engine.sync_tracked_path(&abs_path));
     let mut cached_fp: Option<FileFingerprint> = None;
     let cached_hit = if opts.encoding == RequestedEncoding::Auto
         && supported
