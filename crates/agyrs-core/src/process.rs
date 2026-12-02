@@ -752,6 +752,11 @@ mod tests {
 
     #[test]
     fn find_windows_git_bash_honors_override_usr_bin_priority_scoop_and_skips_wsl_shims() {
+        if !cfg!(windows) {
+            assert_eq!(find_windows_git_bash(), None);
+            return;
+        }
+
         use std::collections::{HashMap, HashSet};
 
         let make_set = |paths: &[&str]| -> HashSet<String> {
