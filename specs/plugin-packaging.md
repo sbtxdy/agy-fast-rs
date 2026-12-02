@@ -34,8 +34,8 @@
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`，在 Linux/macOS CI 环境下自动执行）
 - **配置模板、工具名单与配套规则防漂移**：
   - `plugin/mcp_config.template.json` 注册的 `mcpServers.code` `--tools` 清单、`eager` 标记与 `AGYRS_MAX_INLINE_BYTES` 与 `crates/agyrs-mcp/src/tools.rs` 保持一致；`plugin/hooks.template.json` 指向 `agyrs-snapshot` / `__AGYRS_BIN_CMD__ session-start`。
-  - 根目录 `AGENTS.md`、`plugin/rules/AGENTS.{unix,windows}.md` 与 4 份 `skills/agyrs-*/SKILL.md` 均低于 `24,000 B` 且 `AGENTS.windows.md` 包含 `agyrs_code`/`agyrs_shell`/`agyrs verify`/`file_locks` 且无任何旧品牌或退役参数残留。
-  - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`
+  - 根目录 `AGENTS.md`、`plugin/rules/AGENTS.{unix,windows}.md` 与 4 份 `skills/agyrs-*/SKILL.md` 均低于 `24,000 B` 且 `AGENTS.windows.md` 包含 `agyrs_code`/`agyrs_shell`/`agyrs verify`/`file_locks` 且无任何旧品牌或退役参数残留；`scripts/check-hygiene.mjs` 守卫 `.sh` 的 macOS bash 3.2 `$VAR<非ASCII>` 陷阱与 `.ps1` 非 ASCII 缺 UTF-8 BOM 陷阱；可选 `Stop` 交付门 `scripts/delivery-gate-hook.mjs` 默认关闭（仅 `AGYRS_DELIVERY_GATE=1` 启用）并采用动态反引号围栏包裹失败日志。
+  - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`、`node --test scripts/delivery-gate-hook.test.mjs`
 
 ## 5. 明确不做什么（Non-Goals）
 

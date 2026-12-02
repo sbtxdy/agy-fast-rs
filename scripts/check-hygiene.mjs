@@ -840,11 +840,59 @@ function checkStaleExemptions() {
   }
 }
 
+function checkCrossPlatformScripts() {
+  const scriptsDir = path.join(ROOT, "scripts");
+  const shFiles = walkFiles(scriptsDir, (_, name) => name.endsWith(".sh") || name.endsWith(".bash"));
+  const bash32NonAsciiVarRe = /\$[A-Za-z_][A-Za-z_0-9]*(?![A-Za-z_0-9{])[^\x00-\x7F]/g;
+
+  for (const file of shFiles) {
+    const rel = toPosix(file);
+    const lines = splitFileLines(readUtf8(file));
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^\s*#/.test(line)) continue;
+      // Strip trailing comments preceded by whitespace so `${#arr}` and `"#..."` stay intact.
+      const codeOnly = line.replace(/\s+#.*$/, "");
+      bash32NonAsciiVarRe.lastIndex = 0;
+      const m = bash32NonAsciiVarRe.exec(codeOnly);
+      if (m) {
+        addError(
+          "BASH32_CJK_VAR",
+          `${rel}:${i + 1} (${m[0]})`,
+          "Wrap shell variables before non-ASCII characters in braces (e.g. `${VAR}中文`) to avoid macOS bash 3.2 parsing the non-ASCII bytes as part of the variable name."
+        );
+      }
+    }
+  }
+
+  const ps1Files = walkFiles(scriptsDir, (_, name) => name.endsWith(".ps1"));
+  for (const file of ps1Files) {
+    const rel = toPosix(file);
+    const buf = fs.readFileSync(file);
+    const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+    let hasNonAscii = false;
+    for (let i = hasBom ? 3 : 0; i < buf.length; i += 1) {
+      if (buf[i] >= 0x80) {
+        hasNonAscii = true;
+        break;
+      }
+    }
+    if (hasNonAscii && !hasBom) {
+      addError(
+        "PS1_NON_ASCII_NO_BOM",
+        rel,
+        "Either keep `.ps1` scripts pure ASCII or save with a UTF-8 BOM so Windows PowerShell 5.1 does not misdecode them under the system ANSI/GBK code page."
+      );
+    }
+  }
+}
+
 const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
 const members = parseWorkspaceMembers(rootCargo);
 checkDocsAndManifests(members);
 checkMarkdownLinksAndSpecs(members);
 checkCratesAndRustHygiene(members);
+checkCrossPlatformScripts();
 checkStaleExemptions();
 
 if (errors.length > 0) {
