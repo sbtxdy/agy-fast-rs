@@ -1,6 +1,12 @@
 //! Read-only git argument validation and hardened argument construction.
 
+mod config_guard;
+
 pub use crate::process::{ExecOutput, exec_binary_async, find_windows_git_bash};
+pub use config_guard::{
+    HARDENED_GIT_BASE_ARGS, HARDENED_GIT_CONFIG_ENTRIES, NON_INTERACTIVE_GIT_ENV,
+    collect_dangerous_repo_git_config_keys, exec_hardened_git_async, hardened_git_env_for_dir,
+};
 
 const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "status",
@@ -27,23 +33,13 @@ const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "cat-file",
 ];
 
-const FORBIDDEN_GIT_GLOBAL_FLAGS: &[&str] = &["--config", "--config-env", "--output", "--ext-diff"];
-
-pub const HARDENED_GIT_BASE_ARGS: &[&str] = &[
-    "--no-optional-locks",
-    "--no-pager",
-    "-c",
-    "core.quotePath=false",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.pager=cat",
-    "-c",
-    "credential.helper=",
+const FORBIDDEN_GIT_GLOBAL_FLAGS: &[&str] = &[
+    "--config",
+    "--config-env",
+    "--output",
+    "--ext-diff",
+    "--textconv",
 ];
-
-pub const NON_INTERACTIVE_GIT_ENV: &[(&str, &str)] =
-    &[("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")];
 
 pub fn tokenize_args(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
@@ -402,6 +398,9 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
         "shortlog" => harden_shortlog_args(rest),
         "diff" | "show" | "log" | "diff-tree" => {
             let mut v = rest.to_vec();
+            if !v.iter().any(|a| a == "--no-textconv") {
+                v.insert(0, "--no-textconv".to_string());
+            }
             if !v.iter().any(|a| a == "--no-ext-diff") {
                 v.insert(0, "--no-ext-diff".to_string());
             }
@@ -409,10 +408,13 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
         }
         "stash" => {
             let mut v = rest.to_vec();
-            if v.first().map(String::as_str) == Some("show")
-                && !v.iter().any(|a| a == "--no-ext-diff")
-            {
-                v.insert(1, "--no-ext-diff".to_string());
+            if v.first().map(String::as_str) == Some("show") {
+                if !v.iter().any(|a| a == "--no-textconv") {
+                    v.insert(1, "--no-textconv".to_string());
+                }
+                if !v.iter().any(|a| a == "--no-ext-diff") {
+                    v.insert(1, "--no-ext-diff".to_string());
+                }
             }
             v
         }
@@ -486,6 +488,10 @@ mod tests {
             validate_readonly_git_args("diff --ext-diff").is_err(),
             "expected --ext-diff to be rejected"
         );
+        assert!(
+            validate_readonly_git_args("diff --textconv").is_err(),
+            "expected --textconv to be rejected"
+        );
     }
 
     #[test]
@@ -503,6 +509,10 @@ mod tests {
         );
         assert_eq!(
             diff_args.get(diff_idx + 2).map(String::as_str),
+            Some("--no-textconv")
+        );
+        assert_eq!(
+            diff_args.get(diff_idx + 3).map(String::as_str),
             Some("HEAD")
         );
 
@@ -511,6 +521,10 @@ mod tests {
         assert_eq!(
             show_args.get(show_idx + 1).map(String::as_str),
             Some("--no-ext-diff")
+        );
+        assert_eq!(
+            show_args.get(show_idx + 2).map(String::as_str),
+            Some("--no-textconv")
         );
 
         let stash_args =
@@ -524,19 +538,26 @@ mod tests {
             stash_args.get(stash_idx + 2).map(String::as_str),
             Some("--no-ext-diff")
         );
+        assert_eq!(
+            stash_args.get(stash_idx + 3).map(String::as_str),
+            Some("--no-textconv")
+        );
 
-        // Cover log, diff-tree, remote show -n, shortlog HEAD placement, and --no-ext-diff idempotence.
+        // Cover log, diff-tree, remote show -n, shortlog HEAD placement, and flag idempotence.
         for sub in ["log", "diff-tree"] {
             let args = harden_git_exec_args(&[sub.to_string(), "HEAD".to_string()]);
             let idx = args.iter().position(|a| a == sub).expect(sub);
             assert_eq!(args.get(idx + 1).map(String::as_str), Some("--no-ext-diff"));
+            assert_eq!(args.get(idx + 2).map(String::as_str), Some("--no-textconv"));
         }
         let dedup = harden_git_exec_args(&[
             "diff".to_string(),
             "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
             "HEAD".to_string(),
         ]);
         assert_eq!(dedup.iter().filter(|a| *a == "--no-ext-diff").count(), 1);
+        assert_eq!(dedup.iter().filter(|a| *a == "--no-textconv").count(), 1);
 
         let remote_show = harden_git_exec_args(&[
             "remote".to_string(),

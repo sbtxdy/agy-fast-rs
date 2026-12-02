@@ -1,8 +1,7 @@
 //! Read-only hardened `git` query execution for `batch_search`.
 
 use crate::parse::types::{QueryBudget, SearchQuery};
-use agyrs_core::git::{NON_INTERACTIVE_GIT_ENV, harden_git_exec_args, validate_readonly_git_args};
-use agyrs_core::process::exec_binary_async;
+use agyrs_core::git::{exec_hardened_git_async, harden_git_exec_args, validate_readonly_git_args};
 use std::path::Path;
 
 const MAX_GIT_OUTPUT_BYTES: usize = 512 * 1024;
@@ -24,15 +23,7 @@ pub async fn run_git_query(
     }
     let timeout_ms = remaining_ms.clamp(MIN_GIT_TIMEOUT_MS, MAX_GIT_TIMEOUT_MS);
 
-    let res = exec_binary_async(
-        "git",
-        &exec_args,
-        git_cwd,
-        timeout_ms,
-        MAX_GIT_OUTPUT_BYTES,
-        NON_INTERACTIVE_GIT_ENV,
-    )
-    .await;
+    let res = exec_hardened_git_async(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES).await;
 
     if let Some(err) = res.error {
         return Err(format!("git execution error: {err}"));

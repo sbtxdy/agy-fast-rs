@@ -5,7 +5,7 @@ use agyrs_core::encoding::{
     BoundedTextRead, RequestedEncoding, TextEncodingError, decode_text_buffer, decode_text_vec,
     read_text_file_bounded,
 };
-use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV};
+use agyrs_core::git::HARDENED_GIT_BASE_ARGS;
 use agyrs_core::paths::{canonicalize_best_effort, find_git_root, normalize_lexical};
 use gix_object::Find as _;
 use rayon::prelude::*;
@@ -397,7 +397,7 @@ async fn batch_cat_file_fallback(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    for (k, v) in NON_INTERACTIVE_GIT_ENV {
+    for (k, v) in agyrs_core::git::hardened_git_env_for_dir(repo_root) {
         cmd.env(k, v);
     }
 
