@@ -179,6 +179,97 @@ fn snapshot_and_outline_subcommands() {
 }
 
 #[test]
+fn outline_directory_view_and_kinds_subcommand() {
+    let ws = TempDirGuard::new("outline-dir-kinds");
+    let root = ws.path();
+    std::fs::create_dir_all(root.join("src/sub")).expect("mkdir src/sub");
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub struct Engine;\npub fn boot() {}\nfn internal_boot() {}\n",
+    )
+    .expect("write lib.rs");
+    std::fs::write(
+        root.join("src/sub/worker.rs"),
+        "pub enum Status { Idle, Busy }\npub fn tick() {}\n",
+    )
+    .expect("write worker.rs");
+    std::fs::write(root.join("src/sub/priv.rs"), "struct PrivateOnly;\n").expect("write priv.rs");
+
+    // 1. Directory input defaults to compact names view + exported focus.
+    let dir_auto = run_bin(&["outline", "src"], Some(root), None);
+    assert_eq!(
+        dir_auto.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&dir_auto)
+    );
+    let auto_text = stdout_str(&dir_auto);
+    assert!(auto_text.contains("struct: Engine"), "{auto_text}");
+    assert!(auto_text.contains("enum: Status"), "{auto_text}");
+    assert!(!auto_text.contains("PrivateOnly"), "{auto_text}");
+
+    // 2. --no-exported + --kinds (and --type alias) includes private structs and filters out fns.
+    let kinds_out = run_bin(
+        &["outline", "src", "--no-exported", "--type", "struct,enum"],
+        Some(root),
+        None,
+    );
+    assert_eq!(
+        kinds_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&kinds_out)
+    );
+    let kinds_text = stdout_str(&kinds_out);
+    assert!(kinds_text.contains("Engine"), "{kinds_text}");
+    assert!(kinds_text.contains("Status"), "{kinds_text}");
+    assert!(kinds_text.contains("PrivateOnly"), "{kinds_text}");
+    assert!(!kinds_text.contains("boot"), "{kinds_text}");
+
+    // 3. --view standard forces line-ranged outline on directory.
+    let std_out = run_bin(
+        &["outline", "src", "--view", "standard", "-k", "fn"],
+        Some(root),
+        None,
+    );
+    assert_eq!(
+        std_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&std_out)
+    );
+    let std_text = stdout_str(&std_out);
+    assert!(std_text.contains("L2 [fn] boot"), "{std_text}");
+    assert!(std_text.contains("L2 [fn] tick"), "{std_text}");
+    assert!(!std_text.contains("Engine"), "{std_text}");
+
+    // 4. Invalid --view returns CLI usage exit code 2.
+    let bad_view = run_bin(&["outline", "src", "--view", "bogus"], Some(root), None);
+    assert_eq!(bad_view.status.code(), Some(2));
+    assert!(stderr_str(&bad_view).contains("invalid --view"));
+
+    // 5. CLI --json-stdin with higher-priority mode must not be downgraded by --view,
+    //    and CLI emits matching precedence notes.
+    let json_prec = run_bin(
+        &["outline", "--json-stdin", "--view", "names"],
+        Some(root),
+        Some(br#"{"paths":["src/lib.rs"],"signatures":true}"#),
+    );
+    assert_eq!(
+        json_prec.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&json_prec)
+    );
+    let json_prec_text = stdout_str(&json_prec);
+    assert!(
+        json_prec_text.contains("[note: signatures takes precedence over view]"),
+        "{json_prec_text}"
+    );
+    assert!(json_prec_text.contains("pub fn boot()"), "{json_prec_text}");
+}
+
+#[test]
 fn search_single_flags_and_bom_json_stdin_batch() {
     let ws = TempDirGuard::new("search");
     let root = ws.path();

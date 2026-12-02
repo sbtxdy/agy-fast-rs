@@ -285,6 +285,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("cwd", "--cwd"),
             ("paths", "<PATHS...>"),
+            ("view", "--view"),
+            ("kinds", "--kinds"),
             ("filter", "--filter"),
             ("exportedOnly", "--exported"),
             ("signatures", "--signatures"),
@@ -563,14 +565,26 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
     }
 
     let outline_desc = desc_of("quick_outline");
-    for token in ["Parent.member", "Parent::member", "compact type fields"] {
+    for token in [
+        "Parent.member",
+        "Parent::member",
+        "compact type fields",
+        "view",
+        "kinds",
+    ] {
         assert!(
             outline_desc.contains(token),
             "quick_outline description missing '{token}': {outline_desc}"
         );
     }
     let outline_help = subcommand_help_text("outline").expect("outline help");
-    for token in ["Parent.member", "Parent::member", "compact type fields"] {
+    for token in [
+        "Parent.member",
+        "Parent::member",
+        "compact type fields",
+        "--view",
+        "--kinds",
+    ] {
         assert!(
             outline_help.contains(token),
             "outline help missing '{token}': {outline_help}"

@@ -18,7 +18,9 @@ pub(crate) async fn run_outline_cli(
 ) -> Result<CliOutcome, CliOutcome> {
     let mut paths: Vec<String> = Vec::new();
     let mut filter: Option<String> = None;
-    let mut exported_only = false;
+    let mut kinds: Vec<String> = Vec::new();
+    let mut view: Option<OutlineRenderMode> = None;
+    let mut exported_only: Option<bool> = None;
     let mut signatures = false;
     let mut include_body = false;
     let mut encoding: Option<String> = None;
@@ -46,7 +48,37 @@ pub(crate) async fn run_outline_cli(
                 ));
             }
             "-f" | "--filter" => filter = Some(take_value(args, &mut i, inline_val, flag)?),
-            "-e" | "--exported" | "--exported-only" => exported_only = true,
+            "-k" | "--kinds" | "--type" => {
+                let raw = take_value(args, &mut i, inline_val, flag)?;
+                let mut parsed_any = false;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        kinds.push(trimmed.to_string());
+                        parsed_any = true;
+                    }
+                }
+                if !parsed_any {
+                    return Err(CliOutcome::usage_err(format!(
+                        "Error: '{flag}' requires at least one symbol kind (e.g. 'struct,enum,fn')."
+                    )));
+                }
+            }
+            "--view" => {
+                let raw = take_value(args, &mut i, inline_val, "--view")?;
+                view = Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" => OutlineRenderMode::Auto,
+                    "names" => OutlineRenderMode::Names,
+                    "standard" => OutlineRenderMode::Standard,
+                    other => {
+                        return Err(CliOutcome::usage_err(format!(
+                            "Error: invalid --view '{other}'. Expected: auto, names, standard."
+                        )));
+                    }
+                });
+            }
+            "-e" | "--exported" | "--exported-only" => exported_only = Some(true),
+            "--no-exported" => exported_only = Some(false),
             "--signatures" => signatures = true,
             "--include-body" | "--body" => include_body = true,
             "--encoding" => encoding = Some(take_value(args, &mut i, inline_val, "--encoding")?),
@@ -76,7 +108,7 @@ pub(crate) async fn run_outline_cli(
                 "outline",
                 Some("paths"),
                 None,
-                "Error: `outline` JSON input must be an object ({paths,...}) or array of file paths.",
+                "Error: `outline` JSON input must be an object ({paths,...}) or array of paths.",
             )
             .await?;
         let req = match parse_quick_outline_from_json(&Value::Object(payload)) {
@@ -87,15 +119,17 @@ pub(crate) async fn run_outline_cli(
     } else {
         if paths.is_empty() {
             return Err(CliOutcome::usage_err(
-                "Error: provide at least one file path (or --json-file / --json-stdin). Run `agyrs outline --help`.",
+                "Error: provide at least one file path or directory (or --json-file / --json-stdin). Run `agyrs outline --help`.",
             ));
         }
         (
             QuickOutlineRequest {
                 paths,
                 filter: None,
-                exported_only: false,
-                mode: OutlineRenderMode::Standard,
+                kinds: None,
+                exported_only: None,
+                mode: OutlineRenderMode::Auto,
+                precedence_note: None,
                 encoding: RequestedEncoding::Auto,
                 max_chars: None,
             },
@@ -106,14 +140,13 @@ pub(crate) async fn run_outline_cli(
     if let Some(f) = filter {
         request.filter = Some(f);
     }
-    if exported_only {
-        request.exported_only = true;
+    if !kinds.is_empty() {
+        request.kinds = Some(kinds);
     }
-    if include_body {
-        request.mode = OutlineRenderMode::IncludeBody;
-    } else if signatures {
-        request.mode = OutlineRenderMode::Signatures;
+    if let Some(exp) = exported_only {
+        request.exported_only = Some(exp);
     }
+    request.apply_mode_flags(include_body, signatures, view);
     if let Some(enc) = parsed_encoding {
         request.encoding = enc;
     }

@@ -693,6 +693,18 @@ async function s9RegressionsAndNewFeatures(client) {
     assert.ok(f3Res.text.includes("Promise.resolve") && !f3Res.text.includes("other()"), f3Res.text);
     assert.ok(!f3Res.text.includes("L8:"), f3Res.text);
 
+    const dirNamesRes = await client.callTool("quick_outline", {
+      cwd: dir,
+      paths: ["."],
+      kinds: "iface,trait",
+    });
+    assert.equal(dirNamesRes.isError, false, dirNamesRes.text);
+    assert.ok(
+      dirNamesRes.text.includes("interface: User") && dirNamesRes.text.includes("trait: Runner"),
+      dirNamesRes.text,
+    );
+    assert.ok(!dirNamesRes.text.includes("AuthService"), dirNamesRes.text);
+
     // B6-part2 + B9 + F2: diff_impact with mnemonicPrefix=true, Rust lifetime, main...WORKTREE
     const gitDir = path.join(dir, "repo");
     fs.mkdirSync(gitDir, { recursive: true });

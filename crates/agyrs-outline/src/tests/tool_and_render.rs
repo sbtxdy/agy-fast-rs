@@ -308,8 +308,10 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
         QuickOutlineRequest {
             paths: vec!["api.rs".to_string()],
             filter: Some("greet".to_string()),
-            exported_only: true,
+            kinds: None,
+            exported_only: Some(true),
             mode: OutlineRenderMode::Signatures,
+            precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: Some(4_000),
         },
@@ -325,8 +327,10 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
         QuickOutlineRequest {
             paths: Vec::new(),
             filter: None,
-            exported_only: false,
+            kinds: None,
+            exported_only: None,
             mode: OutlineRenderMode::default(),
+            precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: None,
         },
@@ -339,8 +343,10 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
         QuickOutlineRequest {
             paths: (0..=MAX_OUTLINES).map(|i| format!("f{i}.rs")).collect(),
             filter: None,
-            exported_only: false,
+            kinds: None,
+            exported_only: None,
             mode: OutlineRenderMode::Standard,
+            precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: None,
         },
@@ -363,7 +369,7 @@ fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
     .expect("valid request");
     assert_eq!(parsed.paths, vec!["src/a.rs"]);
     assert_eq!(parsed.mode, OutlineRenderMode::IncludeBody);
-    assert!(parsed.exported_only);
+    assert_eq!(parsed.exported_only, Some(true));
     assert_eq!(parsed.filter.as_deref(), Some("foo"));
     assert_eq!(parsed.max_chars, Some(2048));
 
@@ -394,8 +400,10 @@ fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
             QuickOutlineRequest {
                 paths: vec!["CON".to_string()],
                 filter: None,
-                exported_only: false,
+                kinds: None,
+                exported_only: None,
                 mode: OutlineRenderMode::Standard,
+                precedence_note: None,
                 encoding: RequestedEncoding::Auto,
                 max_chars: None,
             },

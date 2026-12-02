@@ -53,12 +53,16 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs outline [OPTIONS] <PATHS...>\n\
                     agyrs outline --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
-             Extracts symbol/section line ranges for 1..=40 files (18 Tree-sitter + 12 lightweight formats).\n\
+             Extracts symbol/section outlines for 1..=40 file or directory paths (dirs auto-expand up to 200 files;\n\
+             18 Tree-sitter + 12 lightweight formats).\n\
              \n\
              Options:\n\
                --cwd <DIR>              Base directory for relative paths (default: current dir)\n\
+               --view <VIEW>            Output view: auto (default: standard for files, names for dirs) | names | standard\n\
+               -k, --kinds <KINDS>      Filter by comma-separated symbol kinds (alias: --type; e.g. struct,enum,fn)\n\
                -f, --filter <STR>       Filter by name/detail, Parent.member/Parent::member, or /regex/\n\
                -e, --exported           Show exported/public symbols only\n\
+               --no-exported            Include private/internal symbols (overrides directory exported default)\n\
                --signatures             API skeleton mode: docs, declaration signatures, and compact type fields\n\
                --include-body, --body   Extract merged symbol source bodies within budget\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\

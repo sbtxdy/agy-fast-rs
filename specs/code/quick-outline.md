@@ -9,11 +9,12 @@
 ## 2. 可量化达标标准（Success Metrics）
 
 - **多语言覆盖**：支持 **18 种 Tree-sitter 语法**（12 种代码：TS、TSX、JS、Rust、Python、Go、C、C++、Java、C#、PHP、Ruby；6 种标记/配置：HTML、CSS、JSON、TOML、YAML、Bash）与 **12 种轻量格式**（Markdown、Vue、Svelte、SQL、Diff、CSV、TSV、Makefile、Dockerfile、GDScript、Kotlin、Swift）。
-- **批量与字节预算**：单次支持 `1..=40` 个文件（`MAX_OUTLINES = 40`），输出严守 `maxChars`（`1,000..=inline_max_bytes`，默认 `inline_max_bytes - 500 = 9300`）。
+- **批量、目录展开与字节预算**：单次支持 `1..=40` 个文件或目录路径（`MAX_OUTLINES = 40`）；目录路径自动遵守 `.gitignore`/`.ignore` 展开最多 `200` 个受支持文件（`MAX_DIR_OUTLINE_FILES = 200`，深度 `<= 32`、`<= 20,000` 目录、`12s` 超时，触限明示 `[incomplete dir scan: ...]`），输出严守 `maxChars`（`1,000..=inline_max_bytes`，默认 `inline_max_bytes - 500 = 9300`）。
 - **单次解析复用**：共享 `analyze_bundle` 一次 Tree-sitter 解析同时产出符号表、噪音区间与导入列表，并依托 `(len, mtime_ns)` 校验复用 `FileAstCache`。
 
 ## 3. 使用场景（User Stories）
 
+- 摸底陌生目录时，直接把目录传给 `quick_outline`（或 `agyrs outline <dir>`），默认以极省空间的 `names` 分组名录视图展示各文件公开接口（纯内部目录零公开导出时自动回退展示全部顶层符号），并可叠加 `kinds: "struct,enum,fn"` 按跨语言符号类型收窄，或显式切到 `view: "standard"` 拿精确行号。
 - 接手大文件时，先看精确到行号范围的目录骨架（连同附属属性与装饰器一起算进起止行），后续精准读/改/删不会留下孤立的 `#[cfg(test)]` 或 `@Get(...)`。
 - 审视模块对外契约时，开启 `exportedOnly: true` + `signatures: true` 直接拿文档摘要、函数签名与紧凑字段预览（兼容 ESM、CommonJS、Rust、Go、Python）。
 - 只需看个别实现时，通过 `filter: "Parent::member"` + `includeBody: true` 直接拉取目标代码体，并在预算内尽可能多地打包能放下的代码块。
@@ -38,13 +39,17 @@
 - **嵌套容器、多语言注解与 C/C++ 预处理块覆盖**：支持 Rust `mod`、TS `namespace`、Python 嵌套类、C++/Java/C# 多层嵌套容器（统一遵循 `MAX_CONTAINER_DEPTH = 8`）、Kotlin/Swift 同行 `@...` 注解与深层缩进声明，以及 C/C++ 头文件守卫与条件编译分支内的符号提取，末尾换行不虚增 `end_line` 或输出幽灵空行。
   - 挂钩测试：`agyrs-outline::tests::audit_regressions::nested_containers_extract_items_in_rust_mod_ts_namespace_and_python_classes`、`agyrs-outline::tests::ts_symbols::extracts_deeply_nested_cpp_namespaces_and_java_csharp_nested_classes`、`agyrs-outline::tests::ts_symbols::b10_extracts_c_and_cpp_symbols_inside_header_guards_and_preproc_branches`、`agyrs-outline::tests::lightweight::extracts_kotlin_and_swift_inline_annotations_and_deeply_indented_methods`、`agyrs-outline::tests::rich_filter_and_fields::b7_trailing_newline_does_not_inflate_symbol_end_line_or_emit_ghost_body_line`
 
+- **目录展开、自适应 `names` 视图与跨语言 `kinds` 过滤**：`paths` 支持目录及目录与文件混传（遵循 `.gitignore`/`.ignore`、跳过默认忽略目录/符号链接/临时文件/锁文件，Windows 大小写归一化去重，超 `200` 文件触限输出 `[incomplete dir scan: ...]` 且不吞后续显式文件，外部目录保留子路径）；`view` 支持 `auto`（文件走 `standard`、目录默认 `names` 分组名录并聚焦导出，目录零导出且回退有命中时自动展示全部符号，透传 Rust 固有 `impl` 公开方法为 `Type.method`）、`names` 与 `standard`，并按 `includeBody > signatures > view > auto` 保持 MCP 与 CLI 优先级和提示一致；`kinds` 兼容逗号串与字符串数组、自动归一化 `fn`/`function`/`mod`/`module`/`iface`/`const`/`var`/`reexport` 跨语言同义词并与 `filter`/`signatures`/`includeBody` 自由组合。
+  - 挂钩测试：`agyrs-outline::tests::dir_and_kinds::directory_paths_expand_respect_ignores_and_deduplicate`、`agyrs-outline::tests::dir_and_kinds::directory_scan_enforces_file_cap_with_incomplete_banner`、`agyrs-outline::tests::dir_and_kinds::view_auto_names_and_standard_modes_with_zero_export_fallback`、`agyrs-outline::tests::dir_and_kinds::names_view_respects_tight_char_and_byte_budget`、`agyrs-outline::tests::dir_and_kinds::kinds_filter_normalizes_aliases_and_composes_with_filter_and_modes`、`agyrs-outline::tests::dir_and_kinds::review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs`、`agyrs-outline::tool::strict_arg_tests::quick_outline_validates_view_and_kinds_parameters`、`node tests/run-blackbox-stress.mjs`（`S9`）
+
 ## 5. 明确不做什么（Non-Goals）
 
 - **不做跨文件类型推导或宏展开**：纯语法级提取，零 LSP、零编译器调用。
+- **不在 `quick_outline` 中叠加 `imports` 列表参数**：跨文件导入与依赖分析由 `dep_graph` 专职负责，保持 Eager 工具 Schema 精简。
 - **不做整文件全文倾倒**：本模块只做受预算约束的结构导航与定向代码体提取，整份顺序阅读交给文件读取工具。
 
 ## 6. 技术约束（Constraints）
 
-- **渲染模式互斥与按需降级**：`Standard`、`Signatures`、`IncludeBody` 三种 `OutlineRenderMode` 严格互斥；签名降级层（`LazySignatureSource`）仅在预算吃紧时按需构造。
+- **渲染模式互斥与按需降级**：`Auto`、`Standard`、`Names`、`Signatures`、`IncludeBody` 五种 `OutlineRenderMode` 严格互斥；签名降级层（`LazySignatureSource`）仅在预算吃紧时按需构造。
 - **星型隔离**：仅 `agyrs-mcp`（及各 crate 的 `[dev-dependencies]`）允许链接 `agyrs-outline`，其余功能 crate 一律经 `agyrs_core::AstAnalyzer` 调用。
 - **解析器线程本地池化**：Tree-sitter `Parser` 按语言在 `thread_local!` 池化复用，避免重复装载语法开销。

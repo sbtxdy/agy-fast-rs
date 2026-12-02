@@ -15,7 +15,9 @@ use agyrs_core::limits::{
 use agyrs_core::paths::{normalize_abs_target, resolve_tool_cwd};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::{MAX_EDITS_PER_CALL, run_apply_edits_with_provider};
-use agyrs_outline::{MAX_OUTLINES, TreeSitterAstAnalyzer, run_quick_outline};
+use agyrs_outline::{
+    MAX_DIR_OUTLINE_FILES, MAX_OUTLINES, TreeSitterAstAnalyzer, run_quick_outline,
+};
 use agyrs_search::{
     DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS,
     MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, run_batch_search,
@@ -322,7 +324,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "quick_outline",
         "description": format!(
-            "Fast symbol/section line-range outlines for large files (>800 lines; TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/C/C++/C#/SQL/PHP/Ruby/Bash/Kotlin/Swift/Diff/CSV/TSV/MD/JSONC/YAML/TOML/Makefile/Dockerfile; prefer 10-20, max {MAX_OUTLINES}) before parallel read_file. Supports filter (Parent.member/Parent::member), exportedOnly, signatures (compact type fields), includeBody, encoding & UTF-16 BOM. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
+            "Fast AST/section outlines for files (>800L; 30 langs/formats; max {MAX_OUTLINES}) & dirs (auto names view, max {MAX_DIR_OUTLINE_FILES}). Supports view (auto|names|standard), kinds (e.g. struct,fn), filter (Parent.member/Parent::member), exportedOnly, signatures (compact type fields), includeBody, encoding & UTF-16 BOM. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "inputSchema": {
             "type": "object",
@@ -334,6 +336,8 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
                     "maxItems": MAX_OUTLINES,
                     "items": { "type": "string" }
                 },
+                "view": { "type": "string", "enum": ["auto", "names", "standard"] },
+                "kinds": { "type": "string" },
                 "filter": { "type": "string" },
                 "exportedOnly": { "type": "boolean" },
                 "signatures": { "type": "boolean" },

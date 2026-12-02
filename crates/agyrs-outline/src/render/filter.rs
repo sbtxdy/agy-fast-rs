@@ -2,11 +2,13 @@
 
 use agyrs_core::OutlineSymbol;
 use regex::{Regex, RegexBuilder};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FlatSymbol {
     pub kind: String,
     pub name: String,
+    pub parent_name: Option<String>,
     pub start_line: usize,
     pub end_line: usize,
     pub decl_line: usize,
@@ -18,6 +20,75 @@ pub(crate) struct FlatSymbol {
     /// True when this symbol directly matched active filters; false when kept only as
     /// structural ancestor context for a matched descendant.
     pub is_match: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct KindFilter {
+    allowed: HashSet<String>,
+}
+
+impl KindFilter {
+    pub(crate) fn compile(raw: Option<&[String]>) -> Result<Option<Self>, String> {
+        let Some(items) = raw else {
+            return Ok(None);
+        };
+        let mut allowed = HashSet::new();
+        for item in items {
+            for part in item.split(',') {
+                let token = part.trim().to_ascii_lowercase();
+                if token.is_empty() {
+                    continue;
+                }
+                if !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'@'))
+                {
+                    return Err(format!(
+                        "invalid symbol kind '{token}' in 'kinds' (use comma-separated kind names like 'struct,enum,fn')"
+                    ));
+                }
+                expand_kind_synonyms(&token, &mut allowed);
+            }
+        }
+        if allowed.is_empty() {
+            return Err(
+                "'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn')".to_string(),
+            );
+        }
+        Ok(Some(Self { allowed }))
+    }
+
+    pub(crate) fn matches(&self, sym_kind: &str) -> bool {
+        self.allowed.contains(&sym_kind.to_ascii_lowercase())
+    }
+}
+
+fn expand_kind_synonyms(token: &str, out: &mut HashSet<String>) {
+    match token {
+        "fn" | "func" | "function" | "def" => {
+            out.insert("fn".to_string());
+            out.insert("function".to_string());
+        }
+        "mod" | "module" => {
+            out.insert("mod".to_string());
+            out.insert("module".to_string());
+        }
+        "const" | "constant" => {
+            out.insert("const".to_string());
+        }
+        "var" | "variable" | "let" => {
+            out.insert("var".to_string());
+        }
+        "iface" | "interface" => {
+            out.insert("interface".to_string());
+        }
+        "reexport" | "re-export" => {
+            out.insert("reexport".to_string());
+        }
+        other => {
+            out.insert(other.to_string());
+        }
+    }
 }
 
 impl FlatSymbol {
@@ -129,6 +200,7 @@ impl SymbolFilter {
 struct FilterSpec<'a> {
     exported_only: bool,
     filter: Option<&'a SymbolFilter>,
+    kind_filter: Option<&'a KindFilter>,
     min_rank: MatchRank,
 }
 
@@ -136,11 +208,12 @@ pub(crate) fn filter_and_flatten_symbols(
     symbols: &[OutlineSymbol],
     exported_only: bool,
     filter: Option<&SymbolFilter>,
+    kind_filter: Option<&KindFilter>,
 ) -> Vec<FlatSymbol> {
     let min_rank = match filter {
         Some(f @ SymbolFilter::QualifiedPath { .. }) => {
             let mut ancestors = Vec::new();
-            let best = max_match_rank(symbols, exported_only, f, &mut ancestors);
+            let best = max_match_rank(symbols, exported_only, f, kind_filter, &mut ancestors);
             if best == MatchRank::None {
                 return Vec::new();
             }
@@ -153,6 +226,7 @@ pub(crate) fn filter_and_flatten_symbols(
     let spec = FilterSpec {
         exported_only,
         filter,
+        kind_filter,
         min_rank,
     };
     let mut out = Vec::with_capacity(symbols.len());
@@ -165,11 +239,13 @@ fn max_match_rank<'a>(
     symbols: &'a [OutlineSymbol],
     exported_only: bool,
     filter: &SymbolFilter,
+    kind_filter: Option<&KindFilter>,
     ancestors: &mut Vec<&'a str>,
 ) -> MatchRank {
     let mut best = MatchRank::None;
     for sym in symbols {
-        if !exported_only || sym.exported {
+        let passes_kind = kind_filter.is_none_or(|kf| kf.matches(&sym.kind));
+        if (!exported_only || sym.exported) && passes_kind {
             let r = filter.rank(ancestors, sym);
             if r > best {
                 best = r;
@@ -177,7 +253,8 @@ fn max_match_rank<'a>(
         }
         if !sym.children.is_empty() {
             ancestors.push(&sym.name);
-            let child_best = max_match_rank(&sym.children, exported_only, filter, ancestors);
+            let child_best =
+                max_match_rank(&sym.children, exported_only, filter, kind_filter, ancestors);
             ancestors.pop();
             if child_best > best {
                 best = child_best;
@@ -199,16 +276,18 @@ fn filter_flatten_into<'a>(
 
     for sym in symbols {
         let passes_export = !spec.exported_only || sym.exported;
+        let passes_kind = spec.kind_filter.is_none_or(|kf| kf.matches(&sym.kind));
         let passes_filter = match spec.filter {
             Some(f) => f.rank(ancestors, sym) >= spec.min_rank,
             None => true,
         };
-        let self_match = passes_export && passes_filter;
+        let self_match = passes_export && passes_kind && passes_filter;
 
         let insert_idx = out.len();
         out.push(FlatSymbol {
             kind: sym.kind.clone(),
             name: sym.name.clone(),
+            parent_name: ancestors.last().map(|s| (*s).to_string()),
             start_line: sym.start_line,
             end_line: sym.end_line.max(sym.start_line),
             decl_line: sym.decl_line_or_start(),

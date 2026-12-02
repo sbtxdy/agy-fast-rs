@@ -9,7 +9,10 @@ mod sync;
 pub mod trigram;
 
 pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
-pub use repo::{IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix};
+pub use repo::{
+    IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix,
+    is_agy_transient_file,
+};
 pub use trigram::{TrigramIndex, TrigramQueryResult};
 
 use crate::paths::{canonicalize_best_effort, find_git_root};

@@ -1,8 +1,10 @@
 //! Hybrid Tree-sitter + lightweight symbol outline extractor.
 
 mod bundle;
+mod dir_scan;
 mod lang;
 mod lightweight;
+mod parse;
 mod render;
 mod sfc;
 mod tool;
@@ -17,6 +19,7 @@ use agyrs_core::{
 };
 use std::path::Path;
 
+pub use dir_scan::MAX_DIR_OUTLINE_FILES;
 pub use tool::{
     EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, OutlineRenderMode, QuickOutlineRequest,
     parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,

@@ -1,19 +1,10 @@
-//! `quick_outline` domain request, JSON adapter, parallel Rayon extraction, and budget packing.
+//! `quick_outline` domain request, parallel Rayon extraction, and budget packing.
 
-use agyrs_core::args::{
-    PathListOptions, collect_unknown_key_errors, describe_value_type, format_unknown_keys_error,
-    parse_optional_bool, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
-    with_validation_example,
-};
 use agyrs_core::encoding::{
-    BoundedTextRead, RequestedEncoding, normalize_crlf_cow, normalize_requested_encoding,
-    read_text_file_bounded_auto_gb,
+    BoundedTextRead, RequestedEncoding, normalize_crlf_cow, read_text_file_bounded_auto_gb,
 };
 use agyrs_core::lang::detect_file_lang;
-use agyrs_core::paths::{
-    extract_common_base_dir, is_windows_reserved_device_path, resolve_checked_path,
-    to_display_rel_path, validate_existing_dir,
-};
+use agyrs_core::paths::{extract_common_base_dir, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
@@ -24,118 +15,87 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::TreeSitterAstAnalyzer;
+use crate::dir_scan::{OutlineTarget, expand_outline_paths, expand_outline_paths_with_cap};
 use crate::lang::{count_source_lines, split_normalized_lines};
+use crate::parse::missing_paths_error;
 use crate::render::body::{build_body_blocks, render_full_body_section};
 use crate::render::budget_pack::{
     LazySignatureSource, RenderedSection, assemble_budgeted_sections, format_symbol_line,
 };
-use crate::render::filter::{FlatSymbol, SymbolFilter, count_symbols, filter_and_flatten_symbols};
+use crate::render::filter::{
+    FlatSymbol, KindFilter, SymbolFilter, count_symbols, filter_and_flatten_symbols,
+};
+use crate::render::names::{assemble_names_sections, format_names_section};
 use crate::render::signatures::format_signature_item;
 
-pub const MAX_OUTLINES: usize = 40;
-pub const EXAMPLE_QUICK_OUTLINE: &str = r#"{"cwd":"C:\\path\\to\\repo","paths":["src/index.ts"]}"#;
-
-const FALLBACK_ADVICE: &str =
-    "immediately fall back to parallel built-in read_file(StartLine, EndLine) calls.";
-
-const PATH_LIST_OPTIONS: PathListOptions<'static> = PathListOptions {
-    tool_name: "quick_outline",
-    example_json: EXAMPLE_QUICK_OUTLINE,
-    fallback_advice: FALLBACK_ADVICE,
-    max_items: MAX_OUTLINES,
-    item_label: "file path string",
+pub use crate::parse::{
+    EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, OutlineRenderMode, QuickOutlineRequest,
+    parse_quick_outline_from_json,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OutlineRenderMode {
-    #[default]
-    Standard,
-    Signatures,
-    IncludeBody,
-}
-
-#[derive(Debug, Clone)]
-pub struct QuickOutlineRequest {
-    pub paths: Vec<String>,
-    pub filter: Option<String>,
-    pub exported_only: bool,
-    pub mode: OutlineRenderMode,
-    pub encoding: RequestedEncoding,
-    pub max_chars: Option<usize>,
-}
-
-const INCLUDE_BODY_PRECEDENCE_NOTE: &str = "[note: includeBody takes precedence over signatures]\n";
 
 struct OutlineExecutionOpts {
     base_cwd: PathBuf,
     paths: Vec<String>,
     encoding: RequestedEncoding,
-    exported_only: bool,
+    exported_only: Option<bool>,
     mode: OutlineRenderMode,
-    note_include_body_precedence: bool,
+    precedence_note: Option<&'static str>,
     raw_filter: Option<String>,
     filter_matcher: Option<SymbolFilter>,
+    raw_kinds: Option<String>,
+    kind_filter: Option<KindFilter>,
     max_chars: usize,
     max_bytes: usize,
     workspace_engine: Option<&'static WorkspaceEngine>,
+    dir_file_cap_override: Option<usize>,
 }
 
-struct SectionOutcome {
-    section: RenderedSection,
-    failed: bool,
+struct ParsedFileData {
+    abs_path: PathBuf,
+    rel_display: String,
+    from_dir: bool,
+    normalized: Arc<str>,
+    symbols: Arc<Vec<OutlineSymbol>>,
+    line_count: usize,
+    total_detected: usize,
 }
 
-fn missing_paths_error() -> ToolOutput {
-    ToolOutput::err(with_validation_example(
-        "Error: provide at least one file path in 'paths'.",
-        EXAMPLE_QUICK_OUTLINE,
-    ))
+enum LoadedTarget {
+    Parsed(ParsedFileData),
+    Static { text: String, failed: bool },
 }
 
-fn static_outcome(full_text: String, failed: bool) -> SectionOutcome {
-    SectionOutcome {
-        section: RenderedSection::Static { full_text },
-        failed,
+fn load_single_target(target: OutlineTarget, opts: &OutlineExecutionOpts) -> LoadedTarget {
+    match target {
+        OutlineTarget::Invalid {
+            header_label,
+            error,
+        } => LoadedTarget::Static {
+            text: format!("## Outline: {header_label}\nERROR: {error}"),
+            failed: true,
+        },
+        OutlineTarget::EmptyDir { display_path } => LoadedTarget::Static {
+            text: format!("## Dir Outline: {display_path}\n(no supported source files found)"),
+            failed: false,
+        },
+        OutlineTarget::File {
+            abs_path,
+            rel_display,
+            from_dir,
+        } => load_file_target(abs_path, rel_display, from_dir, opts),
     }
 }
 
-fn render_outline_section(
-    raw_path: &str,
-    display_path_override: Option<&str>,
+fn load_file_target(
+    abs_path: PathBuf,
+    rel_display: String,
+    from_dir: bool,
     opts: &OutlineExecutionOpts,
-) -> SectionOutcome {
-    let analyzer = TreeSitterAstAnalyzer;
-    if raw_path.contains(['\0', '\r', '\n']) {
-        return static_outcome(
-            format!(
-                "## Outline: {raw_path:?}\nERROR: Path contains invalid control characters: {raw_path:?}"
-            ),
-            true,
-        );
-    }
-    let abs_path = match resolve_checked_path(raw_path, &opts.base_cwd) {
-        Ok(path) => path,
-        Err(err) => {
-            let msg = err.strip_prefix("Error: ").unwrap_or(&err);
-            return static_outcome(format!("## Outline: {raw_path}\nERROR: {msg}"), true);
-        }
-    };
-    let display_path: Cow<'_, str> = match display_path_override {
-        Some(path) => Cow::Borrowed(path),
-        None => Cow::Owned(to_display_rel_path(&opts.base_cwd, &abs_path)),
-    };
-
-    if is_windows_reserved_device_path(&abs_path.to_string_lossy()) {
-        return static_outcome(
-            format!(
-                "## Outline: {display_path}\nERROR: Refusing to read Windows reserved device path: {display_path}"
-            ),
-            true,
-        );
-    }
-
+) -> LoadedTarget {
     const MAX_OUTLINE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+    let analyzer = TreeSitterAstAnalyzer;
     let supported = analyzer.is_supported_path(&abs_path);
+
     let mut cached_fp: Option<FileFingerprint> = None;
     let cached_hit = if opts.encoding == RequestedEncoding::Auto
         && supported
@@ -164,25 +124,28 @@ fn render_outline_section(
         ) {
             Ok(BoundedTextRead::Ok(d)) => d,
             Ok(BoundedTextRead::TooLarge(len)) => {
-                return static_outcome(
-                    format!(
-                        "## Outline: {display_path}\n(file exceeds 10 MiB outline limit ({:.1} MiB); use read_file with StartLine/EndLine directly)",
+                return LoadedTarget::Static {
+                    text: format!(
+                        "## Outline: {rel_display}\n(file exceeds 10 MiB outline limit ({:.1} MiB); use read_file with StartLine/EndLine directly)",
                         len as f64 / (1024.0 * 1024.0)
                     ),
-                    false,
-                );
+                    failed: false,
+                };
             }
             Ok(BoundedTextRead::NotRegularFile) => {
-                return static_outcome(
-                    format!(
-                        "## Outline: {display_path}\nERROR: Path is not a regular file: {}",
+                return LoadedTarget::Static {
+                    text: format!(
+                        "## Outline: {rel_display}\nERROR: Path is not a regular file: {}",
                         abs_path.display()
                     ),
-                    true,
-                );
+                    failed: true,
+                };
             }
             Err(e) => {
-                return static_outcome(format!("## Outline: {display_path}\nERROR: {e}"), true);
+                return LoadedTarget::Static {
+                    text: format!("## Outline: {rel_display}\nERROR: {e}"),
+                    failed: true,
+                };
             }
         };
 
@@ -193,7 +156,7 @@ fn render_outline_section(
 
         if !supported {
             let line_count = count_source_lines(&normalized_str);
-            let header = format!("## Outline: {display_path} ({line_count} lines)");
+            let header = format!("## Outline: {rel_display} ({line_count} lines)");
             let type_label = abs_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -202,14 +165,14 @@ fn render_outline_section(
                     abs_path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| display_path.into_owned())
+                        .unwrap_or_else(|| rel_display.clone())
                 });
-            return static_outcome(
-                format!(
+            return LoadedTarget::Static {
+                text: format!(
                     "{header}\n(unsupported file type '{type_label}' for outline; use read_file directly)"
                 ),
-                false,
-            );
+                failed: false,
+            };
         }
 
         let symbols = Arc::new(analyzer.extract_symbols_from_str(&abs_path, &normalized_str));
@@ -227,68 +190,90 @@ fn render_outline_section(
         (source_arc, symbols)
     };
 
-    let normalized: &str = &normalized_arc;
-    let line_count = count_source_lines(normalized);
-    let header = format!("## Outline: {display_path} ({line_count} lines)");
-
+    let line_count = count_source_lines(&normalized_arc);
     let total_detected = count_symbols(&symbols_arc);
-    let flat = filter_and_flatten_symbols(
-        &symbols_arc,
-        opts.exported_only,
-        opts.filter_matcher.as_ref(),
-    );
+    LoadedTarget::Parsed(ParsedFileData {
+        abs_path,
+        rel_display,
+        from_dir,
+        normalized: normalized_arc,
+        symbols: symbols_arc,
+        line_count,
+        total_detected,
+    })
+}
 
-    if flat.is_empty() {
-        let empty_note = if total_detected > 0 && (opts.raw_filter.is_some() || opts.exported_only)
-        {
-            let exp_part = if opts.exported_only {
-                " exportedOnly"
-            } else {
-                ""
-            };
-            let filt_part = match opts.raw_filter.as_deref() {
-                Some(f) => {
-                    let quoted = serde_json::to_string(f).unwrap_or_else(|_| format!("\"{f}\""));
-                    format!(" filter {quoted}")
-                }
-                None => String::new(),
-            };
-            format!("(0 of {total_detected} symbols matched{exp_part}{filt_part})")
-        } else {
-            "(no top-level symbols detected)".to_string()
+fn format_empty_match_note(
+    total_detected: usize,
+    exported_only: bool,
+    opts: &OutlineExecutionOpts,
+) -> String {
+    if total_detected > 0
+        && (opts.raw_filter.is_some() || opts.raw_kinds.is_some() || exported_only)
+    {
+        let exp_part = if exported_only { " exportedOnly" } else { "" };
+        let kinds_part = match opts.raw_kinds.as_deref() {
+            Some(k) => format!(" kinds \"{k}\""),
+            None => String::new(),
         };
-        return static_outcome(format!("{header}\n{empty_note}"), false);
+        let filt_part = match opts.raw_filter.as_deref() {
+            Some(f) => {
+                let quoted = serde_json::to_string(f).unwrap_or_else(|_| format!("\"{f}\""));
+                format!(" filter {quoted}")
+            }
+            None => String::new(),
+        };
+        format!("(0 of {total_detected} symbols matched{exp_part}{kinds_part}{filt_part})")
+    } else {
+        "(no top-level symbols detected)".to_string()
+    }
+}
+
+fn render_detailed_section(
+    parsed: &ParsedFileData,
+    display_path: &str,
+    flat: Vec<FlatSymbol>,
+    effective_mode: OutlineRenderMode,
+    effective_exported_only: bool,
+    opts: &OutlineExecutionOpts,
+) -> RenderedSection {
+    let header = format!("## Outline: {display_path} ({} lines)", parsed.line_count);
+    if flat.is_empty() {
+        let empty_note =
+            format_empty_match_note(parsed.total_detected, effective_exported_only, opts);
+        return RenderedSection::Static {
+            full_text: format!("{header}\n{empty_note}"),
+        };
     }
 
-    let is_filtered = opts.raw_filter.is_some() || opts.exported_only;
-    match opts.mode {
-        OutlineRenderMode::Standard => {
+    let is_filtered =
+        opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
+    let has_match_filter = opts.filter_matcher.is_some() || opts.kind_filter.is_some();
+
+    match effective_mode {
+        OutlineRenderMode::Standard | OutlineRenderMode::Auto | OutlineRenderMode::Names => {
             let body = flat
                 .iter()
                 .map(format_symbol_line)
                 .collect::<Vec<_>>()
                 .join("\n");
             let full_text = format!("{header}\n{body}");
-            SectionOutcome {
-                section: RenderedSection::Outline {
-                    header,
-                    symbols: flat,
-                    formatted_items: None,
-                    lazy_sigs: None,
-                    full_text,
-                    is_filtered,
-                },
-                failed: false,
+            RenderedSection::Outline {
+                header,
+                symbols: flat,
+                formatted_items: None,
+                lazy_sigs: None,
+                full_text,
+                is_filtered,
             }
         }
         OutlineRenderMode::Signatures => {
-            let lang = detect_file_lang(&abs_path);
-            let has_name_filter = opts.filter_matcher.is_some();
+            let lang = detect_file_lang(&parsed.abs_path);
             let formatted_items: Vec<String> = {
-                let lines = split_normalized_lines(normalized);
+                let lines = split_normalized_lines(&parsed.normalized);
                 flat.iter()
                     .map(|sym| {
-                        if has_name_filter && !sym.is_match {
+                        if has_match_filter && !sym.is_match {
                             format_symbol_line(sym)
                         } else {
                             format_signature_item(&lines, sym, lang, true)
@@ -298,216 +283,287 @@ fn render_outline_section(
             };
             let full_text = format!("{header}\n{}", formatted_items.join("\n"));
             let lazy_sigs = Some(LazySignatureSource::new(
-                Arc::clone(&normalized_arc),
+                Arc::clone(&parsed.normalized),
                 lang,
-                has_name_filter,
+                has_match_filter,
             ));
-            SectionOutcome {
-                section: RenderedSection::Outline {
-                    header,
-                    symbols: flat,
-                    formatted_items: Some(formatted_items),
-                    lazy_sigs,
-                    full_text,
-                    is_filtered,
-                },
-                failed: false,
+            RenderedSection::Outline {
+                header,
+                symbols: flat,
+                formatted_items: Some(formatted_items),
+                lazy_sigs,
+                full_text,
+                is_filtered,
             }
         }
         OutlineRenderMode::IncludeBody => {
-            let lines = split_normalized_lines(normalized);
+            let lines = split_normalized_lines(&parsed.normalized);
             let body_targets: Vec<FlatSymbol> = flat.into_iter().filter(|s| s.is_match).collect();
             let blocks = build_body_blocks(&lines, &body_targets);
             let full_text = render_full_body_section(&header, &blocks);
-            SectionOutcome {
-                section: RenderedSection::Body {
-                    header,
-                    blocks,
-                    full_text,
-                },
-                failed: false,
+            RenderedSection::Body {
+                header,
+                blocks,
+                full_text,
             }
         }
+    }
+}
+
+fn push_prefix_line(
+    prefix: &mut String,
+    rem_chars: &mut usize,
+    rem_bytes: &mut usize,
+    line: &str,
+) -> bool {
+    let lc = line.chars().count();
+    let lb = line.len();
+    if *rem_chars > lc + 64 && *rem_bytes > lb + 64 {
+        prefix.push_str(line);
+        *rem_chars -= lc;
+        *rem_bytes -= lb;
+        true
+    } else {
+        false
     }
 }
 
 fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
-    let rel_paths: Vec<Option<String>> = opts
-        .paths
-        .iter()
-        .map(|raw_path| {
-            if raw_path.contains(['\0', '\r', '\n']) {
-                return None;
+    let analyzer = TreeSitterAstAnalyzer;
+    let expanded = match opts.dir_file_cap_override {
+        Some(cap) => expand_outline_paths_with_cap(&opts.paths, &opts.base_cwd, &analyzer, cap),
+        None => expand_outline_paths(&opts.paths, &opts.base_cwd, &analyzer),
+    };
+
+    let effective_mode = match opts.mode {
+        OutlineRenderMode::Auto => {
+            if expanded.has_dir {
+                OutlineRenderMode::Names
+            } else {
+                OutlineRenderMode::Standard
             }
-            let abs_path = resolve_checked_path(raw_path, &opts.base_cwd).ok()?;
-            Some(to_display_rel_path(&opts.base_cwd, &abs_path))
+        }
+        other => other,
+    };
+
+    let (mut effective_exported_only, allow_auto_fallback) = match opts.exported_only {
+        Some(explicit) => (explicit, false),
+        None if expanded.has_dir && effective_mode == OutlineRenderMode::Names => (true, true),
+        None => (false, false),
+    };
+
+    let target_count = expanded.targets.len();
+    let loaded: Vec<LoadedTarget> = expanded
+        .targets
+        .into_par_iter()
+        .map(|target| load_single_target(target, &opts))
+        .collect();
+
+    let all_failed = !loaded.is_empty()
+        && loaded
+            .iter()
+            .all(|t| matches!(t, LoadedTarget::Static { failed: true, .. }));
+
+    // Filter symbols in memory; for directory auto-exported mode, gracefully fall back to all
+    // symbols ONLY when relaxing `exported_only` actually surfaces at least one matching symbol.
+    let mut filtered: Vec<Option<Vec<FlatSymbol>>> = loaded
+        .iter()
+        .map(|item| match item {
+            LoadedTarget::Parsed(p) => Some(filter_and_flatten_symbols(
+                &p.symbols,
+                effective_exported_only,
+                opts.filter_matcher.as_ref(),
+                opts.kind_filter.as_ref(),
+            )),
+            LoadedTarget::Static { .. } => None,
         })
         .collect();
 
-    let note_line = if opts.note_include_body_precedence
-        && opts.max_chars > INCLUDE_BODY_PRECEDENCE_NOTE.chars().count() + 64
-        && opts.max_bytes > INCLUDE_BODY_PRECEDENCE_NOTE.len() + 64
-    {
-        INCLUDE_BODY_PRECEDENCE_NOTE
-    } else {
-        ""
-    };
-    let rem_chars_after_note = opts.max_chars.saturating_sub(note_line.chars().count());
-    let rem_bytes_after_note = opts.max_bytes.saturating_sub(note_line.len());
+    let mut used_auto_fallback = false;
+    if allow_auto_fallback {
+        let any_matched = filtered
+            .iter()
+            .any(|opt| opt.as_ref().is_some_and(|v| v.iter().any(|s| s.is_match)));
+        let any_detected = loaded
+            .iter()
+            .any(|item| matches!(item, LoadedTarget::Parsed(p) if p.total_detected > 0));
+        if !any_matched && any_detected {
+            let fallback_filtered: Vec<Option<Vec<FlatSymbol>>> = loaded
+                .iter()
+                .map(|item| match item {
+                    LoadedTarget::Parsed(p) => Some(filter_and_flatten_symbols(
+                        &p.symbols,
+                        false,
+                        opts.filter_matcher.as_ref(),
+                        opts.kind_filter.as_ref(),
+                    )),
+                    LoadedTarget::Static { .. } => None,
+                })
+                .collect();
+            let fallback_matched = fallback_filtered
+                .iter()
+                .any(|opt| opt.as_ref().is_some_and(|v| v.iter().any(|s| s.is_match)));
+            if fallback_matched {
+                effective_exported_only = false;
+                used_auto_fallback = true;
+                filtered = fallback_filtered;
+            }
+        }
+    }
 
-    let base_compact: Option<(String, Vec<&str>)> = if rel_paths.iter().all(Option::is_some) {
-        let valid_rels: Vec<&str> = rel_paths.iter().filter_map(Option::as_deref).collect();
-        extract_common_base_dir(&valid_rels).and_then(|(base_prefix, stripped)| {
-            let candidate = format!("[Base: \"{base_prefix}\"]\n");
-            (rem_chars_after_note > candidate.chars().count() + 64
-                && rem_bytes_after_note > candidate.len() + 64)
-                .then_some((candidate, stripped))
+    let mut prefix = String::new();
+    let mut rem_chars = opts.max_chars;
+    let mut rem_bytes = opts.max_bytes;
+
+    if !all_failed && let Some(note) = opts.precedence_note {
+        push_prefix_line(&mut prefix, &mut rem_chars, &mut rem_bytes, note);
+    }
+    if !expanded.incomplete_reasons.is_empty() {
+        let banner = format!(
+            "[incomplete dir scan: {}; narrow 'paths' to inspect the rest]\n",
+            expanded.incomplete_reasons.join("; ")
+        );
+        push_prefix_line(&mut prefix, &mut rem_chars, &mut rem_bytes, &banner);
+    }
+    if used_auto_fallback {
+        push_prefix_line(
+            &mut prefix,
+            &mut rem_chars,
+            &mut rem_bytes,
+            "[note: no exported symbols matched in directory; showing all symbols]\n",
+        );
+    }
+
+    let parsed_rels: Option<Vec<&str>> = loaded
+        .iter()
+        .map(|item| match item {
+            LoadedTarget::Parsed(p) => Some(p.rel_display.as_str()),
+            LoadedTarget::Static { .. } => None,
         })
-    } else {
-        None
-    };
+        .collect();
+    let short_display: Option<Vec<String>> = parsed_rels.as_deref().and_then(|rels| {
+        let (base_prefix, stripped) = extract_common_base_dir(rels)?;
+        let base_line = format!("[Base: \"{base_prefix}\"]\n");
+        let owned: Vec<String> = stripped.into_iter().map(str::to_string).collect();
+        push_prefix_line(&mut prefix, &mut rem_chars, &mut rem_bytes, &base_line).then_some(owned)
+    });
 
-    let outcomes: Vec<SectionOutcome> = opts
-        .paths
-        .par_iter()
-        .enumerate()
-        .map(|(idx, raw_path)| {
-            let display_override = match &base_compact {
-                Some((_, shorts)) => Some(shorts[idx]),
-                None => rel_paths[idx].as_deref(),
+    let body = if effective_mode == OutlineRenderMode::Names {
+        let include_nested_matches = opts.filter_matcher.is_some() || opts.kind_filter.is_some();
+        let mut sections: Vec<String> = Vec::with_capacity(loaded.len());
+        let mut omitted_dir_files = 0usize;
+
+        for (idx, (item, flat_opt)) in loaded.into_iter().zip(filtered).enumerate() {
+            match item {
+                LoadedTarget::Static { text, .. } => sections.push(text),
+                LoadedTarget::Parsed(p) => {
+                    let display = short_display
+                        .as_ref()
+                        .and_then(|v| v.get(idx))
+                        .map(String::as_str)
+                        .unwrap_or(p.rel_display.as_str());
+                    let flat = flat_opt.unwrap_or_default();
+                    if let Some(sec) =
+                        format_names_section(display, p.line_count, &flat, include_nested_matches)
+                    {
+                        sections.push(sec);
+                    } else if p.from_dir {
+                        omitted_dir_files += 1;
+                    } else {
+                        let empty_note = format_empty_match_note(
+                            p.total_detected,
+                            effective_exported_only,
+                            &opts,
+                        );
+                        sections.push(format!("## {display} ({}L)\n{empty_note}", p.line_count));
+                    }
+                }
+            }
+        }
+
+        let trailing_note = if sections.is_empty() && omitted_dir_files > 0 {
+            if effective_exported_only && opts.raw_filter.is_none() && opts.kind_filter.is_none() {
+                Some(format!(
+                    "(0 exported symbols across {omitted_dir_files} files in directory; pass exportedOnly=false to include private symbols)"
+                ))
+            } else {
+                Some(format!(
+                    "(0 matching symbols across {omitted_dir_files} files in directory)"
+                ))
+            }
+        } else if omitted_dir_files > 0 {
+            if effective_exported_only && opts.raw_filter.is_none() && opts.kind_filter.is_none() {
+                Some(format!(
+                    "({omitted_dir_files} files with no exported symbols omitted; pass exportedOnly=false to include)"
+                ))
+            } else {
+                Some(format!(
+                    "({omitted_dir_files} files had 0 matching symbols)"
+                ))
+            }
+        } else {
+            None
+        };
+
+        assemble_names_sections(&sections, trailing_note.as_deref(), rem_chars, rem_bytes)
+    } else {
+        let is_filtered =
+            opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
+        let mut sections: Vec<RenderedSection> = Vec::with_capacity(loaded.len());
+        let mut omitted_dir_files = 0usize;
+
+        for (idx, (item, flat_opt)) in loaded.into_iter().zip(filtered).enumerate() {
+            match item {
+                LoadedTarget::Static { text, .. } => {
+                    sections.push(RenderedSection::Static { full_text: text });
+                }
+                LoadedTarget::Parsed(p) => {
+                    let display = short_display
+                        .as_ref()
+                        .and_then(|v| v.get(idx))
+                        .map(String::as_str)
+                        .unwrap_or(p.rel_display.as_str());
+                    let flat = flat_opt.unwrap_or_default();
+                    if p.from_dir && is_filtered && flat.is_empty() {
+                        omitted_dir_files += 1;
+                        continue;
+                    }
+                    sections.push(render_detailed_section(
+                        &p,
+                        display,
+                        flat,
+                        effective_mode,
+                        effective_exported_only,
+                        &opts,
+                    ));
+                }
+            }
+        }
+
+        if omitted_dir_files > 0 {
+            let note = if sections.is_empty() {
+                format!("(0 matching symbols across {omitted_dir_files} files in directory)")
+            } else {
+                format!("({omitted_dir_files} files had 0 matching symbols)")
             };
-            render_outline_section(raw_path, display_override, &opts)
-        })
-        .collect();
+            sections.push(RenderedSection::Static { full_text: note });
+        }
 
-    let all_failed = !outcomes.is_empty() && outcomes.iter().all(|o| o.failed);
-    let sections: Vec<RenderedSection> = outcomes.into_iter().map(|o| o.section).collect();
-    let (body_max_chars, body_max_bytes) = match &base_compact {
-        Some((base_line, _)) => (
-            rem_chars_after_note.saturating_sub(base_line.chars().count()),
-            rem_bytes_after_note.saturating_sub(base_line.len()),
-        ),
-        None => (rem_chars_after_note, rem_bytes_after_note),
-    };
-    let body =
-        assemble_budgeted_sections(&sections, opts.paths.len(), body_max_chars, body_max_bytes);
-    let emit_note = !note_line.is_empty() && !all_failed;
-    let text = match (emit_note, base_compact) {
-        (true, Some((base_line, _))) => format!("{note_line}{base_line}{body}"),
-        (true, None) => format!("{note_line}{body}"),
-        (false, Some((base_line, _))) => format!("{base_line}{body}"),
-        (false, None) => body,
+        let batch_tip_count = if expanded.has_dir { 0 } else { target_count };
+        assemble_budgeted_sections(&sections, batch_tip_count, rem_chars, rem_bytes)
     };
 
     ToolOutput {
-        text,
+        text: format!("{prefix}{body}"),
         is_error: all_failed,
     }
-}
-
-pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest, ToolOutput> {
-    let Some(obj) = args.as_object() else {
-        return Err(missing_paths_error());
-    };
-
-    const TOP_LEVEL_KEYS: &[&str] = &[
-        "cwd",
-        "paths",
-        "filter",
-        "exportedOnly",
-        "signatures",
-        "includeBody",
-        "encoding",
-        "maxChars",
-    ];
-    const EXTRA_ALLOWED: &[&str] = &["toolSummary", "outlines", "files"];
-    const ALIAS_HINTS: &[(&str, &str)] = &[("outlines", "paths"), ("files", "paths")];
-    let unknown = collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, EXTRA_ALLOWED, ALIAS_HINTS, "");
-    if !unknown.is_empty() {
-        return Err(ToolOutput::err(format_unknown_keys_error(
-            "quick_outline",
-            &unknown,
-        )));
-    }
-
-    let raw_paths = obj
-        .get("paths")
-        .or_else(|| obj.get("outlines"))
-        .or_else(|| obj.get("files"));
-    let Some(raw_paths) = raw_paths else {
-        return Err(missing_paths_error());
-    };
-
-    let paths = parse_path_list(raw_paths, &PATH_LIST_OPTIONS).map_err(ToolOutput::err)?;
-    if paths.is_empty() {
-        return Err(missing_paths_error());
-    }
-
-    let encoding = match obj.get("encoding") {
-        None | Some(Value::Null) => RequestedEncoding::Auto,
-        Some(Value::String(s)) => match normalize_requested_encoding(s) {
-            Some(enc) => enc,
-            None => {
-                let quoted = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
-                return Err(ToolOutput::err(format!(
-                    "Error: unsupported encoding {quoted}. Supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk."
-                )));
-            }
-        },
-        Some(other) => {
-            return Err(ToolOutput::err(format!(
-                "Error: unsupported encoding {other}. Supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk."
-            )));
-        }
-    };
-
-    let max_chars =
-        parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
-    let exported_only = parse_strict_optional_bool(obj.get("exportedOnly"), "exportedOnly")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(false);
-    let signatures = parse_strict_optional_bool(obj.get("signatures"), "signatures")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(false);
-    let include_body = parse_strict_optional_bool(obj.get("includeBody"), "includeBody")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(false);
-    let mode = if include_body {
-        OutlineRenderMode::IncludeBody
-    } else if signatures {
-        OutlineRenderMode::Signatures
-    } else {
-        OutlineRenderMode::Standard
-    };
-    let filter = match obj.get("filter") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Some(other) => {
-            return Err(ToolOutput::err(format!(
-                "Error: 'filter' must be a string (got {}).",
-                describe_value_type(Some(other))
-            )));
-        }
-    };
-
-    Ok(QuickOutlineRequest {
-        paths,
-        filter,
-        exported_only,
-        mode,
-        encoding,
-        max_chars,
-    })
 }
 
 async fn run_quick_outline_request_inner(
     request: QuickOutlineRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
-    note_include_body_precedence: bool,
+    dir_file_cap_override: Option<usize>,
 ) -> ToolOutput {
     if request.paths.is_empty() {
         return missing_paths_error();
@@ -544,18 +600,31 @@ async fn run_quick_outline_request_inner(
         Err(err) => return ToolOutput::err(format!("Error: {err}")),
     };
 
+    let raw_kinds = request
+        .kinds
+        .as_deref()
+        .map(|ks| ks.join(","))
+        .filter(|s| !s.trim().is_empty());
+    let kind_filter = match KindFilter::compile(request.kinds.as_deref()) {
+        Ok(kf) => kf,
+        Err(err) => return ToolOutput::err(format!("Error: {err}")),
+    };
+
     let opts = OutlineExecutionOpts {
         base_cwd: validated_cwd,
         paths: request.paths,
         encoding: request.encoding,
         exported_only: request.exported_only,
         mode: request.mode,
-        note_include_body_precedence,
+        precedence_note: request.precedence_note,
         raw_filter,
         filter_matcher,
+        raw_kinds,
+        kind_filter,
         max_chars,
         max_bytes,
         workspace_engine: config.workspace_engine,
+        dir_file_cap_override,
     };
 
     spawn_rayon(move || execute_quick_outline_sync(opts))
@@ -568,7 +637,17 @@ pub async fn run_quick_outline_request(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
 ) -> ToolOutput {
-    run_quick_outline_request_inner(request, base_cwd, config, false).await
+    run_quick_outline_request_inner(request, base_cwd, config, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_quick_outline_with_dir_cap(
+    request: QuickOutlineRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    dir_file_cap: usize,
+) -> ToolOutput {
+    run_quick_outline_request_inner(request, base_cwd, config, Some(dir_file_cap)).await
 }
 
 pub async fn run_quick_outline(
@@ -576,20 +655,16 @@ pub async fn run_quick_outline(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
 ) -> ToolOutput {
-    let both_sigs_and_body = args.as_object().is_some_and(|obj| {
-        parse_optional_bool(obj.get("signatures")).unwrap_or(false)
-            && parse_optional_bool(obj.get("includeBody")).unwrap_or(false)
-    });
     let request = match parse_quick_outline_from_json(&args) {
         Ok(req) => req,
         Err(err) => return err,
     };
-    run_quick_outline_request_inner(request, base_cwd, config, both_sigs_and_body).await
+    run_quick_outline_request_inner(request, base_cwd, config, None).await
 }
 
 #[cfg(test)]
 mod strict_arg_tests {
-    use super::parse_quick_outline_from_json;
+    use super::{OutlineRenderMode, parse_quick_outline_from_json};
     use serde_json::json;
 
     #[test]
@@ -618,5 +693,83 @@ mod strict_arg_tests {
         }))
         .unwrap_err();
         assert!(bad_type.text.contains("'maxChars'"), "{}", bad_type.text);
+    }
+
+    #[test]
+    fn quick_outline_validates_view_and_kinds_parameters() {
+        let csv = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "view": "names",
+            "kinds": "struct, enum, fn"
+        }))
+        .expect("csv kinds + view names");
+        assert_eq!(csv.mode, OutlineRenderMode::Names);
+        assert_eq!(
+            csv.kinds,
+            Some(vec![
+                "struct".to_string(),
+                "enum".to_string(),
+                "fn".to_string()
+            ])
+        );
+        assert_eq!(csv.exported_only, None);
+
+        let arr = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "view": "STANDARD",
+            "kinds": ["interface", "function"],
+            "exportedOnly": false
+        }))
+        .expect("array kinds + standard view");
+        assert_eq!(arr.mode, OutlineRenderMode::Standard);
+        assert_eq!(arr.exported_only, Some(false));
+        assert_eq!(
+            arr.kinds,
+            Some(vec!["interface".to_string(), "function".to_string()])
+        );
+
+        let bad_view = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "view": "compact"
+        }))
+        .unwrap_err();
+        assert!(
+            bad_view.text.contains("unsupported view"),
+            "{}",
+            bad_view.text
+        );
+
+        let bad_kinds_empty = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "kinds": " , "
+        }))
+        .unwrap_err();
+        assert!(
+            bad_kinds_empty.text.contains("at least one symbol kind"),
+            "{}",
+            bad_kinds_empty.text
+        );
+
+        let bad_kinds_type = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "kinds": 42
+        }))
+        .unwrap_err();
+        assert!(
+            bad_kinds_type.text.contains("'kinds' must be"),
+            "{}",
+            bad_kinds_type.text
+        );
+
+        let kind_alias_hint = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "type": "struct"
+        }))
+        .unwrap_err();
+        assert!(
+            kind_alias_hint.text.contains("did you mean 'kinds'"),
+            "{}",
+            kind_alias_hint.text
+        );
     }
 }

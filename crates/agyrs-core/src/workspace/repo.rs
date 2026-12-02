@@ -691,7 +691,7 @@ fn is_ephemeral_temp_dir(root: &Path) -> bool {
     }
 }
 
-pub(super) fn is_agy_transient_file(name: &str) -> bool {
+pub fn is_agy_transient_file(name: &str) -> bool {
     name.starts_with(".agy-lock-")
         || (name.starts_with('.')
             && (name.contains(".agy-tmp-")

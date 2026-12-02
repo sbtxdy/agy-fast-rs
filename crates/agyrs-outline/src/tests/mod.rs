@@ -2,6 +2,7 @@
 
 mod ast_analysis;
 mod audit_regressions;
+mod dir_and_kinds;
 mod lightweight;
 mod outline_enhancements;
 mod rich_filter_and_fields;
