@@ -34,8 +34,8 @@ fn main() {
     }
 
     match rt.block_on(cli::run_cli(args)) {
-        CliAction::ServeMcp(filter) => {
-            if let Err(err) = rt.block_on(mcp::run_stdio_server_with_filter(filter)) {
+        CliAction::ServeMcp { filter, workspace } => {
+            if let Err(err) = rt.block_on(mcp::run_stdio_server_with_options(filter, workspace)) {
                 eprintln!("[{PACKAGE_NAME}] stdio server error: {err}");
                 std::process::exit(1);
             }

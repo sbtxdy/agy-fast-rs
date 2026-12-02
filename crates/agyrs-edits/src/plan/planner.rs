@@ -396,6 +396,7 @@ pub(crate) fn plan_create_entry(
     plan.hunk_count = 1;
     plan.line_delta = count_lines(create_body) as isize - old_lines;
     plan.created = !info.exists;
+    plan.replace_symlink_entry = true;
     plan.diff_old_text = info.exists.then_some(old_text).flatten();
     plan.diff_new_text = Some(create_body.to_string());
     plans.push(plan);

@@ -3,7 +3,7 @@
 #[cfg(test)]
 use agyrs_core::encoding::read_text_file;
 use agyrs_core::encoding::{RequestedEncoding, TextEncodingError, decode_text_buffer};
-use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV, exec_binary_async};
+use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, exec_hardened_git_async, hardened_git_env_for_dir};
 use agyrs_core::lang::LOCKFILE_NAMES;
 use agyrs_core::paths::canonicalize_best_effort;
 use std::path::{Path, PathBuf};
@@ -153,15 +153,7 @@ pub(super) async fn run_git(
     let mut full = Vec::with_capacity(HARDENED_GIT_BASE_ARGS.len() + sub_args.len());
     full.extend(HARDENED_GIT_BASE_ARGS.iter().map(|s| (*s).to_string()));
     full.extend(sub_args.iter().cloned());
-    exec_binary_async(
-        "git",
-        &full,
-        cwd,
-        timeout_ms,
-        max_output_bytes,
-        NON_INTERACTIVE_GIT_ENV,
-    )
-    .await
+    exec_hardened_git_async(&full, cwd, timeout_ms, max_output_bytes).await
 }
 
 fn format_git_failure_body(context: &str, out: &agyrs_core::process::ExecOutput) -> String {
@@ -393,7 +385,7 @@ async fn run_git_raw_bytes(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for (k, v) in NON_INTERACTIVE_GIT_ENV {
+    for (k, v) in hardened_git_env_for_dir(cwd) {
         cmd.env(k, v);
     }
 

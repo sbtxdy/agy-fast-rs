@@ -1,15 +1,26 @@
 //! MCP JSON-RPC 2.0 request/notification dispatch, protocol negotiation, and response emission.
 
 use super::{
-    DEFAULT_PROTOCOL_VERSION, InFlightEntry, McpHandler, PeerHandle, RequestContext, RequestIdKey,
-    RpcError, SUPPORTED_PROTOCOL_VERSIONS,
+    DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION, InFlightEntry, McpHandler,
+    PROTOCOL_VERSION_2026, PeerHandle, RequestContext, RequestIdKey, RpcError,
+    SUPPORTED_PROTOCOL_VERSIONS,
 };
+use crate::mcp::resources::SKILL_RESOURCE_URI;
 use crate::shared::tools::INSTRUCTIONS;
 use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtocolEra {
+    Legacy2025,
+    Modern2026,
+}
 
 pub(super) fn send_response(peer: &PeerHandle, id: Value, outcome: Result<Value, RpcError>) {
     let msg = match outcome {
@@ -62,6 +73,62 @@ fn check_optional_object_params(params: Option<&Value>, method: &str) -> Result<
     }
 }
 
+fn resolve_request_era<H: McpHandler>(
+    handler: &H,
+    method: &str,
+    params: Option<&Value>,
+) -> Result<ProtocolEra, RpcError> {
+    let meta_version = params
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("_meta"))
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(META_PROTOCOL_VERSION_KEY));
+
+    match meta_version {
+        Some(Value::String(raw)) => {
+            let ver = raw.trim();
+            if ver == PROTOCOL_VERSION_2026 {
+                Ok(ProtocolEra::Modern2026)
+            } else if SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) {
+                Ok(ProtocolEra::Legacy2025)
+            } else {
+                Err(RpcError::unsupported_protocol_version(ver))
+            }
+        }
+        Some(_) => Err(RpcError::invalid_params(
+            "_meta['io.modelcontextprotocol/protocolVersion'] must be a string.",
+        )),
+        None => {
+            if method == "server/discover" {
+                Ok(ProtocolEra::Modern2026)
+            } else if method == "initialize" {
+                Ok(ProtocolEra::Legacy2025)
+            } else if handler.is_modern_2026() {
+                Ok(ProtocolEra::Modern2026)
+            } else {
+                Ok(ProtocolEra::Legacy2025)
+            }
+        }
+    }
+}
+
+fn decorate_result(
+    mut result: Value,
+    era: ProtocolEra,
+    cache: Option<(u64, &'static str)>,
+) -> Value {
+    if era == ProtocolEra::Modern2026
+        && let Value::Object(ref mut map) = result
+    {
+        map.insert("resultType".to_string(), json!("complete"));
+        if let Some((ttl_ms, scope)) = cache {
+            map.insert("ttlMs".to_string(), json!(ttl_ms));
+            map.insert("cacheScope".to_string(), json!(scope));
+        }
+    }
+    result
+}
+
 pub(super) async fn handle_client_request<H: McpHandler>(
     peer: &PeerHandle,
     handler: &H,
@@ -70,13 +137,27 @@ pub(super) async fn handle_client_request<H: McpHandler>(
     params: Option<Value>,
     cancel: CancellationToken,
 ) {
+    let era = match resolve_request_era(handler, method, params.as_ref()) {
+        Ok(era) => era,
+        Err(err) => {
+            if !cancel.is_cancelled() {
+                send_response(peer, id, Err(err));
+            }
+            return;
+        }
+    };
+
     let outcome: Result<Value, RpcError> = match method {
         "initialize" => handle_initialize(handler, params),
-        "ping" => check_optional_object_params(params.as_ref(), "ping").map(|()| json!({})),
+        "server/discover" => handle_server_discover(handler, params.as_ref()),
+        "ping" => check_optional_object_params(params.as_ref(), "ping")
+            .map(|()| decorate_result(json!({}), era, None)),
         "tools/list" => {
             if let Err(err) = check_optional_object_params(params.as_ref(), "tools/list") {
                 Err(err)
-            } else if let Some(raw_result) = handler.list_tools_raw_json() {
+            } else if era == ProtocolEra::Legacy2025
+                && let Some(raw_result) = handler.list_tools_raw_json()
+            {
                 if !cancel.is_cancelled()
                     && let Ok(id_json) = serde_json::to_string(&id)
                 {
@@ -90,14 +171,25 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                 }
                 return;
             } else {
-                Ok(json!({ "tools": handler.list_tools() }))
+                Ok(decorate_result(
+                    json!({ "tools": handler.list_tools() }),
+                    era,
+                    Some((DEFAULT_CACHE_TTL_MS, "public")),
+                ))
             }
         }
-        "prompts/list" => check_optional_object_params(params.as_ref(), "prompts/list")
-            .map(|()| handler.list_prompts()),
+        "prompts/list" => check_optional_object_params(params.as_ref(), "prompts/list").map(|()| {
+            decorate_result(
+                handler.list_prompts(),
+                era,
+                Some((DEFAULT_CACHE_TTL_MS, "public")),
+            )
+        }),
         "prompts/get" => match params.as_ref().and_then(Value::as_object) {
             Some(obj) => match obj.get("name").and_then(Value::as_str) {
-                Some(name) if !name.is_empty() => handler.get_prompt(name),
+                Some(name) if !name.is_empty() => handler
+                    .get_prompt(name)
+                    .map(|val| decorate_result(val, era, None)),
                 _ => Err(RpcError::invalid_params(
                     "prompts/get requires a non-empty string params.name.",
                 )),
@@ -107,14 +199,28 @@ pub(super) async fn handle_client_request<H: McpHandler>(
             )),
         },
         "resources/list" => check_optional_object_params(params.as_ref(), "resources/list")
-            .map(|()| handler.list_resources()),
+            .map(|()| decorate_result(handler.list_resources(), era, Some((0, "private")))),
         "resources/templates/list" => {
-            check_optional_object_params(params.as_ref(), "resources/templates/list")
-                .map(|()| handler.list_resource_templates())
+            check_optional_object_params(params.as_ref(), "resources/templates/list").map(|()| {
+                decorate_result(
+                    handler.list_resource_templates(),
+                    era,
+                    Some((DEFAULT_CACHE_TTL_MS, "public")),
+                )
+            })
         }
         "resources/read" => match params.as_ref().and_then(Value::as_object) {
             Some(obj) => match obj.get("uri").and_then(Value::as_str) {
-                Some(uri) if !uri.trim().is_empty() => handler.read_resource(uri),
+                Some(uri) if !uri.trim().is_empty() => {
+                    let cache = if uri == SKILL_RESOURCE_URI {
+                        Some((DEFAULT_CACHE_TTL_MS, "public"))
+                    } else {
+                        Some((0, "private"))
+                    };
+                    handler
+                        .read_resource(uri)
+                        .map(|val| decorate_result(val, era, cache))
+                }
                 _ => Err(RpcError::invalid_params(
                     "resources/read requires a non-empty string params.uri.",
                 )),
@@ -129,8 +235,13 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                     cancel: cancel.clone(),
                     progress_token,
                     peer: peer.clone(),
+                    modern_2026: era == ProtocolEra::Modern2026,
                 };
-                Ok(handler.call_tool(name, arguments, ctx).await)
+                Ok(decorate_result(
+                    handler.call_tool(name, arguments, ctx).await,
+                    era,
+                    None,
+                ))
             }
             Err(err) => Err(err),
         },
@@ -140,6 +251,34 @@ pub(super) async fn handle_client_request<H: McpHandler>(
     if !cancel.is_cancelled() {
         send_response(peer, id, outcome);
     }
+}
+
+fn handle_server_discover<H: McpHandler>(
+    handler: &H,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    check_optional_object_params(params, "server/discover")?;
+    handler.on_protocol_era(true);
+    handler.on_initialize(false, false);
+
+    Ok(json!({
+        "resultType": "complete",
+        "supportedVersions": [PROTOCOL_VERSION_2026],
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "prompts": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+        },
+        "_meta": {
+            META_SERVER_INFO_KEY: {
+                "name": PACKAGE_NAME,
+                "version": PACKAGE_VERSION,
+            }
+        },
+        "instructions": INSTRUCTIONS,
+        "ttlMs": DEFAULT_CACHE_TTL_MS,
+        "cacheScope": "public",
+    }))
 }
 
 fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Result<Value, RpcError> {
@@ -165,6 +304,7 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+    handler.on_protocol_era(false);
     handler.on_initialize(supports_roots, roots_list_changed);
 
     let negotiated = negotiate_protocol_version(requested_version);

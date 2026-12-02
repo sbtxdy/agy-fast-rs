@@ -176,9 +176,12 @@ fn is_ordered_control_message(parsed: &Value) -> bool {
         return false;
     };
     match obj.get("method").and_then(Value::as_str) {
-        Some("initialize" | "notifications/initialized" | "notifications/roots/list_changed") => {
-            true
-        }
+        Some(
+            "initialize"
+            | "server/discover"
+            | "notifications/initialized"
+            | "notifications/roots/list_changed",
+        ) => true,
         None => obj.get("id").is_some_and(Value::is_string),
         _ => false,
     }

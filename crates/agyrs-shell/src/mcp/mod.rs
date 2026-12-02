@@ -12,12 +12,13 @@ mod workspace;
 
 pub use progress::{McpHeartbeat, NotificationSink};
 pub use protocol::{
-    DEFAULT_PROTOCOL_VERSION, JSONRPC_RESOURCE_NOT_FOUND, McpHandler, PeerDriver, PeerHandle,
-    RequestContext, RequestIdKey, RpcClientError, RpcError, SUPPORTED_PROTOCOL_VERSIONS,
-    create_peer,
+    ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
+    JSONRPC_RESOURCE_NOT_FOUND, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION, McpHandler,
+    PROTOCOL_VERSION_2026, PeerDriver, PeerHandle, RequestContext, RequestIdKey, RpcClientError,
+    RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
 };
 pub use responses::{compact_text_budget, tool_error_json, tool_invalid_params, tool_ok_json};
 pub use schemas::{tool_definition_by_name, tool_definitions, tool_definitions_for};
 pub use server::{McpSession, McpSessionConfig};
-pub use stdio::{run_stdio_server, run_stdio_server_with_filter};
+pub use stdio::{run_stdio_server, run_stdio_server_with_filter, run_stdio_server_with_options};
 pub use workspace::{McpWorkspaceResolver, RootsFetcher, RootsFetcherFuture, file_uri_to_path};

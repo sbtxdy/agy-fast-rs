@@ -22,18 +22,34 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-/// MCP protocol versions negotiated during `initialize`.
+/// Modern MCP 2026-07-28 protocol revision supported via `server/discover` and request `_meta`.
+pub const PROTOCOL_VERSION_2026: &str = "2026-07-28";
+
+/// MCP protocol versions negotiated during legacy `initialize`.
 pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
     ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Complete set of MCP protocol revisions accepted across modern 2026 and legacy 2025 eras.
+pub const ALL_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    PROTOCOL_VERSION_2026,
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
 /// Fallback MCP protocol version echoed when the client advertises an unknown revision.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Default cache TTL (1 hour) for static MCP 2026-07-28 cacheable responses.
+pub const DEFAULT_CACHE_TTL_MS: u64 = 3_600_000;
 
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
 pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
 pub const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
+pub const JSONRPC_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// Hard upper bound for a single incoming NDJSON JSON-RPC frame (16 MiB, aligned with CLI stdin).
 const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -67,6 +83,7 @@ impl RequestIdKey {
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    pub data: Option<Box<Value>>,
 }
 
 impl RpcError {
@@ -74,6 +91,7 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
     }
 
@@ -95,9 +113,22 @@ impl RpcError {
     pub fn resource_not_found(msg: impl Into<String>) -> Self {
         Self::new(JSONRPC_RESOURCE_NOT_FOUND, msg)
     }
+    pub fn unsupported_protocol_version(requested: &str) -> Self {
+        Self {
+            code: JSONRPC_UNSUPPORTED_PROTOCOL_VERSION,
+            message: format!("Unsupported protocol version: {requested}"),
+            data: Some(Box::new(json!({
+                "supported": ALL_SUPPORTED_PROTOCOL_VERSIONS,
+                "requested": requested,
+            }))),
+        }
+    }
 
     pub fn to_json_error(&self) -> Value {
-        json!({ "code": self.code, "message": self.message })
+        match &self.data {
+            Some(data) => json!({ "code": self.code, "message": self.message, "data": data }),
+            None => json!({ "code": self.code, "message": self.message }),
+        }
     }
 }
 
@@ -120,12 +151,17 @@ pub struct RequestContext {
     pub cancel: CancellationToken,
     pub progress_token: Option<Value>,
     pub peer: PeerHandle,
+    pub modern_2026: bool,
 }
 
 /// Application-level MCP session handler invoked by [`PeerDriver`].
 pub trait McpHandler: Send + Sync + 'static {
     fn on_initialize(&self, client_supports_roots: bool, client_roots_list_changed: bool);
     fn on_roots_list_changed(&self);
+    fn on_protocol_era(&self, _modern_2026: bool) {}
+    fn is_modern_2026(&self) -> bool {
+        false
+    }
     fn list_tools(&self) -> Vec<Value>;
     /// Optional pre-serialized `{"tools":[...]}` JSON result object for zero-allocation `tools/list`.
     fn list_tools_raw_json(&self) -> Option<&str> {
@@ -503,6 +539,18 @@ impl PeerDriver {
                         req_seq = req_seq.wrapping_add(1);
                         let seq = req_seq;
                         let req_cancel = peer.shutdown.child_token();
+                        if matches!(method.as_str(), "initialize" | "server/discover") {
+                            handle_client_request(
+                                &peer,
+                                handler.as_ref(),
+                                id,
+                                &method,
+                                params,
+                                req_cancel,
+                            )
+                            .await;
+                            continue;
+                        }
                         {
                             let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
                             map.insert(

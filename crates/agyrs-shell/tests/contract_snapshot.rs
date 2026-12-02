@@ -6,7 +6,7 @@
 
 use agyrs_shell::mcp::{tool_definitions, tool_definitions_for};
 use agyrs_shell::shared::tools::{
-    EAGER_TOOLS, INSTRUCTIONS, TOOL_NAMES, ToolFilter, shell_guide_body,
+    EAGER_TOOLS, INSTRUCTIONS, READ_ONLY_TOOLS, TOOL_NAMES, ToolFilter, shell_guide_body,
 };
 use serde_json::Value;
 
@@ -67,7 +67,25 @@ fn locks_public_11_tool_mcp_contract() {
             def.get("outputSchema").is_none(),
             "{name} must omit outputSchema"
         );
-        assert!(def["annotations"].is_object(), "{name} missing annotations");
+        let ann = def["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} missing annotations"));
+        for hint in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                ann.get(hint).and_then(Value::as_bool).is_some(),
+                "{name} missing boolean annotation `{hint}`"
+            );
+        }
+        assert_eq!(
+            ann["readOnlyHint"].as_bool(),
+            Some(READ_ONLY_TOOLS.contains(&name)),
+            "{name} READ_ONLY_TOOLS drifted from annotations.readOnlyHint"
+        );
 
         let is_always_load = def
             .get("_meta")
@@ -135,4 +153,13 @@ fn locks_public_11_tool_mcp_contract() {
         filtered.iter().all(|d| d.get("_meta").is_none()),
         "--eager-tools none must omit _meta"
     );
+
+    // Verify --read-only filtering exposes strictly READ_ONLY_TOOLS.
+    let ro = ToolFilter::parse_with_read_only(None, None, true).unwrap();
+    let ro_defs = tool_definitions_for(&ro);
+    let ro_names: Vec<&str> = ro_defs
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ro_names, READ_ONLY_TOOLS);
 }

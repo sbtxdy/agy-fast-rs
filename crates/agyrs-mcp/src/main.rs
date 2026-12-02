@@ -15,7 +15,7 @@ use crate::cli::{
 };
 use crate::framing::serve_stdio;
 use crate::protocol::McpServer;
-use crate::tools::{TOOL_SPECS, register_default_tools};
+use crate::tools::{TOOL_SPECS, register_tools_with_mode};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
@@ -193,6 +193,11 @@ fn main() {
     };
 
     let mut tool_filter: Option<HashSet<String>> = None;
+    let mut read_only = false;
+    let mut read_only_dirs: Vec<PathBuf> = Vec::new();
+    let mut workspace_dir: Option<PathBuf> = std::env::var_os("AGYRS_WORKSPACE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut enable_ipc = crate::ipc::env_flag_enabled(crate::ipc::ENV_SESSION_IPC);
     let mut i = 0;
     while i < mcp_args.len() {
@@ -208,6 +213,60 @@ fn main() {
                     ));
                 }
                 enable_ipc = true;
+            }
+            "--read-only" => {
+                if inline_val.is_some() {
+                    emit_cli_outcome_sync(CliOutcome::usage_err(
+                        "Error: --read-only does not take a value. Run `agyrs mcp --help`.",
+                    ));
+                }
+                read_only = true;
+            }
+            "--read-only-dir" => {
+                let val = match inline_val {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        match mcp_args.get(i) {
+                            Some(v) => v.as_str(),
+                            None => {
+                                emit_cli_outcome_sync(CliOutcome::usage_err(
+                                    "Error: --read-only-dir requires a directory path",
+                                ));
+                            }
+                        }
+                    }
+                };
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    emit_cli_outcome_sync(CliOutcome::usage_err(
+                        "Error: --read-only-dir requires a non-empty directory path",
+                    ));
+                }
+                read_only_dirs.push(PathBuf::from(trimmed));
+            }
+            "--workspace" => {
+                let val = match inline_val {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        match mcp_args.get(i) {
+                            Some(v) => v.as_str(),
+                            None => {
+                                emit_cli_outcome_sync(CliOutcome::usage_err(
+                                    "Error: --workspace requires a directory path",
+                                ));
+                            }
+                        }
+                    }
+                };
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    emit_cli_outcome_sync(CliOutcome::usage_err(
+                        "Error: --workspace requires a non-empty directory path",
+                    ));
+                }
+                workspace_dir = Some(PathBuf::from(trimmed));
             }
             "--tools" => {
                 let val = match inline_val {
@@ -240,11 +299,58 @@ fn main() {
         i += 1;
     }
 
+    let has_any_enabled_tool = TOOL_SPECS.iter().any(|spec| {
+        (!read_only || spec.read_only) && tool_filter.as_ref().is_none_or(|s| s.contains(spec.name))
+    });
+    if !has_any_enabled_tool {
+        emit_cli_outcome_sync(CliOutcome::usage_err(
+            "Error: --read-only left no enabled tools after filtering --tools.",
+        ));
+    }
+
+    let startup_cwd = agyrs_core::paths::canonicalize_best_effort(
+        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    );
+    let workspace_dir = workspace_dir.map(|ws| {
+        let resolved = agyrs_core::paths::resolve_path(&ws.to_string_lossy(), &startup_cwd);
+        let canonical = agyrs_core::paths::canonicalize_best_effort(&resolved);
+        if !canonical.is_dir() {
+            emit_cli_outcome_sync(CliOutcome::usage_err(format!(
+                "Error: --workspace path is not an existing directory: {}",
+                ws.display()
+            )));
+        }
+        canonical
+    });
+    let ro_anchor = workspace_dir.as_deref().unwrap_or(&startup_cwd);
+    if !read_only_dirs.is_empty() {
+        let normalized_ro: Vec<PathBuf> = read_only_dirs
+            .into_iter()
+            .map(|dir| {
+                let resolved = agyrs_core::paths::resolve_path(&dir.to_string_lossy(), ro_anchor);
+                let canonical = agyrs_core::paths::canonicalize_best_effort(&resolved);
+                if !canonical.is_dir() {
+                    emit_cli_outcome_sync(CliOutcome::usage_err(format!(
+                        "Error: --read-only-dir path is not an existing directory: {}",
+                        resolved.display()
+                    )));
+                }
+                canonical
+            })
+            .collect();
+        agyrs_edits::set_process_read_only_dirs(normalized_ro);
+    }
+
     let rt = build_mcp_runtime();
     rt.block_on(async {
         let plugin_root = detect_plugin_root_from_exe();
-        let registered = register_default_tools(tool_filter.as_ref(), plugin_root.clone());
-        let server = Arc::new(McpServer::new(registered).with_plugin_root(plugin_root.clone()));
+        let registered =
+            register_tools_with_mode(tool_filter.as_ref(), read_only, plugin_root.clone());
+        let server = Arc::new(
+            McpServer::new(registered)
+                .with_plugin_root(plugin_root.clone())
+                .with_default_root(workspace_dir),
+        );
         let ipc_handle = if enable_ipc {
             match crate::ipc::start_ipc_server(Arc::clone(&server), plugin_root.as_deref()).await {
                 Ok(handle) => Some(handle),
@@ -273,7 +379,7 @@ mod contract_snapshot_tests {
     use std::io::Cursor;
 
     async fn run_wire_exchange(input: &[u8]) -> Vec<u8> {
-        let server = Arc::new(McpServer::new(register_default_tools(None, None)));
+        let server = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
         let reader = Cursor::new(input.to_vec());
         let (tx, mut rx) = tokio::io::duplex(64 * 1024);
         let serve_task = tokio::spawn(async move {

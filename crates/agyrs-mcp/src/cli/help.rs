@@ -5,8 +5,8 @@ pub fn root_help_text() -> String {
         "agyrs (Rust dual-shell core) {}\n\
          \n\
          Usage:\n\
-           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--ipc]  Start MCP stdio server\n\
-           agyrs mcp [--tools ...] [--ipc]                          Start MCP stdio server explicitly\n\
+           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server\n\
+           agyrs mcp [--tools ...] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
@@ -29,13 +29,17 @@ pub fn root_help_text() -> String {
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     match subcmd {
         "mcp" => Some(
-            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--ipc]\n\
+            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--read-only] [--workspace DIR] [--ipc]\n\
              \n\
              Runs the resident MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
+             Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
              Equivalent to invoking `agyrs` with no subcommand.\n\
              \n\
              Options:\n\
                --tools <CSV>            Comma-separated subset of MCP tools to expose\n\
+               --read-only              Expose only read-only tools (annotations.readOnlyHint == true)\n\
+               --read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
+               --workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)\n\
                --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
                -h, --help               Show this help",
         ),
@@ -145,6 +149,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd)\n\
                --verify-timeout <SEC>   Inline verify timeout in seconds (1..=150)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
+               --read-only-dir <DIR>    Forbid edits under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",

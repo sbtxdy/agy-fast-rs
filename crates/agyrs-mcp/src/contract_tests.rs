@@ -6,7 +6,7 @@ use crate::cli::{
     subcommand_help_text,
 };
 use crate::parse_tool_filter;
-use crate::tools::{TOOL_SPECS, register_default_tools};
+use crate::tools::{TOOL_SPECS, register_default_tools, register_tools_with_mode};
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
     MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH,
@@ -418,15 +418,15 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    // Compact JSON UTF-8 byte ceilings (~6-10% headroom over verified baselines:
-    // batch_search=1426B, apply_edits=1558B, quick_outline=794B, diff_impact=580B, dep_graph=655B)
-    // to catch accidental schema bloat without trimming parameter contracts.
+    // Compact JSON UTF-8 byte ceilings (~6-8% headroom over verified baselines including 4-hint
+    // MCP ToolAnnotations: batch_search≈1532B, apply_edits≈1664B, quick_outline≈900B,
+    // diff_impact≈686B, dep_graph≈761B) to catch accidental schema bloat.
     let expected_ceilings: &[(&str, usize)] = &[
-        ("batch_search", 1_570),
-        ("apply_edits", 1_650),
-        ("quick_outline", 880),
-        ("diff_impact", 640),
-        ("dep_graph", 725),
+        ("batch_search", 1_680),
+        ("apply_edits", 1_770),
+        ("quick_outline", 990),
+        ("diff_impact", 760),
+        ("dep_graph", 840),
     ];
 
     let mut eager_total = 0usize;
@@ -451,13 +451,61 @@ fn mcp_schema_byte_budgets_stay_bounded() {
     }
 
     assert!(
-        eager_total <= 4_020,
-        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 4020B)"
+        eager_total <= 4_360,
+        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 4360B)"
     );
     assert!(
-        lazy_total <= 1_340,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 1340B)"
+        lazy_total <= 1_560,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 1560B)"
     );
+}
+
+#[test]
+fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
+    let all_tools = register_default_tools(None, None);
+    for spec in TOOL_SPECS {
+        let tool = all_tools
+            .iter()
+            .find(|t| t.name == spec.name)
+            .unwrap_or_else(|| panic!("tool '{}' missing", spec.name));
+        let ann = tool.definition["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool '{}' missing annotations object", spec.name));
+        for key in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                ann.get(key).and_then(Value::as_bool).is_some(),
+                "tool '{}' missing boolean annotation '{}'",
+                spec.name,
+                key
+            );
+        }
+        assert_eq!(
+            ann["readOnlyHint"].as_bool(),
+            Some(spec.read_only),
+            "ToolSpec.read_only drifted from annotations.readOnlyHint for '{}'",
+            spec.name
+        );
+        if spec.read_only {
+            assert_eq!(ann["destructiveHint"].as_bool(), Some(false));
+            assert_eq!(ann["idempotentHint"].as_bool(), Some(true));
+        } else {
+            assert_eq!(ann["destructiveHint"].as_bool(), Some(true));
+            assert_eq!(ann["idempotentHint"].as_bool(), Some(false));
+        }
+    }
+
+    let ro_tools = register_tools_with_mode(None, true, None);
+    let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        ro_names,
+        vec!["batch_search", "quick_outline", "diff_impact", "dep_graph"]
+    );
+    assert!(!ro_names.contains(&"apply_edits"));
 }
 
 #[test]
@@ -850,6 +898,7 @@ async fn schema_cli_stays_aligned_with_tool_specs_and_registered_definitions() {
         assert_eq!(entry["cli_subcommand"], spec.cli_subcommand);
         assert_eq!(entry["description"], reg.definition["description"]);
         assert_eq!(entry["inputSchema"], reg.definition["inputSchema"]);
+        assert_eq!(entry["annotations"], reg.definition["annotations"]);
 
         let by_mcp = run_schema_cli(&[spec.name.to_string()]);
         assert_eq!(by_mcp.exit_code, 0);

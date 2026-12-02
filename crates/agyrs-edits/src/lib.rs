@@ -9,7 +9,9 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use crate::commit::cas::verify_plans_unchanged_on_disk;
+use crate::commit::cas::{
+    LockBoundaryPolicy, verify_plans_boundaries_under_lock, verify_plans_unchanged_on_disk,
+};
 use crate::commit::file_lock::acquire_for_plans;
 use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
 use crate::parse::validation::{is_outside_cwd_write_allowed, prepare_request_batch};
@@ -28,9 +30,10 @@ use crate::render::{
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use crate::commit::fs_ops::{ENV_READ_ONLY_DIRS, set_process_read_only_dirs};
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::types::{
@@ -74,6 +77,25 @@ pub async fn run_apply_edits_request(
         config,
         ast_analyzer,
         is_outside_cwd_write_allowed(),
+        &[],
+    )
+    .await
+}
+
+pub async fn run_apply_edits_request_with_read_only_dirs(
+    request: ApplyEditsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    extra_read_only_dirs: &[PathBuf],
+) -> ToolOutput {
+    run_apply_edits_request_inner(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        is_outside_cwd_write_allowed(),
+        extra_read_only_dirs,
     )
     .await
 }
@@ -89,7 +111,7 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
         Ok(req) => req,
         Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
     };
-    run_apply_edits_request_inner(request, base_cwd, config, None, allow_outside_cwd).await
+    run_apply_edits_request_inner(request, base_cwd, config, None, allow_outside_cwd, &[]).await
 }
 
 async fn run_apply_edits_request_inner(
@@ -98,13 +120,20 @@ async fn run_apply_edits_request_inner(
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     allow_outside_cwd: bool,
+    extra_read_only_dirs: &[PathBuf],
 ) -> ToolOutput {
     let call_started = std::time::Instant::now();
     let max_bytes = config.inline_max_bytes;
     let workspace_engine = config.workspace_engine;
 
-    // Phase 0: validate cwd, verify.cwd, path safety, and batch collisions.
-    let batch = match prepare_request_batch(request, base_cwd, config, allow_outside_cwd) {
+    // Phase 0: validate cwd, verify.cwd, path safety, read-only dirs, and batch collisions.
+    let batch = match prepare_request_batch(
+        request,
+        base_cwd,
+        config,
+        allow_outside_cwd,
+        extra_read_only_dirs,
+    ) {
         Ok(b) => b,
         Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
     };
@@ -196,6 +225,26 @@ async fn run_apply_edits_request_inner(
             syntax_warnings = retain_warnings_for_plans(syntax_warnings, &active_plans);
         } else {
             active_plans = cas.fresh_plans;
+        }
+
+        let boundary_policy = LockBoundaryPolicy {
+            cwd_boundary: (!allow_outside_cwd)
+                .then_some((batch.norm_base.as_path(), batch.canon_base.as_path())),
+            read_only_dirs: &batch.read_only_dirs,
+        };
+        let boundary_check = verify_plans_boundaries_under_lock(active_plans, &boundary_policy);
+        if boundary_check.stale_count > 0 {
+            if !batch.best_effort {
+                return format_abort_result(&boundary_check.errors, false, max_bytes);
+            }
+            errors.extend(boundary_check.errors);
+            active_plans = boundary_check.fresh_plans;
+            if active_plans.is_empty() {
+                return format_abort_result(&errors, true, max_bytes);
+            }
+            syntax_warnings = retain_warnings_for_plans(syntax_warnings, &active_plans);
+        } else {
+            active_plans = boundary_check.fresh_plans;
         }
 
         match commit_planned_writes(&active_plans) {

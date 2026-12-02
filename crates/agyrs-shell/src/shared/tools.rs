@@ -18,6 +18,16 @@ pub const TOOL_NAMES: [&str; 11] = [
 
 pub const EAGER_TOOLS: [&str; 3] = ["exec", "exec_batch", "log_read"];
 
+pub const READ_ONLY_TOOLS: [&str; 7] = [
+    "log_read",
+    "job_wait",
+    "job_list",
+    "doctor",
+    "wsl_doctor",
+    "port_listeners",
+    "file_locks",
+];
+
 pub const INSTRUCTIONS: &str = concat!(
     "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) and diagnostics MCP server. Runs with full user permissions outside any sandbox.\n",
     "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.\n",
@@ -54,7 +64,16 @@ impl ToolFilter {
     /// - `eager_tools = None` marks enabled tools in [`EAGER_TOOLS`] as eager.
     /// - `eager_tools = Some("none")` marks all enabled tools as lazy (on-demand).
     pub fn parse(tools: Option<&str>, eager_tools: Option<&str>) -> Result<Self, String> {
-        let enabled: Vec<&'static str> = match tools {
+        Self::parse_with_read_only(tools, eager_tools, false)
+    }
+
+    /// Parse optional `--tools`, `--eager-tools`, and `--read-only` (keeps only [`READ_ONLY_TOOLS`]).
+    pub fn parse_with_read_only(
+        tools: Option<&str>,
+        eager_tools: Option<&str>,
+        read_only: bool,
+    ) -> Result<Self, String> {
+        let mut enabled: Vec<&'static str> = match tools {
             None => TOOL_NAMES.to_vec(),
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -90,6 +109,16 @@ impl ToolFilter {
                     .collect()
             }
         };
+
+        if read_only {
+            enabled.retain(|name| READ_ONLY_TOOLS.contains(name));
+            if enabled.is_empty() {
+                return Err(format!(
+                    "--read-only left no enabled tools after filtering --tools. Read-only tools: {}",
+                    READ_ONLY_TOOLS.join(", ")
+                ));
+            }
+        }
 
         let eager: Vec<&'static str> = match eager_tools {
             None => EAGER_TOOLS
@@ -178,7 +207,7 @@ pub struct ToolAnnotations {
 
 pub const READ_ONLY_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
     read_only_hint: true,
-    destructive_hint: None,
+    destructive_hint: Some(false),
     idempotent_hint: true,
     open_world_hint: false,
 };
@@ -283,5 +312,20 @@ mod tests {
         assert!(ToolFilter::parse(Some("doctor"), Some("exec")).is_err());
         assert!(ToolFilter::parse(None, Some("")).is_err());
         assert!(ToolFilter::parse(None, Some("exec,")).is_err());
+
+        // --read-only filtering keeps only read-only tools and intersects with --tools.
+        let ro_all = ToolFilter::parse_with_read_only(None, None, true).unwrap();
+        assert_eq!(ro_all.enabled_tools(), READ_ONLY_TOOLS);
+        assert_eq!(ro_all.eager_tools(), &["log_read"]);
+        assert!(!ro_all.is_enabled("exec"));
+        assert!(!ro_all.is_enabled("job_kill"));
+
+        let ro_sub =
+            ToolFilter::parse_with_read_only(Some("exec,doctor,log_read"), None, true).unwrap();
+        assert_eq!(ro_sub.enabled_tools(), &["log_read", "doctor"]);
+        assert_eq!(ro_sub.eager_tools(), &["log_read"]);
+
+        assert!(ToolFilter::parse_with_read_only(Some("exec,job_kill"), None, true).is_err());
+        assert!(ToolFilter::parse_with_read_only(None, Some("exec"), true).is_err());
     }
 }

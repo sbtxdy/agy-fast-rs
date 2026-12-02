@@ -76,6 +76,7 @@ struct ResolverState {
 
 struct ResolverInner {
     fetcher: RootsFetcher,
+    explicit_workspace: Option<PathBuf>,
     supports_roots: AtomicBool,
     roots_list_changed: AtomicBool,
     ttl: Duration,
@@ -110,9 +111,29 @@ impl McpWorkspaceResolver {
         list_changed_ttl: Duration,
         roots_timeout: Duration,
     ) -> Self {
+        Self::with_ttls_and_workspace(
+            fetcher,
+            supports_roots,
+            ttl,
+            list_changed_ttl,
+            roots_timeout,
+            None,
+        )
+    }
+
+    /// Construct a resolver with explicit TTLs, lookup timeout, and optional static `--workspace`.
+    pub fn with_ttls_and_workspace(
+        fetcher: RootsFetcher,
+        supports_roots: bool,
+        ttl: Duration,
+        list_changed_ttl: Duration,
+        roots_timeout: Duration,
+        explicit_workspace: Option<PathBuf>,
+    ) -> Self {
         Self {
             inner: Arc::new(ResolverInner {
                 fetcher,
+                explicit_workspace,
                 supports_roots: AtomicBool::new(supports_roots),
                 roots_list_changed: AtomicBool::new(false),
                 ttl,
@@ -202,6 +223,17 @@ impl McpWorkspaceResolver {
         self.reset_state(true, LookupSignal::Closed);
     }
 
+    /// Returns the local fallback workspace path (`--workspace` > `AGYRS_SHELL_DEFAULT_CWD` > cwd)
+    /// without issuing a server-to-client `roots/list` RPC.
+    pub fn fallback_workspace_path(&self) -> PathBuf {
+        select_workspace(
+            None,
+            self.inner.explicit_workspace.as_deref(),
+            "The client supplied no workspace roots.",
+        )
+        .path
+    }
+
     /// Resolve the default workspace directory for diagnostics without consuming the session's
     /// first-fallback execution warning.
     pub async fn resolve_for_diagnostic(
@@ -240,7 +272,11 @@ impl McpWorkspaceResolver {
                     return Err(WorkspaceError::Closed);
                 }
                 return Ok((
-                    select_workspace(None, "The client supplied no workspace roots."),
+                    select_workspace(
+                        None,
+                        self.inner.explicit_workspace.as_deref(),
+                        "The client supplied no workspace roots.",
+                    ),
                     false,
                 ));
             }
@@ -372,7 +408,11 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
     }
 
     lookup.cancel.cancel();
-    let outcome = select_workspace(verified_root, &fallback_reason);
+    let outcome = select_workspace(
+        verified_root,
+        inner.explicit_workspace.as_deref(),
+        &fallback_reason,
+    );
 
     let signal = {
         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,12 +484,25 @@ async fn collect_first_available_root(
     None
 }
 
-fn select_workspace(available: Option<PathBuf>, fallback_reason: &str) -> WorkspaceOutcome {
+fn select_workspace(
+    available: Option<PathBuf>,
+    explicit_workspace: Option<&Path>,
+    fallback_reason: &str,
+) -> WorkspaceOutcome {
     if let Some(path) = available {
         return WorkspaceOutcome {
             path,
             fallback_reason: None,
             configured: false,
+            cwd_required: false,
+        };
+    }
+
+    if let Some(explicit) = explicit_workspace {
+        return WorkspaceOutcome {
+            path: explicit.to_path_buf(),
+            fallback_reason: None,
+            configured: true,
             cwd_required: false,
         };
     }
@@ -711,9 +764,15 @@ mod tests {
         .await;
 
         assert_eq!(available, Some(expected.clone()));
-        let outcome = select_workspace(available, "fallback");
+        let outcome = select_workspace(available, None, "fallback");
         assert_eq!(outcome.path, expected);
         assert!(outcome.fallback_reason.is_none());
+
+        let explicit = PathBuf::from(r"D:\explicit-workspace");
+        let fallback_explicit = select_workspace(None, Some(&explicit), "fallback");
+        assert_eq!(fallback_explicit.path, explicit);
+        assert!(fallback_explicit.configured);
+        assert!(fallback_explicit.fallback_reason.is_none());
     }
 
     #[tokio::test]

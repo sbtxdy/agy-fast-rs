@@ -5,6 +5,7 @@ use crate::mcp::server::{McpSession, McpSessionConfig};
 use crate::shared::PACKAGE_NAME;
 use crate::shared::tools::ToolFilter;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::BufReader;
@@ -13,20 +14,30 @@ const SHUTDOWN_TIMEOUT_MS: u64 = 15_000;
 
 /// Run the MCP server over process `stdin` / `stdout` with the default 11-tool surface.
 pub async fn run_stdio_server() -> io::Result<()> {
-    run_stdio_server_with_filter(ToolFilter::default()).await
+    run_stdio_server_with_options(ToolFilter::default(), None).await
 }
 
 /// Run the MCP server over process `stdin` / `stdout` with an explicit [`ToolFilter`]
-/// (`--tools` / `--eager-tools`) until EOF, broken pipe, or OS exit signal.
+/// (`--tools` / `--eager-tools` / `--read-only`) until EOF, broken pipe, or OS exit signal.
+pub async fn run_stdio_server_with_filter(tool_filter: ToolFilter) -> io::Result<()> {
+    run_stdio_server_with_options(tool_filter, None).await
+}
+
+/// Run the MCP server over process `stdin` / `stdout` with an explicit [`ToolFilter`] and
+/// optional static `--workspace` directory until EOF, broken pipe, or OS exit signal.
 ///
 /// All diagnostic status messages are written exclusively to `stderr` so `stdout` carries only
 /// NDJSON JSON-RPC 2.0 protocol frames.
-pub async fn run_stdio_server_with_filter(tool_filter: ToolFilter) -> io::Result<()> {
+pub async fn run_stdio_server_with_options(
+    tool_filter: ToolFilter,
+    default_workspace: Option<PathBuf>,
+) -> io::Result<()> {
     let (peer, driver) = create_peer();
     let session = McpSession::with_config(
         peer.clone(),
         McpSessionConfig {
             tool_filter,
+            default_workspace,
             ..McpSessionConfig::default()
         },
     );

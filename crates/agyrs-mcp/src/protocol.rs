@@ -15,9 +15,27 @@ use tokio::time::{Duration, timeout};
 
 pub const SERVER_NAME: &str = "agyrs";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL_VERSION_2026: &str = "2026-07-28";
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const ALL_SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    PROTOCOL_VERSION_2026,
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+pub const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32022;
+pub const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+pub const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
+pub const DEFAULT_CACHE_TTL_MS: u64 = 3_600_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtocolEra {
+    Legacy2025,
+    Modern2026,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallOverrides {
@@ -60,6 +78,7 @@ struct RootsState {
 pub struct McpServer {
     tools: Vec<RegisteredTool>,
     plugin_root: Option<PathBuf>,
+    modern_protocol: AtomicBool,
     roots_state: Mutex<RootsState>,
     roots_tx: watch::Sender<Vec<PathBuf>>,
     roots_seq: AtomicU64,
@@ -76,6 +95,7 @@ impl McpServer {
         Self {
             tools,
             plugin_root: None,
+            modern_protocol: AtomicBool::new(false),
             roots_state: Mutex::new(RootsState {
                 client_supports_roots: false,
                 roots_dirty: false,
@@ -96,6 +116,16 @@ impl McpServer {
 
     pub fn with_plugin_root(mut self, plugin_root: Option<PathBuf>) -> Self {
         self.plugin_root = plugin_root;
+        self
+    }
+
+    pub fn with_default_root(self, default_root: Option<PathBuf>) -> Self {
+        if let Some(root) = default_root {
+            if let Ok(mut st) = self.roots_state.try_lock() {
+                st.default_root = Some(root.clone());
+            }
+            let _ = self.roots_tx.send(vec![root]);
+        }
         self
     }
 
@@ -164,34 +194,121 @@ impl McpServer {
             return None;
         }
 
-        let params = obj.get("params").and_then(Value::as_object);
+        let raw_params = obj.get("params");
+        let params = raw_params.and_then(Value::as_object);
+        let era = match self.resolve_request_era(&id, method, params) {
+            Ok(era) => era,
+            Err(err_resp) => return Some(err_resp),
+        };
+
         match method {
             "initialize" => Some(self.handle_initialize(id, params).await),
-            "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
-            "tools/list" => Some(self.handle_tools_list(id)),
+            "server/discover" => {
+                if raw_params.is_some_and(|v| !v.is_null() && !v.is_object()) {
+                    return Some(json_rpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: 'params' for 'server/discover' must be an object",
+                    ));
+                }
+                Some(self.handle_server_discover(id).await)
+            }
+            "ping" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": decorate_result(json!({}), era, None)
+            })),
+            "tools/list" => Some(self.handle_tools_list(id, era)),
             "resources/list" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": crate::resources::list_resources_result()
+                "result": decorate_result(
+                    crate::resources::list_resources_result(),
+                    era,
+                    Some((DEFAULT_CACHE_TTL_MS, "public")),
+                )
             })),
             "resources/templates/list" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": crate::resources::list_resource_templates_result()
+                "result": decorate_result(
+                    crate::resources::list_resource_templates_result(),
+                    era,
+                    Some((DEFAULT_CACHE_TTL_MS, "public")),
+                )
             })),
             "resources/read" => Some(
-                self.handle_resources_read(id, params, use_content_length)
+                self.handle_resources_read(id, params, era, use_content_length)
                     .await,
             ),
-            "prompts/list" => {
-                Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }))
-            }
-            "tools/call" => Some(self.handle_tools_call(id, params, use_content_length).await),
+            "prompts/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": decorate_result(
+                    json!({ "prompts": [] }),
+                    era,
+                    Some((DEFAULT_CACHE_TTL_MS, "public")),
+                )
+            })),
+            "tools/call" => Some(
+                self.handle_tools_call(id, params, era, use_content_length)
+                    .await,
+            ),
             _ => Some(json_rpc_error(
                 id,
                 -32601,
                 &format!("Method not found: {method}"),
             )),
+        }
+    }
+
+    fn resolve_request_era(
+        &self,
+        id: &Value,
+        method: &str,
+        params: Option<&Map<String, Value>>,
+    ) -> Result<ProtocolEra, Value> {
+        let meta_version = params
+            .and_then(|p| p.get("_meta"))
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(META_PROTOCOL_VERSION_KEY));
+
+        match meta_version {
+            Some(Value::String(raw)) => {
+                let ver = raw.trim();
+                if ver == PROTOCOL_VERSION_2026 {
+                    Ok(ProtocolEra::Modern2026)
+                } else if SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) {
+                    Ok(ProtocolEra::Legacy2025)
+                } else {
+                    Err(json_rpc_error_with_data(
+                        id.clone(),
+                        UNSUPPORTED_PROTOCOL_VERSION_CODE,
+                        &format!("Unsupported protocol version: {ver}"),
+                        json!({
+                            "supported": ALL_SUPPORTED_PROTOCOL_VERSIONS,
+                            "requested": ver
+                        }),
+                    ))
+                }
+            }
+            Some(_) => Err(json_rpc_error(
+                id.clone(),
+                -32602,
+                "Invalid params: _meta['io.modelcontextprotocol/protocolVersion'] must be a string",
+            )),
+            None => {
+                if method == "server/discover" {
+                    self.modern_protocol.store(true, Ordering::Release);
+                    Ok(ProtocolEra::Modern2026)
+                } else if method == "initialize" {
+                    Ok(ProtocolEra::Legacy2025)
+                } else if self.modern_protocol.load(Ordering::Acquire) {
+                    Ok(ProtocolEra::Modern2026)
+                } else {
+                    Ok(ProtocolEra::Legacy2025)
+                }
+            }
         }
     }
 
@@ -208,6 +325,7 @@ impl McpServer {
     }
 
     async fn handle_initialize(&self, id: Value, params: Option<&Map<String, Value>>) -> Value {
+        self.modern_protocol.store(false, Ordering::Release);
         let requested = params
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)
@@ -250,12 +368,51 @@ impl McpServer {
         })
     }
 
-    fn handle_tools_list(&self, id: Value) -> Value {
-        let defs: Vec<Value> = self.tools.iter().map(|t| t.definition.clone()).collect();
+    async fn handle_server_discover(&self, id: Value) -> Value {
+        // MCP 2026-07-28 stdio servers MUST NOT emit server-initiated requests (`roots/list`).
+        self.modern_protocol.store(true, Ordering::Release);
+        {
+            let mut st = self.roots_state.lock().await;
+            st.client_supports_roots = false;
+            st.roots_dirty = false;
+        }
+
         json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": defs }
+            "result": {
+                "resultType": "complete",
+                "supportedVersions": [PROTOCOL_VERSION_2026],
+                "capabilities": {
+                    "tools": {},
+                    "resources": {
+                        "subscribe": false,
+                        "listChanged": false
+                    }
+                },
+                "_meta": {
+                    META_SERVER_INFO_KEY: {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION,
+                    }
+                },
+                "ttlMs": DEFAULT_CACHE_TTL_MS,
+                "cacheScope": "public"
+            }
+        })
+    }
+
+    fn handle_tools_list(&self, id: Value, era: ProtocolEra) -> Value {
+        let defs: Vec<Value> = self.tools.iter().map(|t| t.definition.clone()).collect();
+        let result = decorate_result(
+            json!({ "tools": defs }),
+            era,
+            Some((DEFAULT_CACHE_TTL_MS, "public")),
+        );
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
         })
     }
 
@@ -263,6 +420,7 @@ impl McpServer {
         &self,
         id: Value,
         params: Option<&Map<String, Value>>,
+        era: ProtocolEra,
         use_content_length: bool,
     ) -> Value {
         let Some(params) = params else {
@@ -284,8 +442,11 @@ impl McpServer {
             );
         };
 
-        let default_root = if crate::resources::is_snapshot_uri(uri) {
-            self.ensure_roots_if_needed(use_content_length).await;
+        let is_snapshot = crate::resources::is_snapshot_uri(uri);
+        let default_root = if is_snapshot {
+            if era == ProtocolEra::Legacy2025 {
+                self.ensure_roots_if_needed(use_content_length).await;
+            }
             self.default_workspace_root().await
         } else {
             None
@@ -298,11 +459,18 @@ impl McpServer {
         )
         .await
         {
-            Ok(result) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result
-            }),
+            Ok(result) => {
+                let cache = if is_snapshot {
+                    Some((0, "private"))
+                } else {
+                    Some((DEFAULT_CACHE_TTL_MS, "public"))
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": decorate_result(result, era, cache)
+                })
+            }
             Err((code, msg)) => json_rpc_error(id, code, &msg),
         }
     }
@@ -367,6 +535,7 @@ impl McpServer {
         &self,
         id: Value,
         params: Option<&Map<String, Value>>,
+        era: ProtocolEra,
         use_content_length: bool,
     ) -> Value {
         let name = params
@@ -382,7 +551,7 @@ impl McpServer {
             Err(msg) => return json_rpc_error(id, -32602, &msg),
         };
 
-        if should_request_roots_for_args(&args) {
+        if era == ProtocolEra::Legacy2025 && should_request_roots_for_args(&args) {
             self.ensure_roots_if_needed(use_content_length).await;
         }
         let default_root = self.default_workspace_root().await;
@@ -390,13 +559,18 @@ impl McpServer {
             .execute_registered_tool(tool, args, default_root, ToolCallOverrides::default())
             .await;
 
+        let result = decorate_result(
+            json!({
+                "content": [{ "type": "text", "text": out.text }],
+                "isError": out.is_error
+            }),
+            era,
+            None,
+        );
         json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {
-                "content": [{ "type": "text", "text": out.text }],
-                "isError": out.is_error
-            }
+            "result": result
         })
     }
 
@@ -544,6 +718,23 @@ fn parse_tool_arguments(name: &str, raw: Option<&Value>) -> Result<Map<String, V
     }
 }
 
+fn decorate_result(
+    mut result: Value,
+    era: ProtocolEra,
+    cache: Option<(u64, &'static str)>,
+) -> Value {
+    if era == ProtocolEra::Modern2026
+        && let Value::Object(ref mut map) = result
+    {
+        map.insert("resultType".to_string(), json!("complete"));
+        if let Some((ttl_ms, scope)) = cache {
+            map.insert("ttlMs".to_string(), json!(ttl_ms));
+            map.insert("cacheScope".to_string(), json!(scope));
+        }
+    }
+    result
+}
+
 pub fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -551,6 +742,18 @@ pub fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
         "error": {
             "code": code,
             "message": message
+        }
+    })
+}
+
+pub fn json_rpc_error_with_data(id: Value, code: i64, message: &str, data: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+            "data": data
         }
     })
 }
@@ -1016,5 +1219,172 @@ mod tests {
                 .expect("invalid params error");
             assert_eq!(err["error"]["code"], -32602, "unexpected reply: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn supports_mcp_2026_07_28_discover_stateless_meta_caching_and_no_roots() {
+        let ws = std::env::temp_dir().join(format!("agyrs-mcp-2026-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        std::fs::write(ws.join("README.md"), "# 2026 Test\n").expect("write readme");
+
+        let echo_tool = RegisteredTool {
+            name: "echo_root".to_string(),
+            definition: json!({ "name": "echo_root", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, root, _overrides| {
+                Box::pin(async move {
+                    ToolOutput::ok(
+                        root.map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "none".to_string()),
+                    )
+                })
+            }),
+        };
+        let server = McpServer::new(vec![echo_tool]).with_default_root(Some(ws.clone()));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        server.attach_outbound(out_tx).await;
+
+        // 1. server/discover enters Modern2026 and returns complete discovery payload.
+        let disc = server
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientInfo": { "name": "test-2026", "version": "1.0" }
+                        }
+                    }
+                }),
+                false,
+            )
+            .await
+            .expect("discover response");
+        assert_eq!(disc["result"]["resultType"], "complete");
+        assert_eq!(disc["result"]["supportedVersions"], json!(["2026-07-28"]));
+        assert_eq!(
+            disc["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
+        );
+        assert_eq!(disc["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
+        assert_eq!(disc["result"]["cacheScope"], "public");
+
+        // 2. tools/list & resources/read carry resultType + appropriate cacheScope/ttlMs.
+        let tools_resp = server
+            .handle_message(
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                false,
+            )
+            .await
+            .expect("tools/list");
+        assert_eq!(tools_resp["result"]["resultType"], "complete");
+        assert_eq!(tools_resp["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
+        assert_eq!(tools_resp["result"]["cacheScope"], "public");
+
+        let skill_resp = server
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "resources/read",
+                    "params": { "uri": "skill://agyrs-cli/SKILL.md" }
+                }),
+                false,
+            )
+            .await
+            .expect("skill read");
+        assert_eq!(skill_resp["result"]["resultType"], "complete");
+        assert_eq!(skill_resp["result"]["cacheScope"], "public");
+        assert_eq!(skill_resp["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
+
+        let snap_resp = server
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": { "uri": "agyrs://snapshot" }
+                }),
+                false,
+            )
+            .await
+            .expect("snapshot read");
+        assert_eq!(snap_resp["result"]["resultType"], "complete");
+        assert_eq!(snap_resp["result"]["cacheScope"], "private");
+        assert_eq!(snap_resp["result"]["ttlMs"], json!(0));
+
+        // 3. tools/call uses --workspace default_root and MUST NOT emit server->client roots/list.
+        let call_resp = server
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": { "name": "echo_root", "arguments": {} }
+                }),
+                false,
+            )
+            .await
+            .expect("tools/call");
+        assert_eq!(call_resp["result"]["resultType"], "complete");
+        assert_eq!(
+            call_resp["result"]["content"][0]["text"],
+            ws.to_string_lossy().as_ref()
+        );
+        assert!(
+            out_rx.try_recv().is_err(),
+            "2026-07-28 stdio mode must never emit server->client requests"
+        );
+
+        // 4. Unsupported protocol version in _meta returns -32022 with supported/requested data.
+        let unsup = server
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2099-01-01"
+                        }
+                    }
+                }),
+                false,
+            )
+            .await
+            .expect("unsupported version error");
+        assert_eq!(
+            unsup["error"]["code"],
+            json!(UNSUPPORTED_PROTOCOL_VERSION_CODE)
+        );
+        assert_eq!(unsup["error"]["data"]["requested"], "2099-01-01");
+        assert!(
+            unsup["error"]["data"]["supported"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v == "2026-07-28"))
+        );
+
+        // 5. Stateless 2026 call without prior server/discover works directly via _meta.
+        let fresh = McpServer::new(Vec::new());
+        let stateless = fresh
+            .handle_message(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "ping",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                        }
+                    }
+                }),
+                false,
+            )
+            .await
+            .expect("stateless ping");
+        assert_eq!(stateless["result"], json!({ "resultType": "complete" }));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

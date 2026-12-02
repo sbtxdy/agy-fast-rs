@@ -37,9 +37,28 @@ type ToolDispatchFn =
 pub struct ToolSpec {
     pub name: &'static str,
     pub cli_subcommand: &'static str,
+    pub read_only: bool,
     pub build_definition: fn(usize) -> Value,
     pub dispatch: ToolDispatchFn,
     pub extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
+}
+
+fn read_only_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    })
+}
+
+fn mutating_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+    })
 }
 
 fn extract_batch_search_abs_targets(args: &Map<String, Value>) -> Option<Vec<PathBuf>> {
@@ -137,6 +156,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "batch_search",
         cli_subcommand: "search",
+        read_only: true,
         build_definition: build_batch_search_definition,
         dispatch: dispatch_batch_search,
         extract_absolute_targets: extract_batch_search_abs_targets,
@@ -144,6 +164,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "apply_edits",
         cli_subcommand: "apply",
+        read_only: false,
         build_definition: build_apply_edits_definition,
         dispatch: dispatch_apply_edits,
         extract_absolute_targets: extract_apply_edits_abs_targets,
@@ -151,6 +172,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "quick_outline",
         cli_subcommand: "outline",
+        read_only: true,
         build_definition: build_quick_outline_definition,
         dispatch: dispatch_quick_outline,
         extract_absolute_targets: extract_quick_outline_abs_targets,
@@ -158,6 +180,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "diff_impact",
         cli_subcommand: "diff-impact",
+        read_only: true,
         build_definition: build_diff_impact_definition,
         dispatch: dispatch_diff_impact,
         extract_absolute_targets: extract_paths_field_abs_targets,
@@ -165,6 +188,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "dep_graph",
         cli_subcommand: "dep-graph",
+        read_only: true,
         build_definition: build_dep_graph_definition,
         dispatch: dispatch_dep_graph,
         extract_absolute_targets: extract_paths_field_abs_targets,
@@ -179,6 +203,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "description": format!(
             "Parallel text/regex/glob/git search; summary/kind/maxDepth/wordBoundary/enclosing/enclosingRole/excludeComments/excludeStrings/encoding/withStats. Default: content, maxResults={DEFAULT_MAX_RESULTS}, maxChars={default_search_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
+        "annotations": read_only_annotations(),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -239,6 +264,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "description": format!(
             "Atomic CAS edits (UTF-16 BOM, 1-based). Hunks match original text; regex refs use $1/\\1. endTarget=whole-line range; insert=before|after (whole-line); syntaxCheck=off|warn|strict; rollbackOnVerifyFail. verify ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
         ),
+        "annotations": mutating_annotations(),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -326,6 +352,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
         "description": format!(
             "AST outlines for files (>800L; 30 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds, filter (Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
+        "annotations": read_only_annotations(),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -364,6 +391,7 @@ pub fn build_diff_impact_definition(inline_max_bytes: usize) -> Value {
         "description": format!(
             "AST-level git diff summary (added/removed/modified symbols, [SIG CHANGED]) and cross-file caller blast radius. base: ref, a..b, a...b, or main...WORKTREE. Default: HEAD..WORKTREE, withCallers=true, maxChars={default_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
+        "annotations": read_only_annotations(),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -399,6 +427,7 @@ pub fn build_dep_graph_definition(inline_max_bytes: usize) -> Value {
         "description": format!(
             "Zero-LSP static module dependency & reverse-dependency graph with cycle detection (TS/JS/Rust/Python/Go/C/C++/Vue/Svelte). Default: direction=both, depth=1, detectCycles=true, maxChars={default_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
+        "annotations": read_only_annotations(),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -475,8 +504,17 @@ fn register_tool(
     }
 }
 
+#[cfg(test)]
 pub fn register_default_tools(
     filter: Option<&HashSet<String>>,
+    plugin_root: Option<PathBuf>,
+) -> Vec<RegisteredTool> {
+    register_tools_with_mode(filter, false, plugin_root)
+}
+
+pub fn register_tools_with_mode(
+    filter: Option<&HashSet<String>>,
+    read_only: bool,
     plugin_root: Option<PathBuf>,
 ) -> Vec<RegisteredTool> {
     let inline_max_bytes = resolve_inline_max_bytes(None);
@@ -486,7 +524,9 @@ pub fn register_default_tools(
 
     TOOL_SPECS
         .iter()
-        .filter(|spec| filter.is_none_or(|set| set.contains(spec.name)))
+        .filter(|spec| {
+            (!read_only || spec.read_only) && filter.is_none_or(|set| set.contains(spec.name))
+        })
         .map(|spec| {
             register_tool(
                 spec,

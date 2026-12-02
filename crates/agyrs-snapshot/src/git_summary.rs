@@ -4,7 +4,7 @@ use crate::git_log_fast::try_read_recent_commits_fast;
 use crate::manifest::read_bounded_regular_file;
 use crate::sanitize::sanitize_snapshot_text;
 use agyrs_core::budget::slice_safe_chars;
-use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV};
+use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, hardened_git_env_for_dir};
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
 };
@@ -501,13 +501,20 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
     ]);
     let rev_parse_args = build_hardened_git_args(&["rev-parse", "--verify", "--quiet", "HEAD:./"]);
 
+    let git_env_owned = hardened_git_env_for_dir(workspace_dir);
+    let git_env: Vec<(&str, &str)> = git_env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let git_env_slice = git_env.as_slice();
+
     let status_fut = exec_binary_async(
         "git",
         &status_args,
         workspace_dir,
         timeout_ms,
         STATUS_MAX_OUTPUT_BYTES,
-        NON_INTERACTIVE_GIT_ENV,
+        git_env_slice,
     );
     let log_entry_opt = effective_git_entry.clone();
     let log_fut = async move {
@@ -522,7 +529,7 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
             workspace_dir,
             timeout_ms,
             LOG_MAX_OUTPUT_BYTES,
-            NON_INTERACTIVE_GIT_ENV,
+            git_env_slice,
         )
         .await;
         (None, Some(res))
@@ -536,7 +543,7 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
                     workspace_dir,
                     timeout_ms,
                     REV_PARSE_MAX_OUTPUT_BYTES,
-                    NON_INTERACTIVE_GIT_ENV,
+                    git_env_slice,
                 )
                 .await,
             )

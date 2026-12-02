@@ -8,9 +8,11 @@ use super::options::{
 use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS};
 use agyrs_edits::{
     SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json, run_apply_edits_request,
+    run_apply_edits_request_with_read_only_dirs,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::{Map, Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) async fn run_apply_cli(
@@ -27,6 +29,7 @@ pub(crate) async fn run_apply_cli(
     let mut verify_cwd: Option<String> = None;
     let mut verify_timeout: Option<u64> = None;
     let mut max_verify_chars: Option<usize> = None;
+    let mut read_only_dirs: Vec<PathBuf> = Vec::new();
     let mut i = 0;
 
     while i < args.len() {
@@ -75,6 +78,15 @@ pub(crate) async fn run_apply_cli(
                     MIN_VERIFY_MAX_CHARS,
                     CLI_MAX_BYTES_CEILING,
                 )?);
+            }
+            "--read-only-dir" => {
+                let raw = take_value(args, &mut i, inline_val, "--read-only-dir")?;
+                if raw.trim().is_empty() {
+                    return Err(CliOutcome::usage_err(
+                        "Error: option '--read-only-dir' cannot be empty.",
+                    ));
+                }
+                read_only_dirs.push(PathBuf::from(raw.trim()));
             }
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, false, false)? => {}
             other if other.starts_with('-') => {
@@ -174,25 +186,40 @@ pub(crate) async fn run_apply_cli(
         "cwd".to_string(),
         Value::String(base_cwd.to_string_lossy().into_owned()),
     );
-    if let Some(out) = crate::ipc::try_forward_tool(
-        "apply_edits",
-        &ipc_payload,
-        &base_cwd,
-        runtime_cfg.inline_max_bytes,
-        runtime_cfg.call_timeout_secs,
-        common.no_ipc,
-    )
-    .await
+    let has_env_ro_dirs =
+        std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
+    if read_only_dirs.is_empty()
+        && !has_env_ro_dirs
+        && let Some(out) = crate::ipc::try_forward_tool(
+            "apply_edits",
+            &ipc_payload,
+            &base_cwd,
+            runtime_cfg.inline_max_bytes,
+            runtime_cfg.call_timeout_secs,
+            common.no_ipc,
+        )
+        .await
     {
         return Ok(CliOutcome::from_tool_output(out));
     }
 
-    let out = run_apply_edits_request(
-        request,
-        &base_cwd,
-        runtime_cfg,
-        Some(Arc::new(TreeSitterAstAnalyzer)),
-    )
-    .await;
+    let out = if read_only_dirs.is_empty() {
+        run_apply_edits_request(
+            request,
+            &base_cwd,
+            runtime_cfg,
+            Some(Arc::new(TreeSitterAstAnalyzer)),
+        )
+        .await
+    } else {
+        run_apply_edits_request_with_read_only_dirs(
+            request,
+            &base_cwd,
+            runtime_cfg,
+            Some(Arc::new(TreeSitterAstAnalyzer)),
+            &read_only_dirs,
+        )
+        .await
+    };
     Ok(CliOutcome::from_tool_output(out))
 }
