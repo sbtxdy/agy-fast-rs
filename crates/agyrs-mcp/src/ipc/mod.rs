@@ -492,6 +492,34 @@ mod tests {
         );
     }
 
+    /// Keeps test Unix socket paths well below macOS's 104-byte `sockaddr_un.sun_path` limit
+    /// (where `std::env::temp_dir()` is already ~49 bytes under `/var/folders/.../T/`).
+    fn short_ipc_test_base(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = {
+            #[cfg(unix)]
+            {
+                let tmp = std::env::temp_dir();
+                if tmp.as_os_str().len() > 24 && Path::new("/tmp").is_dir() {
+                    PathBuf::from("/tmp")
+                } else {
+                    tmp
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::temp_dir()
+            }
+        };
+        root.join(format!(
+            "ag-{tag}-{}-{}-{seq}",
+            std::process::id(),
+            now_unix_ms() % 100_000
+        ))
+    }
+
     #[tokio::test]
     async fn live_ipc_roundtrip_auth_rejection_tool_filter_and_stale_cleanup() {
         use crate::ipc::client::try_forward_tool_in_dir;
@@ -501,11 +529,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let base = std::env::temp_dir().join(format!(
-            "agyrs-ipc-live-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
+        let base = short_ipc_test_base("live");
         let ws = base.join("workspace");
         let ipc_dir = base.join("runtime");
         fs::create_dir_all(&ws).expect("mkdir ws");
@@ -640,11 +664,7 @@ mod tests {
         use crate::ipc::client::try_forward_tool_in_dir;
         use tokio::time::Instant;
 
-        let base = std::env::temp_dir().join(format!(
-            "agyrs-ipc-stall-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
+        let base = short_ipc_test_base("stall");
         let ws = base.join("workspace");
         let ipc_dir = base.join("runtime");
         fs::create_dir_all(&ws).expect("mkdir ws");
@@ -724,11 +744,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::sync::Notify;
 
-        let base = std::env::temp_dir().join(format!(
-            "agyrs-ipc-drain-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
+        let base = short_ipc_test_base("drain");
         let ws = base.join("workspace");
         let ipc_dir = base.join("runtime");
         fs::create_dir_all(&ws).expect("mkdir ws");
