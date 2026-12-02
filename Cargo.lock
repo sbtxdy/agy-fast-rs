@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agyrs-analyze"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "encoding_rs",
  "ignore",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-edits"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agyrs-analyze",
  "agyrs-core",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-outline"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agyrs-core",
  "ignore",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-search"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-shell"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-snapshot"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agyrs-core",
  "gix-hash",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-verify"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agyrs-core",
  "regex",

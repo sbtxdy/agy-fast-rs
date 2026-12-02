@@ -4,6 +4,25 @@ All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-02
+
+MCP `2026-07-28` dual-era protocol, security hardening, CLI/resources/IPC extensibility, and `-53%` always-loaded plugin context slimming release.
+
+### Added
+- **MCP `2026-07-28` Dual-Era Protocol, 4-Hint `ToolAnnotations`, `--read-only` & `--workspace` (`agyrs-mcp`, `agyrs-shell`)**: Added `server/discover`, stateless per-request `_meta["io.modelcontextprotocol/protocolVersion"]` handling (`-32022` on unsupported versions), response cache metadata (`resultType`/`ttlMs`/`cacheScope`), full 4-hint `ToolAnnotations` across all 16 tools, `--read-only` server filtering, and `--workspace <DIR>` static workspace pinning without server-initiated `roots/list`.
+- **CLI Schema Introspection, MCP Resources & Opt-in Session IPC Bridge (`agyrs-mcp`, `agyrs-shell`)**: Added zero-Tokio `agyrs schema` / `agyrs-shell schema` single-source JSON schema commands; read-only MCP `resources` protocol (`skill://` with SHA-256 metadata, dynamic `agyrs://snapshot`, and bounded `agyrs-shell://logs/{id}` templates); and opt-in local hot-index IPC reuse (`agyrs mcp --ipc` / `AGYRS_SESSION_IPC=1`) over Safe Rust Named Pipe / Unix Domain Socket with 128-bit constant-time auth and `<= 50 ms` local fallback.
+- **Actionable Empty-Result Hints (`agyrs-search`)**: Emits targeted recovery hints when `batch_search` returns zero matches.
+
+### Security
+- **Repository `.git/config` & Git LFS Sink Neutralization (`agyrs-core`, `agyrs-search`, `agyrs-analyze`, `agyrs-snapshot`)**: Added zero-subprocess static scanning of `.git/config` (including worktree `commondir`/`config.worktree`, bare repos, and bounded `[include]`) paired with `GIT_CONFIG_COUNT` overrides to neutralize arbitrary execution sinks (`diff.*.textconv`, `filter.*.smudge/clean/process`, `merge.*.driver`, `lfs.extension.*`, etc.) in untrusted repositories.
+- **Read-Only Directory Boundaries & Lock-Held TOCTOU Re-Verification (`agyrs-edits`, `agyrs-mcp`)**: Added repeatable `--read-only-dir <DIR>` / `AGYRS_READ_ONLY_DIRS` write restrictions and lock-held pre-commit path re-verification to block plan-to-commit symlink swap escapes.
+
+### Changed
+- **Plugin Context Slimming & Diagnostics-to-CLI Default Routing (`plugin/`, `scripts/`, `skills/`)**: Demoted `quick_outline`, `exec_batch`, and `log_read` to lazy in default plugin configs; moved the 4 stateless `agyrs-shell` diagnostics (`doctor`, `wsl_doctor`, `port_listeners`, `file_locks`) off the default MCP tool surface onto native CLI + `agyrs-shell` skill (still opt-in via `-ShellTools`); tightened `AGENTS.windows.md` (`6,698 B -> 3,127 B`) and `AGENTS.unix.md` (`5,696 B -> 2,587 B`), cutting always-loaded Windows plugin context from `18,723 B` to `8,772 B` (`-53.1%`) with zero backend capability removal.
+
+### Fixed
+- **Release Workflow Shellcheck Hygiene (`.github/workflows/release.yml`)**: Passed `--` before archive globs in `sha256sum` to satisfy `actionlint`/`shellcheck` (`SC2035`).
+
 ## [1.0.0] - 2026-12-02
 
 Unified `agyrs` dual-engine release merging the cross-platform code accelerator and the native Windows shell & diagnostics engine into one Cargo workspace and SDD hierarchy.
