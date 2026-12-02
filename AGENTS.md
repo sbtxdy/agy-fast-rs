@@ -1,18 +1,18 @@
-# AGENTS.md — agyrs 项目宪法（两级记忆 & 纯 AI 自治 SDD）
+# AGENTS.md — agyrs 工程规范与规格导航（SDD）
 
-> **定位**：`agyrs` 双引擎 AI 编程工作台的全局宪法与顶层导航（跨平台代码引擎 `agyrs` + Windows 终端与诊断引擎 `agyrs-shell`）。
-> **开工顺序**：先读本文件 → 查第 4 节子域导航表 → **只读本次要碰的 `specs/<域>/<模块>.md` 与目标 `crates/<name>/README.md`** → 动手（严禁把 `specs/` 全读一遍）。详尽维护细则按需查阅 [`docs/maintenance.md`](docs/maintenance.md)；改动 `agyrs-shell` 配合查 [`REPO_MAP.md`](crates/agyrs-shell/docs/REPO_MAP.md) 与 [`CONTRACT.md`](crates/agyrs-shell/docs/CONTRACT.md)。
+> **定位**：`agyrs` 双引擎 AI 编程工作台的顶层架构约束与规格导航（跨平台代码引擎 `agyrs` + Windows 终端与诊断引擎 `agyrs-shell`）。
+> **开工顺序**：先读本文件 → 查第 4 节子域导航表 → **只读本次涉及的 `specs/<域>/<模块>.md` 与目标 `crates/<name>/README.md`** → 动手（避免通读全部 `specs/`）。详尽维护细则按需查阅 [`docs/maintenance.md`](docs/maintenance.md)；改动 `agyrs-shell` 配合查 [`REPO_MAP.md`](crates/agyrs-shell/docs/REPO_MAP.md) 与 [`CONTRACT.md`](crates/agyrs-shell/docs/CONTRACT.md)。
 
 ---
 
-## 1. 角色、沟通与分级执行铁律
+## 1. 协作流程与分级执行规范
 
-- **所有者是非技术用户**：技术决策（模块划分、选库、借用、分支与合并）一律由 AI 按最稳妥、最简单原则自主拍板；**全程说人话**，不抛术语或 `git diff` 问用户。
-- **仅三类事停下来问**：功能取舍、数据安全风险、真卡死绕不过去。请示时给 **2–3 个选项并标「推荐」及后果**。
+- **工程自主决策**：模块划分、依赖选型、实现细节与常规分支操作按「稳妥、简洁、优先复用」原则独立推进，汇报直指变更结果与影响，不堆砌冗长过程。
+- **变更确认边界**：涉及功能取舍、破坏性/数据安全风险或外部阻塞时暂停确认，提供 **2–3 个方案并标明「推荐」及影响**。
 - **唯一真源**：只认根目录 `AGENTS.md`、`specs/`、`crates/*/README.md` 与 `docs/`，**严禁新建 `HANDOFF.md` / `TODO.md` / `NOTES.md`**。
 - **大小改分界**：
-  - **小改**（文案、单 crate 内部局部修 Bug/清理、补测试、同步文档）：读对应 Spec 与 crate `README.md` → 直接改并跑 L1/L2 → 一句话报结果。
-  - **大改**（新功能、跨 crate 契约、工具 Schema/预算、`win32/` `unsafe`、并发锁/缓存、Non-Goals）：走 SDD 四步（**Specify** 写齐 6 板块并发 3 条白话确认 → **Plan** → **Implement & 钉死测试锚点** → **Validate** 跑 L3 + 独立冷审，完工立刻合回基准 Spec 并删 `specs/changes/` 临时稿）。
+  - **小改**（文案、单 crate 内部局部修 Bug/清理、补测试、同步文档）：读对应 Spec 与 crate `README.md` → 直接改并跑 L1/L2 → 简明汇报结果。
+  - **大改**（新功能、跨 crate 契约、工具 Schema/预算、`win32/` `unsafe`、并发锁/缓存、Non-Goals）：走 SDD 四步（**Specify** 写齐 6 板块并确认变更范围、兼容性与验证方式 → **Plan** → **Implement & 绑定测试锚点** → **Validate** 跑 L3 + 独立审查，完工立刻合回基准 Spec 并删 `specs/changes/` 临时稿）。
 
 ---
 
@@ -27,7 +27,7 @@
 
 ---
 
-## 3. 三级痛觉校验与本机同步
+## 3. 分级校验与本机同步
 
 | 级别 | 触发时机 | 一键命令（Windows `pwsh -File scripts/check.ps1` / Unix `bash scripts/check.sh`） | 目标耗时 |
 | :--- | :--- | :--- | :--- |

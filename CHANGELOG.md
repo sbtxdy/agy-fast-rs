@@ -1,20 +1,20 @@
 # Changelog
 
-All notable changes to `agyrs` (formerly `agy-fast-rs`) will be documented in this file.
+All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-12-02
+## [1.0.0] - 2026-12-02
 
 Unified `agyrs` dual-engine release merging the cross-platform code accelerator and the native Windows shell & diagnostics engine into one Cargo workspace and SDD hierarchy.
 
 ### Changed (Breaking)
 - **Unified Brand & Workspace Rename (`agy-fast` -> `agyrs`)**: Renamed all 8 code-engine crates (`crates/agyrs-*`), primary binary (`agyrs`), plugin ID (`agyrs`), MCP servers (`mcpServers.code` + Windows `mcpServers.shell`), snapshot banner (`[agyrs startup snapshot]`), lock directory (`agyrs-locks`), environment variables (`AGYRS_MAX_INLINE_BYTES`, `AGYRS_ALLOW_OUTSIDE_CWD`, `AGYRS_SHELL_*`), and skills (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`).
-- **Consolidated Plugin Rules Layout**: Moved user-installable routing rules into `plugin/rules/AGENTS.unix.md` and `plugin/rules/AGENTS.windows.md` (removing top-level `rules/AGENTS.md` and `plugin/AGENTS.gitbash.md` so root `AGENTS.md` is unambiguously the repository SDD constitution).
+- **Consolidated Plugin Rules Layout**: Moved user-installable routing rules into `plugin/rules/AGENTS.unix.md` and `plugin/rules/AGENTS.windows.md` (removing top-level `rules/AGENTS.md` and `plugin/AGENTS.gitbash.md` so root `AGENTS.md` is unambiguously the repository SDD guide).
 
 ### Added
 - **First-Class Windows Shell & Diagnostics Crate (`crates/agyrs-shell`)**: Merged the native Rust Windows shell engine (Git Bash / PowerShell 7 / Python / WSL 2, `exec`, `exec_batch`, `log_read`, `job_*`, `doctor`, `wsl_doctor`, `port_listeners`, `file_locks`, 7-tier DAG architecture guard, 11-tool contract snapshot, and 15-case black-box suite `tests/shell-blackbox/run.mjs`) with clean `#[cfg(windows)]` cross-platform isolation so Linux/macOS CI builds remain zero-extra-dependency.
-- **Unified SDD Hierarchy & Constitution**: Reorganized module specifications into `specs/code/` (6 specs), `specs/shell/` (6 specs), `specs/plugin-packaging.md`, and `specs/changes/`, retired stale `docs/archive/` handoffs, and updated root `AGENTS.md` and `SECURITY.md`.
+- **Unified SDD Hierarchy & Engineering Guide**: Reorganized module specifications into `specs/code/` (6 specs), `specs/shell/` (6 specs), `specs/plugin-packaging.md`, and `specs/changes/`, retired stale `docs/archive/` handoffs, and updated root `AGENTS.md` and `SECURITY.md`.
 - **Native Dual-Binary Windows Plugin Sync (`scripts/sync-plugin.ps1`)**: Compiles, lock-safe hot-swaps, renders, and smoke-tests both `agyrs.exe` and `agyrs-shell.exe` out of the box (with `-SkipShell` opt-out for code-only installs).
 
 ### Fixed

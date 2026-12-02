@@ -71,5 +71,5 @@
 
 - 归属分层：`crates/agyrs-shell/src/shared/` 属 Tier 0、`crates/agyrs-shell/src/win32/` 属 Tier 1、`crates/agyrs-shell/src/audit/` 属 Tier 2，所有 Win32 内核句柄必须封装为 RAII 类型并在 `Drop` 中确定性关闭。
 - 全仓一切 fire-and-forget 异步审计写入必须经 `audit::spawn_audit_append` 先同步登记刷盘屏障再 spawn，禁止调用方直接裸 `tokio::spawn`。
-- 涉及 `crates/agyrs-shell/src/win32/` `unsafe` 或审计刷盘屏障的任何修改，按项目宪法必须经过独立只读审查后方可验收。
+- 涉及 `crates/agyrs-shell/src/win32/` `unsafe` 或审计刷盘屏障的任何修改，按 `AGENTS.md` 规范必须经过独立只读审查后方可验收。
 - 定向验证命令：`cargo test -p agyrs-shell audit:: && cargo test -p agyrs-shell win32:: && cargo test -p agyrs-shell shared:: && cargo test --test architecture`。

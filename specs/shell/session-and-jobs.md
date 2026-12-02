@@ -75,4 +75,4 @@
 - 进程级 `ServerJob` 必须存放在进程全局 `OUTER_SERVER_JOB`（`OnceLock`），绝不可随单个 `ExecutionService` 实例 `Drop` 释放。
 - 关闭与移交竞态必须由单锁 `TrackedHandles` 原子守护；会话关闭时一旦捕获移交，必须立刻停机、丢弃作业并返回关闭错误，禁止泄露无效 `job_id` 或误记 `"handoff"` 审计。
 - 端口就绪探测优先读取内核 TCP 监听表确认归属后再复核连通，仅在内核表不可用时回退双栈直连。
-- 定向验证命令：`cargo test -p agyrs-shell session:: && cargo test -p agyrs-shell jobs::`（全量高并发下若偶发 MSYS2 冷启抖动，按宪法单独复跑 `session::service::tests::real_git_bash_one_shot_kills_at_timeout_without_handoff`）。
+- 定向验证命令：`cargo test -p agyrs-shell session:: && cargo test -p agyrs-shell jobs::`（全量高并发下若偶发 MSYS2 冷启抖动，按 `AGENTS.md` 规范单独复跑 `session::service::tests::real_git_bash_one_shot_kills_at_timeout_without_handoff`）。

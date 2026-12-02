@@ -12,7 +12,7 @@
 - **`agyrs`**（Windows / macOS / Linux）：跨平台工作区代码引擎——常驻内存实时三元组与 AST 索引、18 种 Tree-sitter + 12 种轻量格式大纲、多文件原子 CAS 事务编辑、`diff_impact` 调用影响面、`dep_graph` 静态依赖图、`verify` 噪声压缩校验与毫秒级 `SessionStart` 启动快照。
 - **`agyrs-shell`**（Windows）：原生 Windows 终端与系统诊断引擎——统一驱动 Git Bash（MSYS2）、PowerShell 7、Python 与 WSL 2，提供 FIFO 并发排队、批量命令门禁、前台超时/取消无损转后台、4 KiB 紧凑首屏拟合、64 MiB 转存分页、自动凭据脱敏审计与进程内 `port_listeners` / `file_locks` 诊断。
 
-> **项目起源**：代码引擎最初基于开源插件 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）使用 Rust 从零重构并持续演进；自 v0.5.0 起与原生 Windows Rust 终端及诊断引擎合并为统一的 **`agyrs`** 工作台。
+> **项目起源**：代码引擎最初基于开源插件 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）使用 Rust 从零重构并持续演进；自 v1.0.0 起与原生 Windows Rust 终端及诊断引擎合并为统一的 **`agyrs`** 工作台。
 
 ## 核心亮点
 

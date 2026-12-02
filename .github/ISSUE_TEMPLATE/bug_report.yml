@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: agyrs version & OS
-      placeholder: "e.g. agyrs 0.5.0 on Windows 11 / macOS 15 / Ubuntu 24.04"
+      placeholder: "e.g. agyrs 1.0.0 on Windows 11 / macOS 15 / Ubuntu 24.04"
     validations:
       required: true
 
