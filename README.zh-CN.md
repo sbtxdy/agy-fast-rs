@@ -89,18 +89,25 @@ Windows 双引擎配置示例（macOS / Linux 仅需配置 `code` 项）：
       },
       "tools": {
         "batch_search": { "eager": true },
-        "apply_edits": { "eager": true },
-        "quick_outline": { "eager": true }
+        "apply_edits": { "eager": true }
       }
     },
     "shell": {
       "command": "/绝对路径/agyrs-shell.exe",
-      "args": ["--eager-tools", "exec,exec_batch,log_read"],
+      "args": [
+        "--tools",
+        "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+        "--eager-tools",
+        "exec"
+      ],
       "env": {
         "AGYRS_SHELL_COMPACT_DEFAULT": "1",
         "AGYRS_SHELL_STRUCTURED_CONTENT": "0",
         "AGYRS_SHELL_REQUIRE_CWD": "1",
         "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES": "4096"
+      },
+      "tools": {
+        "exec": { "eager": true }
       }
     }
   }

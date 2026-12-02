@@ -443,7 +443,7 @@ fn mcp_schema_byte_budgets_stay_bounded() {
             bytes <= ceiling,
             "MCP tool '{name}' definition bloated to {bytes}B (ceiling {ceiling}B)"
         );
-        if matches!(name, "batch_search" | "apply_edits" | "quick_outline") {
+        if matches!(name, "batch_search" | "apply_edits") {
             eager_total += bytes;
         } else {
             lazy_total += bytes;
@@ -451,12 +451,12 @@ fn mcp_schema_byte_budgets_stay_bounded() {
     }
 
     assert!(
-        eager_total <= 4_360,
-        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 4360B)"
+        eager_total <= 3_450,
+        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 3450B)"
     );
     assert!(
-        lazy_total <= 1_560,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 1560B)"
+        lazy_total <= 2_550,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 2550B)"
     );
 }
 
@@ -792,9 +792,7 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str())
         })
         .collect();
-    let expected_eager: BTreeSet<&str> = ["apply_edits", "batch_search", "quick_outline"]
-        .into_iter()
-        .collect();
+    let expected_eager: BTreeSet<&str> = ["apply_edits", "batch_search"].into_iter().collect();
     assert_eq!(
         eager_tools, expected_eager,
         "plugin/mcp_config.template.json eager tool set drifted"
@@ -836,7 +834,13 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     }
 
     let (win_rule, _) = read_utf8_no_bom("plugin/rules/AGENTS.windows.md");
-    for required in ["agyrs_code", "agyrs_shell", "agyrs verify", "file_locks"] {
+    for required in [
+        "agyrs_code",
+        "agyrs_shell",
+        "agyrs verify",
+        "file-locks",
+        "port-listeners",
+    ] {
         assert!(
             win_rule.contains(required),
             "plugin/rules/AGENTS.windows.md missing expected routing token '{required}'"

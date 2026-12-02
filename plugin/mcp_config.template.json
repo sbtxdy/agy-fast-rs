@@ -15,9 +15,6 @@
         },
         "apply_edits": {
           "eager": true
-        },
-        "quick_outline": {
-          "eager": true
         }
       }
     }

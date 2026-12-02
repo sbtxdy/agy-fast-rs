@@ -25,7 +25,7 @@
 - **Windows 统一双二进制安全热替换与同步（`scripts/sync-plugin.ps1`）**：
   - 默认目标目录为 `~/.gemini/config/plugins/agyrs`；默认先跑 `cargo clippy`、`cargo test` 与 `cargo build --release` 同时产出 `agyrs.exe` 与 `agyrs-shell.exe`（可用 `-SkipChecks` / `-BinaryPath` / `-ShellBinaryPath` / `-SkipShell` 定制；在无 `Cargo.toml` 的 Release 解压目录内自动探测同级 `agyrs.exe` 与 `agyrs-shell.exe`）；`-DryRun` 不修改任何磁盘文件；相对 `-PluginDir` 自动转为绝对路径；全链路使用 `-LiteralPath` 防 `[`/`]` 通配符故障，JSON 拼接采用索引切分保 `$&`/`$$` 字面量原样。
   - 目标 `agyrs.exe` / `agyrs-shell.exe` 存在时先改名为带时间戳与 PID 的 `*.old.<stamp>-<PID>` 再复制新文件，复制失败自动把旧备份移回原位；下次同步自动清理残留 `.old.*` 文件。
-  - 首次安装按 UTF-8 无 BOM 渲染 `mcp_config.json`（`mcpServers.code` 替换 `__AGYRS_BIN__`，含 shell 时并写入 `mcpServers.shell` 及 `AGYRS_SHELL_*` 默认环境变量与 `--tools`/`--eager-tools` 过滤；非合法工具名在动盘前快速失败）和 `hooks.json`（替换 `__AGYRS_BIN_CMD__`，路径含空格自动加引号并做 JSON 转义）；升级默认保留已有用户配置，仅 `-ForceTemplates` 覆盖。
+  - 首次安装按 UTF-8 无 BOM 渲染 `mcp_config.json`（`mcpServers.code` 替换 `__AGYRS_BIN__`，仅 `batch_search`/`apply_edits` 标记 `eager`；含 shell 时并写入 `mcpServers.shell` 及 `AGYRS_SHELL_*` 默认环境变量，默认 `--tools` 为 7 个有状态工具 `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill` 且 `--eager-tools` 为 `exec`，4 个无状态诊断工具改走 CLI 且仍可通过 `-ShellTools` 按需开启；非合法工具名在动盘前快速失败）和 `hooks.json`（替换 `__AGYRS_BIN_CMD__`，路径含空格自动加引号并做 JSON 转义）；升级默认保留已有用户配置，仅 `-ForceTemplates` 覆盖。
   - 同步 `plugin.json`、`assets/`、`LICENSE`、`skills/`（按目录内原地覆写避免触发宿主文件监听器共享锁，清理过期技能；`-SkipShell` 时排除 `agyrs-shell`）与 `rules/AGENTS.md`（双二进制用 `plugin/rules/AGENTS.windows.md`，纯代码版用 `plugin/rules/AGENTS.unix.md`；通过插件根目录 `.rules-sha256` 自动升级未改动默认规则、**默认保留用户自定义改动的规则文件**，仅 `-ForceRules` 覆盖）；最后对已安装程序跑 `agyrs --version`、`agyrs snapshot` 及 `agyrs-shell --version` 冒烟检查。
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`，含双二进制与 `-SkipShell` 模式、真实锁定进程热替换、空格/`[brackets]`/`$&`/`$$` 路径转义、自定义规则保留与 `-ForceRules` 覆盖、Release 预编译包免参探测、以及 `agyrs.exe` / `agyrs-shell.exe` 双复制失败回滚故障注入）
 - **macOS / Linux 原子安装与同步（`scripts/install-plugin.sh`）**：
@@ -34,7 +34,7 @@
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`，在 Linux/macOS CI 环境下自动执行）
 - **配置模板、工具名单与配套规则防漂移**：
   - `plugin/mcp_config.template.json` 注册的 `mcpServers.code` `--tools` 清单、`eager` 标记与 `AGYRS_MAX_INLINE_BYTES` 与 `crates/agyrs-mcp/src/tools.rs` 保持一致；`plugin/hooks.template.json` 指向 `agyrs-snapshot` / `__AGYRS_BIN_CMD__ session-start`。
-  - 根目录 `AGENTS.md`、`plugin/rules/AGENTS.{unix,windows}.md` 与 4 份 `skills/agyrs-*/SKILL.md` 均低于 `24,000 B` 且 `AGENTS.windows.md` 包含 `agyrs_code`/`agyrs_shell`/`agyrs verify`/`file_locks` 且无任何旧品牌或退役参数残留；`scripts/check-hygiene.mjs` 守卫 `.sh` 的 macOS bash 3.2 `$VAR<非ASCII>` 陷阱与 `.ps1` 非 ASCII 缺 UTF-8 BOM 陷阱；可选 `Stop` 交付门 `scripts/delivery-gate-hook.mjs` 默认关闭（仅 `AGYRS_DELIVERY_GATE=1` 启用）并采用动态反引号围栏包裹失败日志。
+  - 根目录 `AGENTS.md`、`plugin/rules/AGENTS.{unix,windows}.md` 与 4 份 `skills/agyrs-*/SKILL.md` 均低于 `24,000 B` 且 `AGENTS.windows.md` 包含 `agyrs_code`/`agyrs_shell`/`agyrs verify`/`file-locks`/`port-listeners` 且无任何旧品牌或退役参数残留；`scripts/check-hygiene.mjs` 守卫 `.sh` 的 macOS bash 3.2 `$VAR<非ASCII>` 陷阱与 `.ps1` 非 ASCII 缺 UTF-8 BOM 陷阱；可选 `Stop` 交付门 `scripts/delivery-gate-hook.mjs` 默认关闭（仅 `AGYRS_DELIVERY_GATE=1` 启用）并采用动态反引号围栏包裹失败日志。
   - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`、`node --test scripts/delivery-gate-hook.test.mjs`
 
 ## 5. 明确不做什么（Non-Goals）

@@ -639,16 +639,22 @@ export async function s11PluginPackagingAndSync({
 
         const { parsed: unifiedMcp } = readJsonNoBom(unifiedMcpPath);
         assert.equal(unifiedMcp.mcpServers.code.command, unifiedCodeBin);
+        assert.deepEqual(Object.keys(unifiedMcp.mcpServers.code.tools).sort(), [
+          "apply_edits",
+          "batch_search",
+        ]);
         assert.equal(unifiedMcp.mcpServers.shell.command, unifiedShellBin);
         assert.deepEqual(unifiedMcp.mcpServers.shell.args, [
+          "--tools",
+          "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
           "--eager-tools",
-          "exec,exec_batch,log_read",
+          "exec",
         ]);
         assert.equal(unifiedMcp.mcpServers.shell.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
         assert.equal(unifiedMcp.mcpServers.shell.env.AGYRS_SHELL_REQUIRE_CWD, "1");
-        assert.equal(unifiedMcp.mcpServers.shell.tools.exec.eager, true);
-        assert.equal(unifiedMcp.mcpServers.shell.tools.exec_batch.eager, true);
-        assert.equal(unifiedMcp.mcpServers.shell.tools.log_read.eager, true);
+        assert.deepEqual(unifiedMcp.mcpServers.shell.tools, {
+          exec: { eager: true },
+        });
 
         // Hot-swap locked agyrs-shell.exe and verify --tools + --eager-tools none rendering.
         shellLockHolder = await spawnLockedMcpProcess(unifiedShellBin, []);

@@ -14,7 +14,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 | Windows project: Git, builds, tests, native CLI | `{"command":"git status --short","cwd":"D:/projects/demo"}` | Default `shell: "bash"`. Write Bash directly (no `env` param); pass `login: true` at top level. |
 | PowerShell 7, COM/CIM, bulk file walks/stats | `{"shell":"pwsh","cwd":"D:/repo","command":"..."}` | Prefer `pwsh`, `python`, or `rg`/`fd` over subprocesses in Bash loops. |
 | Python scripts, structured text/data transforms | `{"shell":"python","cwd":"D:/repo","command":"..."}` | Runs with `-X utf8 -u`; pass up to 1 MiB UTF-8 via `stdin` (pipe closes after write). |
-| Linux filesystem, Linux toolchains, explicit WSL | `{"shell":"wsl","cwd":"/home/me/app","command":"..."}` | Check guest first with `wsl_doctor`. Wait for services via `ready.text`; collect shutdown logs via `job_kill` with `graceful_ms` then `log_read` on original `job_id`. |
+| Linux filesystem, Linux toolchains, explicit WSL | `{"shell":"wsl","cwd":"/home/me/app","command":"..."}` | Check guest first with `agyrs-shell wsl-doctor --json`. Wait for services via `ready.text`; collect shutdown logs via `job_kill` with `graceful_ms` then `log_read` on original `job_id`. |
 
 **Path & env rules**:
 - Each call starts a fresh process; set `cwd` to the project and use relative paths.
@@ -44,9 +44,17 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 
 ## Diagnostics & One-Shot CLI
 
-- **MCP tools** (all return JSON; `doctor` and `wsl_doctor` return `{ ok: false, hint }` on cwd lookup timeout): `doctor` (`which`, `which_shell`), `wsl_doctor`, `port_listeners` (`check_excluded`), `file_locks`.
-- **Tool subsetting**: Start the MCP server with `--tools <comma-list>` and/or `--eager-tools <comma-list|none>` to expose only a subset of tools or customize `anthropic/alwaysLoad`.
-- **Direct CLI** (no MCP session): `agyrs-shell schema [TOOL] [--pretty]`, `doctor`, `wsl-doctor`, `port-listeners <PORT>`, `file-locks <PATH>` (all accept `--json`), or `agyrs-shell exec` in one of three mutually exclusive modes: named flags (`--command ... --shell bash --cwd ...`), a single positional JSON argument, or `--stdin-json` / `-` (add `--pretty` for indented JSON and `--log-dir DIR` to stream full raw stdout/stderr).
+In the default unified plugin configuration (`mcpServers.shell`), only the 7 stateful execution/job tools are registered on MCP (`exec` eager; `exec_batch`, `log_read`, `job_*` lazy), while the 4 stateless diagnostics run via the native CLI for zero MCP schema overhead (pass `-ShellTools` during plugin sync if a shell-less agent needs them as MCP tools).
+
+- **Diagnostics via CLI** (run `agyrs-shell` from `PATH`, or `~/.gemini/config/plugins/agyrs/bin/agyrs-shell.exe`):
+  ```bash
+  agyrs-shell doctor --json                                 # optional: --cwd <DIR> --which <CMD> --which-shell bash|pwsh
+  agyrs-shell wsl-doctor --json                             # optional: --cwd <DIR>
+  agyrs-shell port-listeners <PORT> --check-excluded --json # find Windows TCP listeners + excluded ranges
+  agyrs-shell file-locks "<ABS_PATH>" --json                # find up to 16 processes holding file handles
+  ```
+- **MCP mode & subsetting**: Start the server with `--tools <csv>`, `--eager-tools <csv|none>`, `--read-only`, or `--workspace <DIR>`. When enabled as MCP tools, `doctor`/`wsl_doctor`/`port_listeners`/`file_locks` return JSON (`doctor` and `wsl_doctor` return `{ ok: false, hint }` on cwd lookup timeout).
+- **Other direct CLI commands** (no MCP session): `agyrs-shell schema [TOOL] [--pretty]`, `agyrs-shell audit` (and `audit clean`), or `agyrs-shell exec` in one of three mutually exclusive modes: named flags (`--command ... --shell bash --cwd ...`), a single positional JSON argument, or `--stdin-json` / `-` (add `--pretty` for indented JSON and `--log-dir DIR` to stream full raw stdout/stderr).
 
 ## High-Yield Patterns & Anti-Patterns
 

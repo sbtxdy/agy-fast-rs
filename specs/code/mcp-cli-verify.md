@@ -9,8 +9,8 @@
 ## 2. 可量化达标标准（Success Metrics）
 
 - **MCP Schema 字节预算（由 `contract_tests` 硬校验，含 4-hint `ToolAnnotations`）**：
-  - Eager 工具：`batch_search <= 1680 B`、`apply_edits <= 1770 B`（含 `verify` 字符串/对象双形态定义）、`quick_outline <= 990 B`（Eager 总计 `<= 4360 B`）。
-  - Lazy 工具：`diff_impact <= 760 B`、`dep_graph <= 840 B`（Lazy 总计 `<= 1560 B`）。
+  - Eager 工具：`batch_search <= 1680 B`、`apply_edits <= 1770 B`（含 `verify` 字符串/对象双形态定义）（Eager 总计 `<= 3450 B`）。
+  - Lazy 工具：`quick_outline <= 990 B`、`diff_impact <= 760 B`、`dep_graph <= 840 B`（Lazy 总计 `<= 2550 B`）。
 - **启动速度与无挂死退出**：`--version`、`--help` 与参数用法错误完全不初始化 Tokio；CLI 与 `session-start` 刷新输出后立即退出；`session-start` 严格 `<= 2,800 B` UTF-8（`MAX_SNAPSHOT_BYTES`）且 Git 超时默认 `800 ms`（`DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS`）。
 - **校验日志捕获与原样保留**：`agyrs-verify` 捕获上限 `8 MiB`（`VERIFY_MAX_CAPTURE_BYTES`），缺省注入 `CI=1 NO_COLOR=1`；短通过日志（`<= 20` 行且 `<= 2,000` 字符）原样保留（`PassVerbatim`）。
 
