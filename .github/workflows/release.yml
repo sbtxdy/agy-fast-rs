@@ -69,7 +69,12 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
           CARGO_VER="$(awk '/^\[workspace\.package\]/{in_sec=1;next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}' Cargo.toml)"
+          PLUGIN_NAME="$(sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' plugin/plugin.json | head -n 1)"
           PLUGIN_VER="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' plugin/plugin.json | head -n 1)"
+          if [[ "${PLUGIN_NAME}" != "agyrs" ]]; then
+            echo "Plugin name mismatch: plugin.json=${PLUGIN_NAME} (expected agyrs)" >&2
+            exit 1
+          fi
           if [[ "${CARGO_VER}" != "${PLUGIN_VER}" ]]; then
             echo "Version mismatch: Cargo.toml=${CARGO_VER} vs plugin.json=${PLUGIN_VER}" >&2
             exit 1

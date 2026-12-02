@@ -435,11 +435,15 @@ try {
 
         if (Test-Path -LiteralPath $SourceManifestPath) {
             $srcManifest = Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $srcName = [string]$srcManifest.name
+            if ($srcName -ne "agyrs") {
+                throw "Plugin name mismatch: $SourceManifestPath has name '$srcName' (expected 'agyrs')."
+            }
             $srcVer = [string]$srcManifest.version
             if ($cargoVer -ne $srcVer) {
                 throw "Version mismatch: Cargo.toml has '$cargoVer' but $SourceManifestPath has '$srcVer'. Align both before syncing."
             }
-            Write-Host "==> Verified Cargo.toml & plugin/plugin.json version alignment ($cargoVer)" -ForegroundColor Cyan
+            Write-Host "==> Verified Cargo.toml & plugin/plugin.json identity & version alignment ($srcName $cargoVer)" -ForegroundColor Cyan
         }
     }
 

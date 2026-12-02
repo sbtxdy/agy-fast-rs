@@ -10,7 +10,7 @@
 
 - **并发与容量硬上限**（SSOT 见 `crates/agyrs-shell/src/shared/limits.rs`）：前台最大并发 `4`（严格 FIFO）；显式后台作业上限 `16`；活跃执行进程总上限 `32`；保留作业历史上限 `32` 条且会话转存上限 `256 MiB`。
 - **时间与生命周期预算**：默认前台等待 `45,000 ms`；单命令默认超时 `60,000 ms`（显式范围 `1,000`–`3,600,000 ms`，显式后台默认无超时）；单批 `exec_batch` 支持 `1`–`8` 项。
-- **语义唯一性**：`timed_out: true` 仅用于生命周期到点被强杀；达到 `foreground_wait_ms` 移交后台或取消移交时 `timed_out` 恒为 `false`。
+- **语义唯一性**：`timed_out: true` 仅用于生命周期到点被强杀或启动前排队/探测超时；达到 `foreground_wait_ms` 移交后台或取消移交时 `timed_out` 恒为 `false`。
 
 ## 3. 核心使用场景（Scenarios）
 
@@ -26,9 +26,10 @@
 - [x] **前置参数校验与 `cwd` 必填检查**：
   - `session::validate::tests::validates_execute_request_rejects_invalid_inputs_before_launch`
   - `session::admission::tests::enforces_cwd_required_for_omitted_and_relative_paths`
-- [x] **前台完成、超时移交、一次性超时强杀与关闭竞态原子保护**：
+- [x] **前台完成、超时移交、高并发冷启/超时结算竞态、一次性超时强杀与关闭竞态原子保护**：
   - `session::service::tests::real_git_bash_foreground_completion_and_timeout_handoff`
   - `session::service::tests::real_git_bash_one_shot_kills_at_timeout_without_handoff`
+  - `session::service::tests::real_git_bash_high_concurrency_cold_start_and_timeout_settlement`
   - `session::foreground::tests::settle_foreground_handoff_during_close_stops_process_discards_job_and_returns_server_closed`
   - `session::foreground_queue::tests::acquire_foreground_slot_skips_recheck_only_when_verified_and_unqueued`
   - `session::service::tests::service_close_stops_in_flight_foreground_and_background_jobs`

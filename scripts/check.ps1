@@ -7,7 +7,9 @@ param(
     [Parameter(Position = 1)]
     [string]$Crate = "",
 
-    [switch]$WithE2e
+    [switch]$WithE2e,
+
+    [switch]$SkipWslTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -92,8 +94,18 @@ try {
                 Invoke-Step "L3 release build" { cargo build --release }
                 Invoke-Step "L3 code engine black-box E2E (S1-S11)" { node tests/run-blackbox-stress.mjs }
                 Invoke-Step "L3 Windows shell engine black-box E2E (15 cases)" {
-                    $env:AGYRS_SHELL_BIN = "./target/release/agyrs-shell.exe"
-                    node --test tests/shell-blackbox/run.mjs
+                    $prevShellBin = $env:AGYRS_SHELL_BIN
+                    $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
+                    try {
+                        $env:AGYRS_SHELL_BIN = "./target/release/agyrs-shell.exe"
+                        if ($SkipWslTests) {
+                            $env:AGYRS_SHELL_SKIP_WSL_TESTS = "1"
+                        }
+                        node --test tests/shell-blackbox/run.mjs
+                    } finally {
+                        if ($null -eq $prevShellBin) { Remove-Item Env:AGYRS_SHELL_BIN -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_BIN = $prevShellBin }
+                        if ($null -eq $prevSkipWsl) { Remove-Item Env:AGYRS_SHELL_SKIP_WSL_TESTS -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_SKIP_WSL_TESTS = $prevSkipWsl }
+                    }
                 }
             }
         }

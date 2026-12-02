@@ -45,7 +45,7 @@
   - 当宿主环境未设置非空 `LANG` 且未设置非空 `LC_ALL` 时，默认向子进程注入 `LANG=C.UTF-8`（尊重宿主已有非空设置），确保非登录 Bash 下中文文本统计、正则与路径报错按 UTF-8 处理。
 - **并发、超时与生命周期硬上限**（SSOT 见 `src/shared/limits.rs`）：
   - 前台并发 `MAX_CONCURRENCY = 4`（严格 FIFO）；显式后台 `MAX_BACKGROUND_JOBS = 16`；活动执行总计 `MAX_ACTIVE_PROCESSES = 32`。
-  - 前台预算 `FOREGROUND_MS = 45_000`；命令生命周期 `1_000`–`3_600_000` ms（默认前台 `60_000` ms，显式后台无上限）；移交后台复用同一句柄，仅清除默认超时、保留显式剩余超时。`timed_out: true` 严格仅表示命令因生命周期超时被强杀；达到 `foreground_wait_ms` 移交后台（`still_running: true`）及取消/强杀失败移交时 `timed_out` 为 `false`（在 `compact: true` 下省略）。
+  - 前台预算 `FOREGROUND_MS = 45_000`；命令生命周期 `1_000`–`3_600_000` ms（默认前台 `60_000` ms，显式后台无上限）；移交后台复用同一句柄，仅清除默认超时、保留显式剩余超时。`timed_out: true` 表示生命周期超时强杀或启动前排队/探测超时；达到 `foreground_wait_ms` 移交后台（`still_running: true`）及取消/强杀失败移交时 `timed_out` 为 `false`（在 `compact: true` 下省略）。
   - `stdin` 上限 1 MiB UTF-8，写完即关闭。
   - 只有生命周期到点、显式 `job_kill` 或客户端断连/服务退出才终止整棵进程树；自然退出的直接 shell 若确认 Windows `CommandJob` 或 WSL scope 仍有存活后代，继续计入 `job_list.active_total`（Windows 历史项按需探测、WSL 历史项凭 guard 正常退出确认停止并按需刷新），并在历史淘汰后保留 `evicted_controls` 控制句柄（无后台轮询）：后代自然清空时在查询/结算入口惰性回收，仍存活者交由显式 `job_kill`、会话关闭 `close()` 或进程级 `ServerJob` 回收。
 
@@ -53,7 +53,7 @@
 
 ## 4. 输出通道、编码与 4 KiB 首屏预算
 
-- 单流内存保留 `CHANNEL_MEMORY_CAP_BYTES = 512 KiB` 头部 + 环形真尾 + `SPILL_CAP_BYTES = 64 MiB` 磁盘转存（64 KiB 缓冲写，会话保留转存上限 `256 MiB`，全局 GC 上限 `512 MiB`）；`OUTPUT_CAP_BYTES = 64 KiB` 作为单流 API 预览/分页与 GB18030 / Auto-GB 行首回溯对齐上限。
+- 单流内存保留 `CHANNEL_MEMORY_CAP_BYTES = 512 KiB` 头部 + 环形真尾 + `SPILL_CAP_BYTES = 64 MiB` 磁盘转存（64 KiB 缓冲写，会话保留转存上限 `256 MiB`，全局 GC 上限 `512 MiB`；MCP 常驻模式启动时异步触发节流孤儿转存清理，跳过当前进程活跃文件）；`OUTPUT_CAP_BYTES = 64 KiB` 作为单流 API 预览/分页与 GB18030 / Auto-GB 行首回溯对齐上限。
 - 支持 `auto`（UTF-8 优先 + `AGYRS_SHELL_OUTPUT_ENCODING` / Windows ACP 回退）、`gb18030`、`utf-16le`，并保持跨分片 ANSI/OSC 状态机（随机分页经 2 KiB 有界回看恢复）与 GB18030 / Auto-GB 行首回溯对齐；合并流要求两流有效编码一致。
 - 4 KiB 紧凑纯文本模式（`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096` + `AGYRS_SHELL_COMPACT_DEFAULT=1` + `AGYRS_SHELL_STRUCTURED_CONTENT=0`）按实际序列化 UTF-8 JSON 字节检查单条 `exec`、整批 `exec_batch` 与 `job_list` 首屏，超屏自动留档 `log_id` 并附带 `read_hint`：单条常规头尾预览超屏时自动在内存中二分拟合缩减预览预算以整体适配 `<= 4096` 字节首屏，并将 `read_hint` 起点推进到已展示连续开头之后的精确原始字节位置（不重放已展示开头、遇 `preview_overlap` 扣减重叠尾部且永不指向 EOF；若最小拟合预算仍溢出则回退 `0`）；无连续原始开头的模式（行过滤/`tail_lines`、`tail_bytes`、`omit_passing_output`）以及超屏留档的未截断短流保持从 `0`（或尾部匹配行首 `clipped_line_start`）起读；`read_hint` 的建议翻页大小（`options.tail_bytes`）对已落定合法 UTF-8 与 UTF-16LE 流基于前 4 KiB 采样实测 JSON 转义密度叠加 8% 安全余量（单流上限 `3072` 字节）估算，对未落定流、单字节未对齐 UTF-16LE 或非 UTF-8 流回退保守 2 倍估算。其中 `exec_batch` 开启 `omit_passing_output: true` 时，干净成功项直接按原始流是否超出预览预算或发生截断判定 `truncated` 并跳过冗余预览渲染，短输出通过项仅留 `log_id`、省略冗余 `read_hint`（超屏留档时仍维护 `success_log_summary`）。
 - 作业历史上限 32 条。

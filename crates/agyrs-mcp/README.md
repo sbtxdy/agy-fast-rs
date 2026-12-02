@@ -4,7 +4,7 @@
 
 ## 职责边界
 - 通过单一工具注册表 `TOOL_SPECS` 显式串接各业务 crate 与 `TreeSitterAstAnalyzer`，守卫 MCP Schema、CLI 帮助与解析四处防漂移。
-- 负责 stdio NDJSON 帧收发、调用超时与热工作区引擎挂载；退出前必须刷新 stdio 并立即 `std::process::exit(...)`。
+- 负责 stdio NDJSON / `Content-Length` 帧收发、调用超时与热工作区引擎挂载；退出前必须刷新 stdio 并立即 `std::process::exit(...)`。
 
 ## 对外入口（`src/main.rs`）
 - 无库导出（纯 `bin` crate）；对外暴露 `agyrs` 二进制的 MCP 服务模式及 `search` / `outline` / `apply` / `diff-impact` / `dep-graph` / `verify` / `snapshot` / `session-start` 子命令。

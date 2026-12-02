@@ -35,9 +35,9 @@
 - **按需正向扫图、焦点环路与无死锁缓存**：`direction: "deps"` 仅解析前向可达子图；Tarjan SCC 环路检测严格限定在焦点相关范围内（`rdeps` 模式不输出无关环），且 `## Focus Nodes` 永远排在 `## Cycles` 之前；全局 Rayon 线程池内并发访问缓存无死锁。
   - 挂钩测试：`agyrs-analyze::tests::dep_graph::tarjan_scc_identifies_cycles_and_singletons`、`agyrs-analyze::tests::dep_graph::dep_graph_handles_ts_cycles_paths_depth_and_external_deps`、`agyrs-analyze::tests::dep_graph_ext::dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycles`、`agyrs-analyze::tests::dep_graph_ext::dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles`、`agyrs-analyze::dep_graph::cache::tests::concurrent_dep_graph_cached_on_global_rayon_pool_never_deadlocks`、`node tests/run-blackbox-stress.mjs`（`S9`、`S10`）
 
-### 共享跨仓库保护
-- **外部绝对路径推断与跨仓混传拦截**：所有目标路径均为 `base_cwd` 外部绝对路径时，通过 `infer_common_existing_dir` 安全推断目标仓库根（拒绝根目录/HOME/Temp），混传多个不同仓库路径时明确报错提示 `Pass 'cwd' pointing to the target repository root.`。
-  - 挂钩测试：`agyrs-analyze::tests::dep_graph_ext::dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agyrs-analyze::tests::diff_impact_new::diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agyrs-analyze::tests::diff_impact::diff_impact_request_enforces_constraints_and_runs_typed_request`、`node tests/run-blackbox-stress.mjs`（`S10`）
+### 共享跨仓库保护与严格参数校验
+- **外部绝对路径推断、跨仓混传拦截与未知键/类型校验**：所有目标路径均为 `base_cwd` 外部绝对路径时，通过 `infer_common_existing_dir` 安全推断目标仓库根（拒绝根目录/HOME/Temp），混传多个不同仓库路径时明确报错提示 `Pass 'cwd' pointing to the target repository root.`；`diff_impact` 与 `dep_graph` 均严格拦截未知参数键（带拼写建议，放行 `toolSummary`）与错误标量类型。
+  - 挂钩测试：`agyrs-analyze::tests::dep_graph_ext::dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agyrs-analyze::tests::diff_impact_new::diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo`、`agyrs-analyze::tests::diff_impact::diff_impact_request_enforces_constraints_and_runs_typed_request`、`agyrs-analyze::diff_impact::strict_arg_tests::diff_impact_rejects_unknown_keys_and_bad_types`、`agyrs-analyze::dep_graph::strict_arg_tests::dep_graph_rejects_unknown_keys_and_bad_types`、`node tests/run-blackbox-stress.mjs`（`S10`）
 
 ## 5. 明确不做什么（Non-Goals）
 

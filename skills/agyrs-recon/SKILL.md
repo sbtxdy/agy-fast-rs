@@ -42,7 +42,7 @@ Copy this single-call `batch_search` template to map module directories, candida
 
 ```json
 {
-  "cwd": "/abs/path/to/repo",
+  "cwd": "/abs/path/to/repo", // e.g. "D:/projects/repo" on Windows
   "queries": [
     { "type": "glob", "pattern": "*", "kind": "directory", "maxDepth": 2 },
     { "type": "glob", "pattern": "**/*.rs", "withStats": true },
