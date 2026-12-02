@@ -524,7 +524,7 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     fs::write(&file_a, "export const a = 99;\n").expect("mutate a");
     fs::write(&file_b, "export const b = 99;\n").expect("mutate b");
 
-    let cas = verify_plans_unchanged_on_disk(plans);
+    let cas = verify_plans_unchanged_on_disk(plans, &Default::default());
     assert_eq!(cas.stale_count, 2);
     assert_eq!(
         cas.errors.len(),

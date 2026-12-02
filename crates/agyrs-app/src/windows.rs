@@ -2,7 +2,10 @@
 use crate::options::Options;
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
-use agyrs_mcp::cli::{CliOutcome, is_cli_subcommand, run_apply_with_services, run_cli_subcommand};
+use agyrs_mcp::cli::{
+    CliOutcome, is_cli_subcommand, run_apply_with_services, run_cli_subcommand,
+    run_verify_with_services,
+};
 use agyrs_mcp::edit_services::EditServices;
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
 use agyrs_shell::cli::{CliAction, run_cli_as};
@@ -155,14 +158,22 @@ pub fn run(args: Vec<String>) -> ! {
         usage(format!("'{sub}' belongs to the code engine."));
     }
     let runtime = build_cli_runtime();
-    let result = if sub == "apply" {
+    let result = if sub == "apply" || sub == "verify" {
         runtime.block_on(async {
-            let execution = ExecutionService::with_config(Default::default());
+            let execution =
+                ExecutionService::with_config(agyrs_shell::session::ExecutionServiceConfig {
+                    one_shot: true,
+                    ..Default::default()
+                });
             // A short-lived CLI cannot return a session log for later MCP requests. When IPC
             // forwards the call, the resident host supplies its own retention settings.
             let services =
                 EditServices::windows(Arc::clone(&execution), registry.can_execute(), false);
-            let result = run_apply_with_services(&options.args, None, &services).await;
+            let result = if sub == "apply" {
+                run_apply_with_services(&options.args, None, &services).await
+            } else {
+                run_verify_with_services(&options.args, &services).await
+            };
             execution.close().await;
             result
         })

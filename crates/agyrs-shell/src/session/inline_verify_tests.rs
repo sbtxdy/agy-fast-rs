@@ -144,3 +144,38 @@ async fn verify_queue_deadline_and_cancellation_stop_the_owned_tree() {
     assert!(svc.running_pids().is_empty());
     std::fs::remove_dir_all(dir).expect("remove test directory");
 }
+
+#[tokio::test]
+async fn standalone_verify_records_its_own_audit_source_without_retaining_an_unreachable_log() {
+    let dir = std::env::temp_dir().join(format!("agyrs-verify-cli-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("private test directory");
+    let svc = test_service(&dir);
+    let mut req = request(&dir, "echo passed", Duration::from_secs(10));
+    req.retain_log = false;
+    let out = svc
+        .execute_standalone_verify_with_decoder(req, CancellationToken::new(), |bytes, _, _| {
+            String::from_utf8_lossy(bytes).into_owned()
+        })
+        .await;
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert_eq!(out.stdout.trim(), "passed");
+    assert!(out.log_id.is_none());
+    assert!(svc.list_resource_log_handles().is_empty());
+    svc.close().await;
+    let rows = std::fs::read_to_string(dir.join("audit.jsonl")).expect("flushed audit");
+    let phases = rows
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).expect("audit row");
+            assert_eq!(row["tool"], "verify");
+            row["phase"].as_str().expect("phase").to_owned()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        phases,
+        ["start".to_owned(), "finish".to_owned()]
+            .into_iter()
+            .collect()
+    );
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}

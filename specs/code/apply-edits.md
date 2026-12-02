@@ -42,8 +42,8 @@
 - **内联校验注入与续读**：会话的 `VerifyRunner` 接收命令、已解析工作目录、从请求到达起计的截止时间和渲染预算。跨平台独立调用使用本地校验器。两条路径共用压噪规则，进程清理结束后处理回滚。当 `log_read` 已启用，捕获或首屏渲染截断、或执行超时，结果才附上留存的 `log_id`。响应正文包含句柄，结构化结果包含 `log_id`、`timed_out` 和 `exit_code`。
   - 挂钩测试：`agyrs-edits::tests::verify_runner::injected_runner_obeys_rollback_and_exposes_only_reachable_clipped_logs`、`agyrs-edits::tests::verify_runner::expired_request_skips_local_spawn_and_rolls_back`、`node tests/unified-blackbox.mjs`。
 
-- **执行权限与文件锁归因**：工具面隐藏全部执行工具时，MCP、CLI 和 IPC 服务端在写入前拒绝带 `verify` 或 `verifyCwd` 的请求，返回 `[effects: none]`。预演仅按原规则校验参数。持续的 Windows 共享锁错误只查询实际失败的现存文件，正文与 `structuredContent.file_locks` 给出占用进程名、PID 和匹配的会话 `job_id`。无占用者或查询失败时保留 OS 错误。
-  - 挂钩测试：`agyrs-edits::tests::verify_runner::disabled_execution_rejects_string_object_and_cwd_before_writing`、`agyrs-edits::tests::verify_runner::sharing_failures_identify_the_locked_file_in_planning_and_parallel_commit`、`node tests/unified-blackbox.mjs`。
+- **执行权限与文件锁归因**：工具面隐藏全部执行工具时，MCP、CLI 和 IPC 服务端在写入前拒绝带 `verify` 或 `verifyCwd` 的请求，返回 `[effects: none]`。预演仅按原规则校验参数。规划、CAS 二次读取与提交遇到的持续 Windows 共享锁错误只查询实际失败的现存文件，正文与 `structuredContent.file_locks` 给出占用进程名、PID 和匹配的会话 `job_id`。无占用者或查询失败时保留 OS 错误。
+  - 挂钩测试：`agyrs-edits::tests::verify_runner::disabled_execution_rejects_string_object_and_cwd_before_writing`、`agyrs-edits::tests::verify_runner::sharing_failures_identify_the_locked_file_in_planning_and_parallel_commit`、`agyrs-edits::tests::windows_locking::cas_reread_attributes_locks_acquired_after_planning_on_rename_source_or_destination`、`node tests/unified-blackbox.mjs`。
 
 ## 5. 明确不做什么（Non-Goals）
 

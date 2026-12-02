@@ -306,7 +306,7 @@ async fn run_transaction(
             }
         };
 
-        let cas = verify_plans_unchanged_on_disk(active_plans);
+        let cas = verify_plans_unchanged_on_disk(active_plans, conflicts);
         if cas.stale_count > 0 {
             if !batch.best_effort {
                 return format_abort_result(&cas.errors, false, max_bytes);

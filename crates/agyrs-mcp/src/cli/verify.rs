@@ -6,13 +6,21 @@ use super::options::{
     CLI_MAX_BYTES_CEILING, join_shell_tokens, parse_int_flag, resolve_cli_cwd, split_flag,
     take_value,
 };
+use crate::edit_services::EditServices;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
     resolve_inline_max_bytes,
 };
-use agyrs_verify::{StandaloneVerifyConfig, run_standalone_verify};
+use agyrs_verify::StandaloneVerifyConfig;
 
 pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOutcome> {
+    run_verify_cli_with_services(args, &EditServices::default()).await
+}
+
+pub(super) async fn run_verify_cli_with_services(
+    args: &[String],
+    services: &EditServices,
+) -> Result<CliOutcome, CliOutcome> {
     let mut cwd: Option<String> = None;
     let mut timeout_sec = DEFAULT_VERIFY_TIMEOUT_SEC;
     let mut max_chars = DEFAULT_VERIFY_MAX_CHARS;
@@ -79,15 +87,16 @@ pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOut
             .min(CLI_MAX_BYTES_CEILING);
     }
 
-    let out = run_standalone_verify(
-        &command,
-        &base_cwd,
-        StandaloneVerifyConfig {
-            timeout_sec,
-            max_chars,
-            max_bytes,
-        },
-    )
-    .await;
+    let out = services
+        .standalone_verify(
+            &command,
+            &base_cwd,
+            StandaloneVerifyConfig {
+                timeout_sec,
+                max_chars,
+                max_bytes,
+            },
+        )
+        .await;
     Ok(CliOutcome::from_tool_output(out))
 }

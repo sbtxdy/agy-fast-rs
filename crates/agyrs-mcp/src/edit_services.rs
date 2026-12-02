@@ -108,6 +108,40 @@ impl EditServices {
         .await
     }
 
+    pub(crate) async fn standalone_verify(
+        &self,
+        command: &str,
+        cwd: &Path,
+        config: agyrs_verify::StandaloneVerifyConfig,
+    ) -> ToolOutput {
+        #[cfg(windows)]
+        if let Some(runner) = &self.runner {
+            return agyrs_verify::runner::run_standalone_verify_with(
+                command,
+                cwd,
+                config,
+                async |command, cwd, timeout_ms, max_bytes| {
+                    runner
+                        .execute(
+                            agyrs_edits::VerifyRequest {
+                                command,
+                                cwd,
+                                deadline: Instant::now()
+                                    + std::time::Duration::from_millis(timeout_ms),
+                                max_bytes,
+                                retain_log: false,
+                            },
+                            true,
+                        )
+                        .await
+                        .executed
+                },
+            )
+            .await;
+        }
+        agyrs_verify::run_standalone_verify(command, cwd, config).await
+    }
+
     pub(crate) async fn apply_request(
         &self,
         request: ApplyEditsRequest,
@@ -170,40 +204,53 @@ impl agyrs_edits::VerifyRunner for SessionVerify {
         req: agyrs_edits::VerifyRequest<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = agyrs_edits::VerifyResult> + Send + 'a>>
     {
-        Box::pin(async move {
-            let started = Instant::now();
-            let capture = self
-                .execution
-                .execute_inline_verify_with_decoder(
-                    agyrs_shell::session::InlineVerifyRequest {
-                        command: req.command.to_owned(),
-                        cwd: req.cwd.to_owned(),
-                        deadline: req.deadline,
-                        capture_bytes: agyrs_verify::VERIFY_MAX_CAPTURE_BYTES,
-                        retain_log: req.retain_log,
-                    },
-                    self.cancel.clone(),
-                    agyrs_core::process::decode_process_segment,
-                )
-                .await;
-            let output = agyrs_core::process::ExecOutput {
-                exit_code: capture.exit_code,
-                stdout: capture.stdout,
-                stderr: capture.stderr,
-                timed_out: capture.timed_out,
-                error: capture.error,
-            };
-            agyrs_edits::VerifyResult {
-                executed: agyrs_verify::prepare_executed_verify(
-                    req.command,
-                    output,
-                    started.elapsed().as_millis(),
-                    req.max_bytes,
-                ),
-                log_id: capture.log_id,
-                capture_truncated: capture.capture_truncated,
-            }
-        })
+        Box::pin(self.execute(req, false))
+    }
+}
+
+#[cfg(windows)]
+impl SessionVerify {
+    async fn execute(
+        &self,
+        req: agyrs_edits::VerifyRequest<'_>,
+        standalone: bool,
+    ) -> agyrs_edits::VerifyResult {
+        let started = Instant::now();
+        let launch = agyrs_shell::session::InlineVerifyRequest {
+            command: req.command.to_owned(),
+            cwd: req.cwd.to_owned(),
+            deadline: req.deadline,
+            capture_bytes: agyrs_verify::VERIFY_MAX_CAPTURE_BYTES,
+            retain_log: req.retain_log,
+        };
+        let cancel = self.cancel.clone();
+        let decode = agyrs_core::process::decode_process_segment;
+        let capture = if standalone {
+            self.execution
+                .execute_standalone_verify_with_decoder(launch, cancel, decode)
+                .await
+        } else {
+            self.execution
+                .execute_inline_verify_with_decoder(launch, cancel, decode)
+                .await
+        };
+        let output = agyrs_core::process::ExecOutput {
+            exit_code: capture.exit_code,
+            stdout: capture.stdout,
+            stderr: capture.stderr,
+            timed_out: capture.timed_out,
+            error: capture.error,
+        };
+        agyrs_edits::VerifyResult {
+            executed: agyrs_verify::prepare_executed_verify(
+                req.command,
+                output,
+                started.elapsed().as_millis(),
+                req.max_bytes,
+            ),
+            log_id: capture.log_id,
+            capture_truncated: capture.capture_truncated,
+        }
     }
 }
 

@@ -109,22 +109,47 @@ impl ExecutionService {
         cancel: CancellationToken,
         decode: fn(&[u8], bool, bool) -> String,
     ) -> InlineVerifyOutput {
+        self.execute_verification(req, cancel, decode, "apply_edits.verify")
+            .await
+    }
+
+    /// Run a standalone CLI verification with its own audit source and the same process owner.
+    pub async fn execute_standalone_verify_with_decoder(
+        self: &Arc<Self>,
+        req: InlineVerifyRequest,
+        cancel: CancellationToken,
+        decode: fn(&[u8], bool, bool) -> String,
+    ) -> InlineVerifyOutput {
+        self.execute_verification(req, cancel, decode, "verify")
+            .await
+    }
+
+    async fn execute_verification(
+        self: &Arc<Self>,
+        req: InlineVerifyRequest,
+        cancel: CancellationToken,
+        decode: PreviewDecoder,
+        audit_tool: &'static str,
+    ) -> InlineVerifyOutput {
         let operation = cancel.child_token();
         let _cancel_on_drop = operation.clone().drop_guard();
         let service = Arc::clone(self);
-        match tokio::spawn(async move { service.run_inline_verify(req, operation, decode).await })
-            .await
+        match tokio::spawn(
+            async move { service.run_verify(req, operation, decode, audit_tool).await },
+        )
+        .await
         {
             Ok(output) => output,
             Err(error) => InlineVerifyOutput::failure(error.to_string()),
         }
     }
 
-    async fn run_inline_verify(
+    async fn run_verify(
         &self,
         req: InlineVerifyRequest,
         cancel: CancellationToken,
         decode: PreviewDecoder,
+        audit_tool: &'static str,
     ) -> InlineVerifyOutput {
         let _permit = match self
             .verify_slots
@@ -175,7 +200,7 @@ impl ExecutionService {
         let cwd = req.cwd.to_string_lossy().into_owned();
         let mut audit =
             build_exec_audit(&audit_id, Runtime::Bash, Some(&cwd), &req.command, "start");
-        audit.tool = Some("apply_edits.verify".into());
+        audit.tool = Some(audit_tool.into());
         if bash.is_none() {
             audit.shell = Some("cmd".into());
         }

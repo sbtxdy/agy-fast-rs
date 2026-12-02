@@ -33,7 +33,7 @@ fn cas_conflict_detection_blocks_stale_disk_writes() {
     // Externally mutate the file on disk between Phase 1 planning and Phase 2 CAS verification.
     fs::write(&file, "version = 9\n").expect("external write");
 
-    let cas = verify_plans_unchanged_on_disk(plans);
+    let cas = verify_plans_unchanged_on_disk(plans, &Default::default());
     assert_eq!(cas.stale_count, 1);
     assert!(cas.fresh_plans.is_empty());
     assert!(

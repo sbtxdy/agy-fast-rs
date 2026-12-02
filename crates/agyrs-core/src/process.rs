@@ -447,8 +447,11 @@ where
     G: Fn(&str) -> Option<String>,
     F: Fn(&Path) -> bool,
 {
-    // 1. Explicit AGYRS_SHELL_BASH override (aligned with agyrs-shell)
-    if let Some(raw_env) = get_env("AGYRS_SHELL_BASH") {
+    // 1. The canonical Bash setting takes precedence; a blank value falls back to the legacy alias.
+    let configured = ["AGYRS_BASH", "AGYRS_SHELL_BASH"]
+        .into_iter()
+        .find_map(|name| get_env(name).filter(|value| !value.trim().is_empty()));
+    if let Some(raw_env) = configured {
         let cleaned = clean_env_override_path(&raw_env);
         if !cleaned.is_empty() {
             let candidate = PathBuf::from(&cleaned);
@@ -1018,6 +1021,24 @@ mod tests {
             found1,
             Some(PathBuf::from(r"D:\CustomGit\usr\bin\bash.exe"))
         );
+
+        for (canonical, expected) in [
+            (r#""D:\NewGit\bin\bash.exe""#, r"D:\NewGit\bin\bash.exe"),
+            ("  ", r"D:\CustomGit\usr\bin\bash.exe"),
+            (
+                r"D:\missing\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+            ),
+        ] {
+            let mut env = env1.clone();
+            env.insert("AGYRS_BASH", canonical);
+            let actual = find_windows_git_bash_in(
+                |name| env.get(name).map(|v| (*v).to_owned()),
+                &[],
+                |p| files1.contains(&norm(p)) || p == Path::new(r"D:\NewGit\bin\bash.exe"),
+            );
+            assert_eq!(actual.as_deref(), Some(Path::new(expected)));
+        }
 
         // 2. Standard install prefers `usr\bin\bash.exe` before `bin\bash.exe`.
         let env2: HashMap<&str, &str> = HashMap::from([("ProgramFiles", r"C:\Program Files")]);

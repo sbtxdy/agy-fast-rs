@@ -25,6 +25,8 @@
 - `apply_edits` 的内联验证独享一个执行名额，入场采用调用方传入的绝对截止时间。启动、超时、取消及关闭共用 Windows Job Object，回收整棵树后再交回事务处理。原始两路输出分别按常规额度转存，内存摘要每路最多 8 MiB，命令的 start 事件只记一次。
   - `session::inline_verify::tests::verify_bypasses_foreground_queue_and_pages_original_failure_once`
   - `session::inline_verify::tests::verify_queue_deadline_and_cancellation_stop_the_owned_tree`
+  - 独立 `agyrs verify` 使用相同执行器，审计事件的工具名为 `verify`。见 `session::inline_verify::tests::standalone_verify_records_its_own_audit_source_without_retaining_an_unreachable_log`。
+  - `node --test tests/unified-blackbox.mjs` 在统一 MCP 会话核对超过 8 MiB 的逐页 SHA-256、唯一启动记录与后台作业状态，检查两种回滚开关在超时和取消时的文件内容与父子 PID，另测真实锁归属和 EOF 的两秒回收。
 - 文件锁归属通过会话 Job Object 查询 PID。最近 32 个被淘汰的日志仅保留句柄与两路字节范围，读取时返回可区分的 `LOG_NOT_FOUND` 原因。
   - `jobs::registry::tests::enforces_background_and_active_quotas_while_allowing_foreground_handoff`
   - `jobs::registry::tests::evicts_oldest_retained_jobs_logs_and_enforces_spill_budget`
