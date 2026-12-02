@@ -238,6 +238,15 @@ fn redacts_assignments_options_and_ambiguous_cli_operands() {
 fn preserves_ordinary_commands_paths_sql_and_public_config_values() {
     let safe_cases = [
         ("git status --short", "bash"),
+        ("curl -X POST https://api.example.test/v1/items", "bash"),
+        (
+            "curl -sSX DELETE https://api.example.test/v1/items/1",
+            "bash",
+        ),
+        (
+            "curl -X PUT -H 'Content-Type: application/json' https://api.example.test",
+            "bash",
+        ),
         ("docker ps -a", "bash"),
         ("curl https://example.test/status", "bash"),
         (

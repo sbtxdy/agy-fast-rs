@@ -204,14 +204,18 @@ impl CommandJob {
         if pid == 0 {
             return Some(false);
         }
-        let proc_handle = open_process_query(pid)?;
-        let mut in_job = 0i32;
-        // SAFETY: Both `proc_handle` and `self.handle` are valid owned handles.
-        let ok = unsafe { IsProcessInJob(proc_handle.as_raw(), self.handle.as_raw(), &mut in_job) };
-        if ok == 0 {
-            return None;
+        if let Some(proc_handle) = open_process_query(pid) {
+            let mut in_job = 0i32;
+            // SAFETY: Both `proc_handle` and `self.handle` are valid owned handles.
+            let ok =
+                unsafe { IsProcessInJob(proc_handle.as_raw(), self.handle.as_raw(), &mut in_job) };
+            if ok != 0 {
+                return Some(in_job != 0);
+            }
         }
-        Some(in_job != 0)
+        // Fallback when `OpenProcess` is denied (e.g. elevated/SYSTEM port owner):
+        // querying our own Job Object's exact PID list requires no permissions on `pid`.
+        self.job_pids().ok().map(|pids| pids.contains(&pid))
     }
 
     /// Force-terminates every process in this job via `TerminateJobObject`.

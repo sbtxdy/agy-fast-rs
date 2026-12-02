@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 const WINDOWS_FILE_LOCK_HINT: &str =
     " (Windows file lock suspected; inspect holding processes via file_locks before retrying)";
-const WINDOWS_SHARING_RETRY_ATTEMPTS: usize = 4;
+const WINDOWS_SHARING_RETRY_ATTEMPTS: usize = 5;
 const WINDOWS_SHARING_RETRY_BASE_MS: u64 = 5;
 
 #[derive(Debug)]

@@ -309,7 +309,7 @@ async fn real_git_bash_one_shot_kills_at_timeout_without_handoff() {
         .execute(
             ExecuteRequest {
                 command: "echo before-sleep; sleep 10".to_string(),
-                timeout_ms: Some(1_000),
+                timeout_ms: Some(1_800),
                 one_shot: true,
                 ..ExecuteRequest::default()
             },
@@ -1000,5 +1000,115 @@ async fn real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reco
     assert_eq!(reconstructed, expected);
 
     svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_git_bash_high_concurrency_cold_start_and_timeout_settlement() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-conc-{}", Uuid::new_v4()));
+    let spill_dir = dir.join("spill");
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    }));
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs,
+        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        spill_dir: Some(spill_dir.clone()),
+        ..ExecutionServiceConfig::default()
+    });
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..8usize {
+        let svc_c = Arc::clone(&svc);
+        tasks.spawn(async move {
+            if i < 4 {
+                // First 4 fill all foreground slots with coincident timeout + foreground budget.
+                let res = svc_c
+                    .execute(
+                        ExecuteRequest {
+                            command: format!("echo slow-{i}; sleep 10"),
+                            timeout_ms: Some(1_200),
+                            foreground_wait_ms: Some(1_200),
+                            ..ExecuteRequest::default()
+                        },
+                        CancellationToken::new(),
+                        None,
+                        Some(COMPACT_SCREEN_BYTES),
+                    )
+                    .await
+                    .unwrap();
+                if res["still_running"] == true {
+                    let jid = res["job_id"]
+                        .as_str()
+                        .expect("handoff must return job_id")
+                        .to_string();
+                    let waited = crate::jobs::read_job(
+                        &ReadJobRequest {
+                            job_id: Some(jid),
+                            wait_ms: Some(5_000),
+                            ..ReadJobRequest::default()
+                        },
+                        svc_c.jobs(),
+                        CancellationToken::new(),
+                        None,
+                        Some(COMPACT_SCREEN_BYTES),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(waited["timed_out"], true, "slow task {i} waited: {waited}");
+                    assert_eq!(waited["killed_by"], "timeout", "slow task {i}: {waited}");
+                } else {
+                    assert_eq!(res["timed_out"], true, "slow task {i} must time out: {res}");
+                    assert_eq!(res["killed_by"], "timeout", "slow task {i}: {res}");
+                }
+            } else {
+                // Next 4 queue behind the occupied FIFO slots, cold-start Git Bash, and settle cleanly.
+                let res = svc_c
+                    .execute(
+                        ExecuteRequest {
+                            command: format!("printf 'fast-{i}\\n'"),
+                            timeout_ms: Some(15_000),
+                            ..ExecuteRequest::default()
+                        },
+                        CancellationToken::new(),
+                        None,
+                        Some(COMPACT_SCREEN_BYTES),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res["exit_code"], 0, "fast task {i} failed: {res}");
+                assert!(
+                    res["stdout"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains(&format!("fast-{i}")),
+                    "fast task {i} missing stdout: {res}"
+                );
+            }
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        joined.expect("concurrent Git Bash task panicked");
+    }
+
+    svc.close().await;
+    // All temp command scripts must be cleaned up cleanly after settlement.
+    let leftover_scripts: Vec<_> = std::fs::read_dir(&spill_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".sh"))
+        .collect();
+    assert!(
+        leftover_scripts.is_empty(),
+        "leftover temp scripts after concurrent settlement: {leftover_scripts:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

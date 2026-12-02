@@ -44,6 +44,27 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_AUTO_SPILL_GC_MS: AtomicU64 = AtomicU64::new(0);
+const AUTO_SPILL_GC_INTERVAL_MS: u64 = 10 * 60 * 1_000;
+
+fn maybe_spawn_auto_spill_gc() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
+    let prev = LAST_AUTO_SPILL_GC_MS.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < AUTO_SPILL_GC_INTERVAL_MS {
+        return;
+    }
+    if LAST_AUTO_SPILL_GC_MS
+        .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+        rt.spawn_blocking(|| {
+            let _ = crate::output::clean_orphaned_spill_dir();
+        });
+    }
+}
 
 // Process-wide outer Job Object guarding the entire server process. Stored in a `static OnceLock`
 // so dropping an individual `ExecutionService` (e.g. in tests or embedded sessions) never closes
@@ -182,6 +203,9 @@ impl ExecutionService {
 
     /// Construct a new session execution service with explicit registries, limits and workspace.
     pub fn with_config(cfg: ExecutionServiceConfig) -> Arc<Self> {
+        if cfg.spill_dir.is_none() && !cfg.one_shot {
+            maybe_spawn_auto_spill_gc();
+        }
         Arc::new(Self {
             session_id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
             jobs: cfg.jobs,

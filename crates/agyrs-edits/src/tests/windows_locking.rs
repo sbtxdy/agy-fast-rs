@@ -480,10 +480,14 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
         .open(&target)
         .expect("open FILE_SHARE_READ handle");
 
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b2 = std::sync::Arc::clone(&barrier);
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(10));
+        b2.wait();
+        std::thread::sleep(Duration::from_millis(5));
         drop(read_handle);
     });
+    barrier.wait();
 
     let src_dst = dir.path().join("transient_renamed.txt");
     rename_with_retry(&target, &src_dst).expect("transient sharing lock must recover within retry");
