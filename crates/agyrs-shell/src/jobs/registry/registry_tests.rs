@@ -81,6 +81,7 @@ fn test_limits(max_retained_jobs: usize, max_spill: u64) -> RegistryLimits {
         max_background_jobs: 2,
         max_active_processes: 3,
         audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
     }
 }
 

@@ -73,8 +73,7 @@ pub(crate) fn find_matching_read_only_dir<'a>(
     None
 }
 
-const WINDOWS_FILE_LOCK_HINT: &str =
-    " (Windows file lock suspected; inspect holding processes via file_locks before retrying)";
+const WINDOWS_FILE_LOCK_HINT: &str = " (Windows file lock suspected; inspect holding processes via `agyrs-shell file-locks <path> --json` before retrying)";
 const WINDOWS_SHARING_RETRY_ATTEMPTS: usize = 5;
 const WINDOWS_SHARING_RETRY_BASE_MS: u64 = 5;
 

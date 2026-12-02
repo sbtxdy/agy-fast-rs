@@ -19,6 +19,7 @@ use crate::session::service::{
 };
 use crate::session::validate::ExecuteRequest;
 use crate::shared::limits::{EXIT_DRAIN_MS, FOREGROUND_MS, KILL_GRACE_MS};
+use crate::shared::tools::ReachableExits;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -167,6 +168,7 @@ pub(super) struct ForegroundRunOpts {
     pub(super) compact_screen_budget: Option<usize>,
     pub(super) defer_screen_log: bool,
     pub(super) one_shot: bool,
+    pub(super) reachable_exits: ReachableExits,
 }
 
 struct ActiveForeground {
@@ -193,6 +195,7 @@ impl ExecutionService {
                 &call.cancel,
                 call.heartbeat,
                 fg_opts.one_shot,
+                fg_opts.reachable_exits,
             )
             .await
         {
@@ -449,7 +452,7 @@ impl ExecutionService {
             &job,
             admitted,
             req,
-            fg_opts.compact_screen_budget,
+            fg_opts,
             cancelled,
             kill_failed,
         );
@@ -599,7 +602,7 @@ mod tests {
             spill_dir: None,
             stdout_tap: None,
             stderr_tap: None,
-            one_shot: false,
+            reachable_exits: ReachableExits::all_mcp(),
             session_id: None,
             session_close: None,
         })

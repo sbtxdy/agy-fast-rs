@@ -27,13 +27,13 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/shared/mod.rs` | `PACKAGE_NAME` / `PACKAGE_VERSION` 与内嵌 `WSL_PROBE_PY` / `WSL_COMMAND_PY` 导出根 |
+| `src/shared/mod.rs` | `PACKAGE_NAME` / `PACKAGE_VERSION`、编译期构建溯源（`BUILD_GIT_SHA` / `BUILD_GIT_DIRTY` / `BUILD_PROFILE` / `BUILD_TARGET` / `build_info_json`）与内嵌 `WSL_PROBE_PY` / `WSL_COMMAND_PY` 导出根 |
 | `src/shared/limits.rs` | 全部执行/作业/输出/首屏/协议硬限制常量（`FOREGROUND_MS=45000`、`OUTPUT_CAP_BYTES=65536`、`CHANNEL_MEMORY_CAP_BYTES=524288`、`COMPACT_SCREEN_BYTES=4096`、`MAX_RESOURCE_LOG_BYTES=1048576`、`MAX_TAIL_LINES=1000`、`MAX_CONTEXT_LINES=20`、`SPAWN_PATH_CHECK_MS=300`、`ROOTS_CACHE_TTL_MS=3000`、`ROOTS_LIST_CHANGED_CACHE_TTL_MS=60000`、`MAX_MATCHES_CAP=1000`、`MAX_ABORT_TEXT_ITEMS=16` 等） |
 | `src/shared/schemas.rs` | 11 工具严格内联 JSON Schema 唯一真源（无 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`、`additionalProperties: false`），供 Tier 6 MCP (`tools/list`) 与 CLI (`schema`) 无耦合复用 |
 | `src/shared/settings.rs` | 13 个 `AGYRS_SHELL_*` 环境变量目录（含 7 个布尔开关，统一解析器 `parse_bool_str`：`1|true` vs `0|false`） |
 | `src/shared/error_code.rs` | 全部 38 个公开机器可读 `ErrorCode`（`SCREAMING_SNAKE_CASE`） |
 | `src/shared/credentials.rs` | 凭据环境变量名识别与豁免白名单（`TOKEN_EXPIRES_IN`、`TOKEN_TYPE`、`AWS_DEFAULT_OUTPUT` 等） |
-| `src/shared/tools.rs` | 11 个工具名 SSOT、`EAGER_TOOLS`（`exec`/`exec_batch`/`log_read`）、中立 `INSTRUCTIONS`、`ToolFilter`（`--tools`/`--eager-tools` 解析）、工具注解与内嵌 `SKILL.md` 剥离辅助 |
+| `src/shared/tools.rs` | 11 个工具名 SSOT、`EAGER_TOOLS`（`exec`/`exec_batch`/`log_read`）、中立 `INSTRUCTIONS` 与按暴露子集路由的 `instructions_for` / `ReachableExits`、`ToolFilter`（`--tools`/`--eager-tools` 解析）、工具注解与内嵌 `SKILL.md` 剥离辅助 |
 | `src/shared/preview.rs` | UTF-16 码元与 JSON 转义 UTF-8 字节安全裁剪辅助（`clip_utf16` / `clip_json_utf8_bytes` / `json_content_len`） |
 | `src/shared/present.rs` | 统一 JSON 呈现管线 SSOT：紧凑字段裁剪（`compact_object`）、健康 `doctor` 投影（`compact_doctor_json`）、`previewOverlap` 去重、未选空流游标省略、结果/批次/诊断键稳定排序与单次序列化（`present_value` / `present_to_json_string` / `order_outcome_object`）及精确 4 KiB 首屏线长测量（`compact_wire_len` / `exceeds_screen_budget`） |
 | `src/shared/win_path.rs` | 纯词法 Windows / UNC / MSYS2 / WSL 路径分类与拆根折叠 SSOT（`is_network_path`、`is_bare_drive`、`has_drive_prefix`、`has_drive_root_prefix`、`is_root_relative`、`parse_msys_drive_path`、`is_msys_drive_path`、`is_self_contained_windows_cwd`、`is_direct_wsl_cwd`、`split_windows_root`、`collapse_windows_segments`）及 Windows 瞬态文件共享锁退避重试（`is_transient_sharing_error`、`retry_sharing`） |
@@ -144,7 +144,7 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/diag/mod.rs` | `diag` 严格门面重导出根与进程身份缓存 `ServerIdentity`（`pid`/`started_at`/`entry`/`package_version`） |
+| `src/diag/mod.rs` | `diag` 严格门面重导出根与进程身份缓存 `ServerIdentity`（`pid`/`started_at`/`entry`/`package_version`/`git_sha`/`git_dirty`/`build_profile`） |
 | `src/diag/system_checks.rs` | 独立 Windows/宿主校验器、`port_listeners`（含 `netsh` 排除端口段解析）与 `file_locks` 诊断服务 |
 | `src/diag/doctor/mod.rs` | 宿主 `doctor` 主编排（15 项工具清单 `DOCTOR_TOOLS`、`DoctorQuery`、`DoctorReport`、`diagnose_host`）、强刷注册表 `Path` 与紧凑投影委托（`compact_doctor_value`） |
 | `src/diag/doctor/format.rs` | 宿主 `doctor` 人类可读文本报告格式化 |

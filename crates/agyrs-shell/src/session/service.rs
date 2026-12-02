@@ -30,6 +30,7 @@ use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
     EXIT_DRAIN_MS, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_CONCURRENCY,
 };
+use crate::shared::tools::ReachableExits;
 use crate::win32::{ServerJob, suppress_wer_dialogs};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -146,6 +147,7 @@ pub struct ExecutionServiceConfig {
     pub stdout_tap: Option<RawByteTap>,
     pub stderr_tap: Option<RawByteTap>,
     pub one_shot: bool,
+    pub reachable_exits: Option<ReachableExits>,
 }
 
 impl Default for ExecutionServiceConfig {
@@ -161,6 +163,7 @@ impl Default for ExecutionServiceConfig {
             stdout_tap: None,
             stderr_tap: None,
             one_shot: false,
+            reachable_exits: None,
         }
     }
 }
@@ -178,6 +181,7 @@ pub struct ExecutionService {
     stdout_tap: Option<RawByteTap>,
     stderr_tap: Option<RawByteTap>,
     one_shot_default: bool,
+    reachable_exits: ReachableExits,
     pub(super) tracked_handles: TrackedHandles,
 }
 
@@ -206,6 +210,9 @@ impl ExecutionService {
         if cfg.spill_dir.is_none() && !cfg.one_shot {
             maybe_spawn_auto_spill_gc();
         }
+        let reachable_exits = cfg
+            .reachable_exits
+            .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
             session_id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
             jobs: cfg.jobs,
@@ -217,6 +224,7 @@ impl ExecutionService {
             stdout_tap: cfg.stdout_tap,
             stderr_tap: cfg.stderr_tap,
             one_shot_default: cfg.one_shot,
+            reachable_exits,
             tracked_handles: TrackedHandles::new(),
         })
     }
@@ -336,6 +344,7 @@ impl ExecutionService {
                     filter: validated.filter,
                     compact_screen_budget,
                     one_shot,
+                    reachable_exits: self.effective_exits(one_shot),
                     ..ForegroundRunOpts::default()
                 },
             )
@@ -379,6 +388,7 @@ impl ExecutionService {
                 omit_passing_output,
                 compact_screen_budget,
                 defer_screen_log: compact_screen_budget.is_some(),
+                reachable_exits: self.effective_exits(false),
                 ..ForegroundRunOpts::default()
             },
         )
@@ -399,7 +409,7 @@ impl ExecutionService {
             cwd: req.cwd.clone(),
             timeout_ms: req.timeout_ms,
             run_in_background,
-            one_shot: fg_opts.one_shot,
+            reachable_exits: fg_opts.reachable_exits,
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
             session_id: Some(self.session_id),
@@ -460,8 +470,13 @@ impl ExecutionService {
         if !full {
             return None;
         }
+        let tail = if self.reachable_exits.job_kill {
+            "Wait for completion or use job_kill."
+        } else {
+            "Wait for active processes to complete before retrying."
+        };
         let hint = format!(
-            "The session has {total}/{MAX_ACTIVE_PROCESSES} active processes and {running_bg}/{MAX_BACKGROUND_JOBS} background slots in use. Wait for completion or use job_kill."
+            "The session has {total}/{MAX_ACTIVE_PROCESSES} active processes and {running_bg}/{MAX_BACKGROUND_JOBS} background slots in use. {tail}"
         );
         Some(ExecOutcome::failure(ErrorCode::TooManyJobs, hint).with_audit_id(audit_id))
     }
@@ -484,6 +499,14 @@ impl ExecutionService {
         )
     }
 
+    fn effective_exits(&self, one_shot: bool) -> ReachableExits {
+        if one_shot {
+            ReachableExits::cli_only()
+        } else {
+            self.reachable_exits
+        }
+    }
+
     pub(super) fn build_launch_request(
         &self,
         req: &ExecuteRequest,
@@ -500,7 +523,7 @@ impl ExecutionService {
             stdin: req.stdin.clone(),
             login: req.login,
             options: req.options.clone(),
-            one_shot,
+            reachable_exits: self.effective_exits(one_shot),
             session_id: Some(self.session_id),
             session_close: Some(self.shutdown.clone()),
             spill_dir: self.spill_dir.clone(),

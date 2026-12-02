@@ -11,6 +11,7 @@ use crate::exec::{ExecOptions, LaunchRequest, Runtime};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::DEFAULT_PROBE_TIMEOUT_MS;
 use crate::shared::preview::clip_utf16;
+use crate::shared::tools::ReachableExits;
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
@@ -165,7 +166,7 @@ pub(super) async fn diagnose_pwsh_command(
         stdin: Some(which.to_string()),
         login: false,
         options: ExecOptions::default(),
-        one_shot,
+        reachable_exits: ReachableExits::from_one_shot(one_shot),
         session_id: None,
         session_close: Some(cancel.clone()),
         spill_dir: None,

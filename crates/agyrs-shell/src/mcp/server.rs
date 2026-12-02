@@ -3,7 +3,7 @@
 
 use crate::diag::{DiagnosticsTracker, DoctorQuery, build_pid_summary, server_identity};
 use crate::exec::Heartbeat;
-use crate::jobs::ReadJobRequest;
+use crate::jobs::{JobRegistry, ReadJobRequest, RegistryLimits};
 use crate::mcp::progress::McpHeartbeat;
 use crate::mcp::protocol::{McpHandler, PeerHandle, RequestContext, RpcError};
 use crate::mcp::resources::{list_resource_templates, list_resources, read_resource};
@@ -25,10 +25,11 @@ use crate::shared::limits::{
     ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
 };
 use crate::shared::settings::use_compact;
-use crate::shared::tools::{ToolFilter, shell_guide_body};
+use crate::shared::tools::{ReachableExits, ToolFilter, instructions_for, shell_guide_body};
 use crate::shared::win_path::{is_direct_wsl_cwd, is_self_contained_windows_cwd};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -82,6 +83,7 @@ impl Default for McpSessionConfig {
 pub struct McpSession {
     peer: PeerHandle,
     tool_filter: ToolFilter,
+    instructions: Cow<'static, str>,
     tools_list_json: String,
     modern_2026: AtomicBool,
     workspace: McpWorkspaceResolver,
@@ -109,15 +111,33 @@ impl McpSession {
             cfg.workspace_timeout,
             cfg.default_workspace,
         );
-        let mut exec_cfg = cfg.execution_config.unwrap_or_default();
+        let reachable_exits = ReachableExits::from_tool_filter(&cfg.tool_filter);
+        let mut exec_cfg = cfg.execution_config.unwrap_or_else(|| {
+            let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+                reachable_exits,
+                ..RegistryLimits::default()
+            }));
+            let audit_target = jobs.limits().audit_target.clone();
+            ExecutionServiceConfig {
+                jobs,
+                audit_target,
+                reachable_exits: Some(reachable_exits),
+                ..ExecutionServiceConfig::default()
+            }
+        });
+        if exec_cfg.reachable_exits.is_none() {
+            exec_cfg.reachable_exits = Some(reachable_exits);
+        }
         exec_cfg.workspace = Arc::new(workspace.clone());
         let execution = ExecutionService::with_config(exec_cfg);
         let diagnostics = DiagnosticsTracker::new();
+        let instructions = instructions_for(&cfg.tool_filter);
         let tools_list_json = tool_definitions_result_json_for(&cfg.tool_filter);
 
         Arc::new(Self {
             peer,
             tool_filter: cfg.tool_filter,
+            instructions,
             tools_list_json,
             modern_2026: AtomicBool::new(false),
             workspace,
@@ -442,6 +462,10 @@ impl McpHandler for McpSession {
 
     fn list_tools_raw_json(&self) -> Option<&str> {
         Some(&self.tools_list_json)
+    }
+
+    fn instructions(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.instructions)
     }
 
     fn list_prompts(&self) -> Value {

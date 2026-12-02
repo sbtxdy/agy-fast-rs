@@ -1,6 +1,7 @@
 //! Canonical MCP tool catalog, runtime tool filter, annotations and guidance text.
 
 use serde::Serialize;
+use std::borrow::Cow;
 
 pub const TOOL_NAMES: [&str; 11] = [
     "exec",
@@ -36,6 +37,162 @@ pub const INSTRUCTIONS: &str = concat!(
 );
 
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-shell/SKILL.md");
+
+const DIAG_TOOL_CLI_PAIRS: [(&str, &str); 4] = [
+    ("doctor", "doctor"),
+    ("wsl_doctor", "wsl-doctor"),
+    ("port_listeners", "port-listeners"),
+    ("file_locks", "file-locks"),
+];
+
+/// Which MCP tools are reachable by the current caller so failure hints never point at hidden tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReachableExits {
+    pub doctor: bool,
+    pub wsl_doctor: bool,
+    pub port_listeners: bool,
+    pub file_locks: bool,
+    pub job_start: bool,
+    pub job_wait: bool,
+    pub job_kill: bool,
+    pub log_read: bool,
+}
+
+impl ReachableExits {
+    pub const fn all_mcp() -> Self {
+        Self {
+            doctor: true,
+            wsl_doctor: true,
+            port_listeners: true,
+            file_locks: true,
+            job_start: true,
+            job_wait: true,
+            job_kill: true,
+            log_read: true,
+        }
+    }
+
+    pub const fn cli_only() -> Self {
+        Self {
+            doctor: false,
+            wsl_doctor: false,
+            port_listeners: false,
+            file_locks: false,
+            job_start: false,
+            job_wait: false,
+            job_kill: false,
+            log_read: false,
+        }
+    }
+
+    pub const fn from_one_shot(one_shot: bool) -> Self {
+        if one_shot {
+            Self::cli_only()
+        } else {
+            Self::all_mcp()
+        }
+    }
+
+    pub fn from_tool_filter(filter: &ToolFilter) -> Self {
+        Self {
+            doctor: filter.is_enabled("doctor"),
+            wsl_doctor: filter.is_enabled("wsl_doctor"),
+            port_listeners: filter.is_enabled("port_listeners"),
+            file_locks: filter.is_enabled("file_locks"),
+            job_start: filter.is_enabled("job_start"),
+            job_wait: filter.is_enabled("job_wait"),
+            job_kill: filter.is_enabled("job_kill"),
+            log_read: filter.is_enabled("log_read"),
+        }
+    }
+}
+
+impl Default for ReachableExits {
+    fn default() -> Self {
+        Self::all_mcp()
+    }
+}
+
+/// Produce handshake `instructions` aligned with the tools actually exposed by `filter`.
+pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
+    if filter.enabled_tools() == TOOL_NAMES {
+        return Cow::Borrowed(INSTRUCTIONS);
+    }
+    let enabled_diag: Vec<&str> = DIAG_TOOL_CLI_PAIRS
+        .iter()
+        .filter(|(mcp_name, _)| filter.is_enabled(mcp_name))
+        .map(|(mcp_name, _)| *mcp_name)
+        .collect();
+    let cli_diag: Vec<&str> = DIAG_TOOL_CLI_PAIRS
+        .iter()
+        .filter(|(mcp_name, _)| !filter.is_enabled(mcp_name))
+        .map(|(_, cli_name)| *cli_name)
+        .collect();
+
+    let mut workflow_clauses: Vec<String> = Vec::new();
+    if filter.is_enabled("exec") {
+        workflow_clauses.push("Chain dependent commands in exec".to_string());
+    }
+    if filter.is_enabled("exec_batch") {
+        workflow_clauses.push("exec_batch for 2-8 independent commands".to_string());
+    }
+    let bg_tools: Vec<&str> = ["job_start", "job_wait", "job_list", "job_kill"]
+        .into_iter()
+        .filter(|name| filter.is_enabled(name))
+        .collect();
+    if !bg_tools.is_empty() {
+        workflow_clauses.push(format!("{} for background tasks", bg_tools.join("/")));
+    }
+    if filter.is_enabled("log_read") {
+        workflow_clauses.push("log_read for snapshots or paging".to_string());
+    }
+
+    let diag_clause = if cli_diag.is_empty() {
+        "use doctor, wsl_doctor, port_listeners and file_locks for diagnostics.".to_string()
+    } else if enabled_diag.is_empty() {
+        format!(
+            "run CLI `agyrs-shell {} --json` for diagnostics.",
+            cli_diag.join("|")
+        )
+    } else {
+        format!(
+            "use {} for MCP diagnostics and CLI `agyrs-shell {} --json` for the rest.",
+            enabled_diag.join(", "),
+            cli_diag.join("|")
+        )
+    };
+
+    let follow_clause = if filter.is_enabled("log_read") {
+        "Follow hint and read_hint;"
+    } else {
+        "Follow hint;"
+    };
+
+    let mut lines = vec![
+        "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) and diagnostics MCP server. Runs with full user permissions outside any sandbox.".to_string(),
+        "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.".to_string(),
+    ];
+    if !workflow_clauses.is_empty() {
+        let line = if filter.is_enabled("exec") {
+            if workflow_clauses.len() == 1 {
+                format!("{}.", workflow_clauses[0])
+            } else {
+                format!(
+                    "{}; use {}.",
+                    workflow_clauses[0],
+                    workflow_clauses[1..].join(", ")
+                )
+            }
+        } else {
+            format!("Use {}.", workflow_clauses.join(", "))
+        };
+        lines.push(line);
+    }
+    lines.push(format!(
+        "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} {diag_clause}"
+    ));
+    Cow::Owned(lines.join("\n"))
+}
 
 /// Runtime filter controlling which MCP tools are exposed and which are marked eager (`alwaysLoad`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,5 +484,55 @@ mod tests {
 
         assert!(ToolFilter::parse_with_read_only(Some("exec,job_kill"), None, true).is_err());
         assert!(ToolFilter::parse_with_read_only(None, Some("exec"), true).is_err());
+    }
+
+    #[test]
+    fn reachable_exits_and_instructions_track_tool_filter_subsets() {
+        let default = ToolFilter::default();
+        assert_eq!(
+            ReachableExits::from_tool_filter(&default),
+            ReachableExits::all_mcp()
+        );
+        assert_eq!(instructions_for(&default).as_ref(), INSTRUCTIONS);
+
+        // Plugin default profile omits all 4 diagnostic MCP tools -> routes to CLI subcommands.
+        let plugin_default = ToolFilter::parse(
+            Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"),
+            Some("exec"),
+        )
+        .unwrap();
+        let exits = ReachableExits::from_tool_filter(&plugin_default);
+        assert!(!exits.doctor);
+        assert!(!exits.wsl_doctor);
+        assert!(!exits.port_listeners);
+        assert!(!exits.file_locks);
+        assert!(exits.job_start);
+        assert!(exits.job_wait);
+        let text = instructions_for(&plugin_default);
+        assert!(text.contains("agyrs-shell doctor|wsl-doctor|port-listeners|file-locks --json"));
+        assert!(!text.contains("use doctor, wsl_doctor"));
+
+        // Partial diagnostic exposure mentions only enabled MCP tools + CLI for the rest,
+        // and omits disabled execution/job/log tools.
+        let partial = ToolFilter::parse(Some("exec,doctor"), Some("exec")).unwrap();
+        let partial_text = instructions_for(&partial);
+        assert!(partial_text.contains("use doctor for MCP diagnostics"));
+        assert!(partial_text.contains("agyrs-shell wsl-doctor|port-listeners|file-locks --json"));
+        assert!(!partial_text.contains("exec_batch"));
+        assert!(!partial_text.contains("job_start"));
+        assert!(!partial_text.contains("log_read"));
+
+        // --read-only keeps MCP diagnostics but must not advertise hidden mutating tools.
+        let ro = ToolFilter::parse_with_read_only(None, None, true).unwrap();
+        let ro_exits = ReachableExits::from_tool_filter(&ro);
+        assert!(ro_exits.doctor && ro_exits.log_read && ro_exits.job_wait);
+        assert!(!ro_exits.job_start && !ro_exits.job_kill);
+        let ro_text = instructions_for(&ro);
+        assert!(ro_text.contains("use doctor, wsl_doctor, port_listeners and file_locks"));
+        assert!(ro_text.contains("job_wait/job_list"));
+        assert!(!ro_text.contains("in exec"));
+        assert!(!ro_text.contains("exec_batch"));
+        assert!(!ro_text.contains("job_start"));
+        assert!(!ro_text.contains("job_kill"));
     }
 }

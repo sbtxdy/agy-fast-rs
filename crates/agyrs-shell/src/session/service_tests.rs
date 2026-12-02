@@ -22,6 +22,7 @@ fn test_service(cwd: PathBuf) -> Arc<ExecutionService> {
         stdout_tap: None,
         stderr_tap: None,
         one_shot: false,
+        reachable_exits: None,
     })
 }
 

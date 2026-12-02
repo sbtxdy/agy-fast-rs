@@ -10,6 +10,7 @@ mod dispatch;
 use crate::mcp::progress::NotificationSink;
 use dispatch::{handle_client_notification, handle_client_request, send_response};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -24,12 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Modern MCP 2026-07-28 protocol revision supported via `server/discover` and request `_meta`.
 pub const PROTOCOL_VERSION_2026: &str = "2026-07-28";
-
-/// MCP protocol versions negotiated during legacy `initialize`.
 pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
     ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-
-/// Complete set of MCP protocol revisions accepted across modern 2026 and legacy 2025 eras.
 pub const ALL_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
     PROTOCOL_VERSION_2026,
     "2025-11-25",
@@ -37,11 +34,7 @@ pub const ALL_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
     "2025-03-26",
     "2024-11-05",
 ];
-
-/// Fallback MCP protocol version echoed when the client advertises an unknown revision.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
-
-/// Default cache TTL (1 hour) for static MCP 2026-07-28 cacheable responses.
 pub const DEFAULT_CACHE_TTL_MS: u64 = 3_600_000;
 
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
@@ -163,9 +156,11 @@ pub trait McpHandler: Send + Sync + 'static {
         false
     }
     fn list_tools(&self) -> Vec<Value>;
-    /// Optional pre-serialized `{"tools":[...]}` JSON result object for zero-allocation `tools/list`.
     fn list_tools_raw_json(&self) -> Option<&str> {
         None
+    }
+    fn instructions(&self) -> Cow<'_, str> {
+        Cow::Borrowed(crate::shared::tools::INSTRUCTIONS)
     }
     fn list_prompts(&self) -> Value;
     fn get_prompt(&self, name: &str) -> Result<Value, RpcError>;

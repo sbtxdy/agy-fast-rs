@@ -358,19 +358,23 @@ pub(super) fn retain_completed_log(
     let Some(log_rec) = ensure_retained_log(handle, ctx, snapshot, existing) else {
         return;
     };
-    let hint = build_hint_for_log(
-        &log_rec,
-        selected_streams,
-        head_offsets,
-        clipped_starts,
-        ctx.compact_screen_budget().is_some(),
-        ctx.req.options.effective_strip_ansi(),
-        ctx.req.compact,
-    );
     if existing.is_none() {
         outcome.log_id = Some(log_rec.log_id.clone());
     }
-    outcome.read_hint = Some(hint);
+    if ctx.fg_opts.reachable_exits.log_read {
+        let hint = build_hint_for_log(
+            &log_rec,
+            selected_streams,
+            head_offsets,
+            clipped_starts,
+            ctx.compact_screen_budget().is_some(),
+            ctx.req.options.effective_strip_ansi(),
+            ctx.req.compact,
+        );
+        outcome.read_hint = Some(hint);
+    } else {
+        outcome.read_hint = None;
+    }
 }
 
 struct FitCandidate {
@@ -411,15 +415,17 @@ fn try_fit_candidate(
         &rendered.gap_unread_streams
     };
     candidate.log_id = Some(log_rec.log_id.clone());
-    candidate.read_hint = Some(build_hint_for_log(
-        log_rec,
-        hint_streams,
-        rendered.head_next_offsets,
-        (None, None),
-        true,
-        strip_ansi_out,
-        ctx.req.compact,
-    ));
+    candidate.read_hint = ctx.fg_opts.reachable_exits.log_read.then(|| {
+        build_hint_for_log(
+            log_rec,
+            hint_streams,
+            rendered.head_next_offsets,
+            (None, None),
+            true,
+            strip_ansi_out,
+            ctx.req.compact,
+        )
+    });
 
     let wire_len = compact_screen_outcome_len(&candidate, &rendered.overlap, ctx);
     if wire_len > budget {

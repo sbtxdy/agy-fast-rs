@@ -134,8 +134,9 @@ fn completed_hint(
     ctx: &CompletedResultContext<'_>,
 ) -> Option<String> {
     let one_shot = ctx.fg_opts.one_shot;
+    let exits = ctx.fg_opts.reachable_exits;
     let mut hint = if snapshot.killed_by == Some(KillReason::Timeout) {
-        let suffix = if one_shot {
+        let suffix = if one_shot || !exits.job_start {
             ""
         } else {
             " For an unlimited background run, use job_start and omit timeout_ms."
@@ -157,7 +158,7 @@ fn completed_hint(
             handle,
             snapshot.exit_code,
             &ctx.req.command,
-            one_shot,
+            exits,
             ctx.req
                 .options
                 .tail_bytes
@@ -178,6 +179,7 @@ fn completed_hint(
     }
     if hint.is_none()
         && !one_shot
+        && exits.job_wait
         && snapshot.exit_code == 0
         && !snapshot.timed_out
         && !snapshot.kill_failed
@@ -442,10 +444,12 @@ pub(crate) fn assemble_handoff_result(
     job: &Arc<JobRecord>,
     admitted: &AdmittedLaunch,
     req: &ExecuteRequest,
-    compact_screen_budget: Option<usize>,
+    fg_opts: &ForegroundRunOpts,
     cancelled: bool,
     kill_failed: bool,
 ) -> Value {
+    let compact_screen_budget = fg_opts.compact_screen_budget;
+    let reachable_exits = fg_opts.reachable_exits;
     let options = &req.options;
     let strip_ansi_out = options.effective_strip_ansi();
     let merge_stderr = handle.merge_stderr();
@@ -518,31 +522,51 @@ pub(crate) fn assemble_handoff_result(
             outcome.interactive_prompt = Some(diag.kind.to_string());
             silence_diag = Some(diag);
         }
-        let page_bytes = compact_screen_budget
-            .map(|_| suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), streams));
-        outcome.read_hint = Some(build_read_hint(&ReadHintArgs {
-            handle: ReadHintHandle::JobId(job.job_id.clone()),
-            include_stdout: false,
-            include_stderr: false,
-            stdout_offset: None,
-            stderr_offset: None,
-            stdout_clipped_line_start: None,
-            stderr_clipped_line_start: None,
-            page_bytes,
-            strip_ansi: strip_ansi_out,
-            compact: req.compact,
-        }));
+        if reachable_exits.log_read {
+            let page_bytes = compact_screen_budget
+                .map(|_| suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), streams));
+            outcome.read_hint = Some(build_read_hint(&ReadHintArgs {
+                handle: ReadHintHandle::JobId(job.job_id.clone()),
+                include_stdout: false,
+                include_stderr: false,
+                stdout_offset: None,
+                stderr_offset: None,
+                stdout_clipped_line_start: None,
+                stderr_clipped_line_start: None,
+                page_bytes,
+                strip_ansi: strip_ansi_out,
+                compact: req.compact,
+            }));
+        }
     }
 
     let wait_call = format!("job_wait {}", json!({ "job_id": job.job_id }));
     let read_call = format!("log_read {}", json!({ "job_id": job.job_id }));
     let hint = if kill_failed {
+        let mut actions = Vec::new();
+        if reachable_exits.log_read {
+            actions.push("read it with log_read");
+        }
+        if reachable_exits.job_kill {
+            actions.push("retry job_kill");
+        }
+        let follow_up = if actions.is_empty() {
+            "stop the process by its pid".to_string()
+        } else {
+            format!("{}, or stop the process by its pid", actions.join(" and "))
+        };
         format!(
-            "the command outlived its {}ms timeout_ms, but the tree kill could not stop it (kill_failed: true), so it keeps running as {}. Its process may still be alive: read it with log_read and retry job_kill, or stop the process by its pid.",
+            "the command outlived its {}ms timeout_ms, but the tree kill could not stop it (kill_failed: true), so it keeps running as {}. Its process may still be alive: {follow_up}.",
             admitted.requested_timeout_ms, job.job_id
         )
     } else if let Some(diag) = silence_diag {
-        format!("{} Use job_id {}.", diag.hint, job.job_id)
+        let diag_text = if reachable_exits.log_read {
+            diag.hint
+        } else {
+            diag.hint
+                .replace(" Check subsequent output with log_read.", "")
+        };
+        format!("{diag_text} Use job_id {}.", job.job_id)
     } else {
         let trigger = if cancelled {
             "The request was cancelled".to_string()
@@ -555,12 +579,28 @@ pub(crate) fn assemble_handoff_result(
             } else {
                 " Job has no time limit.".to_string()
             };
+            let wait_clause = if reachable_exits.job_wait {
+                format!(" Wait for completion with {wait_call} instead of rerunning.")
+            } else {
+                String::new()
+            };
+            let tail_clause = match (reachable_exits.log_read, reachable_exits.job_kill) {
+                (true, true) => " Inspect with log_read or stop with job_kill.".to_string(),
+                (true, false) => " Inspect with log_read.".to_string(),
+                (false, true) => " Stop with job_kill.".to_string(),
+                (false, false) => format!(" Track via job_id {}.", job.job_id),
+            };
             format!(
-                "{trigger}; the command is still running in the background. Wait for completion with {wait_call} instead of rerunning.{lifetime} Inspect with log_read or stop with job_kill."
+                "{trigger}; the command is still running in the background.{wait_clause}{lifetime}{tail_clause}"
+            )
+        } else if reachable_exits.log_read {
+            format!(
+                "{trigger}, and the command has since finished. Read the final result with {read_call}."
             )
         } else {
             format!(
-                "{trigger}, and the command has since finished. Read the final result with {read_call}."
+                "{trigger}, and the command has since finished (job_id: {}).",
+                job.job_id
             )
         }
     };
@@ -627,7 +667,7 @@ mod tests {
                     spill_dir: None,
                     stdout_tap: None,
                     stderr_tap: None,
-                    one_shot: false,
+                    reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
                     session_id: None,
                     session_close: None,
                 })
@@ -639,14 +679,7 @@ mod tests {
         let quick = make_handle("exit 0").await;
         let _ = quick.wait_settled().await;
         let admitted = dummy_admitted(&cwd);
-        let fg_opts = ForegroundRunOpts {
-            filter: None,
-            batch_deadline: None,
-            omit_passing_output: false,
-            compact_screen_budget: None,
-            defer_screen_log: false,
-            one_shot: false,
-        };
+        let fg_opts = ForegroundRunOpts::default();
         let registry = JobRegistry::with_limits(RegistryLimits {
             audit_target: AuditTarget::Disabled,
             ..RegistryLimits::default()
@@ -776,6 +809,52 @@ mod tests {
                 .unwrap()
                 .contains("Prior side effects may exist")
         );
+
+        // 5. Handoff omits hidden job_wait / log_read / job_kill references and read_hint.
+        let bg_handle2 = make_handle("sleep 30").await;
+        let bg_job2 = registry
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: None,
+                runtime: Runtime::Bash,
+                distro: None,
+                command: "sleep 30".to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                handle: Arc::clone(&bg_handle2),
+                requested_timeout_ms: 5_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+        let cli_only_fg_opts = ForegroundRunOpts {
+            compact_screen_budget: Some(4096),
+            reachable_exits: crate::shared::tools::ReachableExits::cli_only(),
+            ..ForegroundRunOpts::default()
+        };
+        let exec_only_handoff = assemble_handoff_result(
+            &bg_handle2,
+            &bg_job2,
+            &admitted,
+            &sleep_req,
+            &cli_only_fg_opts,
+            false,
+            false,
+        );
+        assert!(
+            exec_only_handoff
+                .get("read_hint")
+                .is_none_or(Value::is_null)
+        );
+        let handoff_hint = exec_only_handoff["hint"].as_str().unwrap();
+        assert!(!handoff_hint.contains("job_wait"), "got: {handoff_hint}");
+        assert!(!handoff_hint.contains("log_read"), "got: {handoff_hint}");
+        assert!(!handoff_hint.contains("job_kill"), "got: {handoff_hint}");
+        assert!(
+            handoff_hint.contains(&bg_job2.job_id),
+            "got: {handoff_hint}"
+        );
+        registry.kill_all_jobs().await;
     }
 
     #[test]

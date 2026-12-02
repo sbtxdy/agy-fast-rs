@@ -4,6 +4,7 @@ use super::FailureHintContext;
 use crate::exec::runtimes::Runtime;
 use crate::output::{StreamEncoding, decode_bytes, strip_ansi};
 use crate::shared::limits::MAX_PORT;
+use crate::shared::tools::ReachableExits;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -140,7 +141,7 @@ pub(super) fn match_windows_crash_hint(
     detail: &str,
 ) -> Option<String> {
     if ctx.exit_code == STATUS_DLL_INIT_FAILED || MSYS_SHM_CONFLICT_RE.is_match(detail) {
-        let doctor = ctx.runtime.doctor_command(ctx.one_shot);
+        let doctor = ctx.runtime.doctor_command_for(ctx.exits);
         return Some(format!(
             "Windows DLL or MSYS shared-section initialization failed (0xC0000142 / Win32 error 5). Check for lingering external MSYS/Bash processes and run {doctor}. Prior side effects may exist; inspect state before retrying and do not switch shells to blindly replay."
         ));
@@ -188,10 +189,10 @@ pub(super) fn match_permission_lock_path_hint(
         .split(['\r', '\n'])
         .any(|line| FILE_LOCK_RE.is_match(line))
     {
-        let lookup = if ctx.one_shot {
-            "Run agyrs-shell doctor --file-locks FILE --json with the absolute file path"
-        } else {
+        let lookup = if ctx.exits.file_locks {
             "Use file_locks with path set to the absolute file path"
+        } else {
+            "Run agyrs-shell file-locks FILE --json with the absolute file path"
         };
         return Some(format!(
             "{lookup} to check which process holds the file. Retry after it releases the handle."
@@ -203,11 +204,11 @@ pub(super) fn match_permission_lock_path_hint(
         .split(['\r', '\n'])
         .any(|line| LISTENER_OP_RE.is_match(line) && WINSOCK_10013_RE.is_match(line))
     {
-        return Some(if ctx.one_shot {
-            "Windows refused the listener. For TCP, run agyrs-shell doctor --port PORT --check-excluded --json with the listener port."
+        return Some(if ctx.exits.port_listeners {
+            "Windows refused the listener. For TCP, use port_listeners with port and check_excluded: true, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
                 .to_string()
         } else {
-            "Windows refused the listener. For TCP, use port_listeners with port and check_excluded: true, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
+            "Windows refused the listener. For TCP, run agyrs-shell port-listeners PORT --check-excluded --json with the listener port, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
                 .to_string()
         });
     }
@@ -226,7 +227,7 @@ pub(super) fn match_permission_lock_path_hint(
     None
 }
 
-pub(super) fn match_port_conflict_hint(detail: &str, one_shot: bool) -> Option<String> {
+pub(super) fn match_port_conflict_hint(detail: &str, exits: ReachableExits) -> Option<String> {
     let mut ports: BTreeSet<u16> = BTreeSet::new();
     let mut conflict = false;
     for line in detail.split(['\r', '\n']) {
@@ -252,11 +253,11 @@ pub(super) fn match_port_conflict_hint(detail: &str, one_shot: bool) -> Option<S
         None
     };
     let port_suffix = single_port.map_or_else(String::new, |p| format!(" (port {p})"));
-    let lookup = if one_shot {
-        let lookup_port = single_port.map_or_else(|| "PORT".to_string(), |p| p.to_string());
-        format!("run agyrs-shell doctor --port {lookup_port} --json")
-    } else {
+    let lookup = if exits.port_listeners {
         "call port_listeners with the port".to_string()
+    } else {
+        let lookup_port = single_port.map_or_else(|| "PORT".to_string(), |p| p.to_string());
+        format!("run agyrs-shell port-listeners {lookup_port} --json")
     };
     Some(format!(
         "The address is already in use{port_suffix}. For TCP, {lookup} to inspect the listener."

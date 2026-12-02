@@ -26,6 +26,7 @@ use crate::output::{StreamEncoding, decode_bytes, read_window};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{DEFAULT_PROBE_TIMEOUT_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::is_windowsapps_order_kept;
+use crate::shared::tools::ReachableExits;
 use crate::win32::CREATE_NO_WINDOW;
 use parse::{
     BashProbeParseInput, BashProbeParseTargets, build_bash_probe_command, build_which_probe,
@@ -487,7 +488,7 @@ pub(super) async fn run_bash_probe(
             stdin: None,
             login: false,
             options: ExecOptions::default(),
-            one_shot: req.one_shot,
+            reachable_exits: ReachableExits::from_one_shot(req.one_shot),
             session_id: None,
             session_close: Some(cancel.clone()),
             spill_dir: None,
