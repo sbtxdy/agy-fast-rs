@@ -3,6 +3,7 @@ pub mod error_code;
 pub mod limits;
 pub mod present;
 pub mod preview;
+pub mod schemas;
 pub mod settings;
 pub mod tools;
 pub mod win_path;

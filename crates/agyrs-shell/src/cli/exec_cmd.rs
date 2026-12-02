@@ -1,10 +1,13 @@
-//! One-shot foreground CLI execution (`agyrs-shell exec --stdin-json [--log-dir DIR]`).
+//! One-shot foreground CLI execution (`agyrs-shell exec`).
 
+use super::exec_args::{
+    ExecArgs, JsonOrigin, ResolvedExecInput, parse_request_bytes, resolve_exec_input,
+};
 use crate::jobs::AuditTarget;
 use crate::output::RawByteTap;
 use crate::session::{
-    ExecuteRequest, ExecutionService, ExecutionServiceConfig, OneShotExecInput,
-    StaticWorkspaceProvider, base_result_map, validate_execute_request,
+    ExecuteRequest, ExecutionService, ExecutionServiceConfig, StaticWorkspaceProvider,
+    base_result_map,
 };
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_CLI_REQUEST_BYTES;
@@ -115,32 +118,21 @@ fn open_exclusive(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-fn validate_exec_args(stdin_json: bool, log_dir: Option<&str>) -> Result<(), String> {
-    if !stdin_json {
-        return Err("Use --stdin-json and supply one JSON request on stdin.".to_string());
-    }
-    if log_dir.is_some_and(|dir| dir.trim().is_empty()) {
-        return Err("--log-dir requires a non-empty directory path.".to_string());
-    }
-    Ok(())
+fn serialize_json_output(val: &Value, pretty: bool, fallback: &str) -> String {
+    let res = if pretty {
+        serde_json::to_string_pretty(val)
+    } else {
+        serde_json::to_string(val)
+    };
+    res.unwrap_or_else(|_| fallback.to_string())
 }
 
-fn parse_request_bytes(bytes: &[u8]) -> Result<ExecuteRequest, String> {
-    if bytes.len() > MAX_CLI_REQUEST_BYTES {
-        return Err("The JSON request exceeds 16 MiB.".to_string());
-    }
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text = std::str::from_utf8(body)
-        .map_err(|_| "Expected one UTF-8 JSON object on stdin.".to_string())?;
-    let raw_val: Value = serde_json::from_str(text)
-        .map_err(|_| "Expected one UTF-8 JSON object on stdin.".to_string())?;
-    if !raw_val.is_object() {
-        return Err("Expected one UTF-8 JSON object on stdin.".to_string());
-    }
-    let parsed: OneShotExecInput = serde_json::from_value(raw_val).map_err(|e| e.to_string())?;
-    let req = parsed.into_execute_request();
-    let _ = validate_execute_request(&req)?;
-    Ok(req)
+fn format_error_json(message: &str, pretty: bool) -> String {
+    serialize_json_output(
+        &json!({ "ok": false, "error": message }),
+        pretty,
+        r#"{"ok":false,"error":"cli error"}"#,
+    )
 }
 
 fn read_stdin_bounded() -> Result<Vec<u8>, String> {
@@ -193,6 +185,7 @@ fn format_ordered_cli_outcome(
     mut map: Map<String, Value>,
     interrupted: Option<&str>,
     logs: Option<&RawLogFiles>,
+    pretty: bool,
 ) -> (String, i32) {
     map.shift_remove("previewOverlap");
 
@@ -274,23 +267,23 @@ fn format_ordered_cli_outcome(
     ordered.extend(map);
     push_fields(&mut ordered, tail);
 
-    let json_text = serde_json::to_string(&Value::Object(ordered)).unwrap_or_else(|_| {
-        r#"{"ok":false,"error":"failed to serialize exec result"}"#.to_string()
-    });
+    let json_text = serialize_json_output(
+        &Value::Object(ordered),
+        pretty,
+        r#"{"ok":false,"error":"failed to serialize exec result"}"#,
+    );
     (json_text, exit_code_cli)
 }
 
-async fn run_exec_inner(
-    stdin_json: bool,
-    stdin_bytes: &[u8],
+async fn run_exec_request(
+    req: ExecuteRequest,
     log_dir: Option<&str>,
+    pretty: bool,
     cwd: PathBuf,
     audit_target: AuditTarget,
     cancel: CancellationToken,
     interrupted: Arc<Mutex<Option<&'static str>>>,
 ) -> Result<(String, i32), String> {
-    validate_exec_args(stdin_json, log_dir)?;
-    let req = parse_request_bytes(stdin_bytes)?;
     let shared_logs = log_dir
         .map(|dir| RawLogFiles::create(dir, &cwd).map(|f| Arc::new(Mutex::new(f))))
         .transpose()?;
@@ -331,30 +324,45 @@ async fn run_exec_inner(
     let logs_guard = shared_logs
         .as_ref()
         .map(|logs| logs.lock().unwrap_or_else(|e| e.into_inner()));
-    Ok(format_ordered_cli_outcome(map, sig, logs_guard.as_deref()))
+    Ok(format_ordered_cli_outcome(
+        map,
+        sig,
+        logs_guard.as_deref(),
+        pretty,
+    ))
 }
 
-/// Core testable one-shot runner operating on caller-supplied request bytes and cancellation token.
-pub(crate) async fn run_exec_core(
-    stdin_json: bool,
-    stdin_bytes: &[u8],
-    log_dir: Option<&str>,
+/// Core testable one-shot runner accepting full [`ExecArgs`] and optional caller-supplied stdin bytes.
+#[cfg(test)]
+pub(crate) async fn run_exec_with_args(
+    args: &ExecArgs,
+    stdin_bytes: Option<&[u8]>,
     cwd: PathBuf,
     audit_target: AuditTarget,
     cancel: CancellationToken,
     interrupted: Arc<Mutex<Option<&'static str>>>,
 ) -> (String, i32) {
-    run_exec_inner(
-        stdin_json,
-        stdin_bytes,
-        log_dir,
-        cwd,
-        audit_target,
-        cancel,
-        interrupted,
-    )
-    .await
-    .unwrap_or_else(|msg| (super::error_json(&msg), 1))
+    let prepared = match resolve_exec_input(args) {
+        Ok(ResolvedExecInput::Ready(req)) => Ok(*req),
+        Ok(ResolvedExecInput::StdinJson) => {
+            parse_request_bytes(stdin_bytes.unwrap_or_default(), JsonOrigin::Stdin)
+        }
+        Err(msg) => Err(msg),
+    };
+    match prepared {
+        Ok(req) => run_exec_request(
+            req,
+            args.log_dir.as_deref(),
+            args.pretty,
+            cwd,
+            audit_target,
+            cancel,
+            interrupted,
+        )
+        .await
+        .unwrap_or_else(|msg| (format_error_json(&msg, args.pretty), 1)),
+        Err(msg) => (format_error_json(&msg, args.pretty), 1),
+    }
 }
 
 async fn wait_for_interrupt_signal() -> &'static str {
@@ -362,10 +370,15 @@ async fn wait_for_interrupt_signal() -> &'static str {
     "SIGINT"
 }
 
-/// CLI entrypoint for `agyrs-shell exec --stdin-json [--log-dir DIR]` (alias `run`).
-pub async fn run_exec(stdin_json: bool, log_dir: Option<String>) -> Result<i32, String> {
-    validate_exec_args(stdin_json, log_dir.as_deref())?;
-    let stdin_bytes = read_stdin_bounded()?;
+/// CLI entrypoint for `agyrs-shell exec` (alias `run`).
+pub async fn run_exec(args: ExecArgs) -> Result<i32, String> {
+    let req = match resolve_exec_input(&args)? {
+        ResolvedExecInput::Ready(req) => *req,
+        ResolvedExecInput::StdinJson => {
+            let stdin_bytes = read_stdin_bounded()?;
+            parse_request_bytes(&stdin_bytes, JsonOrigin::Stdin)?
+        }
+    };
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cancel = CancellationToken::new();
@@ -384,16 +397,17 @@ pub async fn run_exec(stdin_json: bool, log_dir: Option<String>) -> Result<i32, 
         sig_cancel.cancel();
     });
 
-    let (json_out, exit_code) = run_exec_core(
-        stdin_json,
-        &stdin_bytes,
-        log_dir.as_deref(),
+    let (json_out, exit_code) = run_exec_request(
+        req,
+        args.log_dir.as_deref(),
+        args.pretty,
         cwd,
         AuditTarget::Default,
         cancel,
         interrupted,
     )
-    .await;
+    .await
+    .unwrap_or_else(|msg| (format_error_json(&msg, args.pretty), 1));
 
     sig_task.abort();
     println!("{json_out}");

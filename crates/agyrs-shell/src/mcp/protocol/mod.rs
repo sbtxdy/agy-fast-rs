@@ -33,6 +33,7 @@ pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
 pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
+pub const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Hard upper bound for a single incoming NDJSON JSON-RPC frame (16 MiB, aligned with CLI stdin).
 const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -91,6 +92,9 @@ impl RpcError {
     pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self::new(JSONRPC_INVALID_PARAMS, msg)
     }
+    pub fn resource_not_found(msg: impl Into<String>) -> Self {
+        Self::new(JSONRPC_RESOURCE_NOT_FOUND, msg)
+    }
 
     pub fn to_json_error(&self) -> Value {
         json!({ "code": self.code, "message": self.message })
@@ -129,6 +133,17 @@ pub trait McpHandler: Send + Sync + 'static {
     }
     fn list_prompts(&self) -> Value;
     fn get_prompt(&self, name: &str) -> Result<Value, RpcError>;
+    fn list_resources(&self) -> Value {
+        json!({ "resources": [] })
+    }
+    fn list_resource_templates(&self) -> Value {
+        json!({ "resourceTemplates": [] })
+    }
+    fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
+        Err(RpcError::resource_not_found(format!(
+            "Resource not found: {uri}"
+        )))
+    }
     fn call_tool(
         &self,
         name: String,

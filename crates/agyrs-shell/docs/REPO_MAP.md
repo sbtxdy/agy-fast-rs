@@ -28,7 +28,8 @@
 | 文件 | 职责 |
 | :--- | :--- |
 | `src/shared/mod.rs` | `PACKAGE_NAME` / `PACKAGE_VERSION` 与内嵌 `WSL_PROBE_PY` / `WSL_COMMAND_PY` 导出根 |
-| `src/shared/limits.rs` | 全部执行/作业/输出/首屏/协议硬限制常量（`FOREGROUND_MS=45000`、`OUTPUT_CAP_BYTES=65536`、`CHANNEL_MEMORY_CAP_BYTES=524288`、`COMPACT_SCREEN_BYTES=4096`、`SPAWN_PATH_CHECK_MS=300`、`ROOTS_CACHE_TTL_MS=3000`、`ROOTS_LIST_CHANGED_CACHE_TTL_MS=60000`、`MAX_MATCHES_CAP=1000`、`MAX_ABORT_TEXT_ITEMS=16` 等） |
+| `src/shared/limits.rs` | 全部执行/作业/输出/首屏/协议硬限制常量（`FOREGROUND_MS=45000`、`OUTPUT_CAP_BYTES=65536`、`CHANNEL_MEMORY_CAP_BYTES=524288`、`COMPACT_SCREEN_BYTES=4096`、`MAX_RESOURCE_LOG_BYTES=1048576`、`MAX_TAIL_LINES=1000`、`MAX_CONTEXT_LINES=20`、`SPAWN_PATH_CHECK_MS=300`、`ROOTS_CACHE_TTL_MS=3000`、`ROOTS_LIST_CHANGED_CACHE_TTL_MS=60000`、`MAX_MATCHES_CAP=1000`、`MAX_ABORT_TEXT_ITEMS=16` 等） |
+| `src/shared/schemas.rs` | 11 工具严格内联 JSON Schema 唯一真源（无 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`、`additionalProperties: false`），供 Tier 6 MCP (`tools/list`) 与 CLI (`schema`) 无耦合复用 |
 | `src/shared/settings.rs` | 13 个 `AGYRS_SHELL_*` 环境变量目录（含 7 个布尔开关，统一解析器 `parse_bool_str`：`1|true` vs `0|false`） |
 | `src/shared/error_code.rs` | 全部 38 个公开机器可读 `ErrorCode`（`SCREAMING_SNAKE_CASE`） |
 | `src/shared/credentials.rs` | 凭据环境变量名识别与豁免白名单（`TOKEN_EXPIRES_IN`、`TOKEN_TYPE`、`AWS_DEFAULT_OUTPUT` 等） |
@@ -128,6 +129,7 @@
 | `src/jobs/registry/mod.rs` | 会话级 `JobRegistry`（32 保留作业 / 256 MiB 转存上限、`evicted_controls` 托管后代计数、单锁一致性快照 `list_snapshot` 与会话关闭并行回收） |
 | `src/jobs/registry/record.rs` | `JobRecord` / `RetainedLogRecord` / `JobMode` / `JobStatus` / `JobStateSnapshot` 定义与状态访问器 |
 | `src/jobs/registry/lifecycle.rs` | 后台作业生命周期观察、超时/非零崩溃副作用边界提示、完成顺序与转存配额淘汰、退出后托管后代标记与按需探测（淘汰时保留 `evicted_controls` 控制句柄并惰性回收已确认清空项）及异步结束/停机失败审计写入 |
+| `src/jobs/registry/resources.rs` | 面向 MCP `resources` 的会话作业与留档日志只读枚举（`ResourceLogHandle`）与受 `MAX_RESOURCE_LOG_BYTES`（1 MiB）保护的字符边界安全分片读取（`ResourceLogReadResult`） |
 | `src/jobs/text_wait/mod.rs` | 事件驱动文本就绪等待（`WaitOptions`、`ready.text` / `abort_on_text` 单循环流仲裁与无损 `search_resume`） |
 | `src/jobs/text_wait/scanner.rs` | 流式字面量引擎 `LiteralStreamState`（有界滑窗 + 200 ms `LINE_GRACE_MS` 行尾宽限）与完整行 RE2 正则引擎 `RegexLineState`（共享 `PageCfg` 与 `RawReader`，支持 UTF-16LE/UTF-8/GB18030 解码、ANSI 惰性回看与 `MAX_REGEX_LINE` 超长行跳过） |
 | `src/jobs/port_wait.rs` | 双栈（`127.0.0.1` + `::1`）回环端口就绪等待（先经内核表 `probe_loopback_port_owners` 确认归属再 `connect_timeout` 复核、表不可用回退双栈直连、外部占用退避与并发 `abort_on_text`） |
@@ -179,10 +181,11 @@
 | :--- | :--- |
 | `src/mcp/mod.rs` | `mcp` 严格门面重导出根 |
 | `src/mcp/protocol/mod.rs` | 双向 NDJSON stdio JSON-RPC 2.0 传输引擎（含 16 MiB 单帧上限）、并发请求追踪与反向 `roots/list` |
-| `src/mcp/protocol/dispatch.rs` | MCP 方法派发（`initialize`/`ping`/`tools/list`/`prompts/*`/`tools/call`）、`notifications/cancelled` 与 `notifications/roots/list_changed` 路由及响应发送 |
+| `src/mcp/protocol/dispatch.rs` | MCP 方法派发（`initialize`/`ping`/`tools/list`/`prompts/*`/`resources/*`/`tools/call`）、`notifications/cancelled` 与 `notifications/roots/list_changed` 路由及响应发送 |
 | `src/mcp/workspace.rs` | MCP `roots/list` 并行探测、自适应 TTL 缓存（基础 3 秒、客户端声明 `capabilities.roots.listChanged` 时已校验根 60 秒；回退保持 3 秒且 `list_changed` 通知立即失效）、新鲜校验标记（`freshly_verified`）、本地优先 stat 与回退告警去重 |
 | `src/mcp/progress.rs` | 节流 MCP `notifications/progress` 心跳实现 |
-| `src/mcp/schemas/mod.rs` | 11 工具内联 JSON Schema 构造器与定义（无 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`、`additionalProperties: false`）与按 `ToolFilter` 裁剪视图 |
+| `src/mcp/resources.rs` | MCP `resources/list`、`resources/templates/list` 与 `resources/read` 处理器（暴露带 SHA-256 的内嵌 `skill://agyrs-shell/SKILL.md` 及有界 `agyrs-shell://logs/{id}` 会话日志流） |
+| `src/mcp/schemas/mod.rs` | 11 工具内联 JSON Schema 具名重导出（复用 Tier 0 `shared::schemas`）与参数解析门面 |
 | `src/mcp/schemas/parse.rs` | 11 工具的严格参数结构体与校验解析（平铺 `#[serde(deny_unknown_fields)]`，直接反序列化 `jobs::ReadOptions` / `ReadySpec`） |
 | `src/mcp/responses.rs` | MCP `CallToolResult` / `structuredContent` 封装、4 KiB 紧凑模式判定、`pid_summary` 注入、`-32602` 及诊断超时错误响应（全部呈现规则委托 `shared::present`） |
 | `src/mcp/server.rs` | `McpSession` 组合、`ToolFilter` 路由门禁、11 工具分发、`agyrs-shell-guide` Prompt、诊断目录解析与协调关闭 |
@@ -192,8 +195,10 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/cli/mod.rs` | `clap` CLI 解析与路由：顶层 MCP 过滤参数（`--tools`/`--eager-tools` 返回 `CliAction::ServeMcp`）及本地子命令（`exec`/`run`、`doctor`、`wsl-doctor`/`wsl_doctor`、`port-listeners`/`port_listeners`、`file-locks`/`file_locks`、`audit`） |
-| `src/cli/exec_cmd.rs` | 一次性 `exec --stdin-json [--log-dir DIR]`（通过 `output::RawByteTap` 直通 `ExecutionService` 实时落盘完整原始字节） |
+| `src/cli/mod.rs` | `clap` CLI 解析与路由：顶层 MCP 过滤参数（`--tools`/`--eager-tools` 返回 `CliAction::ServeMcp`）及本地子命令（`exec`/`run`、`schema`、`doctor`、`wsl-doctor`/`wsl_doctor`、`port-listeners`/`port_listeners`、`file-locks`/`file_locks`、`audit`） |
+| `src/cli/exec_args.rs` | `exec`/`run` 的 `ExecArgs` 解析、三模式（`--stdin-json`/`-`、位置 JSON、具名参数）互斥校验与 `ExecuteRequest` 组装 |
+| `src/cli/exec_cmd.rs` | 一次性 `exec` 执行管线（支持 `--pretty` 与通过 `output::RawByteTap` 直通 `ExecutionService` 实时落盘 `--log-dir` 原始字节） |
+| `src/cli/schema_cmd.rs` | `agyrs-shell schema [TOOL] [--pretty]` CLI 自省子命令（直读 Tier 0 `shared::schemas`，兼容连字符别名） |
 | `src/cli/doctor_cmd.rs` | 本地 CLI `doctor`、`wsl-doctor`、`port-listeners`、`file-locks` 参数校验与诊断入口 |
 | `src/cli/audit_cmd.rs` | `audit` 查询输出与 `audit clean` 过期转存/临时脚本清理 |
 

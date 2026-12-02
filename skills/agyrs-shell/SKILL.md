@@ -46,7 +46,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 
 - **MCP tools** (all return JSON; `doctor` and `wsl_doctor` return `{ ok: false, hint }` on cwd lookup timeout): `doctor` (`which`, `which_shell`), `wsl_doctor`, `port_listeners` (`check_excluded`), `file_locks`.
 - **Tool subsetting**: Start the MCP server with `--tools <comma-list>` and/or `--eager-tools <comma-list|none>` to expose only a subset of tools or customize `anthropic/alwaysLoad`.
-- **Direct CLI** (no MCP session): `agyrs-shell doctor`, `wsl-doctor`, `port-listeners <PORT>`, `file-locks <PATH>` (all accept `--json`), or pipe one UTF-8 JSON object into `agyrs-shell exec --stdin-json` (add `--log-dir DIR` to stream full raw stdout/stderr).
+- **Direct CLI** (no MCP session): `agyrs-shell schema [TOOL] [--pretty]`, `doctor`, `wsl-doctor`, `port-listeners <PORT>`, `file-locks <PATH>` (all accept `--json`), or `agyrs-shell exec` in one of three mutually exclusive modes: named flags (`--command ... --shell bash --cwd ...`), a single positional JSON argument, or `--stdin-json` / `-` (add `--pretty` for indented JSON and `--log-dir DIR` to stream full raw stdout/stderr).
 
 ## High-Yield Patterns & Anti-Patterns
 

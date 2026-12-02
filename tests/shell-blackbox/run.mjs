@@ -912,3 +912,128 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
     assert.equal(res.status, 1, `expected exit 1 for args ${JSON.stringify(badArgs)}, got ${res.status}`)
   }
 })
+
+test('16. CLI schema introspection and exec named/positional/stdin JSON modes with mutual exclusion', async () => {
+  // 1) `agyrs-shell schema` matches MCP `tools/list` single-source inline schemas.
+  const session = await openClient()
+  let mcpTools
+  try {
+    mcpTools = (await session.client.listTools()).tools
+  } finally {
+    await session.close()
+  }
+
+  const allSchema = spawnSync(binPath, ['schema'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+  assert.equal(allSchema.status, 0, allSchema.stderr)
+  const parsedAll = JSON.parse(allSchema.stdout)
+  assert.deepEqual(parsedAll.tools, mcpTools, 'CLI schema output must match MCP tools/list')
+
+  const aliasSchema = spawnSync(binPath, ['schema', 'job-wait', '--pretty'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+  })
+  assert.equal(aliasSchema.status, 0, aliasSchema.stderr)
+  assert.ok(aliasSchema.stdout.includes('\n  '), 'expected pretty-printed JSON')
+  assert.equal(JSON.parse(aliasSchema.stdout).name, 'job_wait')
+
+  const unknownSchema = spawnSync(binPath, ['schema', 'no_such_tool'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+  })
+  assert.equal(unknownSchema.status, 1)
+  assert.match(unknownSchema.stderr, /exec_batch/)
+
+  // 2) `agyrs-shell exec` named flags, positional JSON, and --stdin-json execute equivalently.
+  const named = spawnSync(
+    binPath,
+    ['exec', '--shell', 'bash', '--cwd', repoRoot, '--command', 'printf "named-ok"', '--pretty'],
+    { encoding: 'utf8', windowsHide: true, timeout: 15_000 },
+  )
+  assert.equal(named.status, 0, named.stderr)
+  assert.ok(named.stdout.includes('\n  '), 'expected --pretty multiline JSON')
+  assert.equal(JSON.parse(named.stdout).stdout, 'named-ok')
+
+  const positional = spawnSync(
+    binPath,
+    ['exec', JSON.stringify({ shell: 'bash', cwd: repoRoot, command: 'printf "pos-ok"' })],
+    { encoding: 'utf8', windowsHide: true, timeout: 15_000 },
+  )
+  assert.equal(positional.status, 0, positional.stderr)
+  assert.equal(JSON.parse(positional.stdout).stdout, 'pos-ok')
+
+  const stdinRes = spawnSync(binPath, ['exec', '--stdin-json'], {
+    input: JSON.stringify({ shell: 'bash', cwd: repoRoot, command: 'printf "stdin-ok"' }),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15_000,
+  })
+  assert.equal(stdinRes.status, 0, stdinRes.stderr)
+  assert.equal(JSON.parse(stdinRes.stdout).stdout, 'stdin-ok')
+
+  // 3) Mutually exclusive or empty exec modes fail immediately without blocking on stdin.
+  for (const badExec of [
+    ['exec'],
+    ['exec', '--stdin-json', '--command', 'echo hi'],
+    ['exec', '{"command":"echo hi"}', '--shell', 'bash'],
+  ]) {
+    const res = spawnSync(binPath, badExec, { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
+    assert.equal(res.status, 1, `expected exit 1 for ${JSON.stringify(badExec)}, got ${res.status}`)
+  }
+})
+
+test('17. MCP resources/list, resources/templates/list, and bounded resources/read for skill & session logs', async () => {
+  const session = await openClient({
+    AGYRS_SHELL_COMPACT_DEFAULT: '1',
+    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '4096',
+  })
+  try {
+    const listed = await session.client.request('resources/list', {})
+    const skillMeta = listed.resources?.find(r => r.uri === 'skill://agyrs-shell/SKILL.md')
+    assert.ok(skillMeta, `expected skill://agyrs-shell/SKILL.md in ${JSON.stringify(listed)}`)
+    assert.match(skillMeta._meta?.sha256 || '', /^[0-9a-f]{64}$/)
+
+    const templates = await session.client.request('resources/templates/list', {})
+    assert.ok(
+      templates.resourceTemplates?.some(t => t.uriTemplate === 'agyrs-shell://logs/{id}'),
+      JSON.stringify(templates),
+    )
+
+    const skillRead = await session.client.request('resources/read', {
+      uri: 'skill://agyrs-shell/SKILL.md',
+    })
+    assert.match(skillRead.contents?.[0]?.text || '', /# agyrs-shell/)
+
+    // Produce a retained log_id and verify exact bounded chunk read via resource URI.
+    const longOut = await session.call('exec', {
+      cwd: repoRoot,
+      command: 'python -c "print(\'RES_HEADER_\' + \'Z\'*4500)"',
+    })
+    assert.ok(longOut.json.log_id, 'expected retained log_id')
+    const logSlice = await session.client.request('resources/read', {
+      uri: `agyrs-shell://logs/${longOut.json.log_id}?stream=stdout&offset=0&limit=64`,
+    })
+    const sliceText = logSlice.contents?.[0]?.text || ''
+    assert.equal(Buffer.byteLength(sliceText, 'utf8'), 64)
+    assert.ok(sliceText.startsWith('RES_HEADER_'), sliceText)
+
+    // Unknown/traversal URIs return -32002; invalid query returns -32602.
+    await assert.rejects(
+      () => session.client.request('resources/read', { uri: 'agyrs-shell://logs/not-found' }),
+      (err) => err?.code === -32002,
+    )
+    await assert.rejects(
+      () => session.client.request('resources/read', { uri: 'file:///C:/Windows/win.ini' }),
+      (err) => err?.code === -32002,
+    )
+    await assert.rejects(
+      () => session.client.request('resources/read', {
+        uri: `agyrs-shell://logs/${longOut.json.log_id}?limit=0`,
+      }),
+      (err) => err?.code === -32602,
+    )
+  } finally {
+    await session.close()
+  }
+})

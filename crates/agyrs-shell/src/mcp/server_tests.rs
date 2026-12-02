@@ -170,6 +170,14 @@ async fn handshake_tools_list_prompts_and_protocol_errors() {
                 init["result"]["capabilities"]["prompts"]["listChanged"],
                 json!(false)
             );
+            assert_eq!(
+                init["result"]["capabilities"]["resources"]["subscribe"],
+                json!(false)
+            );
+            assert_eq!(
+                init["result"]["capabilities"]["resources"]["listChanged"],
+                json!(false)
+            );
             assert!(
                 init["result"]["instructions"]
                     .as_str()
@@ -985,4 +993,213 @@ async fn roots_list_changed_capability_controls_workspace_cache_ttl() {
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_error_codes() {
+    use crate::exec::Runtime;
+    use crate::jobs::RetainedLogRegistration;
+    use crate::output::{ChannelConfig, OutputChannel, StreamEncoding};
+    use crate::shared::limits::MAX_RESOURCE_LOG_BYTES;
+    use crate::shared::tools::EMBEDDED_SKILL_MD;
+    use sha2::{Digest, Sha256};
+
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, session| async move {
+            let init = client
+                .request(
+                    "initialize",
+                    json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
+                )
+                .await;
+            assert_eq!(
+                init["result"]["capabilities"]["resources"],
+                json!({ "subscribe": false, "listChanged": false })
+            );
+
+            // 1. resources/templates/list advertises bounded session log template.
+            let tmpl = client.request("resources/templates/list", json!({})).await;
+            let templates = tmpl["result"]["resourceTemplates"].as_array().unwrap();
+            assert_eq!(templates.len(), 1);
+            assert_eq!(
+                templates[0]["uriTemplate"],
+                json!("agyrs-shell://logs/{id}")
+            );
+            assert_eq!(templates[0]["mimeType"], json!("text/plain"));
+
+            // 2. resources/list includes embedded SKILL.md with exact byte size and SHA-256.
+            let expected_sha: String = Sha256::digest(EMBEDDED_SKILL_MD.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let list0 = client.request("resources/list", json!({})).await;
+            let res0 = list0["result"]["resources"].as_array().unwrap();
+            let skill_entry = res0
+                .iter()
+                .find(|r| r["uri"] == json!("skill://agyrs-shell/SKILL.md"))
+                .expect("static skill resource must be listed");
+            assert_eq!(skill_entry["mimeType"], json!("text/markdown"));
+            assert_eq!(skill_entry["size"], json!(EMBEDDED_SKILL_MD.len()));
+            assert_eq!(skill_entry["_meta"]["sha256"], json!(expected_sha));
+
+            // 3. resources/read reads exact SKILL.md text.
+            let skill_read = client
+                .request(
+                    "resources/read",
+                    json!({ "uri": "skill://agyrs-shell/SKILL.md" }),
+                )
+                .await;
+            assert_eq!(
+                skill_read["result"]["contents"][0]["uri"],
+                json!("skill://agyrs-shell/SKILL.md")
+            );
+            assert_eq!(
+                skill_read["result"]["contents"][0]["mimeType"],
+                json!("text/markdown")
+            );
+            assert_eq!(
+                skill_read["result"]["contents"][0]["text"],
+                json!(EMBEDDED_SKILL_MD)
+            );
+
+            // 4. Execute a real background job producing both stdout and stderr, wait until finished.
+            let started = client
+                .call_tool_json(
+                    "job_start",
+                    json!({
+                        "command": "printf 'ALPHA-0123456789\\n'; printf 'ERR-LINE\\n' >&2"
+                    }),
+                )
+                .await;
+            let job_id = started["job_id"].as_str().unwrap().to_string();
+            let waited = client
+                .call_tool_json("job_wait", json!({ "job_id": job_id, "wait_ms": 10_000 }))
+                .await;
+            assert_eq!(waited["exit_code"], json!(0));
+
+            let job_uri = format!("agyrs-shell://logs/{job_id}");
+            let list1 = client.request("resources/list", json!({})).await;
+            let res1 = list1["result"]["resources"].as_array().unwrap();
+            assert!(
+                res1.iter().any(|r| r["uri"] == json!(job_uri)),
+                "expected {job_uri} in resources/list: {res1:?}"
+            );
+
+            // Read default (both), stdout slice, and stderr stream.
+            let read_both = client
+                .request("resources/read", json!({ "uri": job_uri }))
+                .await;
+            let both_text = read_both["result"]["contents"][0]["text"].as_str().unwrap();
+            assert!(both_text.contains("=== stdout ==="), "both={both_text}");
+            assert!(both_text.contains("ALPHA-0123456789"), "both={both_text}");
+            assert!(both_text.contains("=== stderr ==="), "both={both_text}");
+            assert!(both_text.contains("ERR-LINE"), "both={both_text}");
+
+            let slice_uri = format!("agyrs-shell://logs/{job_id}?stream=stdout&offset=6&limit=10");
+            let read_slice = client
+                .request("resources/read", json!({ "uri": slice_uri }))
+                .await;
+            assert_eq!(
+                read_slice["result"]["contents"][0]["text"],
+                json!("0123456789")
+            );
+
+            let err_uri = format!("agyrs-shell://logs/{job_id}?stream=stderr");
+            let read_err = client
+                .request("resources/read", json!({ "uri": err_uri }))
+                .await;
+            assert_eq!(
+                read_err["result"]["contents"][0]["text"],
+                json!("ERR-LINE\n")
+            );
+
+            // 5. > 1 MiB retained log is capped at MAX_RESOURCE_LOG_BYTES with continuation hint.
+            let big_out = OutputChannel::with_config(ChannelConfig {
+                encoding: StreamEncoding::Auto,
+                strip_ansi: true,
+                memory_cap: MAX_RESOURCE_LOG_BYTES + 128 * 1024,
+                spill_cap: 0,
+                ..ChannelConfig::default()
+            });
+            let block = vec![b'Z'; 64 * 1024];
+            for _ in 0..18 {
+                big_out.push(&block);
+            }
+            big_out.finish();
+            let big_log = session
+                .execution()
+                .jobs()
+                .register_log(RetainedLogRegistration {
+                    audit_id: None,
+                    runtime: Runtime::Bash,
+                    cwd: r"D:\agyrs".to_string(),
+                    merge_stderr: true,
+                    stdout: big_out,
+                    stderr: OutputChannel::new(StreamEncoding::Auto, true),
+                    exit_code: 0,
+                    failed: false,
+                    timed_out: false,
+                    killed_by: None,
+                });
+            let big_uri = format!("agyrs-shell://logs/{}", big_log.log_id);
+            let read_big = client
+                .request("resources/read", json!({ "uri": big_uri }))
+                .await;
+            let big_text = read_big["result"]["contents"][0]["text"].as_str().unwrap();
+            assert!(
+                big_text.len() <= MAX_RESOURCE_LOG_BYTES,
+                "expected <= {MAX_RESOURCE_LOG_BYTES} bytes, got {}",
+                big_text.len()
+            );
+            assert!(big_text.contains("truncated"), "missing truncation notice");
+            assert!(big_text.contains("log_read"), "missing log_read hint");
+
+            // 6. Invalid params (-32602): missing uri, invalid query values / unknown keys.
+            let missing_uri = client.request("resources/read", json!({})).await;
+            assert_eq!(missing_uri["error"]["code"], json!(-32602));
+
+            for bad_query in [
+                format!("agyrs-shell://logs/{job_id}?limit=0"),
+                format!("agyrs-shell://logs/{job_id}?limit=notanumber"),
+                format!("agyrs-shell://logs/{job_id}?offset=-1"),
+                format!("agyrs-shell://logs/{job_id}?stream=bogus"),
+                format!("agyrs-shell://logs/{job_id}?unknown_key=1"),
+            ] {
+                let resp = client
+                    .request("resources/read", json!({ "uri": bad_query }))
+                    .await;
+                assert_eq!(
+                    resp["error"]["code"],
+                    json!(-32602),
+                    "expected -32602 for {bad_query}, got {resp}"
+                );
+            }
+
+            // 7. Unknown / traversal / arbitrary disk URIs -> -32002 Resource not found.
+            for forbidden_uri in [
+                "file:///C:/Windows/win.ini",
+                "agyrs-shell://logs/no-such-id",
+                "agyrs-shell://logs/../secret",
+                "agyrs-shell://logs/sub/path",
+                r"agyrs-shell://logs/sub\path",
+                "agyrs-shell://logs/",
+                "skill://other/SKILL.md",
+                "unknown://anything",
+            ] {
+                let resp = client
+                    .request("resources/read", json!({ "uri": forbidden_uri }))
+                    .await;
+                assert_eq!(
+                    resp["error"]["code"],
+                    json!(-32002),
+                    "expected -32002 for {forbidden_uri}, got {resp}"
+                );
+            }
+
+            drop(client);
+        },
+    )
+    .await;
 }

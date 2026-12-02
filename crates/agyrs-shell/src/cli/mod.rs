@@ -1,9 +1,11 @@
-//! Tier 6 CLI adapter (`exec`/`run`, `doctor`, `wsl-doctor`, `port-listeners`, `file-locks`, `audit`)
-//! plus top-level MCP server startup flags (`--tools`, `--eager-tools`).
+//! Tier 6 CLI adapter (`exec`/`run`, `schema`, `doctor`, `wsl-doctor`, `port-listeners`,
+//! `file-locks`, `audit`) plus top-level MCP server startup flags (`--tools`, `--eager-tools`).
 
 mod audit_cmd;
 mod doctor_cmd;
+mod exec_args;
 mod exec_cmd;
+mod schema_cmd;
 
 use crate::shared::tools::ToolFilter;
 use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION};
@@ -13,7 +15,9 @@ use doctor_cmd::{
     DoctorArgs, FileLocksArgs, PortListenersArgs, WslDoctorArgs, run_doctor, run_file_locks,
     run_port_listeners, run_wsl_doctor,
 };
+use exec_args::ExecArgs;
 use exec_cmd::run_exec;
+use schema_cmd::{SchemaArgs, run_schema};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -56,16 +60,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Execute one foreground request from UTF-8 JSON on stdin (alias: run)
+    /// Execute one foreground command via --stdin-json/'-', positional JSON, or named flags (alias: run)
     #[command(alias = "run")]
-    Exec {
-        /// Read one UTF-8 JSON request object from stdin until EOF
-        #[arg(long)]
-        stdin_json: bool,
-        /// Save complete raw stdout and stderr bytes in a new per-run directory
-        #[arg(long, value_name = "DIR")]
-        log_dir: Option<String>,
-    },
+    Exec(ExecArgs),
+
+    /// Print MCP JSON Schema for all tools or one tool
+    Schema(SchemaArgs),
 
     /// Diagnose local host Bash/PowerShell/WSL/ports/file locks
     Doctor(DoctorArgs),
@@ -191,10 +191,8 @@ pub async fn run_cli(args: Vec<String>) -> CliAction {
     }
 
     let outcome: Result<i32, String> = match command {
-        CliCommand::Exec {
-            stdin_json,
-            log_dir,
-        } => run_exec(stdin_json, log_dir).await,
+        CliCommand::Exec(exec_args) => run_exec(exec_args).await,
+        CliCommand::Schema(schema_args) => run_schema(schema_args),
         CliCommand::Doctor(doctor_args) => run_doctor(doctor_args).await,
         CliCommand::WslDoctor(wsl_args) => run_wsl_doctor(wsl_args).await,
         CliCommand::PortListeners(port_args) => run_port_listeners(port_args).await,
@@ -243,15 +241,104 @@ mod tests {
             assert!(parse(&[removed]).is_err(), "{removed} should be rejected");
         }
 
-        // exec & alias run
-        let c1 = parse(&["run", "--stdin-json", "--log-dir", "out"]).unwrap();
-        assert!(matches!(
-            c1.command,
-            Some(CliCommand::Exec {
-                stdin_json: true,
-                log_dir: Some(_)
-            })
-        ));
+        // exec & alias run (stdin-json, positional '-', positional JSON, named flags, --pretty)
+        let c1 = parse(&["run", "--stdin-json", "--log-dir", "out", "--pretty"]).unwrap();
+        match c1.command {
+            Some(CliCommand::Exec(a)) => {
+                assert!(a.stdin_json);
+                assert_eq!(a.log_dir.as_deref(), Some("out"));
+                assert!(a.pretty);
+            }
+            other => panic!("unexpected for run --stdin-json: {other:?}"),
+        }
+
+        let c_dash = parse(&["exec", "-", "--pretty"]).unwrap();
+        match c_dash.command {
+            Some(CliCommand::Exec(a)) => {
+                assert_eq!(a.input.as_deref(), Some("-"));
+                assert!(a.pretty);
+            }
+            other => panic!("unexpected for exec -: {other:?}"),
+        }
+
+        let c_pos = parse(&["exec", r#"{"command":"echo ok"}"#]).unwrap();
+        match c_pos.command {
+            Some(CliCommand::Exec(a)) => {
+                assert_eq!(a.input.as_deref(), Some(r#"{"command":"echo ok"}"#));
+            }
+            other => panic!("unexpected for positional json: {other:?}"),
+        }
+
+        let c_named = parse(&[
+            "exec",
+            "--command",
+            "echo hi",
+            "--shell",
+            "pwsh",
+            "--cwd",
+            r"D:\agyrs",
+            "--timeout-ms",
+            "5000",
+            "--login",
+            "--stdin",
+            "in",
+            "--merge-stderr",
+            "--no-strip-ansi",
+            "--output-encoding",
+            "gb18030",
+            "--tail-lines",
+            "10",
+            "--filter-regex",
+            "hi",
+            "--context-lines",
+            "2",
+            "--case-insensitive",
+            "--max-output-bytes",
+            "1024",
+            "--pretty",
+            "--log-dir",
+            "logs",
+        ])
+        .unwrap();
+        match c_named.command {
+            Some(CliCommand::Exec(a)) => {
+                assert_eq!(a.command.as_deref(), Some("echo hi"));
+                assert_eq!(a.shell.as_deref(), Some("pwsh"));
+                assert_eq!(a.cwd.as_deref(), Some(r"D:\agyrs"));
+                assert_eq!(a.timeout_ms, Some(5000));
+                assert!(a.login);
+                assert_eq!(a.stdin.as_deref(), Some("in"));
+                assert!(a.merge_stderr);
+                assert!(a.no_strip_ansi);
+                assert_eq!(a.output_encoding.as_deref(), Some("gb18030"));
+                assert_eq!(a.tail_lines, Some(10));
+                assert_eq!(a.filter_regex.as_deref(), Some("hi"));
+                assert_eq!(a.context_lines, Some(2));
+                assert!(a.case_insensitive);
+                assert_eq!(a.max_output_bytes, Some(1024));
+                assert!(a.pretty);
+                assert_eq!(a.log_dir.as_deref(), Some("logs"));
+            }
+            other => panic!("unexpected for named exec: {other:?}"),
+        }
+
+        // schema subcommand
+        let c_schema_all = parse(&["schema", "--pretty"]).unwrap();
+        match c_schema_all.command {
+            Some(CliCommand::Schema(s)) => {
+                assert!(s.tool.is_none());
+                assert!(s.pretty);
+            }
+            other => panic!("unexpected for schema: {other:?}"),
+        }
+        let c_schema_one = parse(&["schema", "wsl-doctor"]).unwrap();
+        match c_schema_one.command {
+            Some(CliCommand::Schema(s)) => {
+                assert_eq!(s.tool.as_deref(), Some("wsl-doctor"));
+                assert!(!s.pretty);
+            }
+            other => panic!("unexpected for schema wsl-doctor: {other:?}"),
+        }
 
         // doctor local flags (removed --target / --probe rejected)
         let c5 = parse(&["doctor", "--which", "git", "--json"]).unwrap();
@@ -360,5 +447,40 @@ mod tests {
         ])
         .await;
         assert!(matches!(combined, CliAction::Exit(1)));
+
+        // schema subcommand exits 0 for valid tool / alias and 1 for unknown tool.
+        assert!(matches!(
+            run_cli(vec!["schema".to_string()]).await,
+            CliAction::Exit(0)
+        ));
+        assert!(matches!(
+            run_cli(vec![
+                "schema".to_string(),
+                "wsl-doctor".to_string(),
+                "--pretty".to_string(),
+            ])
+            .await,
+            CliAction::Exit(0)
+        ));
+        assert!(matches!(
+            run_cli(vec!["schema".to_string(), "does_not_exist".to_string()]).await,
+            CliAction::Exit(1)
+        ));
+
+        // exec with no args or conflicting modes exits 1 without blocking on stdin.
+        assert!(matches!(
+            run_cli(vec!["exec".to_string()]).await,
+            CliAction::Exit(1)
+        ));
+        assert!(matches!(
+            run_cli(vec![
+                "exec".to_string(),
+                "--stdin-json".to_string(),
+                "--command".to_string(),
+                "echo hi".to_string(),
+            ])
+            .await,
+            CliAction::Exit(1)
+        ));
     }
 }

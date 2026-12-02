@@ -12,7 +12,7 @@ use agyrs_search::{
     MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS,
     OutputMode, SearchQuery, SearchQueryType, SortBy, run_batch_search, run_batch_search_request,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub(crate) async fn run_search_cli(
@@ -187,6 +187,22 @@ pub(crate) async fn run_search_cli(
             payload.insert("maxChars".to_string(), json!(mc));
         }
         let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
+        payload.insert(
+            "cwd".to_string(),
+            Value::String(base_cwd.to_string_lossy().into_owned()),
+        );
+        if let Some(out) = crate::ipc::try_forward_tool(
+            "batch_search",
+            &payload,
+            &base_cwd,
+            config.inline_max_bytes,
+            config.call_timeout_secs,
+            common.no_ipc,
+        )
+        .await
+        {
+            return Ok(CliOutcome::from_tool_output(out));
+        }
         let out = run_batch_search(Value::Object(payload), &base_cwd, config, analyzer).await;
         return Ok(CliOutcome::from_tool_output(out));
     }
@@ -272,6 +288,101 @@ pub(crate) async fn run_search_cli(
     query.exclude_strings = exclude_strings;
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), None)?;
+    if !common.no_ipc {
+        let mut q_obj = Map::new();
+        q_obj.insert("type".to_string(), json!(query.query_type.as_str()));
+        q_obj.insert("pattern".to_string(), json!(query.pattern));
+        if let Some(ref p) = query.path {
+            q_obj.insert("path".to_string(), json!(p));
+        }
+        if let Some(ref g) = query.glob {
+            q_obj.insert("glob".to_string(), json!(g));
+        }
+        let kind_str = match query.kind {
+            GlobKind::File => "file",
+            GlobKind::Directory => "directory",
+            GlobKind::All => "all",
+        };
+        q_obj.insert("kind".to_string(), json!(kind_str));
+        if let Some(d) = query.max_depth {
+            q_obj.insert("maxDepth".to_string(), json!(d));
+        }
+        if query.multiline {
+            q_obj.insert("multiline".to_string(), json!(true));
+        }
+        let mode_str = match query.output_mode {
+            OutputMode::Content => "content",
+            OutputMode::FilesWithMatches => "files_with_matches",
+            OutputMode::Count => "count",
+            OutputMode::Summary => "summary",
+        };
+        q_obj.insert("outputMode".to_string(), json!(mode_str));
+        if let Some(ref ft) = query.file_type {
+            q_obj.insert("fileType".to_string(), json!(ft));
+        }
+        let sort_str = match query.sort_by {
+            SortBy::Path => "path",
+            SortBy::Mtime => "mtime",
+        };
+        q_obj.insert("sortBy".to_string(), json!(sort_str));
+        q_obj.insert("caseSensitive".to_string(), json!(query.case_sensitive));
+        q_obj.insert("contextLines".to_string(), json!(query.context_lines));
+        q_obj.insert("maxResults".to_string(), json!(query.max_results));
+        q_obj.insert("maxLineChars".to_string(), json!(query.max_line_chars));
+        if query.include_ignored {
+            q_obj.insert("includeIgnored".to_string(), json!(true));
+        }
+        if query.with_stats {
+            q_obj.insert("withStats".to_string(), json!(true));
+        }
+        if let Some(ref enc) = query.encoding_label {
+            q_obj.insert("encoding".to_string(), json!(enc));
+        }
+        if query.word_boundary {
+            q_obj.insert("wordBoundary".to_string(), json!(true));
+        }
+        if query.enclosing {
+            q_obj.insert("enclosing".to_string(), json!(true));
+        }
+        let role_str = match query.enclosing_role {
+            EnclosingRole::All => "all",
+            EnclosingRole::Def => "def",
+            EnclosingRole::Ref => "ref",
+        };
+        if query.enclosing || query.enclosing_role != EnclosingRole::All {
+            q_obj.insert("enclosingRole".to_string(), json!(role_str));
+        }
+        if query.exclude_comments {
+            q_obj.insert("excludeComments".to_string(), json!(true));
+        }
+        if query.exclude_strings {
+            q_obj.insert("excludeStrings".to_string(), json!(true));
+        }
+        let mut ipc_args = Map::new();
+        ipc_args.insert(
+            "cwd".to_string(),
+            Value::String(base_cwd.to_string_lossy().into_owned()),
+        );
+        ipc_args.insert(
+            "queries".to_string(),
+            Value::Array(vec![Value::Object(q_obj)]),
+        );
+        if let Some(mc) = common.max_chars {
+            ipc_args.insert("maxChars".to_string(), json!(mc));
+        }
+        if let Some(out) = crate::ipc::try_forward_tool(
+            "batch_search",
+            &ipc_args,
+            &base_cwd,
+            config.inline_max_bytes,
+            config.call_timeout_secs,
+            common.no_ipc,
+        )
+        .await
+        {
+            return Ok(CliOutcome::from_tool_output(out));
+        }
+    }
     let req = BatchSearchRequest {
         queries: vec![query],
         max_chars: common.max_chars,

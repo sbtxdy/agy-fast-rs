@@ -10,7 +10,7 @@ use agyrs_analyze::{
     run_diff_impact_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub(crate) async fn run_diff_impact_cli(
@@ -112,10 +112,47 @@ pub(crate) async fn run_diff_impact_cli(
     }
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
+    let runtime_cfg = common.runtime_config();
+    if !common.no_ipc {
+        let mut ipc_args = Map::new();
+        ipc_args.insert(
+            "cwd".to_string(),
+            Value::String(base_cwd.to_string_lossy().into_owned()),
+        );
+        if let Some(ref b) = request.base {
+            ipc_args.insert("base".to_string(), json!(b));
+        }
+        if request.staged {
+            ipc_args.insert("staged".to_string(), json!(true));
+        }
+        if !request.paths.is_empty() {
+            ipc_args.insert("paths".to_string(), json!(request.paths));
+        }
+        ipc_args.insert("withCallers".to_string(), json!(request.with_callers));
+        ipc_args.insert(
+            "maxCallersPerSymbol".to_string(),
+            json!(request.max_callers_per_symbol),
+        );
+        if let Some(mc) = request.max_chars {
+            ipc_args.insert("maxChars".to_string(), json!(mc));
+        }
+        if let Some(out) = crate::ipc::try_forward_tool(
+            "diff_impact",
+            &ipc_args,
+            &base_cwd,
+            runtime_cfg.inline_max_bytes,
+            runtime_cfg.call_timeout_secs,
+            common.no_ipc,
+        )
+        .await
+        {
+            return Ok(CliOutcome::from_tool_output(out));
+        }
+    }
     let out = run_diff_impact_request(
         request,
         &base_cwd,
-        common.runtime_config(),
+        runtime_cfg,
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;

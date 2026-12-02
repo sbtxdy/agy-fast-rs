@@ -6,6 +6,7 @@ use crate::exec::Heartbeat;
 use crate::jobs::ReadJobRequest;
 use crate::mcp::progress::McpHeartbeat;
 use crate::mcp::protocol::{McpHandler, PeerHandle, RequestContext, RpcError};
+use crate::mcp::resources::{list_resource_templates, list_resources, read_resource};
 use crate::mcp::responses::{
     compact_text_budget, tool_error_json, tool_invalid_params, tool_not_found, tool_ok_json,
     tool_ok_json_with_pid_summary, tool_read_ok_json,
@@ -445,6 +446,18 @@ impl McpHandler for McpSession {
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
         Box::pin(async move { self.dispatch_tool(&name, arguments, ctx).await })
+    }
+
+    fn list_resources(&self) -> Value {
+        list_resources(&self.execution)
+    }
+
+    fn list_resource_templates(&self) -> Value {
+        list_resource_templates()
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
+        read_resource(&self.execution, uri)
     }
 }
 

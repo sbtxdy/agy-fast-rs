@@ -1,0 +1,871 @@
+//! Optional local IPC bridge allowing thin `agyrs` CLI commands to reuse a running
+//! resident `agyrs` MCP session's warm `WorkspaceEngine` and `FileAstCache`.
+//!
+//! Security and lifecycle invariants:
+//! - Pure Safe Rust (`unsafe_code = "forbid"`): Windows Named Pipe (`reject_remote_clients`)
+//!   and Unix Domain Socket (`0o700` dir / `0o600` socket & discovery file).
+//! - Opt-in only (`--ipc` or `AGYRS_SESSION_IPC=1`); CLI never spawns a daemon and never
+//!   writes hidden files into user repositories.
+//! - Bounded framing (`<= 4 MiB`), 128-bit random session token checked in constant time,
+//!   `<= 50 ms` CLI connect+handshake budget with silent fallback to local execution.
+
+pub mod client;
+pub mod server;
+
+pub use client::try_forward_tool;
+pub use server::start_ipc_server;
+
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
+use serde_json::{Value, json};
+use std::collections::hash_map::RandomState;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONCURRENT_IPC_CONNS: usize = 16;
+pub const IPC_CONNECT_HANDSHAKE_TIMEOUT_MS: u64 = 50;
+pub const IPC_SERVER_READ_TIMEOUT_SECS: u64 = 10;
+pub const MAX_DISCOVERY_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_DISCOVERY_SCAN_FILES: usize = 64;
+pub const STALE_DISCOVERY_GRACE_MS: u64 = 2_000;
+
+pub const ENV_SESSION_IPC: &str = "AGYRS_SESSION_IPC";
+pub const ENV_NO_IPC: &str = "AGYRS_NO_IPC";
+pub const ENV_IPC_ENDPOINT: &str = "AGYRS_IPC_ENDPOINT";
+pub const ENV_IPC_TOKEN: &str = "AGYRS_IPC_TOKEN";
+pub const ENV_IPC_DIR: &str = "AGYRS_IPC_DIR";
+
+pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
+    "batch_search",
+    "apply_edits",
+    "quick_outline",
+    "diff_impact",
+    "dep_graph",
+];
+
+pub fn is_forwardable_tool(name: &str) -> bool {
+    IPC_FORWARDABLE_TOOLS.contains(&name)
+}
+
+pub fn env_flag_enabled(var_name: &str) -> bool {
+    std::env::var(var_name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Generates a 128-bit (32 lowercase hex chars) unpredictable session token using OS entropy
+/// mixed through SHA-256 without any `unsafe` code or extra dependencies.
+pub fn generate_session_token() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha256);
+
+    #[cfg(unix)]
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let mut os_bytes = [0u8; 32];
+        if f.read_exact(&mut os_bytes).is_ok() {
+            hasher.update(&os_bytes);
+        }
+    }
+
+    // Spawn a tiny fresh thread so `RandomState::new()` pulls fresh 128-bit OS CSPRNG seed
+    // material on Windows (`ProcessPrng`) and Unix alike, even across multiple calls in one PID.
+    let thread_entropy = std::thread::spawn(|| {
+        let s1 = RandomState::new();
+        let s2 = RandomState::new();
+        let mut h1 = s1.build_hasher();
+        h1.write_u64(0x9E37_79B9_7F4A_7C15);
+        let mut h2 = s2.build_hasher();
+        h2.write_u64(0xBF58_476D_1CE4_E5B9);
+        (h1.finish(), h2.finish())
+    })
+    .join()
+    .unwrap_or_else(|_| {
+        let s = RandomState::new();
+        let mut h = s.build_hasher();
+        h.write_u64(seq);
+        (h.finish(), seq.rotate_left(17))
+    });
+
+    hasher.update(&thread_entropy.0.to_le_bytes());
+    hasher.update(&thread_entropy.1.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&now_unix_ms().to_le_bytes());
+    let local_addr = (&seq as *const u64) as usize;
+    hasher.update(&local_addr.to_le_bytes());
+
+    match hasher.try_finalize() {
+        Ok(oid) => {
+            let hex = oid.to_hex().to_string();
+            hex.chars().take(32).collect()
+        }
+        Err(_) => format!("{:016x}{:016x}", thread_entropy.0, thread_entropy.1),
+    }
+}
+
+/// Constant-time string comparison to avoid timing side-channels on session token checks.
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDiscoveryRecord {
+    pub version: u32,
+    pub pid: u32,
+    pub endpoint: String,
+    pub token: String,
+    pub roots: Vec<String>,
+    pub created_at_ms: u64,
+}
+
+impl SessionDiscoveryRecord {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "version": self.version,
+            "pid": self.pid,
+            "endpoint": self.endpoint,
+            "token": self.token,
+            "roots": self.roots,
+            "created_at_ms": self.created_at_ms,
+        })
+    }
+
+    pub fn from_json_str(raw: &str) -> Option<Self> {
+        let val: Value = serde_json::from_str(raw).ok()?;
+        let obj = val.as_object()?;
+        let version = u32::try_from(obj.get("version")?.as_u64()?).ok()?;
+        if version != IPC_PROTOCOL_VERSION {
+            return None;
+        }
+        let pid = u32::try_from(obj.get("pid")?.as_u64()?).ok()?;
+        let endpoint = obj
+            .get("endpoint")?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())?
+            .to_string();
+        let token = obj
+            .get("token")?
+            .as_str()
+            .filter(|s| s.len() >= 16)
+            .map(str::to_string)?;
+        let roots = obj
+            .get("roots")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let created_at_ms = obj
+            .get("created_at_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Some(Self {
+            version,
+            pid,
+            endpoint,
+            token,
+            roots,
+            created_at_ms,
+        })
+    }
+}
+
+/// Resolves the private per-user runtime directory for IPC discovery files (and Unix sockets).
+/// Never writes inside user project repositories.
+pub fn resolve_ipc_runtime_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var(ENV_IPC_DIR) {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("agyrs").join("ipc"));
+            }
+        }
+        Some(std::env::temp_dir().join("agyrs-ipc"))
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("agyrs").join("ipc"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join(".cache")
+                        .join("agyrs")
+                        .join("ipc"),
+                );
+            }
+        }
+        let user_tag = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "user".to_string());
+        let sanitized: String = user_tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(32)
+            .collect();
+        let suffix = if sanitized.is_empty() {
+            "user".to_string()
+        } else {
+            sanitized
+        };
+        Some(std::env::temp_dir().join(format!("agyrs-ipc-{suffix}")))
+    }
+}
+
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to use symlinked IPC runtime directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "IPC runtime directory is not a regular directory",
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Validates that an IPC discovery directory is a real directory (not a symlink) and on Unix
+/// has no group/other permissions (0o077 bits clear).
+pub(crate) fn is_safe_discovery_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let is_regular_dir = !meta.file_type().is_symlink() && meta.is_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        is_regular_dir && (meta.permissions().mode() & 0o077) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        is_regular_dir
+    }
+}
+
+/// Atomically writes a private (`0o600` on Unix) discovery JSON file.
+pub(crate) fn write_discovery_file_atomic(
+    path: &Path,
+    record: &SessionDiscoveryRecord,
+) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "discovery file has no parent directory",
+        ));
+    };
+    ensure_private_dir(parent)?;
+    let bytes = serde_json::to_vec(&record.to_json_value()).map_err(std::io::Error::other)?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session"),
+        now_unix_ms()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+    }
+
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+/// Computes the best matching root component depth for `cwd` against `record.roots`.
+/// Returns `None` if no advertised root contains `cwd`.
+pub(crate) fn match_root_specificity(cwd: &Path, roots: &[String]) -> Option<usize> {
+    let canon_cwd = canonicalize_best_effort(cwd);
+    let mut best: Option<usize> = None;
+    for raw_root in roots {
+        let root_path = Path::new(raw_root);
+        let canon_root = canonicalize_best_effort(root_path);
+        if rel_posix_under(&canon_root, &canon_cwd).is_some() {
+            let depth = canon_root.components().count();
+            best = Some(best.map_or(depth, |cur| cur.max(depth)));
+        }
+    }
+    best
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameReadError {
+    TooLarge,
+    Io,
+    InvalidUtf8,
+}
+
+/// Buffered bounded NDJSON line reader enforcing `max_bytes` without unbounded allocation.
+pub(crate) async fn read_bounded_ndjson_line_buf<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, FrameReadError> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|_| FrameReadError::Io)?;
+        if available.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if out.len().saturating_add(nl_pos) > max_bytes {
+                reader.consume(nl_pos + 1);
+                return Err(FrameReadError::TooLarge);
+            }
+            out.extend_from_slice(&available[..nl_pos]);
+            reader.consume(nl_pos + 1);
+            break;
+        }
+        let take = available.len();
+        if out.len().saturating_add(take) > max_bytes {
+            return Err(FrameReadError::TooLarge);
+        }
+        out.extend_from_slice(available);
+        reader.consume(take);
+    }
+
+    if out.last() == Some(&b'\r') {
+        out.pop();
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|_| FrameReadError::InvalidUtf8)
+}
+
+pub(crate) async fn write_ndjson_value<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &Value,
+) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    if bytes.len() > MAX_IPC_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC frame exceeds 4 MiB limit",
+        ));
+    }
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[test]
+    fn generates_unique_128bit_hex_tokens_and_compares_in_constant_time() {
+        let t1 = generate_session_token();
+        let t2 = generate_session_token();
+        assert_eq!(t1.len(), 32);
+        assert_eq!(t2.len(), 32);
+        assert!(t1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(&t1, &t1));
+        assert!(!constant_time_eq(&t1, &t2));
+        assert!(!constant_time_eq(&t1, "short"));
+    }
+
+    #[test]
+    fn discovery_record_round_trips_and_matches_deepest_root() {
+        let rec = SessionDiscoveryRecord {
+            version: IPC_PROTOCOL_VERSION,
+            pid: 4242,
+            endpoint: r"\\.\pipe\agyrs-ipc-test".to_string(),
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            roots: vec![],
+            created_at_ms: 12345,
+        };
+        let text = serde_json::to_string(&rec.to_json_value()).expect("serialize");
+        let parsed = SessionDiscoveryRecord::from_json_str(&text).expect("parse");
+        assert_eq!(parsed, rec);
+
+        let root = std::env::temp_dir().join(format!("agyrs-ipc-match-{}", std::process::id()));
+        let nested = root.join("packages").join("app");
+        let _ = fs::create_dir_all(&nested);
+        let d_root = match_root_specificity(&nested, &[root.to_string_lossy().into_owned()])
+            .expect("matches parent root");
+        let d_nested = match_root_specificity(
+            &nested,
+            &[
+                root.to_string_lossy().into_owned(),
+                nested.to_string_lossy().into_owned(),
+            ],
+        )
+        .expect("matches nested root");
+        assert!(d_nested > d_root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bounded_ndjson_reader_rejects_oversized_frames() {
+        let mut ok_reader = BufReader::new(&b"{\"v\":1}\r\n"[..]);
+        assert_eq!(
+            read_bounded_ndjson_line_buf(&mut ok_reader, 64).await,
+            Ok(Some("{\"v\":1}".to_string()))
+        );
+
+        let big = vec![b'a'; 128];
+        let mut bad_reader = BufReader::new(big.as_slice());
+        assert_eq!(
+            read_bounded_ndjson_line_buf(&mut bad_reader, 64).await,
+            Err(FrameReadError::TooLarge)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_ipc_roundtrip_auth_rejection_tool_filter_and_stale_cleanup() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::{McpServer, RegisteredTool};
+        use agyrs_core::ToolOutput;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-ipc-live-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let ws = base.join("workspace");
+        let ipc_dir = base.join("runtime");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let search_tool = RegisteredTool {
+            name: "batch_search".to_string(),
+            definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(move |args, _root, overrides| {
+                let hits = Arc::clone(&hits_clone);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let pat = args["queries"][0]["pattern"].as_str().unwrap_or("missing");
+                    ToolOutput::ok(format!(
+                        "IPC_HIT:{pat}:bytes={:?}",
+                        overrides.inline_max_bytes
+                    ))
+                })
+            }),
+        };
+
+        let server = Arc::new(McpServer::new(vec![search_tool]));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![ws.clone()]),
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        assert!(handle.discovery_path().is_file());
+        assert!(!handle.endpoint().is_empty());
+        assert_eq!(handle.token().len(), 32);
+
+        // Plant a stale discovery file for a dead PID with higher root specificity so client
+        // probes it first, reclaims it, and seamlessly falls through to the live server.
+        let stale_path = ipc_dir.join("session-99999999.json");
+        let stale_rec = SessionDiscoveryRecord {
+            version: IPC_PROTOCOL_VERSION,
+            pid: 99_999_999,
+            endpoint: if cfg!(windows) {
+                r"\\.\pipe\agyrs-ipc-dead-99999999-ffffffff".to_string()
+            } else {
+                ipc_dir
+                    .join("dead-99999999.sock")
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            created_at_ms: 1,
+        };
+        write_discovery_file_atomic(&stale_path, &stale_rec).expect("write stale record");
+        assert!(stale_path.is_file());
+
+        // 1. Valid discovery call hits live server and passes max_bytes override.
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "queries".to_string(),
+            json!([{ "type": "text", "pattern": "needle" }]),
+        );
+        let out = try_forward_tool_in_dir("batch_search", &args, &ws, 12_345, 30, Some(&ipc_dir))
+            .await
+            .expect("live IPC hit");
+        assert!(!out.is_error);
+        assert_eq!(out.text, "IPC_HIT:needle:bytes=Some(12345)");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Disabled tool (`quick_outline` not registered) returns None for silent fallback.
+        let disabled =
+            try_forward_tool_in_dir("quick_outline", &args, &ws, 9_800, 30, Some(&ipc_dir)).await;
+        assert!(disabled.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3. Wrong token via direct connection gets fallback=true without executing tool.
+        let (mut client_stream, server_stream) = tokio::io::duplex(4096);
+        let srv_for_auth = Arc::clone(&server);
+        let tok_for_auth: Arc<str> = Arc::from(handle.token());
+        let auth_task = tokio::spawn(async move {
+            server::handle_ipc_connection(server_stream, srv_for_auth, tok_for_auth).await;
+        });
+        write_ndjson_value(
+            &mut client_stream,
+            &json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "op": "hello",
+                "token": "00000000000000000000000000000000",
+                "tool": "batch_search"
+            }),
+        )
+        .await
+        .expect("write bad hello");
+        let mut reader = BufReader::new(client_stream);
+        let reply = read_bounded_ndjson_line_buf(&mut reader, 4096)
+            .await
+            .expect("read auth reply")
+            .expect("some reply");
+        let reply_val: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(reply_val["ok"], json!(false));
+        assert_eq!(reply_val["fallback"], json!(true));
+        auth_task.await.expect("auth task done");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 4. Stale discovery file for dead PID is reclaimed when tried directly.
+        let dead_only_dir = base.join("dead-only");
+        fs::create_dir_all(&dead_only_dir).expect("mkdir dead-only");
+        let dead_file = dead_only_dir.join("session-88888888.json");
+        write_discovery_file_atomic(&dead_file, &stale_rec).expect("write dead file");
+        let miss =
+            try_forward_tool_in_dir("batch_search", &args, &ws, 9_800, 30, Some(&dead_only_dir))
+                .await;
+        assert!(miss.is_none());
+        assert!(
+            !dead_file.exists(),
+            "dead discovery record must be lazily reclaimed"
+        );
+
+        // 5. Shutdown cleanly removes discovery file.
+        let disc = handle.discovery_path().to_path_buf();
+        handle.shutdown().await;
+        assert!(!disc.exists(), "discovery file must be removed on shutdown");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stalled_ipc_peer_falls_back_within_handshake_budget() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use tokio::time::Instant;
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-ipc-stall-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let ws = base.join("workspace");
+        let ipc_dir = base.join("runtime");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+
+        // Spin up a peer that accepts a connection and never replies.
+        let endpoint = {
+            #[cfg(windows)]
+            {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let pipe = format!(
+                    r"\\.\pipe\agyrs-ipc-stall-{}-{}",
+                    std::process::id(),
+                    now_unix_ms()
+                );
+                let srv = ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .create(&pipe)
+                    .expect("create stall pipe");
+                tokio::spawn(async move {
+                    if srv.connect().await.is_ok() {
+                        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                    }
+                });
+                pipe
+            }
+            #[cfg(unix)]
+            {
+                use tokio::net::UnixListener;
+                let sock = ipc_dir.join("stall.sock");
+                let listener = UnixListener::bind(&sock).expect("bind stall sock");
+                tokio::spawn(async move {
+                    if let Ok((_stream, _)) = listener.accept().await {
+                        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                    }
+                });
+                sock.to_string_lossy().into_owned()
+            }
+        };
+
+        let rec = SessionDiscoveryRecord {
+            version: IPC_PROTOCOL_VERSION,
+            pid: std::process::id(),
+            endpoint,
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            created_at_ms: now_unix_ms(),
+        };
+        write_discovery_file_atomic(&ipc_dir.join("session-stall.json"), &rec)
+            .expect("write stall record");
+
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "queries".to_string(),
+            json!([{ "type": "text", "pattern": "x" }]),
+        );
+        let started = Instant::now();
+        let res =
+            try_forward_tool_in_dir("batch_search", &args, &ws, 9_800, 30, Some(&ipc_dir)).await;
+        let elapsed = started.elapsed();
+        assert!(res.is_none(), "stalled peer must fall back");
+        assert!(
+            elapsed < tokio::time::Duration::from_millis(500),
+            "50 ms handshake fallback took too long: {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_inflight_ipc_tool_and_apply_edits_never_replays_on_protocol_error() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::{McpServer, RegisteredTool};
+        use agyrs_core::ToolOutput;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-ipc-drain-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let ws = base.join("workspace");
+        let ipc_dir = base.join("runtime");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+
+        let entered = Arc::new(Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+        let finished_clone = Arc::clone(&finished);
+        let slow_search = RegisteredTool {
+            name: "batch_search".to_string(),
+            definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(move |_args, _root, _overrides| {
+                let entered = Arc::clone(&entered_clone);
+                let finished = Arc::clone(&finished_clone);
+                Box::pin(async move {
+                    entered.notify_one();
+                    tokio::time::sleep(tokio::time::Duration::from_millis(120)).await;
+                    finished.store(true, Ordering::SeqCst);
+                    ToolOutput::ok("DRAINED_OK")
+                })
+            }),
+        };
+
+        let server = Arc::new(McpServer::new(vec![slow_search]));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![ws.clone()]),
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let ws_bg = ws.clone();
+        let dir_bg = ipc_dir.clone();
+        let client_task = tokio::spawn(async move {
+            let mut args = serde_json::Map::new();
+            args.insert(
+                "queries".to_string(),
+                json!([{ "type": "text", "pattern": "x" }]),
+            );
+            try_forward_tool_in_dir("batch_search", &args, &ws_bg, 9_800, 30, Some(&dir_bg)).await
+        });
+
+        entered.notified().await;
+        // Shutdown while request is mid-flight must wait until the active call completes.
+        handle.shutdown().await;
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "shutdown must drain in-flight IPC calls before returning"
+        );
+        let client_res = client_task
+            .await
+            .expect("client task joined")
+            .expect("in-flight client received response");
+        assert_eq!(client_res.text, "DRAINED_OK");
+
+        // Verify non-idempotent `apply_edits` returns an explicit Handled error (never None
+        // fallback) when the peer drops the connection mid-dispatch after handshake.
+        let drop_dir = base.join("drop-rt");
+        fs::create_dir_all(&drop_dir).expect("mkdir drop_dir");
+        let drop_ep = {
+            #[cfg(windows)]
+            {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let pipe = format!(
+                    r"\\.\pipe\agyrs-ipc-drop-{}-{}",
+                    std::process::id(),
+                    now_unix_ms()
+                );
+                let srv = ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .create(&pipe)
+                    .expect("create drop pipe");
+                tokio::spawn(async move {
+                    if srv.connect().await.is_ok() {
+                        let (r, mut w) = tokio::io::split(srv);
+                        let mut br = BufReader::new(r);
+                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
+                        let _ = write_ndjson_value(&mut w, &json!({"v": 1, "ok": true})).await;
+                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
+                        // Return explicit `fallback: false` protocol error.
+                        let _ = write_ndjson_value(
+                            &mut w,
+                            &json!({"v": 1, "ok": false, "fallback": false, "error": "strict protocol reject"}),
+                        )
+                        .await;
+                    }
+                });
+                pipe
+            }
+            #[cfg(unix)]
+            {
+                use tokio::net::UnixListener;
+                let sock = drop_dir.join("drop.sock");
+                let listener = UnixListener::bind(&sock).expect("bind drop sock");
+                tokio::spawn(async move {
+                    if let Ok((stream, _)) = listener.accept().await {
+                        let (r, mut w) = tokio::io::split(stream);
+                        let mut br = BufReader::new(r);
+                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
+                        let _ = write_ndjson_value(&mut w, &json!({"v": 1, "ok": true})).await;
+                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
+                        let _ = write_ndjson_value(
+                            &mut w,
+                            &json!({"v": 1, "ok": false, "fallback": false, "error": "strict protocol reject"}),
+                        )
+                        .await;
+                    }
+                });
+                sock.to_string_lossy().into_owned()
+            }
+        };
+        let drop_rec = SessionDiscoveryRecord {
+            version: IPC_PROTOCOL_VERSION,
+            pid: std::process::id(),
+            endpoint: drop_ep,
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            created_at_ms: now_unix_ms(),
+        };
+        write_discovery_file_atomic(&drop_dir.join("session-drop.json"), &drop_rec)
+            .expect("write drop rec");
+
+        let mut apply_args = serde_json::Map::new();
+        apply_args.insert("edits".to_string(), json!([]));
+        let apply_res =
+            try_forward_tool_in_dir("apply_edits", &apply_args, &ws, 9_800, 30, Some(&drop_dir))
+                .await
+                .expect("fallback=false must NOT silently fall back for apply_edits");
+        assert!(apply_res.is_error);
+        assert!(apply_res.text.contains("strict protocol reject"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
