@@ -13,5 +13,5 @@ pub use compactor::{
 pub use runner::{
     ExecutedVerify, StandaloneVerifyConfig, VERIFY_MAX_CAPTURE_BYTES, cap_verify_command_display,
     detect_watch_mode_hint, execute_and_prepare_verify, execute_verify_shell, format_status_badge,
-    run_standalone_verify,
+    prepare_executed_verify, run_standalone_verify,
 };

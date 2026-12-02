@@ -1,5 +1,6 @@
 //! Public MCP tool schema definitions, single-source tool registry, and unified dispatch wiring.
 
+use crate::edit_services::EditServices;
 use crate::protocol::{RegisteredTool, ToolCallOverrides};
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
@@ -14,7 +15,7 @@ use agyrs_core::limits::{
 };
 use agyrs_core::paths::{normalize_abs_target, resolve_tool_cwd};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use agyrs_edits::{MAX_EDITS_PER_CALL, run_apply_edits_with_provider};
+use agyrs_edits::MAX_EDITS_PER_CALL;
 use agyrs_outline::{
     MAX_DIR_OUTLINE_FILES, MAX_OUTLINES, TreeSitterAstAnalyzer, run_quick_outline,
 };
@@ -30,8 +31,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 type ToolDispatchFuture = Pin<Box<dyn Future<Output = ToolOutput> + Send>>;
-type ToolDispatchFn =
-    fn(Value, PathBuf, ToolRuntimeConfig, Arc<dyn AstAnalyzer>) -> ToolDispatchFuture;
+type ToolDispatchFn = fn(Value, PathBuf, ToolRuntimeConfig, DispatchContext) -> ToolDispatchFuture;
+
+struct DispatchContext {
+    analyzer: Arc<dyn AstAnalyzer>,
+    edits: EditServices,
+    call: ToolCallOverrides,
+}
 
 /// Single source of truth for registered MCP tools, their schema builders, and CLI mappings.
 pub struct ToolSpec {
@@ -39,7 +45,7 @@ pub struct ToolSpec {
     pub cli_subcommand: &'static str,
     pub read_only: bool,
     pub build_definition: fn(usize) -> Value,
-    pub dispatch: ToolDispatchFn,
+    dispatch: ToolDispatchFn,
     pub extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
 }
 
@@ -137,7 +143,7 @@ macro_rules! tool_dispatch {
             $args: Value,
             $cwd: PathBuf,
             $cfg: ToolRuntimeConfig,
-            $ast: Arc<dyn AstAnalyzer>,
+            $ast: DispatchContext,
         ) -> ToolDispatchFuture {
             Box::pin(async move { $body.await })
         }
@@ -145,19 +151,28 @@ macro_rules! tool_dispatch {
 }
 
 tool_dispatch!(dispatch_batch_search, |a, cwd, cfg, ast| run_batch_search(
-    a, &cwd, cfg, ast
+    a,
+    &cwd,
+    cfg,
+    ast.analyzer
 ));
-tool_dispatch!(dispatch_apply_edits, |a, cwd, cfg, ast| {
-    run_apply_edits_with_provider(a, &cwd, cfg, Some(ast))
+tool_dispatch!(dispatch_apply_edits, |a, cwd, cfg, ctx| {
+    ctx.edits.apply(a, &cwd, cfg, ctx.analyzer, ctx.call)
 });
 tool_dispatch!(dispatch_quick_outline, |a, cwd, cfg, _ast| {
     run_quick_outline(a, &cwd, cfg)
 });
 tool_dispatch!(dispatch_diff_impact, |a, cwd, cfg, ast| run_diff_impact(
-    a, &cwd, cfg, ast
+    a,
+    &cwd,
+    cfg,
+    ast.analyzer
 ));
 tool_dispatch!(dispatch_dep_graph, |a, cwd, cfg, ast| run_dep_graph(
-    a, &cwd, cfg, ast
+    a,
+    &cwd,
+    cfg,
+    ast.analyzer
 ));
 
 pub const TOOL_SPECS: &[ToolSpec] = &[
@@ -454,6 +469,7 @@ fn register_tool(
     analyzer: Arc<dyn AstAnalyzer>,
     workspace_engine: &'static agyrs_core::workspace::WorkspaceEngine,
     plugin_root: Arc<Option<PathBuf>>,
+    edits: EditServices,
 ) -> RegisteredTool {
     let config = ToolRuntimeConfig {
         inline_max_bytes,
@@ -466,6 +482,7 @@ fn register_tool(
         handler: Arc::new(
             move |args: Map<String, Value>, default_root, overrides: ToolCallOverrides| {
                 let analyzer = Arc::clone(&analyzer);
+                let edits = edits.clone();
                 let pr = Arc::clone(&plugin_root);
                 let effective_config = ToolRuntimeConfig {
                     inline_max_bytes: overrides
@@ -488,7 +505,12 @@ fn register_tool(
                         Ok(p) => p,
                         Err(e) => return ToolOutput::err(e),
                     };
-                    (spec.dispatch)(Value::Object(args), resolved, effective_config, analyzer).await
+                    let context = DispatchContext {
+                        analyzer,
+                        edits,
+                        call: overrides,
+                    };
+                    (spec.dispatch)(Value::Object(args), resolved, effective_config, context).await
                 })
             },
         ),
@@ -508,6 +530,15 @@ pub fn register_tools_with_mode(
     read_only: bool,
     plugin_root: Option<PathBuf>,
 ) -> Vec<RegisteredTool> {
+    register_tools_with_services(filter, read_only, plugin_root, EditServices::default())
+}
+
+pub fn register_tools_with_services(
+    filter: Option<&HashSet<String>>,
+    read_only: bool,
+    plugin_root: Option<PathBuf>,
+    edits: EditServices,
+) -> Vec<RegisteredTool> {
     let inline_max_bytes = resolve_inline_max_bytes(None);
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let workspace_engine = agyrs_core::workspace::WorkspaceEngine::global();
@@ -525,6 +556,7 @@ pub fn register_tools_with_mode(
                 Arc::clone(&analyzer),
                 workspace_engine,
                 Arc::clone(&plugin_root),
+                edits.clone(),
             )
         })
         .collect()

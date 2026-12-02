@@ -21,6 +21,9 @@
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 
+- Windows 使用 `AGYRS_BASH` 指定 Git Bash 路径。升级期仍接受 `AGYRS_SHELL_BASH`，两者均非空时优先使用前者。两者切换会刷新探测缓存。
+  - `env::detect::tests::configured_bash_prefers_canonical_name_and_falls_back_to_legacy_alias`
+
 - [x] **Bash 短/长命令、连续反斜杠、1 MiB `stdin` 与整树强杀**：
   - `exec::runner::tests::real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tree_kill`
   - `exec::bash_process::tests::prepares_direct_and_script_bash_commands`
@@ -71,7 +74,7 @@
 ## 6. 技术约束（Constraints）
 
 - 归属分层：`crates/agyrs-shell/src/env/` 属 Tier 2、`crates/agyrs-shell/src/exec/` 属 Tier 3，只能单向向下依赖且对外严格经 `mod.rs` 门面暴露（`cargo test -p agyrs-shell --test architecture`）。
-- 本模块禁止任何 `unsafe` 代码，所有进程创建、Job 绑定与重解析点查询必须经 `crates/agyrs-shell/src/win32/` 公共门面调用。
+- 本模块禁止任何 `unsafe` 代码，所有进程创建、Job 绑定与重解析点查询必须经 `crates/agyrs-win32/src/win32/` 公共门面调用。
 - 追加注册表 `Path` 严禁重排宿主已有 `PATH` 顺序；宿主显式设置了非空 `LANG` 或 `LC_ALL` 时不得覆盖。
 - WSL 会话守卫必须在会话关闭与 `Drop` 时确定性取消并排空，不得遗留后台孤儿进程。
 - 定向验证命令：`cargo test -p agyrs-shell exec:: && cargo test -p agyrs-shell env::`。

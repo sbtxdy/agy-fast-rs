@@ -752,7 +752,7 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     );
 
     // 2. plugin/mcp_config.template.json stays aligned with TOOL_SPECS and inline byte budget.
-    let (mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.template.json");
+    let (mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.unix.template.json");
     let mcp_tpl: Value =
         serde_json::from_str(&mcp_tpl_raw).expect("plugin/mcp_config.template.json valid JSON");
     let code_srv = &mcp_tpl["mcpServers"]["code"];
@@ -835,8 +835,8 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
 
     let (win_rule, _) = read_utf8_no_bom("plugin/rules/AGENTS.windows.md");
     for required in [
-        "agyrs_code",
-        "agyrs_shell",
+        "agyrs_batch_search",
+        "agyrs_exec",
         "agyrs verify",
         "file-locks",
         "port-listeners",

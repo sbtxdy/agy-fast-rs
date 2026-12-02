@@ -185,7 +185,7 @@ impl DetectError {
                     "git-bash (MSYS2 bash) was not found on this machine, so bash commands cannot run."
                         .to_string(),
                     format!("1. Install Git for Windows: {GIT_FOR_WINDOWS_URL}"),
-                    r"2. Or set AGYRS_SHELL_BASH to your bash.exe, e.g. AGYRS_SHELL_BASH=C:\Program Files\Git\usr\bin\bash.exe"
+                    r"2. Or set AGYRS_BASH to your bash.exe, e.g. AGYRS_BASH=C:\Program Files\Git\usr\bin\bash.exe"
                         .to_string(),
                 ];
                 if let Some(val) = env_value
@@ -196,7 +196,7 @@ impl DetectError {
                     } else {
                         " but that file does not exist."
                     };
-                    lines.push(format!("Note: AGYRS_SHELL_BASH is set to \"{val}\"{detail}"));
+                    lines.push(format!("Note: the Bash override is set to \"{val}\"{detail}"));
                 }
                 lines.join("\n")
             }
@@ -411,7 +411,8 @@ impl EnvSnapshot {
     fn bash_cache_key(&self) -> String {
         let mut parts = Vec::with_capacity(DISCOVERY_KEYS.len() + 2);
         parts.push(self.cwd.to_string_lossy().into_owned());
-        parts.push(self.get("AGYRS_SHELL_BASH").unwrap_or("").to_string());
+        let (source, path) = self.bash_override().unwrap_or(("", ""));
+        parts.push(format!("{source}={path}"));
         for key in DISCOVERY_KEYS {
             parts.push(self.get(key).unwrap_or("").to_string());
         }

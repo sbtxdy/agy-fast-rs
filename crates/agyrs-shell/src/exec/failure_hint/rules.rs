@@ -192,7 +192,7 @@ pub(super) fn match_permission_lock_path_hint(
         let lookup = if ctx.exits.file_locks {
             "Use file_locks with path set to the absolute file path"
         } else {
-            "Run agyrs-shell file-locks FILE --json with the absolute file path"
+            "Run agyrs file-locks FILE --json with the absolute file path"
         };
         return Some(format!(
             "{lookup} to check which process holds the file. Retry after it releases the handle."
@@ -208,7 +208,7 @@ pub(super) fn match_permission_lock_path_hint(
             "Windows refused the listener. For TCP, use port_listeners with port and check_excluded: true, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
                 .to_string()
         } else {
-            "Windows refused the listener. For TCP, run agyrs-shell port-listeners PORT --check-excluded --json with the listener port, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
+            "Windows refused the listener. For TCP, run agyrs port-listeners PORT --check-excluded --json with the listener port, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
                 .to_string()
         });
     }
@@ -257,7 +257,7 @@ pub(super) fn match_port_conflict_hint(detail: &str, exits: ReachableExits) -> O
         "call port_listeners with the port".to_string()
     } else {
         let lookup_port = single_port.map_or_else(|| "PORT".to_string(), |p| p.to_string());
-        format!("run agyrs-shell port-listeners {lookup_port} --json")
+        format!("run agyrs port-listeners {lookup_port} --json")
     };
     Some(format!(
         "The address is already in use{port_suffix}. For TCP, {lookup} to inspect the listener."

@@ -1,6 +1,6 @@
 # agyrs Tool Routing Rules
 
-Use `agyrs_code` MCP (eager: `batch_search`, `apply_edits`; lazy: `quick_outline`, `diff_impact`, `dep_graph`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and CLI `agyrs verify` (via host shell) for noisy multi-step builds and tests.
+Use the code MCP tools (eager: `batch_search`, `apply_edits`; lazy: `quick_outline`, `diff_impact`, `dep_graph`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and CLI `agyrs verify` (via host shell) for noisy multi-step builds and tests.
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
@@ -14,7 +14,7 @@ Use `agyrs_code` MCP (eager: `batch_search`, `apply_edits`; lazy: `quick_outline
 
 ## Core Guardrails
 
-1. **Snapshot & cwd**: Read the `SessionStart` snapshot before `ls`/`git status`. Pass explicit absolute `cwd` to `agyrs_code` (omittable when all targets are absolute). Never claim exhaustive coverage if `[incomplete scan: ...]` appears.
+1. **Snapshot & cwd**: Read the `SessionStart` snapshot before `ls`/`git status`. Pass explicit absolute `cwd` to code tools (omittable when all targets are absolute). Never claim exhaustive coverage if `[incomplete scan: ...]` appears.
 2. **`apply_edits` safety**: Never call `apply_edits` in read-only Plan Mode; writes stay inside `cwd` (`AGYRS_ALLOW_OUTSIDE_CWD=1` opt-out). Check `[effects: ...]` before retrying (never re-apply `[effects: applied]`; on CAS conflict, `read_file` first). On nested-arg serialization corruption, fall back to parallel `edit_file`/`write_file`.
 3. **Verify discipline**: Use `apply_edits(verify)` only for a single deterministic `<15s` check; run slower or multi-step suites via `agyrs verify [--timeout N] -- <cmd>`. Never pipe builds/tests through `| head`/`| tail` (swallows non-zero exit codes).
 4. **Failure handoff**: Fix `file:line` build/test errors via `read_file` + `apply_edits` (never patch code via `sed`/`perl`/`python`). On file lock errors (`EBUSY`/`EPERM`/`EACCES`), check holding processes before retrying.

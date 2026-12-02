@@ -9,6 +9,7 @@ mod schemas;
 mod server;
 mod stdio;
 mod workspace;
+mod workspace_roots;
 
 pub use progress::{McpHeartbeat, NotificationSink};
 pub use protocol::{

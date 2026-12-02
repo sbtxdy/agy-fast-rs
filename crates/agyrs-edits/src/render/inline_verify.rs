@@ -1,11 +1,10 @@
 //! Post-commit inline `verify` execution, rollback-on-failure glue, and budget-aware rendering.
 
+use crate::commit::RollbackFailure;
 use crate::commit::file_lock::{
     DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout, collect_plan_lock_paths,
 };
-use crate::commit::transaction::{
-    CommitReceipt, RollbackFailure, commit_mutex, rollback_committed_receipt,
-};
+use crate::commit::transaction::{CommitReceipt, commit_mutex, rollback_committed_receipt};
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
@@ -13,16 +12,20 @@ use crate::render::format::{
 };
 use crate::render::{render_cleanup_warnings_budgeted, render_syntax_warnings_budgeted};
 use crate::types::{PlannedWrite, VerifySpec};
+use crate::{VerifyRequest, VerifyResult, VerifyRunner};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
 use agyrs_core::paths::resolve_path;
-use agyrs_verify::{execute_and_prepare_verify, render_prepared_to_bytes};
+use agyrs_verify::{ExecutedVerify, render_prepared_to_bytes};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) spec: &'a VerifySpec,
     pub(crate) base_cwd: &'a Path,
-    pub(crate) verify_timeout_sec: u64,
+    pub(crate) deadline: Instant,
+    pub(crate) runner: &'a dyn VerifyRunner,
+    pub(crate) log_read_enabled: bool,
     pub(crate) max_verify_chars: usize,
     pub(crate) show_diff: bool,
     pub(crate) rollback_on_verify_fail: bool,
@@ -61,10 +64,17 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
         || ctx.base_cwd.to_path_buf(),
         |c| resolve_path(c, ctx.base_cwd),
     );
-    let timeout_ms = ctx.verify_timeout_sec.saturating_mul(1_000);
-
-    let executed =
-        execute_and_prepare_verify(&ctx.spec.command, &verify_cwd, timeout_ms, ctx.max_bytes).await;
+    let result = ctx
+        .runner
+        .run(VerifyRequest {
+            command: &ctx.spec.command,
+            cwd: &verify_cwd,
+            deadline: ctx.deadline,
+            max_bytes: ctx.max_bytes,
+            retain_log: ctx.log_read_enabled,
+        })
+        .await;
+    let executed = &result.executed;
     let passed = executed.passed;
     let failed = !passed;
     let verify_prefix = if failed && !ctx.rollback_on_verify_fail {
@@ -78,7 +88,7 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
             executed.status, executed.duration_ms, executed.display_cmd
         )
     };
-    let prepared = executed.prepared;
+    let prepared = &executed.prepared;
 
     if failed
         && ctx.rollback_on_verify_fail
@@ -112,36 +122,78 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
                 (ctx.max_bytes / 2).max(128),
             )
         };
-        let raw_avail_verify_bytes = ctx
-            .max_bytes
-            .saturating_sub(rollback_header.len() + verify_prefix.len());
-        let max_verify_body_bytes = raw_avail_verify_bytes.max(128);
-        let formatted =
-            render_prepared_to_bytes(&prepared, ctx.max_verify_chars, max_verify_body_bytes);
-        let combined = format!("{rollback_header}{verify_prefix}{formatted}");
-        let final_text = if combined.len() <= ctx.max_bytes {
-            combined
-        } else {
-            truncate_with_byte_notice(&combined, ctx.max_bytes)
-        };
-        return clamp_output_to_bytes(ToolOutput::err(final_text), ctx.max_bytes);
+        return with_log_reference(&result, ctx.log_read_enabled, ctx.max_bytes, |budget| {
+            let body_budget = budget
+                .saturating_sub(rollback_header.len() + verify_prefix.len())
+                .max(128);
+            let body = render_prepared_to_bytes(prepared, ctx.max_verify_chars, body_budget);
+            let combined = format!("{rollback_header}{verify_prefix}{body}");
+            let clipped = body != prepared.body_text || combined.len() > budget;
+            (
+                clamp_output_to_bytes(ToolOutput::err(combined), budget),
+                clipped,
+            )
+        });
     }
 
+    with_log_reference(&result, ctx.log_read_enabled, ctx.max_bytes, |budget| {
+        render_forward_result(&ctx, executed, &verify_prefix, budget)
+    })
+}
+
+fn with_log_reference(
+    result: &VerifyResult,
+    log_read_enabled: bool,
+    max_bytes: usize,
+    render: impl Fn(usize) -> (ToolOutput, bool),
+) -> ToolOutput {
+    let (mut output, clipped) = render(max_bytes);
+    let timed_out = result.executed.output.timed_out;
+    if !log_read_enabled || !(clipped || result.capture_truncated || timed_out) {
+        return output;
+    }
+    let Some(log_id) = &result.log_id else {
+        if timed_out {
+            output.structured_content = Some(
+                serde_json::json!({"timed_out": true, "exit_code": result.executed.output.exit_code}),
+            );
+        }
+        return output;
+    };
+    let notice = format!("\nlog_id: {log_id}");
+    if notice.len() <= max_bytes {
+        let remaining = max_bytes - notice.len();
+        if output.text.len() > remaining {
+            output = render(remaining).0;
+        }
+        output.text.push_str(&notice);
+    }
+    output.structured_content = Some(serde_json::json!({
+        "log_id": log_id,
+        "timed_out": timed_out,
+        "exit_code": result.executed.output.exit_code,
+    }));
+    output
+}
+
+fn render_forward_result(
+    ctx: &InlineVerifyContext<'_>,
+    executed: &ExecutedVerify,
+    verify_prefix: &str,
+    max_bytes: usize,
+) -> (ToolOutput, bool) {
+    let passed = executed.passed;
+    let failed = !passed;
+    let prepared = &executed.prepared;
     let cleanup_warnings: &[String] = ctx
         .commit_receipt
         .map(|r| r.cleanup_warnings.as_slice())
         .unwrap_or(&[]);
-    let cleanup_section = render_cleanup_warnings_budgeted(cleanup_warnings, ctx.max_bytes);
-    let warnings_section = render_syntax_warnings_budgeted(
-        ctx.syntax_warnings,
-        ctx.max_bytes,
-        25,
-        160,
-        ctx.max_bytes / 3,
-    );
-    let budget_after_warnings = ctx
-        .max_bytes
-        .saturating_sub(warnings_section.len() + cleanup_section.len());
+    let cleanup_section = render_cleanup_warnings_budgeted(cleanup_warnings, max_bytes);
+    let warnings_section =
+        render_syntax_warnings_budgeted(ctx.syntax_warnings, max_bytes, 25, 160, max_bytes / 3);
+    let budget_after_warnings =
+        max_bytes.saturating_sub(warnings_section.len() + cleanup_section.len());
 
     let effective_header = if failed {
         format!(
@@ -182,8 +234,7 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
         raw_avail_verify_bytes.max(128)
     };
 
-    let formatted =
-        render_prepared_to_bytes(&prepared, ctx.max_verify_chars, max_verify_body_bytes);
+    let formatted = render_prepared_to_bytes(prepared, ctx.max_verify_chars, max_verify_body_bytes);
     let verify_section = format!("{verify_prefix}{formatted}");
     let header_floor = effective_header
         .len()
@@ -203,7 +254,7 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
     let mut combined =
         format!("{applied_section}{verify_section}{warnings_section}{cleanup_section}");
     if ctx.show_diff {
-        let rem_for_diff = ctx.max_bytes.saturating_sub(combined.len());
+        let rem_for_diff = max_bytes.saturating_sub(combined.len());
         if rem_for_diff >= 120 {
             let fitted_diff = build_plans_diff_section(ctx.plans, rem_for_diff);
             if !fitted_diff.is_empty() {
@@ -214,13 +265,12 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
         }
     }
 
-    let final_text = if combined.len() <= ctx.max_bytes {
-        combined
-    } else {
-        truncate_with_byte_notice(&combined, ctx.max_bytes)
-    };
+    let clipped = formatted != prepared.body_text || combined.len() > max_bytes;
 
     // Edits have already committed atomically; report verify status inline with is_error = false
     // so callers never misinterpret a failed check as an aborted edit and retry blindly.
-    clamp_output_to_bytes(ToolOutput::ok(final_text), ctx.max_bytes)
+    (
+        clamp_output_to_bytes(ToolOutput::ok(combined), max_bytes),
+        clipped,
+    )
 }

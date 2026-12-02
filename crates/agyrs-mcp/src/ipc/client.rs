@@ -248,7 +248,33 @@ where
         return CandidateAttempt::Fallback;
     };
     if ack_val.get("ok").and_then(Value::as_bool) != Some(true) {
+        if ack_val.get("fallback") == Some(&Value::Bool(false)) {
+            let reason = ack_val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Host IPC denied the request [effects: none]");
+            return CandidateAttempt::Handled(ToolOutput::err(reason));
+        }
         return CandidateAttempt::Fallback;
+    }
+    if req.tool_name == "apply_edits" && ack_val.get("can_apply") == Some(&Value::Bool(false)) {
+        return CandidateAttempt::Handled(ToolOutput::err(
+            "apply_edits is disabled on this host. [effects: none]",
+        ));
+    }
+    if req.tool_name == "apply_edits"
+        && let Some(out) = agyrs_edits::check_verify_permission(
+            ack_val
+                .get("can_verify")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            req.args.get("dryRun").and_then(Value::as_bool) == Some(true),
+            ["verify", "verifyCwd"]
+                .iter()
+                .any(|key| req.args.get(*key).is_some_and(|v| !v.is_null())),
+        )
+    {
+        return CandidateAttempt::Handled(out);
     }
 
     // Phase 2: Send tool call payload over the already-authenticated connection.
@@ -324,6 +350,7 @@ where
         return CandidateAttempt::Handled(ToolOutput {
             text: text.to_string(),
             is_error,
+            structured_content: resp_val.get("structuredContent").cloned(),
         });
     }
 

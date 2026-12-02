@@ -81,6 +81,7 @@ impl Default for ToolRuntimeConfig {
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
+    pub structured_content: Option<serde_json::Value>,
 }
 
 impl ToolOutput {
@@ -88,6 +89,7 @@ impl ToolOutput {
         Self {
             text: text.into(),
             is_error: false,
+            structured_content: None,
         }
     }
 
@@ -95,6 +97,7 @@ impl ToolOutput {
         Self {
             text: text.into(),
             is_error: true,
+            structured_content: None,
         }
     }
 }

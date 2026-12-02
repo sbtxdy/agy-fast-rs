@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_agyrs");
+const BIN: &str = env!("CARGO_BIN_EXE_agyrs-code");
 
 struct TempDirGuard {
     path: PathBuf,

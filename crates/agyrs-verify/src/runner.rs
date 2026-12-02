@@ -186,6 +186,17 @@ pub async fn execute_and_prepare_verify(
     max_bytes: usize,
 ) -> ExecutedVerify {
     let (output, duration_ms) = execute_verify_shell(command, cwd, timeout_ms).await;
+    prepare_executed_verify(command, output, duration_ms, max_bytes)
+}
+
+/// Prepare a capture supplied by a caller's executor using the same status and log rules as
+/// the standalone verification command.
+pub fn prepare_executed_verify(
+    command: &str,
+    output: ExecOutput,
+    duration_ms: u128,
+    max_bytes: usize,
+) -> ExecutedVerify {
     let status = format_status_badge(&output);
     let passed = output.error.is_none() && !output.timed_out && output.exit_code == Some(0);
 
@@ -242,6 +253,16 @@ pub async fn run_standalone_verify(
     cwd: &Path,
     config: StandaloneVerifyConfig,
 ) -> ToolOutput {
+    run_standalone_verify_with(command, cwd, config, execute_and_prepare_verify).await
+}
+
+/// Validate and render a standalone check using the platform's selected executor.
+pub async fn run_standalone_verify_with(
+    command: &str,
+    cwd: &Path,
+    config: StandaloneVerifyConfig,
+    execute: impl AsyncFnOnce(&str, &Path, u64, usize) -> ExecutedVerify,
+) -> ToolOutput {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return ToolOutput::err("Error: verify command must be a non-empty string.");
@@ -257,7 +278,7 @@ pub async fn run_standalone_verify(
     let max_chars = config.max_chars.clamp(min_chars, max_bytes);
     let timeout_ms = config.timeout_sec.clamp(1, 3_600).saturating_mul(1_000);
 
-    let executed = execute_and_prepare_verify(trimmed, &validated_cwd, timeout_ms, max_bytes).await;
+    let executed = execute(trimmed, &validated_cwd, timeout_ms, max_bytes).await;
     let header = format!(
         "Verify [{} in {}ms] `{}`:\n",
         executed.status, executed.duration_ms, executed.display_cmd

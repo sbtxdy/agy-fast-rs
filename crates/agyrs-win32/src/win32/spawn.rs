@@ -444,17 +444,28 @@ impl Drop for TerminateOnFail<'_> {
 /// optional [`CommandJob`] when `spec.use_job` is true, and resumed. Any intermediate failure
 /// terminates the suspended child to prevent orphan processes.
 pub fn spawn_process(spec: &SpawnSpec) -> io::Result<SpawnedProcess> {
-    spawn_process_inner(spec, false)
+    spawn_process_inner(spec, false, None)
 }
 
 /// Spawns a native Windows process with `CREATE_NO_WINDOW` instead of allocating a hidden
 /// `conhost.exe` console. Only use for runtimes whose tree teardown never relies on Win32
 /// `CTRL_BREAK_EVENT` (such as `wsl.exe`, which signals guests via Linux `systemd`).
 pub fn spawn_process_no_console(spec: &SpawnSpec) -> io::Result<SpawnedProcess> {
-    spawn_process_inner(spec, true)
+    spawn_process_inner(spec, true, None)
 }
 
-fn spawn_process_inner(spec: &SpawnSpec, no_console: bool) -> io::Result<SpawnedProcess> {
+/// Start the Windows command interpreter with a verbatim /D /S /C command, preserving its
+/// own quoting rules (cmd.exe does not use the C runtime argv parser).
+pub fn spawn_cmd_command(spec: &SpawnSpec, command: &str) -> io::Result<SpawnedProcess> {
+    ensure_no_interior_nul(command, "command")?;
+    spawn_process_inner(spec, true, Some(command))
+}
+
+fn spawn_process_inner(
+    spec: &SpawnSpec,
+    no_console: bool,
+    cmd_command: Option<&str>,
+) -> io::Result<SpawnedProcess> {
     ensure_os_str_no_interior_nul(spec.executable.as_os_str(), "executable")?;
     ensure_os_str_no_interior_nul(spec.cwd.as_os_str(), "cwd")?;
     for arg in &spec.args {
@@ -473,6 +484,11 @@ fn spawn_process_inner(spec: &SpawnSpec, no_console: bool) -> io::Result<Spawned
     for arg in &spec.args {
         cmdline.push(' ');
         cmdline.push_str(&quote_win32_arg(arg));
+    }
+    if let Some(command) = cmd_command {
+        cmdline.push_str(" /D /S /C \"");
+        cmdline.push_str(command);
+        cmdline.push('"');
     }
     let mut wide_cmdline = to_wide_null(&cmdline);
 

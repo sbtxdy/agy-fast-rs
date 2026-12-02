@@ -141,7 +141,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CARGO_TOML="${REPO_ROOT}/Cargo.toml"
 SOURCE_MANIFEST="${REPO_ROOT}/plugin/plugin.json"
 SOURCE_ASSETS="${REPO_ROOT}/plugin/assets"
-SOURCE_MCP_TEMPLATE="${REPO_ROOT}/plugin/mcp_config.template.json"
+SOURCE_MCP_TEMPLATE="${REPO_ROOT}/plugin/mcp_config.unix.template.json"
 SOURCE_HOOKS_TEMPLATE="${REPO_ROOT}/plugin/hooks.template.json"
 SOURCE_RULE="${REPO_ROOT}/plugin/rules/AGENTS.unix.md"
 SOURCE_LICENSE="${REPO_ROOT}/LICENSE"
@@ -208,7 +208,7 @@ else
     echo "Error: neither Cargo.toml nor prebuilt sibling binary (${SIBLING_BIN}) was found in ${REPO_ROOT}. Pass --binary explicitly." >&2
     exit 1
   fi
-  RELEASE_BIN="${REPO_ROOT}/target/release/agyrs"
+  RELEASE_BIN="${REPO_ROOT}/target/release/agyrs-code"
   NEED_BUILD=1
 fi
 

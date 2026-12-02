@@ -239,6 +239,43 @@ function runBinaryCapture(binPath, args) {
   }
 }
 
+// Force the MCP command and issue only initialize/tools-list. A bad registration fails
+// verification without accidentally running an arbitrary CLI subcommand.
+function verifyToolRegistration(binary, server, errors) {
+  const args = server.args ?? [];
+  if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
+    errors.push("mcpServers.agyrs.args must be an array of strings");
+    return;
+  }
+  const flags = (args[0] === "mcp" ? args.slice(1) : args).filter((arg) => arg !== "--ipc");
+  const messages = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: {
+      protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "verify-install", version: "1" },
+    } },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+  ];
+  try {
+    const wire = execFileSync(binary, ["mcp", ...flags], {
+      input: messages.map((message) => JSON.stringify(message)).join("\n") + "\n",
+      env: { ...process.env, ...server.env, AGYRS_SESSION_IPC: "0" },
+      encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+    });
+    const replies = wire.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    const tools = replies.find((reply) => reply.id === 2)?.result?.tools;
+    if (!Array.isArray(tools) || !tools.length) throw new Error("tools/list returned no tools");
+    for (const [name, settings] of Object.entries(server.tools ?? {})) {
+      const tool = tools.find((entry) => entry.name === name);
+      if (!tool || (process.platform === "win32" && settings.eager === true &&
+          tool._meta?.["anthropic/alwaysLoad"] !== true)) {
+        throw new Error(`Configured tool '${name}' or its eager setting disagrees with tools/list`);
+      }
+    }
+  } catch (err) {
+    errors.push(`Configured MCP service failed its handshake or tool listing: ${String(err.stderr || err.message).trim()}`);
+  }
+}
+
 function parseWorkspaceVersion(cargoToml) {
   const sec = cargoToml.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/);
   if (!sec) return null;
@@ -423,9 +460,7 @@ function main() {
       errors.push(`Install mode mismatch: manifest='${manifest.mode}', requested='${resolvedMode}'`);
     }
   } else if (resolvedMode === "auto") {
-    resolvedMode = fs.existsSync(path.join(pluginDir, "bin", "agyrs-shell.exe"))
-      ? "unified"
-      : "code-only";
+    resolvedMode = process.platform === "win32" ? "unified" : "code-only";
   }
 
   const expectedVersion = pluginJson?.version ?? manifest?.plugin_version ?? null;
@@ -483,60 +518,34 @@ function main() {
       errors,
       warnings,
     });
-    if (resolvedMode === "unified") {
-      liveBinaries.agyrs_shell = verifyBinaryEntry({
-        key: "agyrs_shell",
-        expectedName: "agyrs-shell",
-        pluginDir,
-        entry: manifest.binaries?.agyrs_shell,
-        expectedVersion,
-        errors,
-        warnings,
-      });
-      const codeBi = liveBinaries.agyrs?.build_info;
-      const shellBi = liveBinaries.agyrs_shell?.build_info;
-      if (codeBi && shellBi) {
-        if (codeBi.git_sha !== shellBi.git_sha) {
-          errors.push(
-            `Cross-engine build drift: agyrs git_sha=${codeBi.git_sha} != agyrs-shell git_sha=${shellBi.git_sha}`,
-          );
-        }
-        if (codeBi.git_dirty !== shellBi.git_dirty) {
-          errors.push(
-            `Cross-engine dirty-state drift: agyrs git_dirty=${codeBi.git_dirty} != agyrs-shell git_dirty=${shellBi.git_dirty}`,
-          );
-        }
-        if (codeBi.profile !== shellBi.profile) {
-          errors.push(
-            `Cross-engine profile drift: agyrs profile=${codeBi.profile} != agyrs-shell profile=${shellBi.profile}`,
-          );
-        }
-        if (codeBi.target !== shellBi.target) {
-          errors.push(
-            `Cross-engine target drift: agyrs target=${codeBi.target} != agyrs-shell target=${shellBi.target}`,
-          );
-        }
-      }
+    if (Object.keys(manifest.binaries || {}).some((key) => key !== "agyrs")) {
+      errors.push("Expected one managed binary, bin/agyrs");
     }
   }
 
   // 3. Validate mcp_config.json, hooks.json, and check stale .old.* binaries.
   if (fs.existsSync(pluginDir)) {
     const mcpPath = path.join(pluginDir, "mcp_config.json");
-    if (fs.existsSync(mcpPath)) {
-      const mcp = readJsonNoBom(mcpPath, errors, "mcp_config.json");
-      const servers = mcp?.mcpServers;
-      if (servers && typeof servers === "object") {
-        for (const [name, cfg] of Object.entries(servers)) {
-          const cmd = cfg?.command;
-          if (typeof cmd === "string" && cmd && !fs.existsSync(cmd)) {
-            errors.push(`mcp_config.json mcpServers.${name}.command does not exist: ${cmd}`);
-          }
-        }
-        if (resolvedMode === "unified" && !servers.shell) {
-          warnings.push("mcp_config.json does not define mcpServers.shell in unified mode");
-        }
-      }
+    const mcp = readJsonNoBom(mcpPath, errors, "mcp_config.json");
+    const servers = mcp?.mcpServers || {};
+    const expectedBin = path.join(pluginDir, "bin", process.platform === "win32" ? "agyrs.exe" : "agyrs");
+    const serverName = process.platform === "win32" ? "agyrs" : "code";
+    const registration = servers[serverName];
+    if (typeof registration?.command !== "string" ||
+        path.resolve(registration.command) !== expectedBin || !fs.existsSync(expectedBin)) {
+      errors.push(`mcp_config.json must register mcpServers.${serverName} with the installed binary`);
+    } else {
+      verifyToolRegistration(expectedBin, registration, errors);
+    }
+    if ("shell" in servers || (process.platform === "win32" && "code" in servers)) {
+      errors.push("mcp_config.json still contains a legacy Windows code or shell registration");
+    }
+    if (fs.existsSync(path.join(pluginDir, "bin", "agyrs-shell.exe"))) {
+      errors.push("Legacy bin/agyrs-shell.exe is still installed");
+    }
+    const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
+    if (fs.existsSync(rulesPath) && /\bagyrs_(code|shell)\b|\bagyrs_(code|shell)_\w/.test(fs.readFileSync(rulesPath, "utf8"))) {
+      (manifest?.rules_customized ? warnings : errors).push("Installed tool routing rules use a legacy service prefix");
     }
     const hooksPath = path.join(pluginDir, "hooks.json");
     if (fs.existsSync(hooksPath)) {
@@ -600,13 +609,7 @@ function main() {
 
       const repoGit = getRepoGitState(REPO_ROOT);
       const codeBi = liveBinaries.agyrs?.build_info;
-      const shellBi = liveBinaries.agyrs_shell?.build_info;
-      const installedSha =
-        codeBi?.git_sha && codeBi.git_sha !== "unknown"
-          ? codeBi.git_sha
-          : shellBi?.git_sha && shellBi.git_sha !== "unknown"
-            ? shellBi.git_sha
-            : null;
+      const installedSha = codeBi?.git_sha && codeBi.git_sha !== "unknown" ? codeBi.git_sha : null;
       if (repoGit.git_sha && installedSha && installedSha !== repoGit.git_sha) {
         const msg = `Installed binary git_sha (${installedSha}) differs from current repo HEAD (${repoGit.git_sha})`;
         if (opts.strictSource) {
@@ -617,28 +620,13 @@ function main() {
       }
 
       // If local target/release binaries exist, detect unsynced rebuilds immediately.
-      const exeSuffix = process.platform === "win32" ? ".exe" : "";
-      const releaseChecks = [
-        ["agyrs", path.join(REPO_ROOT, "target", "release", `agyrs${exeSuffix}`)],
-      ];
-      if (resolvedMode === "unified") {
-        releaseChecks.push([
-          "agyrs_shell",
-          path.join(REPO_ROOT, "target", "release", `agyrs-shell${exeSuffix}`),
-        ]);
-      }
-      for (const [key, relBin] of releaseChecks) {
-        if (fs.existsSync(relBin) && liveBinaries[key]?.sha256) {
-          const builtSha = sha256RawFile(relBin);
-          if (builtSha !== liveBinaries[key].sha256) {
-            const msg = `Local release build (${path.relative(REPO_ROOT, relBin)}) differs from installed ${key} binary (re-run sync script)`;
-            if (opts.strictSource) {
-              errors.push(msg);
-            } else {
-              warnings.push(msg);
-            }
-          }
-        }
+      const releaseName = process.platform === "win32" ? "agyrs.exe" : "agyrs-code";
+      const releaseBin = path.join(REPO_ROOT, "target", "release", releaseName);
+      if (fs.existsSync(releaseBin) && liveBinaries.agyrs?.sha256 &&
+          sha256RawFile(releaseBin) !== liveBinaries.agyrs.sha256) {
+        (opts.strictSource ? errors : warnings).push(
+          "Local release build differs from the installed agyrs binary (re-run sync script)",
+        );
       }
 
       sourceSummary = {

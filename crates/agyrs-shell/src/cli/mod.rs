@@ -199,7 +199,12 @@ fn canonicalize_workspace_dir(ws: &Path) -> Result<PathBuf, String> {
 
 /// Primary CLI entrypoint invoked by `main.rs` whenever command-line arguments are non-empty.
 pub async fn run_cli(args: Vec<String>) -> CliAction {
-    let argv = std::iter::once(PACKAGE_NAME.to_string()).chain(args.iter().cloned());
+    run_cli_as(PACKAGE_NAME, args).await
+}
+
+/// Run shell subcommands with the invoking executable's public name in generated help.
+pub async fn run_cli_as(program: &'static str, args: Vec<String>) -> CliAction {
+    let argv = std::iter::once(program.to_string()).chain(args.iter().cloned());
     let parsed = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {

@@ -151,12 +151,12 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
         "use doctor, wsl_doctor, port_listeners and file_locks for diagnostics.".to_string()
     } else if enabled_diag.is_empty() {
         format!(
-            "run CLI `agyrs-shell {} --json` for diagnostics.",
+            "run CLI `agyrs {} --json` for diagnostics.",
             cli_diag.join("|")
         )
     } else {
         format!(
-            "use {} for MCP diagnostics and CLI `agyrs-shell {} --json` for the rest.",
+            "use {} for MCP diagnostics and CLI `agyrs {} --json` for the rest.",
             enabled_diag.join(", "),
             cli_diag.join("|")
         )
@@ -329,6 +329,16 @@ impl ToolFilter {
         };
 
         Ok(Self { enabled, eager })
+    }
+
+    /// Select shell entries from an enclosing application registry; an empty subset is valid.
+    pub fn select(enabled: impl Fn(&str) -> bool, eager: impl Fn(&str) -> bool) -> Self {
+        let enabled: Vec<_> = TOOL_NAMES
+            .into_iter()
+            .filter(|name| enabled(name))
+            .collect();
+        let eager = enabled.iter().copied().filter(|name| eager(name)).collect();
+        Self { enabled, eager }
     }
 
     pub fn is_enabled(&self, name: &str) -> bool {
@@ -509,7 +519,7 @@ mod tests {
         assert!(exits.job_start);
         assert!(exits.job_wait);
         let text = instructions_for(&plugin_default);
-        assert!(text.contains("agyrs-shell doctor|wsl-doctor|port-listeners|file-locks --json"));
+        assert!(text.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"));
         assert!(!text.contains("use doctor, wsl_doctor"));
 
         // Partial diagnostic exposure mentions only enabled MCP tools + CLI for the rest,
@@ -517,7 +527,7 @@ mod tests {
         let partial = ToolFilter::parse(Some("exec,doctor"), Some("exec")).unwrap();
         let partial_text = instructions_for(&partial);
         assert!(partial_text.contains("use doctor for MCP diagnostics"));
-        assert!(partial_text.contains("agyrs-shell wsl-doctor|port-listeners|file-locks --json"));
+        assert!(partial_text.contains("agyrs wsl-doctor|port-listeners|file-locks --json"));
         assert!(!partial_text.contains("exec_batch"));
         assert!(!partial_text.contains("job_start"));
         assert!(!partial_text.contains("log_read"));

@@ -1,12 +1,13 @@
 //! Phase 2 Windows-safe temp-file backup-swap commit (parallel CAS/staging/cleanup under COMMIT_MUTEX) and reverse-order disk rollback.
 
+use super::{CommitWriteError, RollbackFailure};
 use crate::commit::fs_ops::{
-    create_file_symlink, format_io_error, read_file_bytes_capped, remove_file_ignore_not_found,
-    rename_with_retry, resolve_actual_disk_path,
+    create_file_symlink, read_file_bytes_capped, remove_file_ignore_not_found, rename_with_retry,
+    resolve_actual_disk_path,
 };
+use crate::lock_diagnostics::{format_io_error, is_lock_conflict};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use rayon::prelude::*;
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,48 +20,6 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn commit_mutex() -> &'static Mutex<()> {
     COMMIT_MUTEX.get_or_init(|| Mutex::new(()))
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RollbackFailure {
-    pub(crate) path: String,
-    pub(crate) reason: String,
-}
-
-#[derive(Debug)]
-pub(crate) struct CommitWriteError {
-    pub(crate) primary_message: String,
-    pub(crate) rollback_failures: Vec<RollbackFailure>,
-    pub(crate) cleanup_warnings: Vec<String>,
-}
-
-impl fmt::Display for CommitWriteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.rollback_failures.is_empty() {
-            write!(f, "{}", self.primary_message)?;
-        } else {
-            let details = self
-                .rollback_failures
-                .iter()
-                .map(|r| format!("{}: {}", r.path, r.reason))
-                .collect::<Vec<_>>()
-                .join("; ");
-            write!(
-                f,
-                "Write failed (incomplete rollback; {} rollback failure(s); workspace may be partially modified) [effects: unknown — inspect disk state before retrying]: {} | Rollback failures: {details}",
-                self.rollback_failures.len(),
-                self.primary_message
-            )?;
-        }
-        if !self.cleanup_warnings.is_empty() {
-            write!(
-                f,
-                " | Cleanup warnings: {}",
-                self.cleanup_warnings.join("; ")
-            )?;
-        }
-        Ok(())
-    }
 }
 
 fn make_sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
@@ -664,13 +623,15 @@ fn swap_staged_temp_into_target(
     Ok(None)
 }
 
-fn commit_parallel_writes(
-    plans: &[PlannedWrite],
+fn commit_parallel_writes<'a>(
+    plans: &'a [PlannedWrite],
     writes: &[usize],
+    failed_path: &mut Option<&'a Path>,
     backups_to_clean: &mut Vec<PathBuf>,
     tx: &mut TxState,
 ) -> io::Result<()> {
     for &idx in writes {
+        *failed_path = Some(&plans[idx].write_target_path);
         if let Some(parent) = plans[idx].write_target_path.parent() {
             ensure_parent_dir_tracked(parent, tx)?;
         }
@@ -696,10 +657,12 @@ fn commit_parallel_writes(
         let mut first_err: Option<io::Error> = None;
         let to_remove: Vec<PathBuf> = staged
             .into_iter()
-            .filter_map(|res| match res {
+            .zip(writes)
+            .filter_map(|(res, &idx)| match res {
                 Ok(tmp) => Some(tmp),
                 Err(err) => {
                     if first_err.is_none() {
+                        *failed_path = Some(&plans[idx].write_target_path);
                         first_err = Some(err);
                     }
                     None
@@ -749,6 +712,7 @@ fn commit_parallel_writes(
             Err((err, inline_failures)) => {
                 tx.inline_rollback_failures.extend(inline_failures);
                 if first_err.is_none() {
+                    *failed_path = Some(&plans[idx].write_target_path);
                     first_err = Some(err);
                 }
             }
@@ -786,9 +750,11 @@ where
         }
     }
 
+    let mut failed_path = None;
     let exec_result: io::Result<()> = (|| {
         for &idx in &deletes {
             let plan = &plans[idx];
+            failed_path = Some(plan.write_target_path.as_path());
             before_step(&plan.write_target_path)?;
             let backup_path = vacate_to_backup(&plan.write_target_path, &mut backups_to_clean)?;
             tx.committed.push(CommittedStep::Deleted {
@@ -801,10 +767,13 @@ where
             let plan = &plans[idx];
             let src = &plan.write_target_path;
             let dest = plan.rename_target_path.as_deref().unwrap_or(src);
+            failed_path = Some(dest);
             before_step(dest)?;
+            failed_path = Some(src);
             reject_if_readonly_file(src)?;
             let hop = make_sibling_temp_path(src, "agy-bak");
             rename_with_retry(src, &hop)?;
+            failed_path = Some(dest);
             if plan.hunk_count > 0 {
                 if let Err(err) = write_atomic_with_backup(
                     dest,
@@ -848,6 +817,7 @@ where
 
         for &idx in &move_renames {
             let plan = &plans[idx];
+            failed_path = Some(plan.write_target_path.as_path());
             before_step(&plan.write_target_path)?;
             let backup_path = vacate_to_backup(&plan.write_target_path, &mut backups_to_clean)?;
             tx.committed.push(CommittedStep::RenameVacated {
@@ -862,6 +832,7 @@ where
                 .rename_target_path
                 .as_deref()
                 .unwrap_or(&plan.write_target_path);
+            failed_path = Some(dest);
             before_step(dest)?;
             let dest_occupied = plan.dest_existed && !plan.dest_was_vacated_in_batch;
             let dest_label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
@@ -911,10 +882,17 @@ where
         }
 
         if parallel_writes && writes.len() >= 2 {
-            commit_parallel_writes(plans, &writes, &mut backups_to_clean, &mut tx)?;
+            commit_parallel_writes(
+                plans,
+                &writes,
+                &mut failed_path,
+                &mut backups_to_clean,
+                &mut tx,
+            )?;
         } else {
             for &idx in &writes {
                 let plan = &plans[idx];
+                failed_path = Some(plan.write_target_path.as_path());
                 before_step(&plan.write_target_path)?;
                 let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
                 let bak = write_atomic_with_backup(
@@ -948,6 +926,9 @@ where
         );
         return Err(CommitWriteError {
             primary_message: format_io_error(&err),
+            conflicting_path: failed_path
+                .filter(|_| is_lock_conflict(&err))
+                .map(Path::to_path_buf),
             rollback_failures,
             cleanup_warnings,
         });

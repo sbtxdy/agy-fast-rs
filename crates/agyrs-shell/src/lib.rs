@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 #[cfg(windows)]
 pub mod audit;
@@ -21,4 +21,4 @@ pub mod session;
 #[cfg(windows)]
 pub mod shared;
 #[cfg(windows)]
-pub mod win32;
+pub use agyrs_win32::win32;

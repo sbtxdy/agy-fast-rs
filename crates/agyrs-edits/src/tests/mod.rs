@@ -7,6 +7,7 @@ mod regressions;
 mod transactions;
 mod validation;
 mod verify_and_syntax;
+mod verify_runner;
 mod windows_locking;
 
 use crate::{EditsRuntimeConfig, run_apply_edits_with_provider};

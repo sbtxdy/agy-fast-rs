@@ -3,10 +3,8 @@
 use super::{TestDir, default_cfg};
 use crate::commit::file_lock::acquire_for_paths_with_timeout;
 use crate::commit::fs_ops::{CappedReadError, read_file_bytes_capped};
-use crate::commit::transaction::{
-    CommitWriteError, RollbackFailure, clean_backup_files_collect_warnings,
-    restore_regular_file_bytes,
-};
+use crate::commit::transaction::{clean_backup_files_collect_warnings, restore_regular_file_bytes};
+use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::render::format::{format_cleanup_warnings_section, format_write_failure_text};
 use crate::run_apply_edits;
 use agyrs_core::process::find_windows_git_bash;
@@ -420,6 +418,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
 #[test]
 fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     let clean = CommitWriteError {
+        conflicting_path: None,
         primary_message: "disk full".to_string(),
         rollback_failures: Vec::new(),
         cleanup_warnings: Vec::new(),
@@ -431,6 +430,7 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     );
 
     let with_cleanup = CommitWriteError {
+        conflicting_path: None,
         primary_message: "disk full".to_string(),
         rollback_failures: Vec::new(),
         cleanup_warnings: vec!["leftover backup .a.agy-bak: access denied".to_string()],
@@ -442,6 +442,7 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     );
 
     let incomplete = CommitWriteError {
+        conflicting_path: None,
         primary_message: "a".repeat(200),
         rollback_failures: vec![
             RollbackFailure {
@@ -500,7 +501,7 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     );
     assert_no_temp_residue(dir.path());
 
-    // Verify Windows lock diagnostics surface reachable CLI `agyrs-shell file-locks` hint when lock persists.
+    // Verify Windows lock diagnostics surface reachable CLI `agyrs file-locks` hint when lock persists.
     let persistent = OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -520,8 +521,8 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     drop(persistent);
     assert!(out.is_error);
     assert!(
-        out.text.contains("agyrs-shell file-locks"),
-        "persistent Windows lock error should guide caller to reachable CLI `agyrs-shell file-locks`: {}",
+        out.text.contains("agyrs file-locks"),
+        "persistent Windows lock error should guide caller to reachable CLI `agyrs file-locks`: {}",
         out.text
     );
     assert_no_temp_residue(dir.path());
@@ -604,5 +605,98 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
             b"swapped-under-reader"
         );
         assert_no_temp_residue(dir.path());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cas_reread_attributes_locks_acquired_after_planning_on_rename_source_or_destination() {
+    use crate::{EditServices, LockDiagnostics, LockOwner, run_apply_edits_with_services};
+    use agyrs_core::{AstAnalyzer, OutlineSymbol, SyntaxCheckReport};
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::sync::{Arc, OnceLock};
+
+    struct PostPlanLock {
+        path: PathBuf,
+        holder: OnceLock<fs::File>,
+    }
+    impl AstAnalyzer for PostPlanLock {
+        fn is_supported_path(&self, _path: &Path) -> bool {
+            true
+        }
+        fn extract_symbols(&self, _path: &Path, _lines: &[&str]) -> Vec<OutlineSymbol> {
+            Vec::new()
+        }
+        fn check_syntax(&self, _path: &Path, _source: &str) -> SyntaxCheckReport {
+            // The syntax pass is after plan snapshots and before CAS. Hold a real exclusive
+            // handle through CAS, avoiding timing races and production-only test hooks.
+            self.holder.get_or_init(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&self.path)
+                    .expect("hold lock after planning")
+            });
+            SyntaxCheckReport::unsupported()
+        }
+    }
+    impl LockDiagnostics for PostPlanLock {
+        fn owners<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>> {
+            assert_eq!(path, self.path);
+            Box::pin(async {
+                vec![LockOwner {
+                    pid: std::process::id(),
+                    process_name: "CAS reader".into(),
+                    job_id: Some("held-after-plan".into()),
+                }]
+            })
+        }
+    }
+
+    let dir = TestDir::new("cas-lock-owner");
+    let src = dir.path().join("before.rs");
+    let dst = dir.path().join("after.rs");
+    fs::write(&src, "fn old_source() {}").expect("seed source");
+    fs::write(&dst, "fn old_destination() {}").expect("seed destination");
+    for path in [&src, &dst] {
+        let lock = Arc::new(PostPlanLock {
+            path: path.clone(),
+            holder: OnceLock::new(),
+        });
+        let out = run_apply_edits_with_services(
+            json!({"edits":[{"path":"before.rs","renameTo":"after.rs","overwrite":true}]}),
+            dir.path(),
+            default_cfg(),
+            Some(lock.clone()),
+            EditServices {
+                lock_diagnostics: Some(lock.as_ref()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(lock.holder.get().is_some());
+        assert!(out.is_error && out.text.contains("[effects: none]"));
+        assert!(
+            out.text.contains("CAS reader") && out.text.contains("held-after-plan"),
+            "{}",
+            out.text
+        );
+        let data = out.structured_content.expect("lock attribution");
+        assert_eq!(data["file_locks"][0]["path"].as_str(), path.to_str());
+        assert_eq!(data["file_locks"][0]["pid"], std::process::id());
+        drop(lock);
+        assert_eq!(
+            fs::read_to_string(&src).expect("read source"),
+            "fn old_source() {}"
+        );
+        assert_eq!(
+            fs::read_to_string(&dst).expect("read destination"),
+            "fn old_destination() {}"
+        );
     }
 }

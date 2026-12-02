@@ -26,7 +26,7 @@ Tier 4  src/jobs/（`JobRegistry` 与读/等/列/杀） ‖ src/diag/（`doctor`
 Tier 3  src/exec/（唯一统一启动原语 `exec::runner::launch` 与 `wsl_session_guard`）
           └─ 按 `Runtime` 分派 `bash_process` / `native_process` / `wsl_spawn`（`wsl_process`） → 返回 `ProcessHandle`
 Tier 2  src/env/（探测/环境/有界 stat）｜ src/output/（解码/通道/转存/分页/行过滤）｜ src/audit/（脱敏/轮转/刷盘）
-Tier 1  src/win32/（全仓唯一 `#![allow(unsafe_code)]` 边界，全部 Win32 句柄 RAII 封装）
+Tier 1  ../agyrs-win32/src/win32/（全仓唯一 `#![allow(unsafe_code)]` 边界，全部 Win32 句柄 RAII 封装）
 Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭据名、工具元数据与过滤、呈现管线、路径谓词与共享文件锁重试）
 ```
 
@@ -41,26 +41,26 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 
 以下实现看似繁琐，实为规避 Windows/MSYS2/WSL 2/编码/客户端真实缺陷而设，**切勿顺手“简化”成标准库默认写法或通用宏**：
 
-### 2.1 `src/win32/` — 原生进程隔离、控制台、锁与诊断原语
+### 2.1 `../agyrs-win32/src/win32/` — 原生进程隔离、控制台、锁与诊断原语
 
-- **`CreateProcessW` 句柄白名单与继承锁**（`src/win32/spawn.rs`）：
+- **`CreateProcessW` 句柄白名单与继承锁**（`../agyrs-win32/src/win32/spawn.rs`）：
   - `spawn_process` 使用 `STARTUPINFOEXW` + `EXTENDED_STARTUPINFO_PRESENT` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 将可继承句柄严格限定为 `[child_stdin, child_stdout, child_stderr]`，并在进程级互斥锁 `SPAWN_INHERIT_LOCK` 内完成“短暂置 `HANDLE_FLAG_INHERIT` → `CreateProcessW` → 立即关闭子端句柄”。
   - **作用域绑定 `ScopedAttrList<'a>`**：通过 `with_handle_list_attr(handles, |attr_ptr| ...)` 将属性表缓冲 `Vec<u64>`（8 字节对齐）与只读 `handles: &[HANDLE]` 固定在闭包栈帧上，用 `PhantomData<(&'a mut [u64], &'a [HANDLE])>` 在编译期绑定生命周期，消除旧版自引用结构体移动悬垂风险，并在失败或 panic 展开时确定性调用 `DeleteProcThreadAttributeList`。
   - **为什么不能简化为 `std::process::Command`**：并发 `exec_batch` 若不加白名单与串行继承窗口，子进程会互相继承彼此的管道写端，导致某命令退出后管道永不触发 EOF 而死锁。
   - 其他保留细节：`CREATE_SUSPENDED` 挂起创建并在 `ResumeThread` 前绑定 `CommandJob`（失败由 `TerminateOnFail` 立即强杀，杜绝孤儿）；不设 `CREATE_DEFAULT_ERROR_MODE` 以继承主进程 WER 弹窗抑制；`resolve_working_directory` 对 `>= 248` UTF-16 码元的深层目录经 `\\?\` + `GetShortPathNameW` 降短；`quote_win32_arg` 按 `QUOTE_TRIGGERS` 同时对齐 MSVC CRT 与 MSYS2 `build_argv`；`merge_stderr` 用 `duplicate_inheritable` 复制子端 stdout 句柄使子进程可独立关闭 stdout/stderr 且保序。
-- **隐藏独立控制台 + `__win32-console-break` 自调用助手 + 无控制台通道**（`src/win32/spawn.rs`、`src/win32/console_break.rs`、`src/main.rs`）：
+- **隐藏独立控制台 + `__win32-console-break` 自调用助手 + 无控制台通道**（`../agyrs-win32/src/win32/spawn.rs`、`../agyrs-win32/src/win32/console_break.rs`、`src/main.rs`）：
   - 原生子进程（`spawn_process`）以 `CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP` + `STARTF_USESHOWWINDOW` (`SW_HIDE`) 运行在独立隐藏控制台，并借 `build_environment_block_cached` 缓存已构造的 UTF-16 环境块；无需 Win32 `CTRL_BREAK_EVENT` 的 `wsl.exe` 走 `spawn_process_no_console`（`CREATE_NO_WINDOW`），省去多余 `conhost.exe` 开销。
   - **安全不变量**：主 MCP 服务进程**绝不可**调用 `FreeConsole()` / `AttachConsole()`（会拆断宿主终端或在并发 `job_kill` 间竞态）。因此 `CommandJob::graceful_stop` 通过 `send_ctrl_break_via_helper` 启动 `current_exe()` 带哨兵参数 `CONSOLE_BREAK_HELPER_ARG`（`"__win32-console-break"`）与 `CREATE_NO_WINDOW`，在 `src/main.rs` 顶部、Tokio 初始化之前拦截进入 `run_console_break_helper`。助手在附着目标控制台并发送 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0)` 后，用 `GetConsoleProcessList` 将同一控制台内的其余待发 PID 去重，并通过 `observe_break_handler` 等到自身观测到 BREAK 信号后再切换下一个控制台。
-- **`ServerJob` 与 `CommandJob` RAII**（`src/win32/job.rs`、`src/session/service.rs`）：
+- **`ServerJob` 与 `CommandJob` RAII**（`../agyrs-win32/src/win32/job.rs`、`src/session/service.rs`）：
   - `ServerJob::attach_current_process` 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 确保服务端异常退出时由内核回收整棵子进程树。**极重要**：`ServerJob` 必须存放在进程级 `static OUTER_SERVER_JOB: OnceLock<Option<ServerJob>>`（见 `src/session/service.rs`），绝不可放进单次会话结构体随 `Drop` 释放，否则关闭句柄会立刻杀死当前服务进程本身。
   - `CommandJob` 为每条命令创建子 Job Object（`JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`），提供 `active_processes` / `job_pids` / `contains_pid` / `graceful_stop` / `terminate`；`spec.use_job == true` 时创建或绑定失败直接报错并由 `TerminateOnFail` 清理挂起子进程（不降级为 `job: None`，无 `taskkill` 回退）。
-- **Named Pipe 跨进程互斥锁**（`src/win32/pipe_lock.rs`）：
+- **Named Pipe 跨进程互斥锁**（`../agyrs-win32/src/win32/pipe_lock.rs`）：
   - `with_named_pipe_lock` 使用 `CreateNamedPipeW` + `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS`（命名 `\\.\pipe\{prefix}{sha256_hex_32}`），供 `audit/storage.rs`（前缀 `agyrs-shell-audit-`）跨进程审计轮转互斥。进程崩溃时内核自动销毁实例，零磁盘残留锁文件。
-- **进程内 `RestartManager` 文件锁查询**（`src/win32/file_locks.rs`）：
+- **进程内 `RestartManager` 文件锁查询**（`../agyrs-win32/src/win32/file_locks.rs`）：
   - `query_file_locks` 直接调用 `RmStartSession` / `RmRegisterResources` / `RmGetList`，由 RAII `RmSession` 在 `Drop` 中确保 `RmEndSession`；内部上限 `MAX_RM_OWNERS = 4_096`、对外汇报上限 `MAX_REPORTED_OWNERS = 16`，并通过 `query_process_metadata_with_filetime` 校验 `ProcessStartTime` (`FILETIME`) 防 PID 复用张冠李戴。
-- **`IO_REPARSE_TAG_APPEXECLINK` 重解析点解析**（`src/win32/reparse.rs`）：
+- **`IO_REPARSE_TAG_APPEXECLINK` 重解析点解析**（`../agyrs-win32/src/win32/reparse.rs`）：
   - `read_link_or_app_exec_target` / `parse_app_exec_link_buffer` 以 `dwDesiredAccess = 0` + `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` 打开别名并执行 `FSCTL_GET_REPARSE_POINT`，解析 tag `0x8000_001B` v3 载荷的第 3 个 UTF-16LE 字符串（`TargetPath`）。借此无需执行别名进程即可静态区分 Microsoft Store Python 占位重定向器（`AppInstallerPythonRedirector.exe`）与真实商店 Python / `pymanager.exe`。
-- **注册表 `Path` RAII 读取与 `REG_EXPAND_SZ` 展开**（`src/win32/registry.rs`）：
+- **注册表 `Path` RAII 读取与 `REG_EXPAND_SZ` 展开**（`../agyrs-win32/src/win32/registry.rs`）：
   - `OwnedHkey` 独占封装 `HKEY` 并在 `Drop` 中确定性调用 `RegCloseKey`。`read_path_value` 先传空指针查询值类型与字节长，仅接受 `REG_SZ`/`REG_EXPAND_SZ`（硬上限 `MAX_REG_PATH_BYTES = 1 MiB`），遇并发写导致的 `ERROR_MORE_DATA` 最多重试 `MAX_QUERY_RETRIES = 2` 次，并对 `REG_EXPAND_SZ` 经 `ExpandEnvironmentStringsW`（上限 `MAX_EXPAND_CHARS = 512 * 1024` UTF-16 码元）展开 `%SystemRoot%` 等环境变量引用；奇数长度字节缓冲在解码时安全丢弃末尾半码元。
   - **切勿移除展开或重试**：Windows 系统 `Path` 默认包含 `%SystemRoot%\System32` 等 `REG_EXPAND_SZ` 引用，不展开会导致进程/注册表去重失准并向子进程注入未展开占位符。
 
@@ -110,7 +110,7 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 
 ### 2.5 `src/jobs/port_wait.rs` 与 `src/audit/query.rs` — 热路径探测与逆向扫描
 
-- **回环端口内核表优先探测**（`src/jobs/port_wait.rs`、`src/win32/tcp.rs`）：
+- **回环端口内核表优先探测**（`src/jobs/port_wait.rs`、`../agyrs-win32/src/win32/tcp.rs`）：
   - `probe_dual_stack_once` 先经 `win32::probe_loopback_port_owners` 单遍扫描 IPv4/IPv6 内核监听表判定端口是否归属本作业（优先 `127.0.0.1` 再 `::1`），确认 `LISTEN` 后再以 `TcpStream::connect_timeout`（`350 ms`）与 `lookup_port_owner` 二次确认可接收连接，消除未绑定期间反复 SYN 握手等待；未绑定按 `TABLE_POLL_SCHEDULE_MS = [2, 4, 8, 12, 16, 25]` ms 阶梯轮询，外部占用按 `50..=200 ms` 指数退避，仅当内核表不可用时回退双栈并发 `connect_timeout` 探测。
 - **审计日志尾部 64 KiB 逆向分块扫描与字节预筛**（`src/audit/query.rs`）：
   - `query_audit` 在未指定 `audit_id` 且 `limit > 0` 时，先经 `validate_audit_file_kind` 校验两代路径类型，再由 `read_matching_records_reverse` 从 `audit.jsonl`（不足时继续回扫 `audit.jsonl.1`）末尾按 `TAIL_READ_CHUNK_BYTES = 64 KiB` 逆向分块扫描并忽略末尾未闭合半行，收满 `limit` 条即提前停止再反转恢复时间顺序；反序列化前先由 `line_may_match_filter` 经 `memmem` 对 ASCII 过滤字面量快速排错（遇 `\u` 转义或控制/引号/反斜杠字符时回退完整 `serde_json` 解析保真）。
@@ -174,7 +174,7 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 
 每次结构性改动都受 `tests/architecture.rs` 的 7 项自动化守卫约束：
 1. **7 层严格无环 DAG**：覆盖 `src/*` 与 `src/main.rs`（含花括号聚合导入），禁止同层或反向依赖。
-2. **`unsafe` 隔离**：除 `src/win32/` 外禁止任何 `unsafe` 块/函数/impl 或 `allow(unsafe_code)`。
+2. **`unsafe` 隔离**：除 `../agyrs-win32/src/win32/` 外禁止任何 `unsafe` 块/函数/impl 或 `allow(unsafe_code)`。
 3. **零 `clippy` 绕过**：生产代码禁止 `#[allow(clippy::...)]`。
 4. **Tier 1–6 私密子模块门面**：`Tier 1..=6` 顶层 `mod.rs` 禁止 `pub`/`pub(...) mod`，外部禁止跨模块深层子模块导入。
 5. **生产代码行数上限**：所有生产 `.rs` 文件 `mod tests` 之前严格上限 **`MAX_PROD_LINES = 700`**；`PROD_LINE_RATCHET` 已清零（`&[]`），不得新增豁免项。

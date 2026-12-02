@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 /// Maximum single file size loaded into the in-memory content/trigram store (2 MiB, matching `agyrs-search`).
 pub const MAX_INDEXED_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -178,6 +179,7 @@ pub(super) struct DirtyState {
     pub(super) git_meta_dirty: bool,
     pub(super) worktree_event_dirty: bool,
     pub(super) root_removed: bool,
+    restart_watcher: bool,
 }
 
 /// RAII guard ensuring `RepoHandle::sync_in_flight` resets to `false` even on panic.
@@ -215,6 +217,7 @@ pub struct RepoHandle {
     watcher: Mutex<Option<RecommendedWatcher>>,
     dep_graph_ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     last_access_tick: AtomicU64,
+    last_watcher_access: Mutex<Instant>,
     pub(super) full_sync_count: AtomicU64,
     pub(super) incremental_sync_count: AtomicU64,
 }
@@ -242,6 +245,7 @@ impl RepoHandle {
             watcher: Mutex::new(None),
             dep_graph_ext: Mutex::new(None),
             last_access_tick: AtomicU64::new(access_tick),
+            last_watcher_access: Mutex::new(Instant::now()),
             full_sync_count: AtomicU64::new(0),
             incremental_sync_count: AtomicU64::new(0),
         }
@@ -253,6 +257,7 @@ impl RepoHandle {
 
     pub fn touch(&self, tick: u64) {
         self.last_access_tick.store(tick, Ordering::Relaxed);
+        *self.last_watcher_access.lock() = Instant::now();
     }
 
     pub fn last_access_tick(&self) -> u64 {
@@ -320,6 +325,35 @@ impl RepoHandle {
         state.content_partial = false;
         let after = state.approx_memory_bytes();
         before.saturating_sub(after)
+    }
+
+    pub(super) fn is_ephemeral(&self) -> bool {
+        self.ephemeral_temp
+    }
+
+    pub(super) fn has_watcher_or_needs_restart(&self) -> bool {
+        self.state.read().watcher_active || self.dirty.lock().restart_watcher
+    }
+
+    pub(super) fn take_idle_watcher(&self, idle: Duration) -> Option<RecommendedWatcher> {
+        if self.last_watcher_access.lock().elapsed() < idle {
+            return None;
+        }
+        let watcher = self.watcher.lock().take()?;
+        let mut state = self.state.write();
+        state.watcher_active = false;
+        // Files may be replaced with the same size and mtime while nobody is listening.
+        for file in &mut state.files {
+            file.fingerprint = FileFingerprint::INVALID;
+        }
+        drop(state);
+        self.ast_cache.invalidate_root(&self.root);
+        let mut dirty = self.dirty.lock();
+        dirty.full_rescan = true;
+        dirty.restart_watcher = true;
+        dirty.worktree_event_dirty = true;
+        dirty.git_meta_dirty = true;
+        Some(watcher)
     }
 
     /// Drops the OS watcher handle (used on eviction or when root disappears).
@@ -411,7 +445,13 @@ impl RepoHandle {
                 }
                 want_content
             } else {
-                let (full_rescan, dirty_paths, git_meta_dirty, worktree_event_dirty) = {
+                let (
+                    full_rescan,
+                    dirty_paths,
+                    git_meta_dirty,
+                    worktree_event_dirty,
+                    restart_watcher,
+                ) = {
                     let mut d = self.dirty.lock();
                     let fr = d.full_rescan;
                     let dp = std::mem::take(&mut d.dirty_paths);
@@ -420,7 +460,7 @@ impl RepoHandle {
                     d.full_rescan = false;
                     d.git_meta_dirty = false;
                     d.worktree_event_dirty = false;
-                    (fr, dp, gm, we)
+                    (fr, dp, gm, we, std::mem::take(&mut d.restart_watcher))
                 };
 
                 if git_meta_dirty || worktree_event_dirty {
@@ -433,8 +473,9 @@ impl RepoHandle {
                     }
                 }
 
+                let watcher_active = watcher_active || (restart_watcher && self.start_watcher());
                 if !watcher_active {
-                    // Ephemeral temp directory: fast parallel diff walk (reuses unchanged text & trigrams).
+                    // A directory without a watcher uses a parallel diff walk on every access.
                     let load = want_content || content_loaded;
                     self.full_catalog_sync(false, load);
                     load

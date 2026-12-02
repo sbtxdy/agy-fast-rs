@@ -72,6 +72,13 @@ impl FifoSemaphore {
         }
     }
 
+    /// After shutdown has cancelled admission, wait for owners of existing permits to finish cleanup.
+    pub(super) async fn wait_idle(&self) {
+        if let Ok(permits) = self.sem.acquire_many(self.max as u32).await {
+            drop(permits);
+        }
+    }
+
     /// Number of currently held permits.
     #[cfg(test)]
     pub fn active(&self) -> usize {

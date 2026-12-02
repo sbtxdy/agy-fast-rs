@@ -14,7 +14,7 @@ use crate::output::RawByteTap;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::HEARTBEAT_MS;
 use crate::shared::tools::ReachableExits;
-use crate::win32::spawn_process;
+use crate::win32::{SpawnSpec, spawn_cmd_command, spawn_process};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,7 +99,15 @@ async fn spawn_failed(err: &std::io::Error, req: &LaunchRequest) -> LaunchError 
 
 /// Sole process-launching primitive shared by foreground `exec`, `exec_batch`, `job_start`,
 /// one-shot CLI `exec`, and runtime diagnostics.
-pub async fn launch(mut req: LaunchRequest) -> Result<Arc<ProcessHandle>, LaunchError> {
+pub async fn launch(req: LaunchRequest) -> Result<Arc<ProcessHandle>, LaunchError> {
+    launch_with_interpreter(req, false).await
+}
+
+/// The cmd.exe fallback is private to inline verification when Git Bash is absent.
+pub(crate) async fn launch_with_interpreter(
+    mut req: LaunchRequest,
+    cmd_fallback: bool,
+) -> Result<Arc<ProcessHandle>, LaunchError> {
     let spawn_invalid = |msg: String| LaunchError {
         code: ErrorCode::SpawnFailed,
         message: msg.clone(),
@@ -161,6 +169,19 @@ pub async fn launch(mut req: LaunchRequest) -> Result<Arc<ProcessHandle>, Launch
         let login = req.login;
         let stdin_owned = req.stdin.take();
         let spawn_res = tokio::task::spawn_blocking(move || {
+            if cmd_fallback {
+                let spec = SpawnSpec {
+                    executable: exe,
+                    args: Vec::new(),
+                    cwd: cwd_owned,
+                    env,
+                    has_stdin,
+                    merge_stderr,
+                    use_job: true,
+                };
+                let proc = spawn_cmd_command(&spec, &cmd_owned)?;
+                return Ok((proc, stdin_owned.map(String::into_bytes), None));
+            }
             let prepared = match runtime {
                 Runtime::Bash => prepare_bash_spawn(
                     &exe,

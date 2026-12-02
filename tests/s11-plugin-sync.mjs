@@ -25,7 +25,6 @@ function runSyncScript({
   cwd = repoRoot,
   pluginDir,
   binPath = "",
-  shellBinPath = "",
   shellTools = "",
   shellEagerTools = "",
   shellBashPath = "",
@@ -49,9 +48,6 @@ function runSyncScript({
     ];
     if (binPath) {
       args.push("-BinaryPath", binPath);
-    }
-    if (shellBinPath) {
-      args.push("-ShellBinaryPath", shellBinPath);
     }
     if (shellTools) {
       args.push("-ShellTools", shellTools);
@@ -263,7 +259,6 @@ function stopChild(child) {
 export async function s11PluginPackagingAndSync({
   repoRoot,
   binPath,
-  shellBinPath = "",
   makeTmpDir,
 }) {
   const t0 = performance.now();
@@ -272,6 +267,7 @@ export async function s11PluginPackagingAndSync({
   const pluginDir = path.join(baseTmp, "agyrs plugin dir");
   const binName = process.platform === "win32" ? "agyrs.exe" : "agyrs";
   const targetBin = path.join(pluginDir, "bin", binName);
+  const serviceName = process.platform === "win32" ? "agyrs" : "code";
   const mcpConfigPath = path.join(pluginDir, "mcp_config.json");
   const hooksConfigPath = path.join(pluginDir, "hooks.json");
 
@@ -357,7 +353,7 @@ export async function s11PluginPackagingAndSync({
 
     const { raw: mcpRaw, parsed: mcpJson } = readJsonNoBom(mcpConfigPath);
     assert.ok(!mcpRaw.includes("__AGYRS_BIN__"), "Unrendered __AGYRS_BIN__ placeholder");
-    assert.equal(mcpJson.mcpServers.code.command, targetBin);
+    assert.equal(mcpJson.mcpServers[serviceName].command, targetBin);
     assert.equal(mcpJson.mcpServers.shell, undefined);
 
     const { raw: hooksRaw, parsed: hooksJson } = readJsonNoBom(hooksConfigPath);
@@ -370,7 +366,7 @@ export async function s11PluginPackagingAndSync({
 
     // 3. Upgrade preserves custom user configs & customized rules, removes stale skills/rules,
     //    and on Windows hot-swaps the binary even while an old MCP process locks it.
-    const customMcp = JSON.stringify({ customUserConfig: true, marker: "keep-mcp" }, null, 2);
+    const customMcp = JSON.stringify({ ...mcpJson, customUserConfig: true, marker: "keep-mcp" }, null, 2);
     const customHooks = JSON.stringify({ customUserHooks: true, marker: "keep-hooks" }, null, 2);
     const customRule = "# Custom User Rules\nKeep my local tool routing preferences.\n";
     fs.writeFileSync(mcpConfigPath, customMcp, "utf8");
@@ -471,7 +467,7 @@ export async function s11PluginPackagingAndSync({
     });
 
     const { parsed: reRenderedMcp } = readJsonNoBom(mcpConfigPath);
-    assert.equal(reRenderedMcp.mcpServers.code.command, targetBin);
+    assert.equal(reRenderedMcp.mcpServers[serviceName].command, targetBin);
     const { parsed: reRenderedHooks } = readJsonNoBom(hooksConfigPath);
     assert.equal(
       reRenderedHooks["agyrs-snapshot"].SessionStart[0].command,
@@ -493,7 +489,7 @@ export async function s11PluginPackagingAndSync({
     }
 
     // 5. Simulated prebuilt release archive (no Cargo.toml):
-    //    auto-detects sibling binary (and agyrs-shell.exe on Windows), resolves relative paths
+    //    auto-detects the sibling binary, resolves relative paths
     //    (including spaces & [brackets]), and auto-upgrades unmodified default rules.
     const releasePkgDir = path.join(baseTmp, "release-pkg");
     fs.mkdirSync(releasePkgDir, { recursive: true });
@@ -501,13 +497,6 @@ export async function s11PluginPackagingAndSync({
     fs.copyFileSync(binPath, pkgSiblingBin);
     if (process.platform !== "win32") {
       fs.chmodSync(pkgSiblingBin, 0o755);
-    }
-    const effectiveShellBin =
-      process.platform === "win32" && shellBinPath && fs.existsSync(shellBinPath)
-        ? shellBinPath
-        : "";
-    if (effectiveShellBin) {
-      fs.copyFileSync(effectiveShellBin, path.join(releasePkgDir, "agyrs-shell.exe"));
     }
     fs.copyFileSync(path.join(repoRoot, "LICENSE"), path.join(releasePkgDir, "LICENSE"));
     for (const dirName of ["plugin", "skills", "scripts"]) {
@@ -544,14 +533,13 @@ export async function s11PluginPackagingAndSync({
 
     const { parsed: relMcp } = readJsonNoBom(path.join(expectedAbsPluginDir, "mcp_config.json"));
     assert.equal(
-      relMcp.mcpServers.code.command,
+      relMcp.mcpServers[serviceName].command,
       expectedAbsBin,
       "Relative pluginDir must resolve to absolute command path in mcp_config.json",
     );
-    if (effectiveShellBin) {
-      const expectedAbsShellBin = path.join(expectedAbsPluginDir, "bin", "agyrs-shell.exe");
-      assert.ok(fs.existsSync(expectedAbsShellBin), "Expected auto-detected agyrs-shell.exe installed");
-      assert.equal(relMcp.mcpServers.shell.command, expectedAbsShellBin);
+    if (process.platform === "win32") {
+      assert.equal(fs.existsSync(path.join(expectedAbsPluginDir, "bin", "agyrs-shell.exe")), false);
+      assert.deepEqual(Object.keys(relMcp.mcpServers), ["agyrs"]);
     }
     const { parsed: relHooks } = readJsonNoBom(path.join(expectedAbsPluginDir, "hooks.json"));
     assert.equal(
@@ -561,7 +549,7 @@ export async function s11PluginPackagingAndSync({
 
     // Unmodified default rule auto-upgrades cleanly when upstream package rule updates.
     const ruleFileInPkg =
-      process.platform === "win32" && effectiveShellBin ? "AGENTS.windows.md" : "AGENTS.unix.md";
+      process.platform === "win32" ? "AGENTS.windows.md" : "AGENTS.unix.md";
     const basePkgRuleRaw = fs.readFileSync(
       path.join(releasePkgDir, "plugin", "rules", ruleFileInPkg),
       "utf8",
@@ -654,18 +642,11 @@ export async function s11PluginPackagingAndSync({
       rollbackFaultInjected = true;
     }
 
-    // 7. Windows unified dual-binary mode (agyrs.exe + agyrs-shell.exe):
-    //    renders code + shell MCP servers (with literal $&/$$ path safety), installs AGENTS.windows.md
-    //    and skills/agyrs-shell/SKILL.md, hot-swaps locked agyrs-shell.exe, supports --tools/--eager-tools none,
-    //    validates tool names, and rolls back on copy failure.
+    // 7. Unified Windows install, filtered upgrade, locked old executable and installer verification.
     let windowsUnifiedTested = false;
     let shellLockHolder = null;
     if (process.platform === "win32") {
       try {
-        assert.ok(
-          effectiveShellBin && fs.existsSync(effectiveShellBin),
-          `Expected release agyrs-shell.exe at ${shellBinPath}`,
-        );
         const repoWinRuleRaw = fs.readFileSync(
           path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md"),
           "utf8",
@@ -686,11 +667,10 @@ export async function s11PluginPackagingAndSync({
           repoRoot,
           pluginDir: unifiedDir,
           binPath,
-          shellBinPath: effectiveShellBin,
         });
 
         assert.ok(fs.existsSync(unifiedCodeBin), "Missing unified agyrs.exe");
-        assert.ok(fs.existsSync(unifiedShellBin), "Missing unified agyrs-shell.exe");
+        assert.equal(fs.existsSync(unifiedShellBin), false, "Only agyrs.exe is delivered");
         assert.equal(
           fs.readFileSync(unifiedSkillPath, "utf8"),
           repoShellSkillRaw,
@@ -703,23 +683,14 @@ export async function s11PluginPackagingAndSync({
         );
 
         const { parsed: unifiedMcp } = readJsonNoBom(unifiedMcpPath);
-        assert.equal(unifiedMcp.mcpServers.code.command, unifiedCodeBin);
-        assert.deepEqual(Object.keys(unifiedMcp.mcpServers.code.tools).sort(), [
-          "apply_edits",
-          "batch_search",
-        ]);
-        assert.equal(unifiedMcp.mcpServers.shell.command, unifiedShellBin);
-        assert.deepEqual(unifiedMcp.mcpServers.shell.args, [
-          "--tools",
-          "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
-          "--eager-tools",
-          "exec",
-        ]);
-        assert.equal(unifiedMcp.mcpServers.shell.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
-        assert.equal(unifiedMcp.mcpServers.shell.env.AGYRS_SHELL_REQUIRE_CWD, "1");
-        assert.deepEqual(unifiedMcp.mcpServers.shell.tools, {
-          exec: { eager: true },
-        });
+        assert.equal(unifiedMcp.mcpServers.agyrs.command, unifiedCodeBin);
+        assert.deepEqual(Object.keys(unifiedMcp.mcpServers), ["agyrs"]);
+        const server = unifiedMcp.mcpServers.agyrs;
+        const enabled = server.args[server.args.indexOf("--tools") + 1].split(",");
+        assert.equal(new Set(enabled).size, 12);
+        assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
+        assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
+        assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
 
         // Verify unified dual-fingerprint manifest, sync-plugin -Verify, and tamper detection.
         const unifiedManifestPath = path.join(unifiedDir, ".install-manifest.json");
@@ -727,9 +698,8 @@ export async function s11PluginPackagingAndSync({
         const { parsed: unifiedManifest } = readJsonNoBom(unifiedManifestPath);
         assert.equal(unifiedManifest.mode, "unified");
         assert.equal(unifiedManifest.binaries?.agyrs?.sha256, sha256File(unifiedCodeBin));
-        assert.equal(unifiedManifest.binaries?.agyrs_shell?.sha256, sha256File(unifiedShellBin));
+        assert.deepEqual(Object.keys(unifiedManifest.binaries), ["agyrs"]);
         assert.equal(unifiedManifest.binaries?.agyrs?.build_info?.name, "agyrs");
-        assert.equal(unifiedManifest.binaries?.agyrs_shell?.build_info?.name, "agyrs-shell");
 
         const psExe = findWindowsShell();
         const verifySwitchOut = execFileSync(
@@ -778,34 +748,35 @@ export async function s11PluginPackagingAndSync({
           `Expected bundle_sha256 mismatch in verify errors: ${JSON.stringify(tamperReport.errors)}`,
         );
 
-        // Hot-swap locked agyrs-shell.exe and verify --tools + --eager-tools none rendering.
-        shellLockHolder = await spawnLockedMcpProcess(unifiedShellBin, []);
-        runSyncScript({
-          repoRoot,
-          pluginDir: unifiedDir,
-          binPath,
-          shellBinPath: effectiveShellBin,
-          shellTools: "exec,log_read,file_locks",
-          shellEagerTools: "none",
-          forceTemplates: true,
-        });
-        const unifiedBinEntries = fs.readdirSync(path.join(unifiedDir, "bin"));
-        assert.ok(
-          unifiedBinEntries.some((name) => name.startsWith("agyrs-shell.exe.old.")),
-          `Expected locked agyrs-shell backup in bin/, saw: ${unifiedBinEntries.join(", ")}`,
-        );
-        const { parsed: lazyMcp } = readJsonNoBom(unifiedMcpPath);
-        assert.deepEqual(lazyMcp.mcpServers.shell.args, [
-          "--tools",
-          "exec,log_read,file_locks",
-          "--eager-tools",
-          "none",
-        ]);
-        assert.equal(
-          lazyMcp.mcpServers.shell.tools,
-          undefined,
-          "--eager-tools none should omit eager tools map",
-        );
+        // A real running image holds the old named binary while the migration retires it.
+        fs.copyFileSync(binPath, unifiedShellBin);
+        shellLockHolder = await spawnLockedMcpProcess(unifiedShellBin, ["--profile", "shell"]);
+        const pinnedBash = path.join(baseTmp, "custom Git [x] $&", "bash.exe");
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ marker: "preserve", mcpServers: {
+          code: { command: unifiedCodeBin, args: ["--tools=batch_search,apply_edits", "--ipc"] },
+          shell: { command: unifiedShellBin, args: ["--tools", "log_read,file_locks", "--eager-tools", "none"],
+                   env: { AGYRS_SHELL_BASH: pinnedBash, AGYRS_SHELL_REQUIRE_CWD: "0" } },
+          unrelated: { command: process.execPath }
+        }}));
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(fs.existsSync(unifiedShellBin), false);
+        assert.ok(fs.readdirSync(path.dirname(unifiedShellBin)).some((name) => name.startsWith("agyrs-shell.exe.old.")));
+        const { parsed: migrated } = readJsonNoBom(unifiedMcpPath);
+        assert.deepEqual(Object.keys(migrated.mcpServers).sort(), ["agyrs", "unrelated"]);
+        assert.equal(migrated.marker, "preserve");
+        assert.equal(migrated.mcpServers.unrelated.command, process.execPath);
+        const merged = migrated.mcpServers.agyrs;
+        assert.equal(merged.env.AGYRS_BASH, pinnedBash);
+        assert.equal(merged.env.AGYRS_SHELL_BASH, undefined);
+        assert.equal(merged.env.AGYRS_SHELL_REQUIRE_CWD, "0");
+        assert.ok(merged.args.includes("--ipc"));
+        assert.equal(merged.args[merged.args.indexOf("--tools") + 1], "batch_search,apply_edits,log_read,file_locks");
+        assert.deepEqual(Object.keys(merged.tools).sort(), ["apply_edits", "batch_search"]);
+        const selectedSchema = JSON.parse(execFileSync(unifiedCodeBin, [
+          "schema", "--tools", merged.args[merged.args.indexOf("--tools") + 1],
+        ], { encoding: "utf8" }));
+        assert.deepEqual(selectedSchema.tools.map((tool) => tool.name).sort(),
+          ["apply_edits", "batch_search", "file_locks", "log_read"]);
         await stopChild(shellLockHolder);
         shellLockHolder = null;
 
@@ -814,7 +785,6 @@ export async function s11PluginPackagingAndSync({
           repoRoot,
           pluginDir: unifiedDir,
           binPath,
-          shellBinPath: effectiveShellBin,
         });
         assert.equal(fs.readFileSync(unifiedSkillPath, "utf8"), repoShellSkillRaw);
         assert.equal(fs.readFileSync(unifiedRulePath, "utf8"), repoWinRuleRaw);
@@ -833,7 +803,6 @@ export async function s11PluginPackagingAndSync({
               repoRoot,
               pluginDir: unifiedDir,
               binPath,
-              shellBinPath: effectiveShellBin,
               shellTools: badTools,
             });
           } catch (err) {
@@ -843,31 +812,16 @@ export async function s11PluginPackagingAndSync({
           assert.notEqual(invalidToolErr.status, 0);
         }
 
-        // Copy-failure fault injection restores agyrs-shell.exe byte-for-byte.
-        const origShellHash = sha256File(unifiedShellBin);
-        const lockedShellSrc = path.join(baseTmp, "unreadable-shell.exe");
-        fs.writeFileSync(lockedShellSrc, "locked-shell-payload", "utf8");
-        sourceLockHolder = await spawnExclusiveFileLockWindows(lockedShellSrc);
-        let shellCopyErr = null;
-        try {
-          runSyncScript({
-            repoRoot,
-            pluginDir: unifiedDir,
-            binPath,
-            shellBinPath: lockedShellSrc,
-          });
-        } catch (err) {
-          shellCopyErr = err;
-        } finally {
-          await stopChild(sourceLockHolder);
-          sourceLockHolder = null;
-        }
-        assert.ok(shellCopyErr, "Locked agyrs-shell source should fail copy");
-        assert.equal(
-          sha256File(unifiedShellBin),
-          origShellHash,
-          "Catch rollback must restore agyrs-shell.exe byte-for-byte",
-        );
+        // A normal resync preserves the effective code-only profile in both the manifest and skills.
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
+        const codeOnlyConfig = fs.readFileSync(unifiedMcpPath, "utf8");
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(fs.readFileSync(unifiedMcpPath, "utf8"), codeOnlyConfig);
+        assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
+        assert.equal(fs.existsSync(unifiedSkillPath), false);
+        const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
+        assert.deepEqual(codeOnlyTools.slice(0, 4), ["--profile", "code", "--tools", "batch_search,apply_edits"]);
+
         windowsUnifiedTested = true;
       } finally {
         await stopChild(shellLockHolder);

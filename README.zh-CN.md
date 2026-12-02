@@ -23,7 +23,7 @@
 
 ## 工具能力一览
 
-### 代码引擎（`agyrs` — `mcpServers.code`）
+### 代码引擎（`agyrs` — `mcpServers.agyrs`）
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
@@ -35,11 +35,11 @@
 | `agyrs verify` | 压缩噪声的构建/测试校验器 | 8 MiB 日志捕获（`CI=1 NO_COLOR=1`）、短通过原样保留、聚合 Cargo 多目标测试数、提取失败根因行 |
 | `session-start` / `agyrs snapshot` | 毫秒级工作区速览（`<50 ms`、`2800 B` 上限） | `gix-odb` 最近提交 + 并发 `git status`（拆分 `Modified`/`Untracked`）+ 单遍清单/2 级目录树 + 24 KB 规则截断预警 |
 
-### Windows 终端与诊断引擎（`agyrs-shell` — `mcpServers.shell`）
+### Windows 终端与诊断引擎（`agyrs-shell` — `mcpServers.agyrs`）
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs-shell exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、1 MiB stdin、前台超时/取消无损转后台；CLI 支持具名参数、位置 JSON 与 `--stdin-json` |
+| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、1 MiB stdin、前台超时/取消无损转后台；CLI 支持具名参数、位置 JSON 与 `--stdin-json` |
 | `exec_batch` | 1–8 路并行或串行命令门禁 | 最多 4 路并发，或 `concurrency: 1` + `fail_fast: true` + `omit_passing_output: true` 串行门禁 |
 | `log_read` | 日志快照、分页续读与正则筛选 | 64 MiB 磁盘转存、4 KiB 首屏拟合、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
@@ -49,7 +49,7 @@
 
 ### 方式一：下载预编译包（推荐）
 
-前往 [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) 下载对应平台压缩包（`windows-x86_64.zip` 内含 `agyrs.exe` 与 `agyrs-shell.exe`；Linux/macOS `.tar.gz` 内含 `agyrs`），解压后运行自带安装脚本或加入 `PATH`。
+Windows x86_64 插件 ZIP 内含 `agyrs.exe` 和安装脚本。Linux 与 macOS 使用下方的脚本从源码安装代码引擎。[GitHub Releases](https://github.com/sbtxdy/agyrs/releases)
 
 ### 方式二：源码编译并安装为 Antigravity 插件
 
@@ -60,7 +60,7 @@ git clone https://github.com/sbtxdy/agyrs.git
 cd agyrs
 ```
 
-**Windows（PowerShell）**——自动校验版本一致、编译并安全热替换 `agyrs.exe` 与 `agyrs-shell.exe`、渲染 `mcp_config.json`/`hooks.json` 并同步规则与 4 份技能至 `~/.gemini/config/plugins/agyrs/`：
+**Windows（PowerShell）**——自动校验版本一致、编译并安全热替换 `agyrs.exe`、渲染 `mcp_config.json`/`hooks.json` 并同步规则与 4 份技能至 `~/.gemini/config/plugins/agyrs/`：
 
 ```powershell
 pwsh -File scripts/sync-plugin.ps1
@@ -76,37 +76,17 @@ bash scripts/install-plugin.sh
 
 ## MCP 客户端配置
 
-Windows 双引擎配置示例（macOS / Linux 仅需配置 `code` 项）：
+Windows 统一 MCP 配置示例。默认列出 12 个工具，其中 3 个标记为 eager。
 
 ```json
 {
   "mcpServers": {
-    "code": {
-      "command": "/绝对路径/agyrs",
-      "args": ["--tools", "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"],
-      "env": {
-        "AGYRS_MAX_INLINE_BYTES": "9800"
-      },
+    "agyrs": {
+      "command": "C:/path/to/agyrs.exe",
+      "args": ["mcp"],
       "tools": {
         "batch_search": { "eager": true },
-        "apply_edits": { "eager": true }
-      }
-    },
-    "shell": {
-      "command": "/绝对路径/agyrs-shell.exe",
-      "args": [
-        "--tools",
-        "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
-        "--eager-tools",
-        "exec"
-      ],
-      "env": {
-        "AGYRS_SHELL_COMPACT_DEFAULT": "1",
-        "AGYRS_SHELL_STRUCTURED_CONTENT": "0",
-        "AGYRS_SHELL_REQUIRE_CWD": "1",
-        "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES": "4096"
-      },
-      "tools": {
+        "apply_edits": { "eager": true },
         "exec": { "eager": true }
       }
     }
@@ -128,18 +108,18 @@ agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both
 agyrs verify --timeout 120 cargo test --workspace
 
 # Windows 终端与诊断 CLI
-agyrs-shell doctor --json
-agyrs-shell port-listeners 8080 --check-excluded --json
-agyrs-shell file-locks "D:\path\to\file.lock" --json
-printf '%s' '{"command":"echo ok"}' | agyrs-shell exec --stdin-json
+agyrs doctor --json
+agyrs port-listeners 8080 --check-excluded --json
+agyrs file-locks "D:\path\to\file.lock" --json
+printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
 
 ## Workspace 结构与 SDD 规范
 
 9-crate 统一 Cargo 工作区，全部模块行为契约与安全红线由 [`AGENTS.md`](AGENTS.md) 与 [`specs/`](specs/) 统一维护：
 
-- **代码引擎（8 crate，`unsafe_code = "forbid"`，生产零 `#[allow(...)]`）**：`crates/agyrs-core`（L0）、`crates/agyrs-verify`（L1）、`crates/agyrs-search`、`crates/agyrs-outline`、`crates/agyrs-edits`、`crates/agyrs-analyze`、`crates/agyrs-snapshot`、`crates/agyrs-mcp`（产出 `agyrs`）。
-- **Windows 终端与诊断引擎（单 crate 7 层 DAG，`unsafe` 严锁在 `src/win32/`）**：`crates/agyrs-shell`（产出 `agyrs-shell`，非 Windows 平台下 `#[cfg(windows)]` 自动隔离，零额外依赖）。
+- **代码引擎（8 crate，`unsafe_code = "forbid"`，生产零 `#[allow(...)]`）**：`crates/agyrs-core`（L0）、`crates/agyrs-verify`（L1）、`crates/agyrs-search`、`crates/agyrs-outline`、`crates/agyrs-edits`、`crates/agyrs-analyze`、`crates/agyrs-snapshot`、`crates/agyrs-mcp`（跨平台入口 `agyrs-code`）。
+- Windows 装配入口 `agyrs-app` 组合代码引擎和 `agyrs-shell`。全仓 Win32 不安全代码集中在 `agyrs-win32/src/win32/`。
 - **插件、技能与 SDD**：`plugin/`（清单、模板、Unix/Windows 路由规则）、`skills/`（`agyrs-recon`、`agyrs-atomic-refactor`、`agyrs-cli`、`agyrs-shell`）、`scripts/`（安装与热替换脚本）、`specs/`（`code/`、`shell/`、`plugin-packaging.md`）、`tests/`（代码 S1–S12 与终端 17 项端到端黑盒套件）。
 
 ## 开发与校验命令
@@ -151,7 +131,7 @@ cargo test --workspace
 cargo build --release
 node tests/run-blackbox-stress.mjs
 # Windows 终端端到端黑盒测试：
-AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
+AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
 ```
 
 安全边界与凭据脱敏说明见 [`SECURITY.md`](SECURITY.md)，贡献规范见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。

@@ -6,20 +6,25 @@
 //! (`notifications/progress`). Never writes logs to stdout.
 
 mod dispatch;
+mod framing;
+mod inbound;
 
 use crate::mcp::progress::NotificationSink;
-use dispatch::{handle_client_notification, handle_client_request, send_response};
+#[cfg(test)]
+use framing::{BoundedLine, read_bounded_line};
+use framing::{ReadFrame, WireFormat, read_frame};
+use inbound::Requests;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -145,6 +150,7 @@ pub struct RequestContext {
     pub progress_token: Option<Value>,
     pub peer: PeerHandle,
     pub modern_2026: bool,
+    pub entered_at: std::time::Instant,
 }
 
 /// Application-level MCP session handler invoked by [`PeerDriver`].
@@ -158,6 +164,22 @@ pub trait McpHandler: Send + Sync + 'static {
     fn list_tools(&self) -> Vec<Value>;
     fn list_tools_raw_json(&self) -> Option<&str> {
         None
+    }
+    /// An accepted transaction can return its final effects after explicit cancellation.
+    fn report_cancelled_tool(&self, _name: &str) -> bool {
+        false
+    }
+    fn server_name(&self) -> &'static str {
+        crate::shared::PACKAGE_NAME
+    }
+    fn prepare_arguments(&self, _name: &str, arguments: Value) -> Result<Value, RpcError> {
+        match arguments {
+            Value::Null => Ok(json!({})),
+            Value::Object(_) => Ok(arguments),
+            _ => Err(RpcError::invalid_params(
+                "tools/call params.arguments must be an object.",
+            )),
+        }
     }
     fn instructions(&self) -> Cow<'_, str> {
         Cow::Borrowed(crate::shared::tools::INSTRUCTIONS)
@@ -174,6 +196,13 @@ pub trait McpHandler: Send + Sync + 'static {
         Err(RpcError::resource_not_found(format!(
             "Resource not found: {uri}"
         )))
+    }
+    fn read_resource_async<'a>(
+        &'a self,
+        uri: &'a str,
+        _ctx: RequestContext,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send + 'a>> {
+        Box::pin(async move { self.read_resource(uri) })
     }
     fn call_tool(
         &self,
@@ -201,6 +230,8 @@ impl Drop for PendingOutboundGuard {
 /// through the single serialized writer task.
 #[derive(Clone)]
 pub struct PeerHandle {
+    format: Option<WireFormat>,
+    session_header_framing: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<String>,
     next_outbound_id: Arc<AtomicU64>,
     pending_outbound: Arc<PendingMap>,
@@ -232,11 +263,22 @@ impl PeerHandle {
     }
 
     /// Enqueue an already-serialized single-line JSON-RPC frame (appending `'\n'` if absent).
-    pub(super) fn enqueue_raw_frame(&self, mut line: String) -> bool {
-        if !line.ends_with('\n') {
-            line.push('\n');
+    pub(super) fn enqueue_raw_frame(&self, line: String) -> bool {
+        let format = self.format.unwrap_or_else(|| {
+            if self.session_header_framing.load(Ordering::Relaxed) {
+                WireFormat::ContentLength
+            } else {
+                WireFormat::Ndjson
+            }
+        });
+        self.tx.send(format.encode(line)).is_ok()
+    }
+
+    fn with_format(&self, format: WireFormat) -> Self {
+        Self {
+            format: Some(format),
+            ..self.clone()
         }
-        self.tx.send(line).is_ok()
     }
 
     /// Emit a Server → Client JSON-RPC notification (`method`, `params`), ignoring transport closure.
@@ -353,6 +395,8 @@ pub struct PeerDriver {
 pub fn create_peer() -> (PeerHandle, PeerDriver) {
     let (tx, rx) = mpsc::unbounded_channel();
     let peer = PeerHandle {
+        format: None,
+        session_header_framing: Arc::new(AtomicBool::new(false)),
         tx,
         next_outbound_id: Arc::new(AtomicU64::new(1)),
         pending_outbound: Arc::new(Mutex::new(HashMap::new())),
@@ -363,83 +407,6 @@ pub fn create_peer() -> (PeerHandle, PeerDriver) {
         rx,
     };
     (peer, driver)
-}
-
-enum InboundFrame {
-    Request {
-        id: Value,
-        key: RequestIdKey,
-        method: String,
-        params: Option<Value>,
-    },
-    Notification {
-        method: String,
-        params: Option<Value>,
-    },
-    Response(Map<String, Value>),
-}
-
-fn parse_inbound_frame(
-    buf: &[u8],
-    first_line: &mut bool,
-) -> Result<Option<InboundFrame>, (Value, RpcError)> {
-    let is_first = std::mem::replace(first_line, false);
-    let raw = std::str::from_utf8(buf)
-        .map_err(|_| (Value::Null, RpcError::parse_error("Invalid UTF-8 frame.")))?;
-    let raw = if is_first {
-        raw.strip_prefix('\u{feff}').unwrap_or(raw)
-    } else {
-        raw
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-
-    let Value::Object(mut obj) = serde_json::from_str::<Value>(trimmed)
-        .map_err(|err| (Value::Null, RpcError::parse_error(err.to_string())))?
-    else {
-        return Err((
-            Value::Null,
-            RpcError::invalid_request("JSON-RPC message must be an object."),
-        ));
-    };
-
-    if let Some(method_val) = obj.remove("method") {
-        let Value::String(method) = method_val else {
-            let id = obj.remove("id").unwrap_or(Value::Null);
-            return Err((
-                id,
-                RpcError::invalid_request("JSON-RPC method must be a string."),
-            ));
-        };
-        let params = obj.remove("params");
-        if let Some(id) = obj.remove("id") {
-            let key = RequestIdKey::from_value(&id).ok_or_else(|| {
-                (
-                    Value::Null,
-                    RpcError::invalid_request("JSON-RPC id must be a string or number."),
-                )
-            })?;
-            return Ok(Some(InboundFrame::Request {
-                id,
-                key,
-                method,
-                params,
-            }));
-        }
-        return Ok(Some(InboundFrame::Notification { method, params }));
-    }
-
-    if obj.contains_key("id") && (obj.contains_key("result") || obj.contains_key("error")) {
-        return Ok(Some(InboundFrame::Response(obj)));
-    }
-
-    let id = obj.remove("id").unwrap_or(Value::Null);
-    Err((
-        id,
-        RpcError::invalid_request("Unrecognized JSON-RPC message."),
-    ))
 }
 
 impl PeerDriver {
@@ -496,101 +463,25 @@ impl PeerDriver {
             }
         });
 
-        let in_flight: Arc<Mutex<HashMap<RequestIdKey, InFlightEntry>>> =
-            Arc::new(Mutex::new(HashMap::new()));
         let (active_tx, mut active_rx) = mpsc::channel::<()>(1);
-        let mut req_seq: u64 = 0;
-        let mut first_line = true;
+        let mut requests = Requests::new(handler, peer.clone(), active_tx);
         let mut buf = Vec::new();
-        let mut read_error: Option<io::Error> = None;
-
+        let mut read_error = None;
         loop {
             buf.clear();
-            let read_res = tokio::select! {
+            let frame = tokio::select! {
                 biased;
                 () = peer.shutdown.cancelled() => break,
-                res = read_bounded_line(&mut reader, &mut buf, MAX_MCP_FRAME_BYTES) => res,
+                result = read_frame(&mut reader, &mut buf, MAX_MCP_FRAME_BYTES) => result,
             };
-            match read_res {
-                Ok(BoundedLine::Eof) => break,
-                Ok(BoundedLine::TooLarge) => {
-                    first_line = false;
-                    send_response(
-                        &peer,
-                        Value::Null,
-                        Err(RpcError::invalid_request(
-                            "JSON-RPC message exceeds maximum frame size (16 MiB).",
-                        )),
-                    );
+            match frame {
+                Ok(ReadFrame::Eof) => break,
+                Ok(ReadFrame::Message(format)) => requests.receive(&buf, format).await,
+                Ok(ReadFrame::Invalid(format, err)) => {
+                    let _ = peer.with_format(format).enqueue_value(&json!({
+                        "jsonrpc":"2.0", "id":Value::Null, "error":err.to_json_error(),
+                    }));
                 }
-                Ok(BoundedLine::Line) => match parse_inbound_frame(&buf, &mut first_line) {
-                    Ok(None) => {}
-                    Ok(Some(InboundFrame::Request {
-                        id,
-                        key,
-                        method,
-                        params,
-                    })) => {
-                        req_seq = req_seq.wrapping_add(1);
-                        let seq = req_seq;
-                        let req_cancel = peer.shutdown.child_token();
-                        if matches!(method.as_str(), "initialize" | "server/discover") {
-                            handle_client_request(
-                                &peer,
-                                handler.as_ref(),
-                                id,
-                                &method,
-                                params,
-                                req_cancel,
-                            )
-                            .await;
-                            continue;
-                        }
-                        {
-                            let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                            map.insert(
-                                key.clone(),
-                                InFlightEntry {
-                                    seq,
-                                    token: req_cancel.clone(),
-                                },
-                            );
-                        }
-                        let in_flight_guard = InFlightGuard {
-                            key,
-                            seq,
-                            map: Arc::clone(&in_flight),
-                        };
-                        let active_guard = active_tx.clone();
-                        let peer_clone = peer.clone();
-                        let handler_clone = Arc::clone(&handler);
-                        tokio::spawn(async move {
-                            let _active_guard = active_guard;
-                            let _in_flight_guard = in_flight_guard;
-                            handle_client_request(
-                                &peer_clone,
-                                handler_clone.as_ref(),
-                                id,
-                                &method,
-                                params,
-                                req_cancel,
-                            )
-                            .await;
-                        });
-                    }
-                    Ok(Some(InboundFrame::Notification { method, params })) => {
-                        handle_client_notification(
-                            handler.as_ref(),
-                            &in_flight,
-                            &method,
-                            params.as_ref(),
-                        );
-                    }
-                    Ok(Some(InboundFrame::Response(obj))) => {
-                        route_client_response(&peer.pending_outbound, &obj);
-                    }
-                    Err((id, err)) => send_response(&peer, id, Err(err)),
-                },
                 Err(err) => {
                     read_error = Some(err);
                     break;
@@ -608,7 +499,7 @@ impl PeerDriver {
             pending.clear();
         }
 
-        drop(active_tx);
+        drop(requests);
         let _ = active_rx.recv().await;
 
         writer_stop.cancel();
@@ -617,52 +508,6 @@ impl PeerDriver {
         match read_error {
             Some(err) => Err(err),
             None => Ok(()),
-        }
-    }
-}
-
-enum BoundedLine {
-    Eof,
-    Line,
-    TooLarge,
-}
-
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    max_bytes: usize,
-) -> io::Result<BoundedLine> {
-    let mut overflow = false;
-    loop {
-        let avail = reader.fill_buf().await?;
-        if avail.is_empty() {
-            return Ok(if overflow {
-                BoundedLine::TooLarge
-            } else if buf.is_empty() {
-                BoundedLine::Eof
-            } else {
-                BoundedLine::Line
-            });
-        }
-        let (take, found_nl) = match memchr::memchr(b'\n', avail) {
-            Some(idx) => (idx + 1, true),
-            None => (avail.len(), false),
-        };
-        if !overflow {
-            if buf.len().saturating_add(take) > max_bytes {
-                overflow = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(&avail[..take]);
-            }
-        }
-        reader.consume(take);
-        if found_nl {
-            return Ok(if overflow {
-                BoundedLine::TooLarge
-            } else {
-                BoundedLine::Line
-            });
         }
     }
 }
@@ -695,7 +540,7 @@ fn route_client_response(pending_outbound: &PendingMap, obj: &Map<String, Value>
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use tokio::io::BufReader;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use tokio::sync::Notify;
 
     #[derive(Default)]
@@ -727,6 +572,7 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
             Box::pin(async move {
                 match arguments.get("action").and_then(Value::as_str) {
+                    Some("panic") => panic!("test dispatch panic"),
                     Some("hold_first") => {
                         self.first_entered.notify_one();
                         self.release_first.notified().await;
@@ -753,6 +599,58 @@ mod tests {
             .expect("read error");
         assert!(n > 0, "unexpected EOF on peer transport");
         serde_json::from_str(line.trim()).expect("valid JSON-RPC frame")
+    }
+
+    #[tokio::test]
+    async fn dual_framing_batch_and_tool_panic_preserve_connection() {
+        let (client, server) = tokio::io::duplex(32 * 1024);
+        let (read, write) = tokio::io::split(server);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut input = BufReader::new(client_read);
+        let (_, driver) = create_peer();
+        let serving = tokio::spawn(driver.run(
+            BufReader::new(read),
+            write,
+            Arc::new(StubHandler::default()),
+        ));
+        let batch = json!([
+            {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stub","arguments":{"action":"panic"}}},
+            {"jsonrpc":"2.0","method":"notifications/initialized"},
+            {"jsonrpc":"2.0","id":2,"method":"ping"}
+        ]);
+        client_write
+            .write_all(
+                WireFormat::ContentLength
+                    .encode(batch.to_string())
+                    .as_bytes(),
+            )
+            .await
+            .expect("send batch");
+        let mut header = String::new();
+        input.read_line(&mut header).await.expect("reply header");
+        let length: usize = header
+            .trim()
+            .strip_prefix("Content-Length: ")
+            .expect("same reply framing")
+            .parse()
+            .expect("length");
+        header.clear();
+        input.read_line(&mut header).await.expect("separator");
+        assert_eq!(header, "\r\n");
+        let mut bytes = vec![0; length];
+        input.read_exact(&mut bytes).await.expect("body");
+        let replies: Value = serde_json::from_slice(&bytes).expect("valid batch response");
+        assert_eq!(replies.as_array().expect("batch").len(), 2);
+        assert_eq!(replies[0]["error"]["code"], -32603);
+        assert_eq!(replies[1]["id"], 2);
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+            .await
+            .expect("send NDJSON");
+        assert_eq!(read_json_line(&mut input).await["id"], 3);
+        drop(client_write);
+        drop(input);
+        serving.await.expect("server task").expect("clean close");
     }
 
     #[tokio::test]

@@ -2,9 +2,10 @@
 //! and Windows case-only rename handling.
 
 use crate::commit::fs_ops::{
-    CappedReadError, canonicalize_target_path, format_io_error, has_windows_parent_dir_case_change,
+    CappedReadError, canonicalize_target_path, has_windows_parent_dir_case_change,
     normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
 };
+use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::{
     build_write_plan_from_hunks, cas_meta_from_fs, check_max_edit_file_size,
     read_and_plan_text_hunks,
@@ -51,12 +52,19 @@ struct MoveSourceState {
 fn inspect_rename_destination(
     item: &MergedEditEntry,
     effective_dest_path: &Path,
+    conflicts: &LockConflicts,
 ) -> Result<RenameDestInfo, String> {
     let rename_rel = item.rename_rel_path.as_deref().unwrap_or(&item.rel_path);
     let dst_lst = match fs::symlink_metadata(effective_dest_path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(RenameDestInfo::default()),
-        Err(err) => return Err(format!("{}: {}", item.rel_path, format_io_error(&err))),
+        Err(err) => {
+            return Err(format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(effective_dest_path, &err)
+            ));
+        }
     };
 
     if dst_lst.is_dir() {
@@ -74,8 +82,13 @@ fn inspect_rename_destination(
 
     let dest_original_path = resolve_actual_disk_path(effective_dest_path);
     if dst_lst.file_type().is_symlink() {
-        let link_target = fs::read_link(effective_dest_path)
-            .map_err(|e| format!("{}: {}", item.rel_path, format_io_error(&e)))?;
+        let link_target = fs::read_link(effective_dest_path).map_err(|e| {
+            format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(effective_dest_path, &e)
+            )
+        })?;
         return Ok(RenameDestInfo {
             dest_existed: true,
             dest_original_path,
@@ -107,7 +120,11 @@ fn inspect_rename_destination(
             ));
         }
         Err(CappedReadError::Io(e)) => {
-            return Err(format!("{}: {}", item.rel_path, format_io_error(&e)));
+            return Err(format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(effective_dest_path, &e)
+            ));
         }
     };
     Ok(RenameDestInfo {
@@ -122,6 +139,7 @@ fn inspect_rename_destination(
 fn inspect_rename_source(
     item: &MergedEditEntry,
     effective_src_path: PathBuf,
+    conflicts: &LockConflicts,
 ) -> Result<MoveSourceState, Vec<String>> {
     let src_lst = match fs::symlink_metadata(&effective_src_path) {
         Ok(m) => m,
@@ -135,7 +153,7 @@ fn inspect_rename_source(
             return Err(vec![format!(
                 "{}: {}",
                 item.rel_path,
-                format_io_error(&err)
+                conflicts.format(&effective_src_path, &err)
             )]);
         }
     };
@@ -155,8 +173,13 @@ fn inspect_rename_source(
             )]);
         }
         if is_symlink {
-            let link_target = fs::read_link(&effective_src_path)
-                .map_err(|e| vec![format!("{}: {}", item.rel_path, format_io_error(&e))])?;
+            let link_target = fs::read_link(&effective_src_path).map_err(|e| {
+                vec![format!(
+                    "{}: {}",
+                    item.rel_path,
+                    conflicts.format(&effective_src_path, &e)
+                )]
+            })?;
             return Ok(MoveSourceState {
                 effective_src_path,
                 original_symlink_target: Some(link_target),
@@ -180,7 +203,11 @@ fn inspect_rename_source(
                     )]);
                 }
                 Err(CappedReadError::Io(e)) => {
-                    return Err(vec![format!("{}: {}", item.rel_path, format_io_error(&e))]);
+                    return Err(vec![format!(
+                        "{}: {}",
+                        item.rel_path,
+                        conflicts.format(&effective_src_path, &e)
+                    )]);
                 }
             };
         return Ok(MoveSourceState {
@@ -198,7 +225,7 @@ fn inspect_rename_source(
             item.rel_path
         )]);
     }
-    let planned = read_and_plan_text_hunks(&effective_src_path, item, true)?;
+    let planned = read_and_plan_text_hunks(&effective_src_path, item, true, conflicts)?;
     Ok(MoveSourceState {
         effective_src_path,
         original_bytes: Some(planned.raw_bytes),
@@ -250,6 +277,7 @@ fn plan_same_key_rename(
     item: &MergedEditEntry,
     plans: &mut Vec<PlannedWrite>,
     errors: &mut Vec<String>,
+    conflicts: &LockConflicts,
 ) {
     let Some(rename_to_abs) = item.rename_to_abs.as_deref() else {
         return;
@@ -291,7 +319,7 @@ fn plan_same_key_rename(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(&dst_base);
-        match inspect_rename_source(item, src_path) {
+        match inspect_rename_source(item, src_path, conflicts) {
             Ok(source) => plans.push(build_rename_plan(
                 item,
                 source,
@@ -326,7 +354,11 @@ fn plan_same_key_rename(
                 return;
             }
             Err(err) => {
-                errors.push(format!("{}: {}", item.rel_path, format_io_error(&err)));
+                errors.push(format!(
+                    "{}: {}",
+                    item.rel_path,
+                    conflicts.format(&src_path, &err)
+                ));
                 return;
             }
         }
@@ -339,7 +371,7 @@ fn plan_same_key_rename(
     }
 
     let real_path = canonicalize_target_path(&src_path);
-    match read_and_plan_text_hunks(&real_path, item, true) {
+    match read_and_plan_text_hunks(&real_path, item, true, conflicts) {
         Ok(planned) => plans.push(build_write_plan_from_hunks(
             real_path,
             item.rel_path.clone(),
@@ -372,6 +404,7 @@ pub(crate) fn plan_rename_batch(
     plans: &mut Vec<PlannedWrite>,
     confirmed_vacated_keys: &mut HashSet<String>,
     errors: &mut Vec<String>,
+    conflicts: &LockConflicts,
 ) {
     let mut move_states: Vec<MoveRenameState<'_>> = Vec::new();
     let mut idx_by_src_key: HashMap<String, usize> = HashMap::new();
@@ -383,7 +416,7 @@ pub(crate) fn plan_rename_batch(
         let src_key = normalize_path_key(&item.write_target_path);
         let dst_key = normalize_path_key(ren_target);
         if src_key == dst_key {
-            plan_same_key_rename(item, plans, errors);
+            plan_same_key_rename(item, plans, errors, conflicts);
             continue;
         }
         idx_by_src_key.insert(src_key.clone(), move_states.len());
@@ -402,7 +435,7 @@ pub(crate) fn plan_rename_batch(
     for state in &mut move_states {
         let actual_src = resolve_actual_disk_path(&state.item.write_target_path)
             .unwrap_or_else(|| state.item.write_target_path.clone());
-        match inspect_rename_source(state.item, actual_src) {
+        match inspect_rename_source(state.item, actual_src, conflicts) {
             Ok(source) => state.source = Some(source),
             Err(errs) => {
                 state.status = MoveStatus::Failed;
@@ -418,7 +451,7 @@ pub(crate) fn plan_rename_batch(
             state.dep_src_key = Some(state.dst_key.clone());
             state.status = MoveStatus::PendingDep;
         } else {
-            match inspect_rename_destination(state.item, &state.effective_dest_path) {
+            match inspect_rename_destination(state.item, &state.effective_dest_path, conflicts) {
                 Ok(info) => {
                     state.dest_info = Some(info);
                     state.status = MoveStatus::Ready;
@@ -446,6 +479,7 @@ pub(crate) fn plan_rename_batch(
                 match inspect_rename_destination(
                     move_states[i].item,
                     &move_states[i].effective_dest_path,
+                    conflicts,
                 ) {
                     Ok(info) => {
                         move_states[i].dest_info = Some(info);

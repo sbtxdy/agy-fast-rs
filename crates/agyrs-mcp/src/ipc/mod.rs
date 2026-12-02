@@ -609,12 +609,47 @@ mod tests {
         assert!(disabled.is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
+        // Legacy clients treat a negative hello as permission to run locally. Complete
+        // authentication and reject the write at the call stage they already understand.
+        let (legacy, host) = tokio::io::duplex(4096);
+        let policy_host = server.code_tools();
+        let token: Arc<str> = Arc::from(handle.token());
+        let policy_task = tokio::spawn(server::handle_ipc_connection(host, policy_host, token));
+        let (read, mut write) = tokio::io::split(legacy);
+        let mut read = BufReader::new(read);
+        for frame in [
+            json!({"v": 1, "op":"hello","token":handle.token(),"tool":"apply_edits"}),
+            json!({"v": 1, "op":"call","tool":"apply_edits","arguments":{}}),
+        ] {
+            write_ndjson_value(&mut write, &frame)
+                .await
+                .expect("write legacy frame");
+            let line = read_bounded_ndjson_line_buf(&mut read, 4096)
+                .await
+                .expect("read legacy response")
+                .expect("host reply");
+            let response: Value = serde_json::from_str(&line).expect("valid response");
+            if frame["op"] == "hello" {
+                assert_eq!(response["ok"], true);
+                assert_eq!(response["can_apply"], false);
+            } else {
+                assert_eq!(response["fallback"], false);
+                assert!(
+                    response["error"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("[effects: none]"))
+                );
+            }
+        }
+        policy_task.await.expect("policy exchange finished");
+
         // 3. Wrong token via direct connection gets fallback=true without executing tool.
         let (mut client_stream, server_stream) = tokio::io::duplex(4096);
         let srv_for_auth = Arc::clone(&server);
         let tok_for_auth: Arc<str> = Arc::from(handle.token());
         let auth_task = tokio::spawn(async move {
-            server::handle_ipc_connection(server_stream, srv_for_auth, tok_for_auth).await;
+            server::handle_ipc_connection(server_stream, srv_for_auth.code_tools(), tok_for_auth)
+                .await;
         });
         write_ndjson_value(
             &mut client_stream,

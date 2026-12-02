@@ -1,9 +1,10 @@
 //! Phase 1 in-memory batch planning (delete, hunk writes, create/overwrite) and CAS snapshots.
 
 use crate::commit::fs_ops::{
-    CappedReadError, format_io_error, normalize_path_key, read_file_bytes_capped,
-    read_overwrite_original, resolve_actual_disk_path,
+    CappedReadError, normalize_path_key, read_file_bytes_capped, read_overwrite_original,
+    resolve_actual_disk_path,
 };
+use crate::lock_diagnostics::LockConflicts;
 use crate::plan::hunk_plan::{
     apply_spans_preserving_mixed_eol, count_lines, plan_hunks_for_content,
 };
@@ -53,6 +54,7 @@ pub(crate) fn read_and_plan_text_hunks(
     src_path: &Path,
     item: &MergedEditEntry,
     is_rename: bool,
+    conflicts: &LockConflicts,
 ) -> Result<PlannedTextHunks, Vec<String>> {
     let (raw_bytes, meta) = match read_file_bytes_capped(src_path, MAX_EDIT_FILE_BYTES) {
         Ok(pair) => pair,
@@ -69,7 +71,11 @@ pub(crate) fn read_and_plan_text_hunks(
             )]);
         }
         Err(CappedReadError::Io(e)) => {
-            return Err(vec![format!("{}: {}", item.rel_path, format_io_error(&e))]);
+            return Err(vec![format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(src_path, &e)
+            )]);
         }
     };
 
@@ -184,6 +190,7 @@ pub(crate) fn plan_delete_entry(
     plans: &mut Vec<PlannedWrite>,
     confirmed_vacated_keys: &mut HashSet<String>,
     errors: &mut Vec<String>,
+    conflicts: &LockConflicts,
 ) {
     let actual_path = resolve_actual_disk_path(&item.write_target_path)
         .unwrap_or_else(|| item.write_target_path.clone());
@@ -197,7 +204,11 @@ pub(crate) fn plan_delete_entry(
             return;
         }
         Err(err) => {
-            errors.push(format!("{}: {}", item.rel_path, format_io_error(&err)));
+            errors.push(format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(&actual_path, &err)
+            ));
             return;
         }
     };
@@ -210,7 +221,11 @@ pub(crate) fn plan_delete_entry(
         let link_target = match fs::read_link(&actual_path) {
             Ok(t) => t,
             Err(err) => {
-                errors.push(format!("{}: {}", item.rel_path, format_io_error(&err)));
+                errors.push(format!(
+                    "{}: {}",
+                    item.rel_path,
+                    conflicts.format(&actual_path, &err)
+                ));
                 return;
             }
         };
@@ -239,7 +254,11 @@ pub(crate) fn plan_delete_entry(
             return;
         }
         Err(CappedReadError::Io(err)) => {
-            errors.push(format!("{}: {}", item.rel_path, format_io_error(&err)));
+            errors.push(format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(&actual_path, &err)
+            ));
             return;
         }
     };
@@ -277,6 +296,7 @@ fn has_vacated_ancestor(path: &Path, confirmed_vacated_keys: &HashSet<String>) -
 fn inspect_existing_create_target(
     item: &MergedEditEntry,
     confirmed_vacated_keys: &HashSet<String>,
+    conflicts: &LockConflicts,
 ) -> Result<ExistingCreateInspection, String> {
     let lst = match fs::symlink_metadata(&item.write_target_path) {
         Ok(m) => m,
@@ -287,7 +307,13 @@ fn inspect_existing_create_target(
         {
             return Ok(ExistingCreateInspection::default());
         }
-        Err(err) => return Err(format!("{}: {}", item.rel_path, format_io_error(&err))),
+        Err(err) => {
+            return Err(format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(&item.write_target_path, &err)
+            ));
+        }
     };
 
     if lst.file_type().is_symlink() {
@@ -298,7 +324,13 @@ fn inspect_existing_create_target(
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => is_dangling = true,
-            Err(err) => return Err(format!("{}: {}", item.rel_path, format_io_error(&err))),
+            Err(err) => {
+                return Err(format!(
+                    "{}: {}",
+                    item.rel_path,
+                    conflicts.format(&item.write_target_path, &err)
+                ));
+            }
         }
         if !item.overwrite {
             let kind = if is_dangling {
@@ -311,8 +343,13 @@ fn inspect_existing_create_target(
                 item.rel_path
             ));
         }
-        let target = fs::read_link(&item.write_target_path)
-            .map_err(|e| format!("{}: {}", item.rel_path, format_io_error(&e)))?;
+        let target = fs::read_link(&item.write_target_path).map_err(|e| {
+            format!(
+                "{}: {}",
+                item.rel_path,
+                conflicts.format(&item.write_target_path, &e)
+            )
+        })?;
         return Ok(ExistingCreateInspection {
             exists: true,
             original_symlink_target: Some(target),
@@ -329,8 +366,12 @@ fn inspect_existing_create_target(
             item.rel_path
         ));
     }
-    let (orig_bytes, read_meta) =
-        read_overwrite_original(&item.write_target_path, lst.len(), &item.rel_path)?;
+    let (orig_bytes, read_meta) = read_overwrite_original(
+        &item.write_target_path,
+        lst.len(),
+        &item.rel_path,
+        conflicts,
+    )?;
     Ok(ExistingCreateInspection {
         exists: true,
         original_bytes: Some(orig_bytes),
@@ -344,6 +385,7 @@ pub(crate) fn plan_create_entry(
     plans: &mut Vec<PlannedWrite>,
     confirmed_vacated_keys: &HashSet<String>,
     errors: &mut Vec<String>,
+    conflicts: &LockConflicts,
 ) {
     let Some(create_text) = item.create.as_deref() else {
         return;
@@ -354,7 +396,7 @@ pub(crate) fn plan_create_entry(
     let info = if vacated_in_batch {
         ExistingCreateInspection::default()
     } else {
-        match inspect_existing_create_target(item, confirmed_vacated_keys) {
+        match inspect_existing_create_target(item, confirmed_vacated_keys, conflicts) {
             Ok(info) => {
                 if info.exists
                     && let Some(actual) = resolve_actual_disk_path(&item.write_target_path)
@@ -404,6 +446,7 @@ pub(crate) fn plan_create_entry(
 
 pub(crate) fn plan_batch_entries(
     all_entries: &[MergedEditEntry],
+    conflicts: &LockConflicts,
 ) -> (Vec<PlannedWrite>, Vec<String>) {
     let mut plans = Vec::new();
     let mut errors = Vec::new();
@@ -424,7 +467,13 @@ pub(crate) fn plan_batch_entries(
     }
 
     for item in deletes {
-        plan_delete_entry(item, &mut plans, &mut confirmed_vacated_keys, &mut errors);
+        plan_delete_entry(
+            item,
+            &mut plans,
+            &mut confirmed_vacated_keys,
+            &mut errors,
+            conflicts,
+        );
     }
     if !renames.is_empty() {
         plan_rename_batch(
@@ -432,19 +481,22 @@ pub(crate) fn plan_batch_entries(
             &mut plans,
             &mut confirmed_vacated_keys,
             &mut errors,
+            conflicts,
         );
     }
     if hunks.len() >= 2 {
         let planned_hunks: Vec<Result<PlannedWrite, Vec<String>>> = hunks
             .par_iter()
             .map(|item| {
-                read_and_plan_text_hunks(&item.write_target_path, item, false).map(|planned| {
-                    build_write_plan_from_hunks(
-                        item.write_target_path.clone(),
-                        item.rel_path.clone(),
-                        planned,
-                    )
-                })
+                read_and_plan_text_hunks(&item.write_target_path, item, false, conflicts).map(
+                    |planned| {
+                        build_write_plan_from_hunks(
+                            item.write_target_path.clone(),
+                            item.rel_path.clone(),
+                            planned,
+                        )
+                    },
+                )
             })
             .collect();
         for outcome in planned_hunks {
@@ -455,7 +507,7 @@ pub(crate) fn plan_batch_entries(
         }
     } else {
         for item in hunks {
-            match read_and_plan_text_hunks(&item.write_target_path, item, false) {
+            match read_and_plan_text_hunks(&item.write_target_path, item, false, conflicts) {
                 Ok(planned) => plans.push(build_write_plan_from_hunks(
                     item.write_target_path.clone(),
                     item.rel_path.clone(),
@@ -471,7 +523,7 @@ pub(crate) fn plan_batch_entries(
             .map(|item| {
                 let mut p = Vec::with_capacity(1);
                 let mut e = Vec::new();
-                plan_create_entry(item, &mut p, &confirmed_vacated_keys, &mut e);
+                plan_create_entry(item, &mut p, &confirmed_vacated_keys, &mut e, conflicts);
                 (p, e)
             })
             .collect();
@@ -481,7 +533,13 @@ pub(crate) fn plan_batch_entries(
         }
     } else {
         for item in creates {
-            plan_create_entry(item, &mut plans, &confirmed_vacated_keys, &mut errors);
+            plan_create_entry(
+                item,
+                &mut plans,
+                &confirmed_vacated_keys,
+                &mut errors,
+                conflicts,
+            );
         }
     }
 

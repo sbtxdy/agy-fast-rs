@@ -3,7 +3,7 @@
  * Self-contained black-box regression & performance stress suite for `agyrs`.
  *
  * Zero external repo or npm dependencies — exercises the compiled release binary
- * (`target/release/agyrs.exe` or `target/release/agyrs`) end-to-end across:
+ * (`target/release/agyrs.exe` or `target/release/agyrs-code`) end-to-end across:
  *   S1: MCP stdio framing (NDJSON + Content-Length + malformed recovery + 40-way concurrency)
  *   S2: `batch_search` 20-query parallel mix + AST def/ref & comment/string noise filtering
  *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + `includeBody`
@@ -27,6 +27,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { s10Audit20261201 } from "./s10-audit-2026-12-01.mjs";
+import { unifiedExecutionPermissions } from "./unified-permissions.mjs";
 import { s11PluginPackagingAndSync } from "./s11-plugin-sync.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -37,7 +38,7 @@ function parseArgs(argv) {
     RUST_ROOT,
     "target",
     "release",
-    process.platform === "win32" ? "agyrs.exe" : "agyrs",
+    process.platform === "win32" ? "agyrs.exe" : "agyrs-code",
   );
   let jsonMode = false;
   for (let i = 0; i < argv.length; i++) {
@@ -98,8 +99,9 @@ function runBin(args, { cwd = RUST_ROOT, input = undefined, timeout = 60_000, en
 }
 
 class McpClient {
-  constructor(bin, args = []) {
+  constructor(bin, args = [], env = {}) {
     this.child = spawn(bin, args, {
+      env: { ...process.env, ...env },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -202,6 +204,7 @@ async function s1McpFramingAndConcurrency() {
       "quick_outline",
       "diff_impact",
       "dep_graph",
+      ...(process.platform === "win32" ? ["exec", "exec_batch", "job_start", "log_read", "job_wait", "job_list", "job_kill"] : []),
     ]);
 
     const t0 = performance.now();
@@ -776,7 +779,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     const parsedAll = JSON.parse(schemaAll.stdout);
     const expectedSubcmds = ["search", "apply", "outline", "diff-impact", "dep-graph"];
     assert.deepEqual(
-      parsedAll.tools.map((t) => t.cli_subcommand),
+      parsedAll.tools.slice(0, expectedSubcmds.length).map((t) => t.cli_subcommand),
       expectedSubcmds,
       "CLI schema must include expected cli_subcommand aliases",
     );
@@ -795,9 +798,12 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     // 2) Phase B1: MCP `resources/*` protocol for skills + bounded snapshot.
     const resList = await client.request("resources/list", {});
     const resources = resList.result?.resources || [];
-    assert.equal(resources.length, 4, JSON.stringify(resources));
+    // Completed verifies in this same session can contribute additional log resources.
+    const stableResources = resources.filter((r) => !r.uri.startsWith("agyrs-shell://logs/"));
+    assert.equal(stableResources.length, process.platform === "win32" ? 5 : 4, JSON.stringify(resources));
     const resTpls = await client.request("resources/templates/list", {});
-    assert.deepEqual(resTpls.result?.resourceTemplates, []);
+    const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
+    assert.deepEqual(templates, process.platform === "win32" ? ["agyrs-shell://logs/{id}"] : []);
 
     const skillMeta = resources.find((r) => r.uri === "skill://agyrs-cli/SKILL.md");
     assert.ok(skillMeta, JSON.stringify(resources));
@@ -949,16 +955,14 @@ async function main() {
     await client.close();
   }
 
+  const permissions = process.platform === "win32"
+    ? await unifiedExecutionPermissions({ binary: RUST_BIN, McpClient, runBin, makeTmpDir })
+    : undefined;
   const s7 = s7SessionStartHook();
   const s8 = s8CliDualShellContracts();
-  const shellBinPath =
-    process.platform === "win32"
-      ? path.join(path.dirname(RUST_BIN), "agyrs-shell.exe")
-      : "";
   const s11 = await s11PluginPackagingAndSync({
     repoRoot: RUST_ROOT,
     binPath: RUST_BIN,
-    shellBinPath,
     makeTmpDir,
   });
 
@@ -979,6 +983,7 @@ async function main() {
       s10_audit_2026_12_01: s10,
       s11_plugin_packaging_and_sync: s11,
       s12_schema_resources_and_ipc: s12,
+      unified_execution_permissions: permissions,
     },
   };
 

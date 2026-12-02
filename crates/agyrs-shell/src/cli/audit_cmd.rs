@@ -263,7 +263,7 @@ pub fn run_audit_query_at(path: &Path, args: &AuditQueryArgs) -> Result<AuditCli
     }
 
     let mut out = String::new();
-    out.push_str(&format!("agyrs-shell audit  {}\n", path.display()));
+    out.push_str(&format!("agyrs audit  {}\n", path.display()));
     if let Some(ref id) = filter.audit_id {
         out.push_str(&format_trace_lines(id, &rows));
         out.push('\n');

@@ -13,7 +13,7 @@ run_crate_tests() {
   local crate="$1"
   local lib_only="${2:-false}"
   local bin_only="false"
-  [[ "$crate" == "agyrs-mcp" ]] && bin_only="true"
+  [[ ! -f "crates/$crate/src/lib.rs" ]] && bin_only="true"
 
   if [[ "$lib_only" == "true" ]]; then
     if [[ "$bin_only" == "true" ]]; then
@@ -76,7 +76,8 @@ case "$LEVEL" in
       cargo build --release
       node tests/run-blackbox-stress.mjs
       if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGWIN* ]]; then
-        AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
+        node --test tests/unified-blackbox.mjs
+        AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
       fi
     fi
     ;;

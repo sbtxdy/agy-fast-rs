@@ -41,6 +41,9 @@ enum ProtocolEra {
 pub struct ToolCallOverrides {
     pub inline_max_bytes: Option<usize>,
     pub call_timeout_secs: Option<u64>,
+    pub entered_at: Option<std::time::Instant>,
+    #[cfg(windows)]
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +78,109 @@ struct RootsState {
     default_root: Option<PathBuf>,
 }
 
-pub struct McpServer {
+/// Code dispatch shared by stdio and authorized IPC clients, independent of transport or roots.
+pub struct CodeTools {
     tools: Vec<RegisteredTool>,
+    call_budget: Duration,
+    command_execution_allowed: bool,
+}
+
+impl CodeTools {
+    pub fn new(tools: Vec<RegisteredTool>, command_execution_allowed: bool) -> Self {
+        Self {
+            tools,
+            call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
+            command_execution_allowed,
+        }
+    }
+
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool.name == name)
+    }
+
+    pub fn command_execution_allowed(&self) -> bool {
+        self.command_execution_allowed
+    }
+
+    async fn execute_registered_tool(
+        &self,
+        tool: &RegisteredTool,
+        args: Map<String, Value>,
+        default_root: Option<PathBuf>,
+        overrides: ToolCallOverrides,
+    ) -> ToolOutput {
+        // Give mutating `apply_edits` a small grace window beyond the production call budget so
+        // post-timeout process-tree cleanup and `rollbackOnVerifyFail` cannot be dropped mid-flight.
+        const MUTATING_ROLLBACK_GRACE: Duration = Duration::from_secs(5);
+        let base_budget = overrides
+            .call_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(self.call_budget);
+        let elapsed = overrides
+            .entered_at
+            .map_or(Duration::ZERO, |start| start.elapsed());
+        #[cfg(windows)]
+        if tool.name == "apply_edits" {
+            let mut call = overrides;
+            let cancel = call.cancel.get_or_insert_default().clone();
+            let future = (tool.handler)(args, default_root, call);
+            tokio::pin!(future);
+            return tokio::select! {
+                biased;
+                output = &mut future => output,
+                () = tokio::time::sleep(base_budget.saturating_sub(elapsed)) => {
+                    // An edit may already have committed. Signal its runner and drain rollback
+                    // before reporting the actual effects to the calling client.
+                    cancel.cancel();
+                    future.await
+                }
+            };
+        }
+        let effective_budget =
+            if tool.name == "apply_edits" && base_budget >= Duration::from_secs(10) {
+                base_budget.saturating_add(MUTATING_ROLLBACK_GRACE)
+            } else {
+                base_budget
+            };
+        match timeout(
+            effective_budget.saturating_sub(elapsed),
+            (tool.handler)(args, default_root, overrides),
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(_) => {
+                let budget_label = if base_budget.subsec_nanos() == 0 {
+                    format!("{}s", base_budget.as_secs())
+                } else {
+                    format!("{}ms", base_budget.as_millis())
+                };
+                ToolOutput::err(format!(
+                    "Error: tool '{}' timed out after {budget_label} call budget.",
+                    tool.name
+                ))
+            }
+        }
+    }
+
+    pub async fn call(
+        &self,
+        name: &str,
+        args: Map<String, Value>,
+        cwd: Option<PathBuf>,
+        overrides: ToolCallOverrides,
+    ) -> Result<ToolOutput, IpcDispatchRejection> {
+        let Some(tool) = self.tools.iter().find(|t| t.name == name) else {
+            return Err(IpcDispatchRejection::ToolNotEnabled);
+        };
+        Ok(self
+            .execute_registered_tool(tool, args, cwd, overrides)
+            .await)
+    }
+}
+
+pub struct McpServer {
+    code: Arc<CodeTools>,
     plugin_root: Option<PathBuf>,
     modern_protocol: AtomicBool,
     roots_state: Mutex<RootsState>,
@@ -86,14 +190,13 @@ pub struct McpServer {
     stdin_ended: AtomicBool,
     outbound_tx: RwLock<Option<mpsc::UnboundedSender<OutboundFrame>>>,
     roots_timeout: Duration,
-    call_budget: Duration,
 }
 
 impl McpServer {
     pub fn new(tools: Vec<RegisteredTool>) -> Self {
         let (roots_tx, _roots_rx) = watch::channel(Vec::new());
         Self {
-            tools,
+            code: Arc::new(CodeTools::new(tools, true)),
             plugin_root: None,
             modern_protocol: AtomicBool::new(false),
             roots_state: Mutex::new(RootsState {
@@ -110,7 +213,6 @@ impl McpServer {
             stdin_ended: AtomicBool::new(false),
             outbound_tx: RwLock::new(None),
             roots_timeout: Duration::from_millis(1000),
-            call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
         }
     }
 
@@ -133,13 +235,15 @@ impl McpServer {
         self.roots_tx.subscribe()
     }
 
-    pub fn has_tool(&self, name: &str) -> bool {
-        self.tools.iter().any(|t| t.name == name)
+    pub fn code_tools(&self) -> Arc<CodeTools> {
+        Arc::clone(&self.code)
     }
 
     #[cfg(test)]
     pub(crate) fn with_call_budget(mut self, budget: Duration) -> Self {
-        self.call_budget = budget;
+        Arc::get_mut(&mut self.code)
+            .expect("server has not been shared")
+            .call_budget = budget;
         self
     }
 
@@ -403,7 +507,12 @@ impl McpServer {
     }
 
     fn handle_tools_list(&self, id: Value, era: ProtocolEra) -> Value {
-        let defs: Vec<Value> = self.tools.iter().map(|t| t.definition.clone()).collect();
+        let defs: Vec<Value> = self
+            .code
+            .tools
+            .iter()
+            .map(|t| t.definition.clone())
+            .collect();
         let result = decorate_result(
             json!({ "tools": defs }),
             era,
@@ -475,62 +584,6 @@ impl McpServer {
         }
     }
 
-    async fn execute_registered_tool(
-        &self,
-        tool: &RegisteredTool,
-        args: Map<String, Value>,
-        default_root: Option<PathBuf>,
-        overrides: ToolCallOverrides,
-    ) -> ToolOutput {
-        // Give mutating `apply_edits` a small grace window beyond the production call budget so
-        // post-timeout process-tree cleanup and `rollbackOnVerifyFail` cannot be dropped mid-flight.
-        const MUTATING_ROLLBACK_GRACE: Duration = Duration::from_secs(5);
-        let base_budget = overrides
-            .call_timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(self.call_budget);
-        let effective_budget =
-            if tool.name == "apply_edits" && base_budget >= Duration::from_secs(10) {
-                base_budget.saturating_add(MUTATING_ROLLBACK_GRACE)
-            } else {
-                base_budget
-            };
-        match timeout(
-            effective_budget,
-            (tool.handler)(args, default_root, overrides),
-        )
-        .await
-        {
-            Ok(out) => out,
-            Err(_) => {
-                let budget_label = if base_budget.subsec_nanos() == 0 {
-                    format!("{}s", base_budget.as_secs())
-                } else {
-                    format!("{}ms", base_budget.as_millis())
-                };
-                ToolOutput::err(format!(
-                    "Error: tool '{}' timed out after {budget_label} call budget.",
-                    tool.name
-                ))
-            }
-        }
-    }
-
-    pub async fn call_tool_for_ipc(
-        &self,
-        name: &str,
-        args: Map<String, Value>,
-        cwd: Option<PathBuf>,
-        overrides: ToolCallOverrides,
-    ) -> Result<ToolOutput, IpcDispatchRejection> {
-        let Some(tool) = self.tools.iter().find(|t| t.name == name) else {
-            return Err(IpcDispatchRejection::ToolNotEnabled);
-        };
-        Ok(self
-            .execute_registered_tool(tool, args, cwd, overrides)
-            .await)
-    }
-
     async fn handle_tools_call(
         &self,
         id: Value,
@@ -542,7 +595,7 @@ impl McpServer {
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(tool) = self.tools.iter().find(|t| t.name == name) else {
+        let Some(tool) = self.code.tools.iter().find(|t| t.name == name) else {
             return json_rpc_error(id, -32602, &format!("Unknown tool: {name}"));
         };
 
@@ -556,17 +609,11 @@ impl McpServer {
         }
         let default_root = self.default_workspace_root().await;
         let out = self
+            .code
             .execute_registered_tool(tool, args, default_root, ToolCallOverrides::default())
             .await;
 
-        let result = decorate_result(
-            json!({
-                "content": [{ "type": "text", "text": out.text }],
-                "isError": out.is_error
-            }),
-            era,
-            None,
-        );
+        let result = decorate_result(tool_result(out), era, None);
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -686,7 +733,18 @@ impl McpServer {
     }
 }
 
-fn parse_tool_arguments(name: &str, raw: Option<&Value>) -> Result<Map<String, Value>, String> {
+pub fn tool_result(out: ToolOutput) -> Value {
+    let mut value = json!({
+        "content": [{ "type": "text", "text": out.text }],
+        "isError": out.is_error,
+    });
+    if let Some(content) = out.structured_content {
+        value["structuredContent"] = content;
+    }
+    value
+}
+
+pub fn parse_tool_arguments(name: &str, raw: Option<&Value>) -> Result<Map<String, Value>, String> {
     match raw {
         None | Some(Value::Null) => Ok(Map::new()),
         Some(Value::Object(map)) => Ok(map.clone()),
@@ -913,7 +971,7 @@ mod tests {
 
         let default_server = McpServer::new(Vec::new());
         assert_eq!(
-            default_server.call_budget,
+            default_server.code.call_budget,
             Duration::from_secs(MCP_CALL_BUDGET_SEC)
         );
 

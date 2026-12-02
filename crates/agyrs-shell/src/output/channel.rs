@@ -305,6 +305,20 @@ impl OutputChannel {
         self.lock().first_ansi_offset
     }
 
+    /// Forward bytes to this channel only while the caller is collecting its bounded capture.
+    /// Retained log records must not extend the lifetime of a verification preview.
+    pub(crate) fn capture_tap(&self, existing: Option<RawByteTap>) -> RawByteTap {
+        let capture = Arc::downgrade(&self.shared);
+        RawByteTap::new(move |chunk| {
+            if let Some(shared) = capture.upgrade() {
+                OutputChannel { shared }.push(chunk);
+            }
+            if let Some(tap) = &existing {
+                tap.on_chunk(chunk);
+            }
+        })
+    }
+
     /// Async notification future that wakes whenever new bytes are pushed or `finish()` is called.
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.shared.notify.notified()

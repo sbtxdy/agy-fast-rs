@@ -1,10 +1,12 @@
 {
   "mcpServers": {
-    "code": {
+    "agyrs": {
       "command": "__AGYRS_BIN__",
       "args": [
         "--tools",
-        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"
+        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+        "--eager-tools",
+        "batch_search,apply_edits,exec"
       ],
       "env": {
         "AGYRS_MAX_INLINE_BYTES": "9800"
@@ -14,6 +16,9 @@
           "eager": true
         },
         "apply_edits": {
+          "eager": true
+        },
+        "exec": {
           "eager": true
         }
       }

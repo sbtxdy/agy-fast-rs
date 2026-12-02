@@ -2,6 +2,7 @@
 //! `capabilities.roots.listChanged`), local-first stat submission, generation invalidation,
 //! and fallback warning deduplication.
 
+use super::workspace_roots::collect_roots;
 use crate::env::shared_stat_info;
 use crate::session::{WorkspaceDefault, WorkspaceError, WorkspaceFuture, WorkspaceProvider};
 use crate::shared::limits::{
@@ -82,6 +83,7 @@ struct ResolverState {
 }
 
 struct ResolverInner {
+    published_roots: watch::Sender<Vec<PathBuf>>,
     fetcher: RootsFetcher,
     explicit_workspace: Option<PathBuf>,
     supports_roots: AtomicBool,
@@ -168,6 +170,7 @@ impl McpWorkspaceResolver {
     ) -> Self {
         Self {
             inner: Arc::new(ResolverInner {
+                published_roots: watch::channel(explicit_workspace.iter().cloned().collect()).0,
                 fetcher,
                 explicit_workspace,
                 supports_roots: AtomicBool::new(supports_roots),
@@ -212,6 +215,10 @@ impl McpWorkspaceResolver {
     }
 
     /// Configured shared deadline for `roots/list` and root directory verification.
+    pub fn subscribe_roots(&self) -> watch::Receiver<Vec<PathBuf>> {
+        self.inner.published_roots.subscribe()
+    }
+
     pub fn roots_timeout(&self) -> Duration {
         self.inner.roots_timeout
     }
@@ -240,6 +247,14 @@ impl McpWorkspaceResolver {
             }
             st.generation = st.generation.wrapping_add(1);
             st.cached = None;
+            self.inner.published_roots.send_if_modified(|roots| {
+                let current: Vec<_> = self.inner.explicit_workspace.iter().cloned().collect();
+                if *roots == current {
+                    return false;
+                }
+                *roots = current;
+                true
+            });
             st.warned_fallback = None;
             st.inflight.take()
         };
@@ -430,7 +445,7 @@ impl WorkspaceProvider for McpWorkspaceResolver {
 async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
     let deadline = Instant::now() + inner.roots_timeout;
     let mut fallback_reason = "The client workspace lookup did not complete.".to_string();
-    let mut verified_root: Option<PathBuf> = None;
+    let mut verified_roots = Vec::new();
 
     let remaining_for_rpc = deadline.saturating_duration_since(Instant::now());
     let rpc_res = tokio::select! {
@@ -469,12 +484,18 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
                 })
                 .collect();
 
-            verified_root = collect_first_available_root(receivers, deadline, &lookup.cancel).await;
+            verified_roots = collect_roots(
+                receivers,
+                deadline,
+                &lookup.cancel,
+                inner.published_roots.receiver_count() != 0,
+            )
+            .await;
         }
     }
 
     lookup.cancel.cancel();
-    let outcome = inner.select_workspace_outcome(verified_root, &fallback_reason);
+    let outcome = inner.select_workspace_outcome(verified_roots.first().cloned(), &fallback_reason);
 
     let signal = {
         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -493,6 +514,13 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
             if outcome.fallback_reason.is_none() {
                 st.warned_fallback = None;
             }
+            inner.published_roots.send_if_modified(|roots| {
+                if *roots == verified_roots {
+                    return false;
+                }
+                *roots = verified_roots;
+                true
+            });
             st.cached = Some(CachedEntry {
                 outcome: outcome.clone(),
                 cached_at: Instant::now(),
@@ -502,48 +530,6 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
     };
 
     let _ = lookup.done_tx.send(signal);
-}
-
-async fn collect_first_available_root(
-    receivers: Vec<oneshot::Receiver<Option<PathBuf>>>,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> Option<PathBuf> {
-    let mut pending = receivers.into_iter();
-    for rx in pending.by_ref() {
-        if cancel.is_cancelled() {
-            return None;
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        let check = if rem.is_zero() {
-            let mut rx = rx;
-            rx.try_recv().ok().flatten()
-        } else {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return None,
-                () = tokio::time::sleep(rem) => None,
-                res = rx => res.ok().flatten(),
-            }
-        };
-        if let Some(verified_path) = check {
-            return Some(verified_path);
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-    }
-
-    // If an earlier root stalled until deadline, salvage the first later root whose
-    // parallel stat already completed before timeout.
-    if !cancel.is_cancelled() {
-        for mut rx in pending {
-            if let Ok(Some(verified_path)) = rx.try_recv() {
-                return Some(verified_path);
-            }
-        }
-    }
-    None
 }
 
 fn select_workspace_with(
@@ -848,12 +834,15 @@ mod tests {
         let expected = PathBuf::from(r"D:\valid-local-root");
         tx_ready.send(Some(expected.clone())).unwrap();
 
-        let available = collect_first_available_root(
+        let available = collect_roots(
             vec![rx_stall, rx_ready],
             Instant::now() + Duration::from_millis(40),
             &CancellationToken::new(),
+            false,
         )
-        .await;
+        .await
+        .into_iter()
+        .next();
 
         assert_eq!(available, Some(expected.clone()));
         let outcome = select_workspace(available, None, "fallback");

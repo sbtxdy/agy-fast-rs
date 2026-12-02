@@ -8,7 +8,7 @@
 - **严禁**直接依赖 `agyrs-outline`，统一通过 `Arc<dyn agyrs_core::AstAnalyzer>` 消费语法检查。
 
 ## 对外入口（`src/lib.rs`）
-- 执行入口：`run_apply_edits`、`run_apply_edits_with_provider`、`run_apply_edits_request`、`EditsRuntimeConfig`。
+- 执行入口：`run_apply_edits`、`run_apply_edits_with_provider`、`run_apply_edits_request`、`EditsRuntimeConfig`。会话通过 `run_apply_edits_with_services` 或 `run_apply_edits_request_with_services` 注入 `EditServices` 与 `VerifyRunner`，指定命令权限和可选 Windows 锁占用查询。
 - 请求与校验契约：`ApplyEditsRequest`、`FileEditInput`、`EditHunk`、`parse_apply_edits_from_json`、`run_standalone_verify`。
 
 ## 依赖关系

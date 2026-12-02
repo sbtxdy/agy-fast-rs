@@ -4,8 +4,11 @@ use crate::shared::limits::{DEFAULT_PREVIEW_BYTES, MIN_PREVIEW_BYTES, OUTPUT_CAP
 
 pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
-pub const SETTING_DESCRIPTIONS: [(&str, &str); 13] = [
-    ("AGYRS_SHELL_BASH", "Bash path"),
+pub const BASH_SETTINGS: [&str; 2] = ["AGYRS_BASH", "AGYRS_SHELL_BASH"];
+
+pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
+    (BASH_SETTINGS[0], "Bash path"),
+    (BASH_SETTINGS[1], "Deprecated alias for AGYRS_BASH"),
     (
         "AGYRS_SHELL_WSL_DISTRO",
         "Optional registered WSL 2 distribution for shell wsl",
@@ -121,9 +124,9 @@ fn read_trimmed_env(name: &str) -> String {
 }
 
 pub fn configured_bash_path() -> Option<String> {
-    std::env::var("AGYRS_SHELL_BASH")
-        .ok()
-        .filter(|v| !v.is_empty())
+    BASH_SETTINGS
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
 }
 
 pub fn configured_default_cwd() -> String {
@@ -177,7 +180,7 @@ mod tests {
         assert_eq!(parse_bool_str("False"), Some(false));
         assert_eq!(parse_bool_str(""), None);
         assert_eq!(parse_bool_str("yes"), None);
-        assert_eq!(SETTING_DESCRIPTIONS.len(), 13);
+        assert_eq!(SETTING_DESCRIPTIONS.len(), 14);
     }
 
     #[test]

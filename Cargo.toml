@@ -10,6 +10,8 @@ members = [
   "crates/agyrs-analyze",
   "crates/agyrs-mcp",
   "crates/agyrs-shell",
+  "crates/agyrs-win32",
+  "crates/agyrs-app",
 ]
 
 [workspace.package]
@@ -76,6 +78,7 @@ tree-sitter-php = "0.25.2"
 tree-sitter-ruby = "0.23.1"
 
 [profile.release]
+panic = "unwind"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"

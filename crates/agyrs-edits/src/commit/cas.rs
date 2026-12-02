@@ -1,9 +1,10 @@
 //! Phase 2 compare-and-swap (CAS) disk snapshot verification and vacate propagation.
 
 use crate::commit::fs_ops::{
-    canonicalize_link_path, canonicalize_target_path, find_matching_read_only_dir,
+    CappedReadError, canonicalize_link_path, canonicalize_target_path, find_matching_read_only_dir,
     is_git_internal_path, is_path_within_dir, normalize_path_key, read_file_bytes_capped,
 };
+use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use agyrs_core::paths::to_posix_path;
 use rayon::prelude::*;
@@ -31,64 +32,80 @@ fn verify_regular_file_unchanged(
     path: &Path,
     expected_bytes: &[u8],
     expected_meta: Option<&CasMetadata>,
-) -> bool {
-    let Ok(lst) = fs::symlink_metadata(path) else {
-        return false;
-    };
+) -> io::Result<bool> {
+    let lst = fs::symlink_metadata(path)?;
     if !lst.is_file() || lst.len() != expected_bytes.len() as u64 {
-        return false;
+        return Ok(false);
     }
     if let Some(meta) = expected_meta
         && (meta.len != lst.len() || meta.modified != lst.modified().ok())
     {
-        return false;
+        return Ok(false);
     }
-    read_file_bytes_capped(path, expected_bytes.len() as u64)
-        .is_ok_and(|(cur, _)| cur == expected_bytes)
-}
-
-fn verify_symlink_unchanged(path: &Path, expected_target: &Path) -> bool {
-    let Ok(lst) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !lst.file_type().is_symlink() {
-        return false;
+    match read_file_bytes_capped(path, expected_bytes.len() as u64) {
+        Ok((cur, _)) => Ok(cur == expected_bytes),
+        Err(CappedReadError::Io(err)) => Err(err),
+        Err(CappedReadError::IsDir | CappedReadError::TooLarge { .. }) => Ok(false),
     }
-    fs::read_link(path).is_ok_and(|cur| cur == expected_target)
 }
 
-fn verify_path_absent(path: &Path) -> bool {
-    matches!(
-        fs::symlink_metadata(path),
-        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
-    )
+fn verify_symlink_unchanged(path: &Path, expected_target: &Path) -> io::Result<bool> {
+    if !fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Ok(false);
+    }
+    Ok(fs::read_link(path)? == expected_target)
 }
 
-fn check_single_plan_cas(plan: &PlannedWrite) -> Option<String> {
+fn verify_path_absent(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn describe_cas_mismatch(
+    unchanged: io::Result<bool>,
+    path: &Path,
+    label: &str,
+    conflicts: &LockConflicts,
+) -> Option<String> {
+    match unchanged {
+        Ok(true) => None,
+        Err(err) if is_lock_conflict(&err) => Some(format!(
+            "{label}: CAS could not re-read the file: {}",
+            conflicts.format(path, &err)
+        )),
+        _ => Some(format_cas_conflict(label)),
+    }
+}
+
+fn check_single_plan_cas(plan: &PlannedWrite, conflicts: &LockConflicts) -> Option<String> {
     if plan.is_no_op {
         return None;
     }
 
-    if let Some(ref sym_target) = plan.original_symlink_target {
-        if !verify_symlink_unchanged(&plan.write_target_path, sym_target) {
-            return Some(format_cas_conflict(&plan.rel_path));
-        }
+    let path = &plan.write_target_path;
+    let source = if let Some(ref link) = plan.original_symlink_target {
+        verify_symlink_unchanged(path, link)
     } else if plan.existed
-        && let Some(ref orig_bytes) = plan.original_bytes
+        && let Some(ref bytes) = plan.original_bytes
     {
-        if !verify_regular_file_unchanged(
-            &plan.write_target_path,
-            orig_bytes,
-            plan.original_meta.as_ref(),
-        ) {
-            return Some(format_cas_conflict(&plan.rel_path));
-        }
-    } else if plan.kind == PlanKind::Write
-        && !plan.existed
-        && !plan.dest_was_vacated_in_batch
-        && !verify_path_absent(&plan.write_target_path)
-    {
-        return Some(format_cas_conflict(&plan.rel_path));
+        verify_regular_file_unchanged(path, bytes, plan.original_meta.as_ref())
+    } else if plan.kind == PlanKind::Write && !plan.existed && !plan.dest_was_vacated_in_batch {
+        verify_path_absent(path)
+    } else {
+        Ok(true)
+    };
+    if let Some(error) = describe_cas_mismatch(source, path, &plan.rel_path, conflicts) {
+        return Some(error);
     }
 
     if plan.kind == PlanKind::Rename
@@ -96,26 +113,20 @@ fn check_single_plan_cas(plan: &PlannedWrite) -> Option<String> {
         && !plan.dest_was_vacated_in_batch
         && let Some(ref dest_path) = plan.rename_target_path
     {
-        let dest_label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
-        if let Some(ref dst_sym) = plan.dest_original_symlink_target {
-            if !verify_symlink_unchanged(dest_path, dst_sym) {
-                return Some(format_cas_conflict(dest_label));
-            }
+        let label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
+        let dest = if let Some(ref link) = plan.dest_original_symlink_target {
+            verify_symlink_unchanged(dest_path, link)
         } else if plan.dest_existed
-            && let Some(ref dst_bytes) = plan.dest_original_bytes
+            && let Some(ref bytes) = plan.dest_original_bytes
         {
-            if !verify_regular_file_unchanged(
-                dest_path,
-                dst_bytes,
-                plan.dest_original_meta.as_ref(),
-            ) {
-                return Some(format_cas_conflict(dest_label));
-            }
-        } else if !plan.dest_existed && !verify_path_absent(dest_path) {
-            return Some(format_cas_conflict(dest_label));
-        }
+            verify_regular_file_unchanged(dest_path, bytes, plan.dest_original_meta.as_ref())
+        } else if !plan.dest_existed {
+            verify_path_absent(dest_path)
+        } else {
+            Ok(true)
+        };
+        return describe_cas_mismatch(dest, dest_path, label, conflicts);
     }
-
     None
 }
 
@@ -160,7 +171,10 @@ fn plan_vacator_failed(
     has_failed_vacated_ancestor(dest_path, vacator_by_key, failed_indices)
 }
 
-pub(crate) fn verify_plans_unchanged_on_disk(plans: Vec<PlannedWrite>) -> CasVerificationResult {
+pub(crate) fn verify_plans_unchanged_on_disk(
+    plans: Vec<PlannedWrite>,
+    conflicts: &LockConflicts,
+) -> CasVerificationResult {
     let mut stale_indices = HashSet::new();
     let mut error_by_index: HashMap<usize, String> = HashMap::new();
     let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
@@ -177,9 +191,15 @@ pub(crate) fn verify_plans_unchanged_on_disk(plans: Vec<PlannedWrite>) -> CasVer
     }
 
     let cas_checks: Vec<Option<String>> = if plans.len() >= 2 {
-        plans.par_iter().map(check_single_plan_cas).collect()
+        plans
+            .par_iter()
+            .map(|plan| check_single_plan_cas(plan, conflicts))
+            .collect()
     } else {
-        plans.iter().map(check_single_plan_cas).collect()
+        plans
+            .iter()
+            .map(|plan| check_single_plan_cas(plan, conflicts))
+            .collect()
     };
     for (i, err_opt) in cas_checks.into_iter().enumerate() {
         if let Some(err) = err_opt {

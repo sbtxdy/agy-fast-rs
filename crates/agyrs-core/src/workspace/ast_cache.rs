@@ -286,6 +286,22 @@ impl FileAstCache {
         }
     }
 
+    /// Drop cached parses whose fingerprints can no longer be trusted while a watch is suspended.
+    pub(super) fn invalidate_root(&self, root: &Path) {
+        let root = normalize_ast_cache_key(root);
+        let mut guard = self.inner.lock();
+        let mut removed_bytes = 0;
+        guard.entries.retain(|path, entry| {
+            if path.starts_with(&root) {
+                removed_bytes += entry.approx_bytes;
+                false
+            } else {
+                true
+            }
+        });
+        guard.total_bytes = guard.total_bytes.saturating_sub(removed_bytes);
+    }
+
     /// Current approximate memory usage in bytes.
     pub fn approx_bytes(&self) -> usize {
         self.inner.lock().total_bytes

@@ -7,6 +7,7 @@ mod dirty;
 pub mod repo;
 mod sync;
 pub mod trigram;
+mod watcher_idle;
 
 pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
 pub use repo::{
@@ -44,14 +45,18 @@ pub(super) struct RepoRegistry {
     max_repo_bytes: usize,
     repos: RwLock<HashMap<PathBuf, Arc<RepoHandle>>>,
     access_clock: AtomicU64,
+    watcher_idle_timeout: std::time::Duration,
+    watcher_reaper: OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 impl RepoRegistry {
-    fn new(max_repo_bytes: usize) -> Self {
+    fn new(max_repo_bytes: usize, watcher_idle_timeout: std::time::Duration) -> Self {
         Self {
             max_repo_bytes,
             repos: RwLock::new(HashMap::new()),
             access_clock: AtomicU64::new(1),
+            watcher_idle_timeout,
+            watcher_reaper: OnceLock::new(),
         }
     }
 
@@ -121,13 +126,21 @@ impl WorkspaceEngine {
 
     /// Creates a `WorkspaceEngine` with a custom total memory budget in bytes.
     pub fn with_max_memory_bytes(total_max_bytes: usize) -> Self {
+        Self::with_watcher_idle_timeout(total_max_bytes, watcher_idle::configured_timeout())
+    }
+
+    /// Customize the idle time before releasing an OS directory watcher.
+    pub fn with_watcher_idle_timeout(
+        total_max_bytes: usize,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
         let ast_budget = (total_max_bytes / 4).min(AST_CACHE_BUDGET_BYTES);
         let repo_budget = total_max_bytes
             .saturating_sub(ast_budget)
             .max(8 * 1024 * 1024);
         Self {
             ast_cache: Arc::new(FileAstCache::new(ast_budget)),
-            registry: Arc::new(RepoRegistry::new(repo_budget)),
+            registry: Arc::new(RepoRegistry::new(repo_budget, idle_timeout)),
             diff_cache: Mutex::new(DiffImpactCache::default()),
         }
     }
@@ -136,7 +149,10 @@ impl WorkspaceEngine {
     fn with_exact_repo_budget_for_test(repo_budget: usize) -> Self {
         Self {
             ast_cache: Arc::new(FileAstCache::new(1024 * 1024)),
-            registry: Arc::new(RepoRegistry::new(repo_budget)),
+            registry: Arc::new(RepoRegistry::new(
+                repo_budget,
+                watcher_idle::DEFAULT_TIMEOUT,
+            )),
             diff_cache: Mutex::new(DiffImpactCache::default()),
         }
     }
@@ -150,8 +166,8 @@ impl WorkspaceEngine {
     /// ancestor repo or the enclosing git root so subdirectory queries share one live index.
     pub fn resolve_tracked_root(&self, target_dir: &Path) -> PathBuf {
         let canon = canonicalize_best_effort(target_dir);
-        if let Some(existing) = self.find_tracked_ancestor_root(&canon) {
-            return existing;
+        if let Some(existing) = self.find_tracked_ancestor(&canon) {
+            return existing.root.clone();
         }
         if let Some(git_root) = find_git_root(&canon) {
             return canonicalize_best_effort(&git_root);
@@ -195,6 +211,9 @@ impl WorkspaceEngine {
             created
         };
 
+        if !handle.is_ephemeral() {
+            self.registry.start_watcher_reaper();
+        }
         self.registry.enforce_memory_budget(&root);
         handle
     }
@@ -267,20 +286,24 @@ impl WorkspaceEngine {
         }
     }
 
-    fn find_tracked_ancestor_root(&self, canon: &Path) -> Option<PathBuf> {
-        let repos = self.registry.repos.read();
-        let mut best: Option<&PathBuf> = None;
-        for (root, handle) in repos.iter() {
-            if handle.is_root_removed() {
-                continue;
-            }
-            if path_is_under_root(canon, root)
-                && best.is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
-            {
-                best = Some(root);
-            }
+    /// Hold an access lease and synchronize an existing watched repo before using its caches.
+    pub fn sync_tracked_path(&self, path: &Path) -> Option<Arc<RepoHandle>> {
+        let repo = self.find_tracked_ancestor(&canonicalize_best_effort(path))?;
+        if !repo.has_watcher_or_needs_restart() {
+            return None;
         }
-        best.cloned()
+        repo.touch(self.registry.next_tick());
+        repo.sync_if_needed(false);
+        Some(repo)
+    }
+
+    fn find_tracked_ancestor(&self, canon: &Path) -> Option<Arc<RepoHandle>> {
+        let repos = self.registry.repos.read();
+        repos
+            .iter()
+            .filter(|(root, handle)| !handle.is_root_removed() && path_is_under_root(canon, root))
+            .max_by_key(|(root, _)| root.as_os_str().len())
+            .map(|(_, handle)| Arc::clone(handle))
     }
 }
 

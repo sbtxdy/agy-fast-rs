@@ -204,6 +204,18 @@ pub async fn detect_bash(
     detect_bash_with_snapshot(&snapshot, force_refresh, timeout, cancel, true).await
 }
 
+impl EnvSnapshot {
+    pub(super) fn bash_override(&self) -> Option<(&'static str, &str)> {
+        crate::shared::settings::BASH_SETTINGS
+            .into_iter()
+            .find_map(|name| {
+                self.get(name)
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|value| (name, value))
+            })
+    }
+}
+
 struct BashScanState<'a> {
     force_refresh: bool,
     deadline: Instant,
@@ -254,7 +266,7 @@ impl<'a> BashScanState<'a> {
         self.is_done()
     }
 
-    async fn probe_env_override(&mut self, raw: &str) -> Result<(), DetectError> {
+    async fn probe_env_override(&mut self, name: &str, raw: &str) -> Result<(), DetectError> {
         let cleaned = clean_configured_path(raw);
         if cleaned.is_empty() {
             return Ok(());
@@ -277,7 +289,7 @@ impl<'a> BashScanState<'a> {
             }
             ProbeResult::Absent => (None, false),
         };
-        self.record("AGYRS_SHELL_BASH env".to_string(), found, unchecked);
+        self.record(format!("{name} env"), found, unchecked);
         Ok(())
     }
 
@@ -361,17 +373,15 @@ pub(super) async fn detect_bash_with_cache(
         }
     }
 
-    let env_value = snapshot
-        .get("AGYRS_SHELL_BASH")
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
+    let configured = snapshot.bash_override();
+    let env_value = configured.map(|(_, value)| value.to_owned());
 
     let mut state = BashScanState::new(force_refresh, deadline, &cancel);
     let mut git_path: Option<PathBuf> = None;
 
-    // 1. Explicit AGYRS_SHELL_BASH override
-    if let Some(ref raw_env) = env_value {
-        state.probe_env_override(raw_env).await?;
+    // 1. Prefer the canonical override, with one-release compatibility for its old spelling.
+    if let Some((name, value)) = configured {
+        state.probe_env_override(name, value).await?;
     }
 
     // 2. Standard Git for Windows installation roots
@@ -498,7 +508,7 @@ pub(super) async fn detect_bash_with_cache(
         companion_dirs,
         candidates: state.candidates,
         incomplete: state.incomplete | companion_incomplete,
-        env_valid: source == "AGYRS_SHELL_BASH env",
+        env_valid: configured.is_some_and(|(name, _)| source.strip_suffix(" env") == Some(name)),
         source: Some(source),
         git_path,
         is_git_install,

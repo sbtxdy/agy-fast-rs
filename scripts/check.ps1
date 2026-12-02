@@ -35,7 +35,7 @@ function Has-Command([string]$Name) {
 
 function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
     $hasNextest = Has-Command "cargo-nextest"
-    $isBinOnly = ($TargetCrate -eq "agyrs-mcp")
+    $isBinOnly = (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "crates/$TargetCrate/src/lib.rs")))
     if ($LibOnly) {
         if ($isBinOnly) {
             if ($hasNextest) { cargo nextest run -p $TargetCrate --bins --status-level fail }
@@ -93,11 +93,12 @@ try {
             if ($WithE2e) {
                 Invoke-Step "L3 release build" { cargo build --release }
                 Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs }
+                Invoke-Step "L3 unified execution, log and rollback E2E" { node --test tests/unified-blackbox.mjs }
                 Invoke-Step "L3 Windows shell engine black-box E2E (17 cases)" {
                     $prevShellBin = $env:AGYRS_SHELL_BIN
                     $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
                     try {
-                        $env:AGYRS_SHELL_BIN = "./target/release/agyrs-shell.exe"
+                        $env:AGYRS_SHELL_BIN = "./target/release/agyrs.exe"
                         if ($SkipWslTests) {
                             $env:AGYRS_SHELL_SKIP_WSL_TESTS = "1"
                         }

@@ -19,37 +19,11 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.asset_suffix }}
-    runs-on: ${{ matrix.os }}
+    name: Build windows-x86_64
+    runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset_suffix: windows-x86_64
-            bin_name: agyrs.exe
-            shell_bin_name: agyrs-shell.exe
-            archive_ext: zip
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset_suffix: linux-x86_64
-            bin_name: agyrs
-            shell_bin_name: ""
-            archive_ext: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_suffix: macos-aarch64
-            bin_name: agyrs
-            shell_bin_name: ""
-            archive_ext: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_suffix: macos-x86_64
-            bin_name: agyrs
-            shell_bin_name: ""
-            archive_ext: tar.gz
+    env:
+      TARGET: x86_64-pc-windows-msvc
 
     steps:
       - name: Checkout repository
@@ -87,43 +61,33 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ env.TARGET }}
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release -p agyrs-app --target ${{ env.TARGET }}
 
       - name: Package release archive
         shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          PKG_DIR="agyrs-${TAG}-${{ matrix.asset_suffix }}"
+          PKG_DIR="agyrs-${TAG}-windows-x86_64"
           mkdir -p "dist/${PKG_DIR}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${PKG_DIR}/${{ matrix.bin_name }}"
-          if [[ -n "${{ matrix.shell_bin_name }}" ]]; then
-            cp "target/${{ matrix.target }}/release/${{ matrix.shell_bin_name }}" "dist/${PKG_DIR}/${{ matrix.shell_bin_name }}"
-          fi
+          cp "target/${{ env.TARGET }}/release/agyrs.exe" "dist/${PKG_DIR}/agyrs.exe"
           cp LICENSE README.md README.zh-CN.md CHANGELOG.md SECURITY.md "dist/${PKG_DIR}/"
           cp -R plugin skills scripts "dist/${PKG_DIR}/"
 
-          if [[ "${{ matrix.archive_ext }}" == "zip" ]]; then
-            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${PKG_DIR}' -DestinationPath 'dist/${PKG_DIR}.zip' -Force"
-          else
-            chmod +x "dist/${PKG_DIR}/${{ matrix.bin_name }}" "dist/${PKG_DIR}/scripts/install-plugin.sh"
-            tar -C dist -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
-          fi
+          pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${PKG_DIR}' -DestinationPath 'dist/${PKG_DIR}.zip' -Force"
 
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.asset_suffix }}
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
+          name: release-windows-x86_64
+          path: dist/*.zip
 
   publish:
     name: Publish GitHub Release
@@ -140,7 +104,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         working-directory: artifacts
-        run: sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt
+        run: sha256sum -- *.zip > SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
@@ -149,7 +113,6 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
-            artifacts/*.tar.gz \
             artifacts/*.zip \
             artifacts/SHA256SUMS.txt \
             --title "agyrs ${GITHUB_REF_NAME}" \
