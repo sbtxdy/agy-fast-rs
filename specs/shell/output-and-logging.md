@@ -42,13 +42,17 @@
   - `output::log_lines::tests::block_prefilter_terminates_cleanly_on_empty_matching_regexes`
   - `output::log_lines::tests::tail_bytes_without_offset_selects_newest_and_sets_clipped_line_start`
   - `tests/shell-blackbox/run.mjs`（Case 5）
-- [x] **4 KiB 首屏拟合、实测转义页长与无损重构**：
+- [x] **4 KiB 首屏拟合、批处理/默认快照/移交收口、实测转义页长与无损重构**：
   - `shared::present::tests::present_value_unifies_overlap_trim_and_screen_budget_measurement`
   - `shared::present::tests::compact_wire_len_matches_full_serialization_for_large_escaped_and_nested_streams`
+  - `shared::preview::tests::accounts_for_json_escaping_in_utf8_budget`
   - `output::read_hint::tests::estimates_page_bytes_from_measured_escape_density_and_utf8_boundaries`
   - `output::read_hint::tests::estimates_page_bytes_accurately_for_utf16le_ascii_and_cjk`
   - `session::service::tests::real_git_bash_compact_screen_fit_advances_read_hint_without_replaying_head`
   - `session::service::tests::real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reconstructs_exact_bytes`
+  - `session::service::tests::real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within_budget`
+  - `session::foreground_result::tests::single_stream_handoff_preserves_full_budget_and_tightens_extreme_escapes`
+  - `jobs::read::tests::default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint`
   - `jobs::read::tests::heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly`
 - [x] **致命退出码识别、静默交互提示只读探测、Windows 抢锁删除重试与多会话自动孤儿转存 GC**：
   - `output::tests::describes_known_posix_and_windows_fatal_exit_codes`

@@ -1372,3 +1372,295 @@ async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
     })
     .await;
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn modern_2026_enforces_require_cwd_and_never_emits_roots_list_across_stateless_and_relative_cwd()
+ {
+    use crate::mcp::PROTOCOL_VERSION_2026;
+
+    let dir_roots = canonical_temp_dir("gbm-2026-roots");
+    let dir_def = canonical_temp_dir("gbm-2026-def");
+    let dir_exp = canonical_temp_dir("gbm-2026-exp");
+    let uri_roots = format!("file:///{}", dir_roots.to_string_lossy().replace('\\', "/"));
+
+    // Helper: send a tools/call and fail immediately if the server ever emits `roots/list`.
+    async fn call_tool_forbid_roots(client: &mut TestClient, req_id: u64, params: Value) -> Value {
+        client
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": params,
+            }))
+            .await;
+        loop {
+            let frame = client.read_frame().await;
+            if frame.get("method").and_then(Value::as_str) == Some("roots/list") {
+                panic!("2026-07-28 request must NEVER issue roots/list: {frame}");
+            }
+            if frame.get("id") == Some(&json!(req_id)) {
+                return frame;
+            }
+        }
+    }
+
+    // Phase A: 2025 initialize WITH capabilities.roots, followed by stateless 2026-07-28 `_meta`
+    // requests (without calling `server/discover`). Must enforce CWD_REQUIRED and never emit roots/list.
+    let dir_roots_str = dir_roots.to_string_lossy().into_owned();
+    let dir_def_str = dir_def.to_string_lossy().into_owned();
+    let uri_roots_a = uri_roots.clone();
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        move |mut client, session| async move {
+            let _init = client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "roots": {} },
+                        "clientInfo": { "name": "test-mixed", "version": "1" },
+                    }),
+                )
+                .await;
+            session
+                .workspace()
+                .set_fallback_env_for_test(Some(String::new()), Some(true));
+
+            let meta_2026 = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28" });
+
+            // 1. exec omitted cwd -> CWD_REQUIRED, zero roots/list.
+            let r1 = call_tool_forbid_roots(
+                &mut client,
+                201,
+                json!({
+                    "name": "exec",
+                    "arguments": { "command": "echo hi" },
+                    "_meta": meta_2026,
+                }),
+            )
+            .await;
+            let b1: Value =
+                serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(b1["error_code"], "CWD_REQUIRED", "omitted cwd: {b1}");
+
+            // 2. exec relative cwd -> CWD_REQUIRED, zero roots/list.
+            let r2 = call_tool_forbid_roots(
+                &mut client,
+                202,
+                json!({
+                    "name": "exec",
+                    "arguments": { "command": "echo hi", "cwd": "sub/dir" },
+                    "_meta": meta_2026,
+                }),
+            )
+            .await;
+            let b2: Value =
+                serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(b2["error_code"], "CWD_REQUIRED", "relative cwd: {b2}");
+
+            // 3. job_start omitted cwd -> CWD_REQUIRED, zero roots/list.
+            let r3 = call_tool_forbid_roots(
+                &mut client,
+                203,
+                json!({
+                    "name": "job_start",
+                    "arguments": { "command": "echo hi" },
+                    "_meta": meta_2026,
+                }),
+            )
+            .await;
+            let b3: Value =
+                serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(b3["error_code"], "CWD_REQUIRED", "job_start omitted: {b3}");
+
+            // 4. exec_batch with absolute top-level cwd + relative per-item cwd -> item CWD_REQUIRED, zero roots/list.
+            let r4 = call_tool_forbid_roots(
+                &mut client,
+                204,
+                json!({
+                    "name": "exec_batch",
+                    "arguments": {
+                        "cwd": dir_roots_str,
+                        "commands": [
+                            { "name": "rel-item", "command": "echo hi", "cwd": "nested/rel" }
+                        ],
+                    },
+                    "_meta": meta_2026,
+                }),
+            )
+            .await;
+            let b4: Value =
+                serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                b4["results"][0]["error_code"], "CWD_REQUIRED",
+                "batch relative item cwd: {b4}"
+            );
+
+            // 5. doctor under stateless 2026-07-28 never emits roots/list.
+            let r5 = call_tool_forbid_roots(
+                &mut client,
+                205,
+                json!({
+                    "name": "doctor",
+                    "arguments": {},
+                    "_meta": meta_2026,
+                }),
+            )
+            .await;
+            assert!(r5.get("result").is_some(), "doctor failed: {r5}");
+
+            // 6. A subsequent 2025-era request on the SAME session still uses roots/list normally.
+            let mut roots_calls = 0usize;
+            let body_2025 =
+                exec_answering_roots(&mut client, 206, &uri_roots_a, &mut roots_calls).await;
+            assert_eq!(roots_calls, 1, "2025 request must still query roots/list");
+            assert_eq!(body_2025["exit_code"], 0);
+
+            drop(client);
+        },
+    )
+    .await;
+
+    // Phase B: `server/discover` 2026-07-28 session with AGYRS_SHELL_REQUIRE_CWD=1 and
+    // AGYRS_SHELL_DEFAULT_CWD fallback + warning deduplication.
+    let dir_def_b = dir_def_str.clone();
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        move |mut client, session| async move {
+            let disc = client
+                .request(
+                    "server/discover",
+                    json!({
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION_2026
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(
+                disc["result"]["supportedVersions"],
+                json!([PROTOCOL_VERSION_2026])
+            );
+
+            // B1: REQUIRE_CWD=1 without default -> CWD_REQUIRED.
+            session
+                .workspace()
+                .set_fallback_env_for_test(Some(String::new()), Some(true));
+            let r1 = call_tool_forbid_roots(
+                &mut client,
+                301,
+                json!({
+                    "name": "exec",
+                    "arguments": { "command": "echo hi" },
+                }),
+            )
+            .await;
+            let b1: Value =
+                serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                b1["error_code"], "CWD_REQUIRED",
+                "discover require cwd: {b1}"
+            );
+
+            // B2: AGYRS_SHELL_DEFAULT_CWD set -> succeeds in fallback dir, first call warns, second deduplicates.
+            session
+                .workspace()
+                .set_fallback_env_for_test(Some(dir_def_b.clone()), Some(true));
+            let r2 = call_tool_forbid_roots(
+                &mut client,
+                302,
+                json!({
+                    "name": "exec",
+                    "arguments": { "shell": "pwsh", "command": "(Get-Location).Path" },
+                }),
+            )
+            .await;
+            let b2: Value =
+                serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(b2["exit_code"], 0, "default cwd exec failed: {b2}");
+            assert!(
+                b2["stdout"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(&dir_def_b),
+                "expected fallback default cwd {dir_def_b}, got {b2}"
+            );
+            assert!(
+                b2["warnings"].as_array().is_some_and(|w| w
+                    .iter()
+                    .any(|x| x.as_str().unwrap_or("").contains("AGYRS_SHELL_DEFAULT_CWD"))),
+                "first fallback call must emit AGYRS_SHELL_DEFAULT_CWD warning: {b2}"
+            );
+
+            let r3 = call_tool_forbid_roots(
+                &mut client,
+                303,
+                json!({
+                    "name": "exec",
+                    "arguments": { "shell": "pwsh", "command": "(Get-Location).Path" },
+                }),
+            )
+            .await;
+            let b3: Value =
+                serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(b3["exit_code"], 0);
+            assert!(
+                b3.get("warnings").is_none()
+                    || b3["warnings"].as_array().is_some_and(Vec::is_empty),
+                "second fallback call must deduplicate warning: {b3}"
+            );
+            drop(client);
+        },
+    )
+    .await;
+
+    // Phase C: `--workspace` satisfies 2026-07-28 even with AGYRS_SHELL_REQUIRE_CWD=1.
+    let dir_exp_str = dir_exp.to_string_lossy().into_owned();
+    let cfg_exp = McpSessionConfig {
+        default_workspace: Some(dir_exp.clone()),
+        ..McpSessionConfig::default()
+    };
+    run_in_memory_session(cfg_exp, move |mut client, session| async move {
+        let _ = client
+            .request(
+                "server/discover",
+                json!({
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION_2026
+                    }
+                }),
+            )
+            .await;
+        session
+            .workspace()
+            .set_fallback_env_for_test(Some(String::new()), Some(true));
+        let r = call_tool_forbid_roots(
+            &mut client,
+            401,
+            json!({
+                "name": "exec",
+                "arguments": { "shell": "pwsh", "command": "(Get-Location).Path" },
+            }),
+        )
+        .await;
+        let b: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(b["exit_code"], 0, "--workspace exec failed: {b}");
+        assert!(
+            b["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(&dir_exp_str),
+            "expected explicit workspace {dir_exp_str}, got {b}"
+        );
+        drop(client);
+    })
+    .await;
+
+    let _ = std::fs::remove_dir_all(&dir_roots);
+    let _ = std::fs::remove_dir_all(&dir_def);
+    let _ = std::fs::remove_dir_all(&dir_exp);
+}

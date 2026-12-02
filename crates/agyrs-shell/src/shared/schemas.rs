@@ -456,7 +456,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .offsets()
                 .p("options", log_options_schema(true))
                 .bool("include_command", DESC_INCLUDE_CMD)
-                .bool("include_output", "Include output.")
+                .bool("include_output", "Include output (default !ready).")
                 .compact()
                 .build_req(&["job_id"]),
         ),
@@ -608,5 +608,11 @@ mod tests {
         }
         assert!(tool_definition_by_name("unknown_tool").is_none());
         assert!(tool_definition_by_name("wsl-doctor").is_none());
+
+        let job_wait = tool_definition_by_name("job_wait").expect("job_wait must exist");
+        assert_eq!(
+            job_wait["inputSchema"]["properties"]["include_output"]["description"],
+            json!("Include output (default !ready).")
+        );
     }
 }

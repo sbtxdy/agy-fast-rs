@@ -98,9 +98,9 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 - **实测转义密度翻页估算**（`src/output/read_hint.rs`）：
   - `channel_expansion_ratio` 扫描前 `SAMPLE_SCAN_BYTES = 4096` 字节，对已落定 UTF-8（4 KiB 采样切片截断末尾多字节字符且 `err.error_len().is_none()` 时取合法前缀）与 `StreamEncoding::Utf16Le`（经 `complete_utf16_end` 对齐解码）按实际 JSON 转义增量叠加 `+8%` 安全余量（`108 / 100`，单流上限 `BODY_BUDGET_CAP_BYTES = 3072`）计算建议页大小；仅对未落定流、单字节未对齐 UTF-16LE 或真实非 UTF-8（如 GB18030）流回退保守 2 倍估算，避免因普通换行或 UTF-16LE 字节流触发 2 倍估算而使翻页轮数翻倍。
 
-### 2.4 `src/mcp/schemas/` — 刻意手写的严格内联 JSON Schema 与按需过滤
+### 2.4 `src/shared/schemas.rs` 与 `src/mcp/schemas/` — 刻意手写的严格内联 JSON Schema 与按需过滤
 
-- 全部 11 工具的 Schema 在 `src/mcp/schemas/mod.rs` 中手写内联生成（严格参数解析统一位于 `src/mcp/schemas/parse.rs`），并由 `tests/contract_snapshot.rs`（`walk_schema_invariants` + `locks_public_11_tool_mcp_contract`）强制守卫：
+- 全部 11 工具的 Schema 唯一真源在 `src/shared/schemas.rs` 中手写内联生成（由 `src/mcp/schemas/mod.rs` 与 CLI `schema` 共同复用，严格参数解析统一位于 `src/mcp/schemas/parse.rs`），并由 `tests/contract_snapshot.rs`（`walk_schema_invariants` + `locks_public_11_tool_mcp_contract`）强制守卫：
   - **严禁** `$ref`、`$defs`、`definitions`、`anyOf`、`oneOf`、`outputSchema`；
   - 每一层 `type: "object"` 必须显式声明 `"additionalProperties": false`；
   - 序列化 Schema 字节预算受 `MAX_EAGER_SCHEMA_BYTES = 8_500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16_500` 守卫（超预算仅精简冗余说明，不削弱边界与互斥约束）；
@@ -206,7 +206,7 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
    cargo test
    cargo build --release
    ```
-2. **用新建 Release 二进制跑完 `tests/shell-blackbox/run.mjs` 全部 15 项端到端 MCP 黑盒测试**：
+2. **用新建 Release 二进制跑完 `tests/shell-blackbox/run.mjs` 全部 17 项端到端 MCP 黑盒测试**：
    ```bash
    AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
    ```

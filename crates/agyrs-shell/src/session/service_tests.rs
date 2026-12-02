@@ -1113,3 +1113,151 @@ async fn real_git_bash_high_concurrency_cold_start_and_timeout_settlement() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within_budget() {
+    use crate::jobs::{ReadJobRequest, read_job};
+    use crate::shared::present::compact_wire_len;
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-batch-4k-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // 1. Four passing items each outputting ~1500 B (~6000 B total): batch compacts passing items
+    //    to `log_id` + `output_omitted: true` so the whole response stays <= 4096 B, while full
+    //    output stays readable via `log_read`.
+    let mut pass_cmds = Vec::new();
+    let mut expected_outputs = Vec::new();
+    for i in 0..4 {
+        let line = format!("PASS-{i}:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ\n");
+        let body = line.repeat(28);
+        assert!(body.len() >= 1_450 && body.len() <= 1_600);
+        let file = dir.join(format!("pass_{i}.txt"));
+        std::fs::write(&file, &body).unwrap();
+        let posix = file.to_string_lossy().replace('\\', "/");
+        pass_cmds.push(BatchCommandItem {
+            name: Some(format!("pass-{i}")),
+            command: format!("cat '{posix}'"),
+            ..BatchCommandItem::default()
+        });
+        expected_outputs.push(body);
+    }
+
+    let pass_batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: pass_cmds,
+                concurrency: Some(2),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pass_batch["ok"], true);
+    assert_eq!(pass_batch["succeeded"], 4);
+    let pass_wire = compact_wire_len(&pass_batch, false);
+    assert!(
+        pass_wire <= COMPACT_SCREEN_BYTES,
+        "4x1500B passing batch must fit <= 4096 B, got {pass_wire}: {pass_batch}"
+    );
+    assert_eq!(
+        pass_batch["success_log_summary"].as_array().unwrap().len(),
+        4
+    );
+    for (i, expected) in expected_outputs.iter().enumerate() {
+        let item = &pass_batch["results"][i];
+        assert_eq!(item["exit_code"], 0);
+        assert_eq!(item["output_omitted"], true);
+        assert!(item.get("stdout").is_none());
+        assert!(item.get("read_hint").is_none());
+        let log_id = item["log_id"].as_str().expect("passing item keeps log_id");
+        let full = read_job(
+            &ReadJobRequest {
+                log_id: Some(log_id.to_string()),
+                ..ReadJobRequest::default()
+            },
+            svc.jobs(),
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(full["stdout"].as_str(), Some(expected.as_str()));
+    }
+
+    // 2. Four failing items each outputting ~1400 B stdout + ~1400 B stderr ending in a distinct
+    //    marker: batch trims inline streams prioritizing stderr tails, preserves failure_summary
+    //    and log_id, and stays <= 4096 B.
+    let mut fail_cmds = Vec::new();
+    for i in 0..4 {
+        let out_body =
+            format!("OUT-{i}:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ\n").repeat(25);
+        let mut err_body =
+            format!("ERR-{i}:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ\n").repeat(24);
+        err_body.push_str(&format!("FINAL_ERR_MARKER_{i}\n"));
+        let out_f = dir.join(format!("fail_out_{i}.txt"));
+        let err_f = dir.join(format!("fail_err_{i}.txt"));
+        std::fs::write(&out_f, &out_body).unwrap();
+        std::fs::write(&err_f, &err_body).unwrap();
+        let out_p = out_f.to_string_lossy().replace('\\', "/");
+        let err_p = err_f.to_string_lossy().replace('\\', "/");
+        fail_cmds.push(BatchCommandItem {
+            name: Some(format!("fail-{i}")),
+            command: format!("cat '{out_p}'; cat '{err_p}' >&2; exit 1"),
+            ..BatchCommandItem::default()
+        });
+    }
+
+    let fail_batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: fail_cmds,
+                concurrency: Some(2),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_batch["ok"], false);
+    assert_eq!(fail_batch["failed"], 4);
+    let fail_wire = compact_wire_len(&fail_batch, false);
+    assert!(
+        fail_wire <= COMPACT_SCREEN_BYTES,
+        "4x2800B failing batch must fit <= 4096 B, got {fail_wire}: {fail_batch}"
+    );
+    let summary = fail_batch["failure_summary"].as_array().unwrap();
+    assert_eq!(summary.len(), 4);
+    for (i, row) in summary.iter().enumerate() {
+        assert!(
+            row["log_id"].as_str().is_some(),
+            "failure_summary[{i}] missing log_id: {row}"
+        );
+        let item = &fail_batch["results"][i];
+        assert!(
+            item["log_id"].as_str().is_some(),
+            "results[{i}] missing log_id: {item}"
+        );
+        let err_text = item
+            .get("stderr_tail")
+            .or_else(|| item.get("stderr"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            err_text.contains(&format!("FINAL_ERR_MARKER_{i}")),
+            "failing item {i} must preserve stderr tail marker: {item}"
+        );
+    }
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

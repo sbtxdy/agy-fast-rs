@@ -1,10 +1,10 @@
 //! Safe async subprocess execution with timeout, output capping, and Windows Git Bash lookup.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -554,19 +554,274 @@ where
     None
 }
 
-/// Builds an augmented Windows `PATH` value ensuring `bash_path`'s directory (e.g. `Git\usr\bin`)
-/// and sibling MSYS companion bin directories are available when invoking direct `usr\bin\bash.exe`
-/// without the `Git\bin\bash.exe` wrapper hop. Appends missing directories so user Windows tools
-/// keep precedence.
+const WINDOWS_REGISTRY_PATH_TTL: Duration = Duration::from_secs(5);
+const WINDOWS_SYSTEM_ENV_REG_KEY: &str =
+    r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+const WINDOWS_USER_ENV_REG_KEY: &str = r"HKCU\Environment";
+
+type RegistryPathCacheEntry = (Instant, Vec<PathBuf>);
+
+static WINDOWS_REGISTRY_PATH_CACHE: LazyLock<Mutex<Option<RegistryPathCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn normalize_windows_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn decode_reg_output(bytes: &[u8]) -> String {
+    if crate::encoding::detect_utf16_bom(bytes).is_some()
+        && let Ok(decoded) = crate::encoding::decode_text_buffer(
+            bytes,
+            "reg.exe",
+            crate::encoding::RequestedEncoding::Auto,
+            false,
+        )
+    {
+        return decoded.raw_content;
+    }
+    decode_process_bytes(bytes.to_vec())
+}
+
+fn parse_reg_query_path_output(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+            continue;
+        }
+        let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("Path") {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some((reg_type, value_part)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !reg_type.eq_ignore_ascii_case("REG_SZ")
+            && !reg_type.eq_ignore_ascii_case("REG_EXPAND_SZ")
+        {
+            continue;
+        }
+        let val = value_part.trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn expand_windows_env_vars<G>(raw: &str, get_env: &G) -> String
+where
+    G: Fn(&str) -> Option<String>,
+{
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = raw[i + 1..].find('%') {
+                if rel_end == 0 {
+                    out.push_str("%%");
+                    i += 2;
+                    continue;
+                }
+                let var_name = &raw[i + 1..i + 1 + rel_end];
+                if !var_name.contains([';', '\\', '/', '\r', '\n']) {
+                    if let Some(val) = get_env(var_name) {
+                        out.push_str(&val);
+                    } else {
+                        out.push_str(&raw[i..i + rel_end + 2]);
+                    }
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn split_windows_path_entries(raw: &str) -> Vec<PathBuf> {
+    raw.split(';')
+        .filter_map(|seg| {
+            let cleaned = seg.trim().trim_matches('"').trim();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(cleaned))
+            }
+        })
+        .collect()
+}
+
+fn merge_windows_path_dirs(base: &[PathBuf], extras: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(base.len() + extras.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(base.len() + extras.len());
+    for dir in base {
+        let key = normalize_windows_path_key(dir);
+        if key.is_empty() {
+            continue;
+        }
+        seen.insert(key);
+        dirs.push(dir.clone());
+    }
+    let mut added = false;
+    for dir in extras {
+        let key = normalize_windows_path_key(dir);
+        if key.is_empty() {
+            continue;
+        }
+        if seen.insert(key) {
+            dirs.push(dir.clone());
+            added = true;
+        }
+    }
+    (dirs, added)
+}
+
+fn parse_windows_registry_path_bytes<G>(raw_bytes: &[u8], get_env: &G) -> Vec<PathBuf>
+where
+    G: Fn(&str) -> Option<String>,
+{
+    let decoded = decode_reg_output(raw_bytes);
+    let Some(raw_val) = parse_reg_query_path_output(&decoded) else {
+        return Vec::new();
+    };
+    let expanded = expand_windows_env_vars(&raw_val, get_env);
+    split_windows_path_entries(&expanded)
+}
+
+fn run_windows_reg_query(key: &str) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let reg_exe = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("reg.exe"));
+        let output = std::process::Command::new(reg_exe)
+            .args(["query", key, "/v", "Path"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(output.stdout)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        None
+    }
+}
+
+fn current_env_case_insensitive_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy().to_ascii_lowercase();
+        let val = v.to_string_lossy().into_owned();
+        map.entry(key).or_insert(val);
+    }
+    map
+}
+
+fn query_windows_registry_path_dirs_uncached() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let env_map = current_env_case_insensitive_map();
+    let lookup = |name: &str| env_map.get(&name.to_ascii_lowercase()).cloned();
+    let system_dirs = run_windows_reg_query(WINDOWS_SYSTEM_ENV_REG_KEY)
+        .map(|bytes| parse_windows_registry_path_bytes(&bytes, &lookup))
+        .unwrap_or_default();
+    let user_dirs = run_windows_reg_query(WINDOWS_USER_ENV_REG_KEY)
+        .map(|bytes| parse_windows_registry_path_bytes(&bytes, &lookup))
+        .unwrap_or_default();
+    let (merged, _) = merge_windows_path_dirs(&system_dirs, &user_dirs);
+    merged
+}
+
+fn cached_windows_registry_path_dirs() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    {
+        let guard = WINDOWS_REGISTRY_PATH_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_at, ref dirs)) = *guard
+            && now.saturating_duration_since(cached_at) < WINDOWS_REGISTRY_PATH_TTL
+        {
+            return dirs.clone();
+        }
+    }
+    let fresh = query_windows_registry_path_dirs_uncached();
+    let mut guard = WINDOWS_REGISTRY_PATH_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some((Instant::now(), fresh.clone()));
+    fresh
+}
+
+fn windows_process_path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default()
+}
+
+/// Builds a refreshed Windows `PATH` value merging missing system (`HKLM`) and user (`HKCU`)
+/// registry `Path` entries after the current process `PATH` (preserving process precedence).
+pub fn windows_refreshed_path_env() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let proc_dirs = windows_process_path_dirs();
+    let reg_dirs = cached_windows_registry_path_dirs();
+    let (dirs, added) = merge_windows_path_dirs(&proc_dirs, &reg_dirs);
+    if !added {
+        return None;
+    }
+    std::env::join_paths(dirs)
+        .ok()
+        .map(|os| os.to_string_lossy().into_owned())
+}
+
+/// Builds an augmented Windows `PATH` value merging refreshed registry `Path` directories together
+/// with `bash_path`'s directory (e.g. `Git\usr\bin`) and sibling MSYS companion bin directories
+/// when invoking direct `usr\bin\bash.exe` without the `Git\bin\bash.exe` wrapper hop. Appends
+/// missing directories so user Windows tools keep precedence.
 pub fn windows_git_bash_path_env(bash_path: &Path) -> Option<String> {
     if !cfg!(windows) {
         return None;
     }
-    let mut extras: Vec<PathBuf> = Vec::new();
+    let mut bash_extras: Vec<PathBuf> = Vec::new();
     if let Some(parent) = bash_path.parent()
         && parent.is_dir()
     {
-        extras.push(parent.to_path_buf());
+        bash_extras.push(parent.to_path_buf());
         if dir_name_eq_ci(parent, "bin")
             && let Some(usr_or_root) = parent.parent()
         {
@@ -575,46 +830,23 @@ pub fn windows_git_bash_path_env(bash_path: &Path) -> Option<String> {
                     for sub in ["ucrt64", "mingw64", "mingw32", "clang64"] {
                         let bin = root.join(sub).join("bin");
                         if bin.is_dir() {
-                            extras.push(bin);
+                            bash_extras.push(bin);
                         }
                     }
                 }
             } else {
                 let usr_bin = usr_or_root.join("usr").join("bin");
                 if usr_bin.is_dir() {
-                    extras.push(usr_bin);
+                    bash_extras.push(usr_bin);
                 }
             }
         }
     }
-    if extras.is_empty() {
-        return None;
-    }
 
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    let mut seen: std::collections::HashSet<String> = dirs
-        .iter()
-        .map(|p| {
-            p.to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase()
-        })
-        .collect();
-    let mut added = false;
-    for dir in extras {
-        let key = dir
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        if seen.insert(key) {
-            dirs.push(dir);
-            added = true;
-        }
-    }
+    let proc_dirs = windows_process_path_dirs();
+    let mut extras = cached_windows_registry_path_dirs();
+    extras.extend(bash_extras);
+    let (dirs, added) = merge_windows_path_dirs(&proc_dirs, &extras);
     if !added {
         return None;
     }
@@ -628,9 +860,9 @@ pub fn find_windows_git_bash() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let proc_dirs = windows_process_path_dirs();
+    let reg_dirs = cached_windows_registry_path_dirs();
+    let (path_dirs, _) = merge_windows_path_dirs(&proc_dirs, &reg_dirs);
     find_windows_git_bash_in(|k| std::env::var(k).ok(), &path_dirs, Path::is_file)
 }
 
@@ -887,5 +1119,118 @@ mod tests {
         let gb = exec_binary_async(&prog, &gb_args, &dir, 5_000, 1024, &[]).await;
         assert_eq!(gb.exit_code, Some(0));
         assert!(gb.stdout.contains("编译失败"), "gb stdout={:?}", gb.stdout);
+    }
+
+    #[test]
+    fn windows_registry_path_parses_expands_dedupes_and_decodes_gb18030() {
+        let env_map: HashMap<String, String> = HashMap::from([
+            ("systemroot".to_string(), r"C:\Windows".to_string()),
+            ("userprofile".to_string(), r"C:\Users\识宝".to_string()),
+        ]);
+        let lookup = |k: &str| env_map.get(&k.to_ascii_lowercase()).cloned();
+
+        // 1. REG_EXPAND_SZ with mixed-case %VAR%, quoted entry, and literal unknown %KEEP%.
+        let reg_expand = concat!(
+            "\r\n",
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n",
+            "    Path    REG_EXPAND_SZ    %systemroot%\\System32;\"C:\\Program Files\\Git\\cmd\";%KEEP%\\bin;C:\\50%off;%USERPROFILE%\\.cargo\\bin\r\n",
+        );
+        let parsed_sys = parse_windows_registry_path_bytes(reg_expand.as_bytes(), &lookup);
+        assert_eq!(
+            parsed_sys,
+            vec![
+                PathBuf::from(r"C:\Windows\System32"),
+                PathBuf::from(r"C:\Program Files\Git\cmd"),
+                PathBuf::from(r"%KEEP%\bin"),
+                PathBuf::from(r"C:\50%off"),
+                PathBuf::from(r"C:\Users\识宝\.cargo\bin"),
+            ]
+        );
+
+        // 2. GB18030-encoded REG_SZ output with Chinese username path decodes cleanly.
+        let reg_user_text = "\r\nHKEY_CURRENT_USER\\Environment\r\n    PATH    REG_SZ    C:\\Users\\识宝\\.local\\bin;C:\\Windows\\system32\\;D:\\Tools\\bin\r\n";
+        let (gb_bytes, _, had_unmapped) = encoding_rs::GB18030.encode(reg_user_text);
+        assert!(!had_unmapped);
+        let parsed_user = parse_windows_registry_path_bytes(&gb_bytes, &lookup);
+        assert_eq!(
+            parsed_user,
+            vec![
+                PathBuf::from(r"C:\Users\识宝\.local\bin"),
+                PathBuf::from(r"C:\Windows\system32\"),
+                PathBuf::from(r"D:\Tools\bin"),
+            ]
+        );
+
+        // 3. System-before-user merge + process-PATH precedence with case/slash/trailing-slash dedupe.
+        let (reg_merged, _) = merge_windows_path_dirs(&parsed_sys, &parsed_user);
+        assert_eq!(
+            reg_merged,
+            vec![
+                PathBuf::from(r"C:\Windows\System32"),
+                PathBuf::from(r"C:\Program Files\Git\cmd"),
+                PathBuf::from(r"%KEEP%\bin"),
+                PathBuf::from(r"C:\50%off"),
+                PathBuf::from(r"C:\Users\识宝\.cargo\bin"),
+                PathBuf::from(r"C:\Users\识宝\.local\bin"),
+                PathBuf::from(r"D:\Tools\bin"),
+            ]
+        );
+
+        let proc_dirs = vec![
+            PathBuf::from(r"D:/Tools/BIN/"),
+            PathBuf::from(r"c:\windows\system32"),
+        ];
+        let (final_dirs, added) = merge_windows_path_dirs(&proc_dirs, &reg_merged);
+        assert!(added);
+        assert_eq!(final_dirs[0], PathBuf::from(r"D:/Tools/BIN/"));
+        assert_eq!(final_dirs[1], PathBuf::from(r"c:\windows\system32"));
+        assert_eq!(final_dirs[2], PathBuf::from(r"C:\Program Files\Git\cmd"));
+        assert!(
+            final_dirs
+                .iter()
+                .any(|p| p == Path::new(r"C:\Users\识宝\.local\bin"))
+        );
+        // No duplicates when merging the same entries again.
+        let (_, added_again) = merge_windows_path_dirs(&final_dirs, &reg_merged);
+        assert!(!added_again);
+
+        // 4. Adjacent unknown + known env vars expand known var without swallowing its leading '%'.
+        assert_eq!(
+            expand_windows_env_vars(r"%UNKNOWN%%SystemRoot%\System32", &lookup),
+            r"%UNKNOWN%C:\Windows\System32"
+        );
+
+        // 5. Ignores unrelated values like PathExt or unsupported registry types.
+        assert_eq!(
+            parse_reg_query_path_output("    PathExt    REG_SZ    .COM;.EXE\r\n"),
+            None
+        );
+        assert_eq!(
+            parse_reg_query_path_output("    Path    REG_DWORD    0x1\r\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_registry_path_cache_reads_real_entries_on_windows() {
+        if !cfg!(windows) {
+            assert!(cached_windows_registry_path_dirs().is_empty());
+            assert_eq!(windows_refreshed_path_env(), None);
+            return;
+        }
+        let first = cached_windows_registry_path_dirs();
+        assert!(
+            !first.is_empty(),
+            "expected non-empty Windows registry Path entries from HKLM/HKCU"
+        );
+        assert!(
+            !first.iter().any(|p| p
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("%systemroot%")),
+            "expected %SystemRoot% to be expanded in cached registry dirs: {first:?}"
+        );
+        let second = cached_windows_registry_path_dirs();
+        assert_eq!(first, second, "5s TTL cache must return consistent dirs");
     }
 }

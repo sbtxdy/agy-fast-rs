@@ -600,6 +600,8 @@ pub(super) fn try_execute_dep_graph_cached(
             let mut reacquired = cache_ext.inner.lock();
             if reacquired.catalog_generation != snap_catalog_gen
                 || reacquired.manifest_generation != snap_manifest_gen
+                || reacquired.synced_content_generation > snap_content_gen
+                || reacquired.rendered_generation > snap_content_gen
             {
                 return None;
             }
@@ -753,5 +755,218 @@ mod tests {
             assert!(out.text.contains("Focus Nodes"));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    struct StagedImportAnalyzer {
+        pause_on_marker: String,
+        paused_once: std::sync::atomic::AtomicBool,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        resume_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl StagedImportAnalyzer {
+        fn new(
+            pause_on_marker: &str,
+            entered_tx: std::sync::mpsc::Sender<()>,
+            resume_rx: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
+            Self {
+                pause_on_marker: pause_on_marker.to_string(),
+                paused_once: std::sync::atomic::AtomicBool::new(false),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                resume_rx: Mutex::new(Some(resume_rx)),
+            }
+        }
+    }
+
+    impl AstAnalyzer for StagedImportAnalyzer {
+        fn is_supported_path(&self, path: &Path) -> bool {
+            path.extension().and_then(|e| e.to_str()) == Some("ts")
+        }
+        fn extract_symbols(&self, _path: &Path, _lines: &[&str]) -> Vec<OutlineSymbol> {
+            Vec::new()
+        }
+        fn extract_imports(&self, _path: &Path, source: &str) -> Vec<ImportedModule> {
+            if source.contains(&self.pause_on_marker)
+                && !self
+                    .paused_once
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(tx) = self.entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.resume_rx.lock().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            DummyImportAnalyzer.extract_imports(_path, source)
+        }
+    }
+
+    fn make_dep_opts(canon_root: &Path, raw_path: &str, direction: DepDirection) -> DepGraphOpts {
+        DepGraphOpts {
+            root: canon_root.to_path_buf(),
+            input_cwd: canon_root.to_path_buf(),
+            raw_paths: vec![raw_path.to_string()],
+            direction,
+            depth: 2,
+            detect_cycles: true,
+            include_external: false,
+            max_chars: 9000,
+            max_bytes: 9800,
+            deadline: Instant::now() + Duration::from_secs(10),
+        }
+    }
+
+    fn make_staged_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "agy-depgraph-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.ts"), "import './b';\n").unwrap();
+        fs::write(root.join("b.ts"), "export const b = 1;\n").unwrap();
+        fs::write(root.join("c.ts"), "export const c = 2;\n").unwrap();
+        let canon = canonicalize_best_effort(&root);
+        (root, canon)
+    }
+
+    #[test]
+    fn both_and_rdeps_stale_writeback_aborts_when_content_or_rendered_generation_advances() {
+        // Case 1 (`Both`): newer `Both` commits `c.ts` and bumps `synced_content_generation`.
+        let (root_both, canon_both) = make_staged_fixture("stale-both");
+        let engine_both = Arc::new(WorkspaceEngine::new_default());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let analyzer_both = Arc::new(StagedImportAnalyzer::new("./b", entered_tx, resume_rx));
+
+        let stale_both = {
+            let (root, engine, analyzer) = (
+                canon_both.clone(),
+                Arc::clone(&engine_both),
+                Arc::clone(&analyzer_both),
+            );
+            std::thread::spawn(move || {
+                try_execute_dep_graph_cached(
+                    &make_dep_opts(&root, "a.ts", DepDirection::Both),
+                    analyzer.as_ref(),
+                    engine.as_ref(),
+                )
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale Both should pause during extraction");
+
+        fs::write(root_both.join("a.ts"), "import './c';\n// gen-2\n").unwrap();
+        let fresh = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon_both, "a.ts", DepDirection::Both),
+            analyzer_both.as_ref(),
+            engine_both.as_ref(),
+        )
+        .expect("fresh Both should populate cache");
+        assert!(
+            !fresh.is_error && fresh.text.contains("c.ts") && !fresh.text.contains("b.ts"),
+            "{}",
+            fresh.text
+        );
+
+        let repo_both = engine_both.get_or_create_repo(&canon_both);
+        let expected_gen = repo_both.read_state().content_generation;
+        let cache_ext_both = repo_both.dep_graph_extension(CachedRepoDepGraph::new);
+        assert_eq!(
+            cache_ext_both.inner.lock().synced_content_generation,
+            expected_gen
+        );
+
+        resume_tx.send(()).expect("resume stale Both");
+        assert!(
+            stale_both.join().expect("join stale Both").is_none(),
+            "stale Both must abort when synced_content_generation advanced"
+        );
+        {
+            let st = cache_ext_both.inner.lock();
+            assert_eq!(st.synced_content_generation, expected_gen);
+            assert!(
+                st.forward_edges
+                    .get("a.ts")
+                    .is_some_and(|s| s.contains("c.ts") && !s.contains("b.ts"))
+            );
+            assert!(
+                st.reverse_edges
+                    .get("c.ts")
+                    .is_some_and(|r| r.contains("a.ts"))
+            );
+            assert!(!st.reverse_edges.contains_key("b.ts"));
+        }
+        let _ = fs::remove_dir_all(&root_both);
+
+        // Case 2 (`Rdeps`): newer `Deps` advances `rendered_generation` while `synced_content_generation == 0`.
+        let (root_rdeps, canon_rdeps) = make_staged_fixture("stale-rdeps");
+        let engine_rdeps = Arc::new(WorkspaceEngine::new_default());
+        let (entered_tx2, entered_rx2) = std::sync::mpsc::channel();
+        let (resume_tx2, resume_rx2) = std::sync::mpsc::channel();
+        let analyzer_rdeps = Arc::new(StagedImportAnalyzer::new("./b", entered_tx2, resume_rx2));
+
+        let stale_rdeps = {
+            let (root, engine, analyzer) = (
+                canon_rdeps.clone(),
+                Arc::clone(&engine_rdeps),
+                Arc::clone(&analyzer_rdeps),
+            );
+            std::thread::spawn(move || {
+                try_execute_dep_graph_cached(
+                    &make_dep_opts(&root, "b.ts", DepDirection::Rdeps),
+                    analyzer.as_ref(),
+                    engine.as_ref(),
+                )
+            })
+        };
+        entered_rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale Rdeps should pause during extraction");
+
+        fs::write(root_rdeps.join("a.ts"), "import './c';\n// gen-2 deps\n").unwrap();
+        let fresh_deps = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon_rdeps, "a.ts", DepDirection::Deps),
+            analyzer_rdeps.as_ref(),
+            engine_rdeps.as_ref(),
+        )
+        .expect("fresh Deps should advance rendered_generation");
+        assert!(
+            !fresh_deps.is_error && fresh_deps.text.contains("c.ts"),
+            "{}",
+            fresh_deps.text
+        );
+
+        let repo_rdeps = engine_rdeps.get_or_create_repo(&canon_rdeps);
+        let expected_rendered = repo_rdeps.read_state().content_generation;
+        let cache_ext_rdeps = repo_rdeps.dep_graph_extension(CachedRepoDepGraph::new);
+        {
+            let st = cache_ext_rdeps.inner.lock();
+            assert_eq!(st.rendered_generation, expected_rendered);
+            assert_eq!(st.synced_content_generation, 0);
+        }
+
+        resume_tx2.send(()).expect("resume stale Rdeps");
+        assert!(
+            stale_rdeps.join().expect("join stale Rdeps").is_none(),
+            "stale Rdeps must abort when rendered_generation advanced"
+        );
+        {
+            let st = cache_ext_rdeps.inner.lock();
+            assert!(!st.full_graph_built);
+            assert_eq!(st.synced_content_generation, 0);
+            assert!(
+                st.forward_edges
+                    .get("a.ts")
+                    .is_some_and(|s| s.contains("c.ts") && !s.contains("b.ts"))
+            );
+        }
+        let _ = fs::remove_dir_all(&root_rdeps);
     }
 }

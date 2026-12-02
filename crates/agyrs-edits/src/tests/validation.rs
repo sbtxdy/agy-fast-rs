@@ -507,3 +507,235 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
         "export function demo() {\n  const x = 10;\n  return x + 1;\n}\n"
     );
 }
+
+#[tokio::test]
+async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
+    let dir = TestDir::new("top-verify-cwd");
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    fs::write(sub.join("marker.txt"), "ok\n").expect("seed marker");
+    let file = dir.path().join("app.txt");
+    fs::write(&file, "v = 1\n").expect("seed app.txt");
+
+    // 1. Flat `verify` string + top-level `verifyCwd` runs verify inside `sub`.
+    let flat_ok = run_apply_edits(
+        json!({
+            "verify": "test -f marker.txt",
+            "verifyCwd": "sub",
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!flat_ok.is_error, "flat verifyCwd failed: {}", flat_ok.text);
+    assert!(
+        flat_ok.text.contains("Verify [PASS in "),
+        "{}",
+        flat_ok.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("read"), "v = 2\n");
+
+    // 2. `verifyCwd` without `verify` (or with `verify: null`) is rejected with zero side effects.
+    for payload in [
+        json!({
+            "verifyCwd": "sub",
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
+        }),
+        json!({
+            "verify": null,
+            "verifyCwd": "sub",
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
+        }),
+    ] {
+        let missing = run_apply_edits(payload, dir.path(), default_cfg()).await;
+        assert!(
+            missing.is_error
+                && missing.text.contains("[effects: none]")
+                && missing.text.contains("'verifyCwd' requires 'verify'"),
+            "expected verifyCwd requires verify error: {}",
+            missing.text
+        );
+    }
+
+    // 3. Blank or non-string `verifyCwd` rejected with zero side effects.
+    for bad_cwd in [json!(""), json!("   "), json!(123), json!(true)] {
+        let bad = run_apply_edits(
+            json!({
+                "verify": "echo ok",
+                "verifyCwd": bad_cwd,
+                "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            bad.is_error && bad.text.contains("[effects: none]") && bad.text.contains("verifyCwd"),
+            "expected bad verifyCwd error for {bad_cwd}: {}",
+            bad.text
+        );
+    }
+
+    // 4. Conflicting top-level `verifyCwd` and legacy `verify.cwd` rejected; matching values tolerated.
+    let conflict = run_apply_edits(
+        json!({
+            "verify": { "command": "echo ok", "cwd": "." },
+            "verifyCwd": "sub",
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        conflict.is_error
+            && conflict.text.contains("[effects: none]")
+            && conflict
+                .text
+                .contains("Conflicting 'verifyCwd' and 'verify.cwd'"),
+        "expected conflicting verifyCwd error: {}",
+        conflict.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 2\n");
+
+    let matching = run_apply_edits(
+        json!({
+            "verify": { "command": "test -f marker.txt", "cwd": "sub", "timeoutSec": 15 },
+            "verifyCwd": "sub",
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 3" }] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !matching.is_error,
+        "matching verifyCwd and verify.cwd should be tolerated: {}",
+        matching.text
+    );
+    assert!(
+        matching.text.contains("Verify [PASS in "),
+        "{}",
+        matching.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("read"), "v = 3\n");
+
+    // 5. Legacy verify object without `cwd` inherits top-level `verifyCwd`; `verifyCwd: null` is omitted.
+    let inherited = parse_apply_edits_from_json(
+        &json!({
+            "verify": { "command": "echo ok" },
+            "verifyCwd": "sub",
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 3", "replacement": "v = 4" }] }]
+        }),
+        default_cfg().inline_max_bytes,
+    )
+    .expect("inherit verifyCwd into legacy verify object");
+    assert_eq!(
+        inherited.verify.as_ref().and_then(|v| v.cwd.as_deref()),
+        Some("sub")
+    );
+
+    let null_cwd = parse_apply_edits_from_json(
+        &json!({
+            "verifyCwd": null,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 3", "replacement": "v = 4" }] }]
+        }),
+        default_cfg().inline_max_bytes,
+    )
+    .expect("null verifyCwd without verify is treated as omitted");
+    assert!(null_cwd.verify.is_none());
+}
+
+#[tokio::test]
+async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
+    let dir = TestDir::new("strict-max-verify-chars");
+    let file = dir.path().join("app.txt");
+    fs::write(&file, "hello = 1\n").expect("seed app.txt");
+
+    for bad_val in [
+        json!(0),
+        json!(-5),
+        json!(1.5),
+        json!("1000"),
+        json!(true),
+        json!([]),
+        json!({}),
+    ] {
+        let out = run_apply_edits(
+            json!({
+                "maxVerifyChars": bad_val,
+                "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error
+                && out.text.contains("maxVerifyChars")
+                && out.text.contains("[effects: none]"),
+            "expected invalid maxVerifyChars error for {bad_val}: {}",
+            out.text
+        );
+    }
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "hello = 1\n");
+
+    // Typed request rejects Some(0).
+    let typed_zero = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "app.txt".to_string(),
+                hunks: vec![EditHunk {
+                    target: "hello = 1".to_string(),
+                    replacement: "hello = 2".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            max_verify_chars: Some(0),
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(typed_zero.is_error && typed_zero.text.contains("maxVerifyChars"));
+
+    // Valid positive integers are accepted and clamped to [MIN_VERIFY_MAX_CHARS, upper].
+    let max_bytes = default_cfg().inline_max_bytes;
+    let upper = agyrs_core::limits::compute_max_verify_chars_upper(max_bytes);
+    let low = parse_apply_edits_from_json(
+        &json!({
+            "maxVerifyChars": 50,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
+        }),
+        max_bytes,
+    )
+    .expect("positive integer below min clamps");
+    assert_eq!(
+        low.max_verify_chars,
+        Some(agyrs_core::limits::MIN_VERIFY_MAX_CHARS.min(upper))
+    );
+
+    let high = parse_apply_edits_from_json(
+        &json!({
+            "maxVerifyChars": 999_999,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
+        }),
+        max_bytes,
+    )
+    .expect("positive integer above max clamps");
+    assert_eq!(high.max_verify_chars, Some(upper));
+
+    let null_val = parse_apply_edits_from_json(
+        &json!({
+            "maxVerifyChars": null,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
+        }),
+        max_bytes,
+    )
+    .expect("null maxVerifyChars treated as omitted");
+    assert_eq!(null_val.max_verify_chars, None);
+}

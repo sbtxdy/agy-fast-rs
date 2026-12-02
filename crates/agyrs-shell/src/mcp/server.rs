@@ -278,33 +278,18 @@ impl McpSession {
         ctx: RequestContext,
     ) -> Result<Value, String> {
         let screen_budget = compact_text_budget(compact);
+        let allow_roots = !ctx.modern_2026;
         let hb = self.make_heartbeat(&ctx);
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let payload = match call {
-            ExecCall::Single(mut req) => {
-                if ctx.modern_2026 && req.cwd.as_deref().is_none_or(|c| c.trim().is_empty()) {
-                    req.cwd = Some(
-                        self.workspace
-                            .fallback_workspace_path()
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                }
+            ExecCall::Single(req) => {
                 self.execution
-                    .execute(req, ctx.cancel, hb_ref, screen_budget)
+                    .execute_with_roots(req, ctx.cancel, hb_ref, screen_budget, allow_roots)
                     .await?
             }
-            ExecCall::Batch(mut req) => {
-                if ctx.modern_2026 && req.cwd.as_deref().is_none_or(|c| c.trim().is_empty()) {
-                    req.cwd = Some(
-                        self.workspace
-                            .fallback_workspace_path()
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                }
+            ExecCall::Batch(req) => {
                 self.execution
-                    .execute_batch(req, ctx.cancel, hb_ref, screen_budget)
+                    .execute_batch_with_roots(req, ctx.cancel, hb_ref, screen_budget, allow_roots)
                     .await?
             }
         };
@@ -347,20 +332,25 @@ impl McpSession {
         if !needs_base {
             return Ok(None);
         }
-        if ctx.modern_2026 {
-            return Ok(Some(self.workspace.fallback_workspace_path()));
-        }
-        match self
-            .workspace
-            .resolve_for_diagnostic(
-                self.workspace
-                    .roots_timeout()
-                    .saturating_add(Duration::from_millis(500)),
-                ctx.cancel.clone(),
-                self.execution.shutdown_token(),
-            )
-            .await
-        {
+        let res = if ctx.modern_2026 {
+            self.workspace
+                .resolve_for_diagnostic_no_roots(
+                    ctx.cancel.clone(),
+                    self.execution.shutdown_token(),
+                )
+                .await
+        } else {
+            self.workspace
+                .resolve_for_diagnostic(
+                    self.workspace
+                        .roots_timeout()
+                        .saturating_add(Duration::from_millis(500)),
+                    ctx.cancel.clone(),
+                    self.execution.shutdown_token(),
+                )
+                .await
+        };
+        match res {
             Ok(ws) => Ok(Some(ws.path)),
             Err(WorkspaceError::Timeout) => Err(tool_error_json(
                 json!({ "ok": false, "hint": CWD_LOOKUP_TIMEOUT_HINT }),

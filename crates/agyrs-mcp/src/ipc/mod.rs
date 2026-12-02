@@ -884,4 +884,63 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn ipc_server_advertises_default_workspace_root_without_roots_list() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::{McpServer, RegisteredTool};
+        use agyrs_core::ToolOutput;
+        use std::sync::Arc;
+
+        let base = short_ipc_test_base("default-root");
+        let ws = base.join("workspace");
+        let ipc_dir = base.join("runtime");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+
+        let search_tool = RegisteredTool {
+            name: "batch_search".to_string(),
+            definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(move |_args, _root, _overrides| {
+                Box::pin(async move { ToolOutput::ok("DEFAULT_ROOT_IPC_HIT") })
+            }),
+        };
+
+        let server =
+            Arc::new(McpServer::new(vec![search_tool]).with_default_root(Some(ws.clone())));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: None,
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc server with default workspace root");
+
+        let raw_disc = fs::read_to_string(handle.discovery_path()).expect("read discovery file");
+        let record = SessionDiscoveryRecord::from_json_str(&raw_disc).expect("parse discovery");
+        let expected_root = canonicalize_best_effort(&ws).to_string_lossy().into_owned();
+        assert!(
+            record.roots.contains(&expected_root),
+            "expected discovery roots {:?} to contain default workspace root {expected_root}",
+            record.roots
+        );
+
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "queries".to_string(),
+            json!([{ "type": "text", "pattern": "needle" }]),
+        );
+        let out = try_forward_tool_in_dir("batch_search", &args, &ws, 9_800, 30, Some(&ipc_dir))
+            .await
+            .expect("CLI should immediately match IPC server via default workspace root");
+        assert!(!out.is_error);
+        assert_eq!(out.text, "DEFAULT_ROOT_IPC_HIT");
+
+        handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

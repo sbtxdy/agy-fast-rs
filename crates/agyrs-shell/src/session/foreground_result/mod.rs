@@ -4,6 +4,10 @@
 mod screen_fit;
 
 pub use screen_fit::DeferredScreenLog;
+pub(in crate::session) use screen_fit::{
+    BatchRefitContext, FIT_SEARCH_TOLERANCE, MIN_FIT_BUDGET, binary_search_fit, build_hint_for_log,
+    captured_streams, render_head_tail_streams,
+};
 
 use crate::exec::{
     ExecOptions, ExitSnapshot, KillReason, ProcessHandle, diagnose_handle_failure_hint,
@@ -22,8 +26,8 @@ use crate::session::validate::ExecuteRequest;
 use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
 use screen_fit::{
-    DeferredScreenSpec, captured_streams, exceeds_compact_screen_outcome,
-    fit_outcome_to_compact_screen, render_head_tail_streams, retain_completed_log,
+    DeferredScreenSpec, exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
+    retain_completed_log, tighten_handoff_to_compact_screen,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -68,7 +72,7 @@ pub(crate) struct CompletedAssembly {
     pub deferred_log: Option<DeferredScreenLog>,
 }
 
-pub(super) fn active_streams(merge_stderr: bool) -> &'static [&'static str] {
+pub(in crate::session) fn active_streams(merge_stderr: bool) -> &'static [&'static str] {
     if merge_stderr {
         &["stdout"]
     } else {
@@ -76,7 +80,10 @@ pub(super) fn active_streams(merge_stderr: bool) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn stream_channel<'a>(handle: &'a ProcessHandle, stream: &str) -> &'a OutputChannel {
+pub(in crate::session) fn stream_channel<'a>(
+    handle: &'a ProcessHandle,
+    stream: &str,
+) -> &'a OutputChannel {
     if stream == "stdout" {
         handle.stdout()
     } else {
@@ -371,6 +378,7 @@ pub(crate) fn assemble_completed_result(
 
         let captured = captured_streams(handle);
         let mut fitted_within_screen = true;
+        let mut was_fitted_for_screen = false;
         let mut fit_unread_streams: Vec<&'static str> = Vec::new();
         let allow_in_place_screen_fit = ctx.req.compact != Some(false);
         if allow_in_place_screen_fit
@@ -389,6 +397,7 @@ pub(crate) fn assemble_completed_result(
                     &mut head_next_offsets,
                 )
             {
+                was_fitted_for_screen = true;
                 fit_unread_streams = gap_unread;
             } else {
                 fitted_within_screen = false;
@@ -417,6 +426,8 @@ pub(crate) fn assemble_completed_result(
                 DeferredScreenSpec {
                     use_head_offsets,
                     fitted_within_screen,
+                    was_fitted_for_screen,
+                    preview_budget,
                     head_next_offsets,
                     clipped_starts,
                     unread_streams: deferred_unread,
@@ -484,6 +495,17 @@ pub(crate) fn assemble_handoff_result(
 
     let mut any_truncated = false;
     let mut spill_errors = StreamPair::<String>::default();
+    let populated_streams: Vec<&'static str> = streams
+        .iter()
+        .copied()
+        .filter(|&s| stream_channel(handle, s).readable_bytes() > 0)
+        .collect();
+    let budget_streams: &[&'static str] = if populated_streams.is_empty() {
+        streams
+    } else {
+        &populated_streams
+    };
+    let mut applied_handoff_budget = preview_budget;
     if line_selection {
         for &stream in streams {
             let ch = stream_channel(handle, stream);
@@ -494,10 +516,12 @@ pub(crate) fn assemble_handoff_result(
         }
     } else {
         let handoff_budget = if options.tail_bytes.is_none() && compact_screen_budget.is_some() {
-            suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), streams).min(preview_budget)
+            suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), budget_streams)
+                .min(preview_budget)
         } else {
-            preview_budget
+            options.tail_bytes.unwrap_or(preview_budget)
         };
+        applied_handoff_budget = handoff_budget;
         for &stream in streams {
             let ch = stream_channel(handle, stream);
             let win = match options.tail_bytes {
@@ -605,6 +629,20 @@ pub(crate) fn assemble_handoff_result(
         }
     };
     outcome.hint = Some(hint);
+    if !line_selection
+        && req.compact != Some(false)
+        && let Some(screen_budget) = compact_screen_budget
+    {
+        tighten_handoff_to_compact_screen(
+            handle,
+            admitted,
+            req,
+            &mut outcome,
+            budget_streams,
+            applied_handoff_budget,
+            screen_budget,
+        );
+    }
 
     outcome.into_value()
 }
@@ -874,5 +912,125 @@ mod tests {
         assert_eq!(deferred_head_offset(true, false, Some(1800), 5467), Some(0));
         assert_eq!(deferred_head_offset(false, true, Some(1800), 5467), Some(0));
         assert_eq!(deferred_head_offset(true, true, Some(0), 5467), Some(0));
+    }
+
+    #[tokio::test]
+    async fn single_stream_handoff_preserves_full_budget_and_tightens_extreme_escapes() {
+        use crate::shared::limits::COMPACT_SCREEN_BYTES;
+        use crate::shared::present::compact_wire_len;
+
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
+        else {
+            return;
+        };
+        let cwd = std::env::temp_dir();
+        let make_handle = || {
+            let exe = bash.path.clone();
+            let dir = cwd.clone();
+            async move {
+                launch(LaunchRequest {
+                    runtime: Runtime::Bash,
+                    executable: exe,
+                    command: "sleep 30".to_string(),
+                    cwd: dir,
+                    wsl_context: None,
+                    env: Vec::new(),
+                    stdin: None,
+                    login: false,
+                    options: ExecOptions::default(),
+                    spill_dir: None,
+                    stdout_tap: None,
+                    stderr_tap: None,
+                    reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
+                    session_id: None,
+                    session_close: None,
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let registry = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+        let admitted = dummy_admitted(&cwd);
+        let fg_opts = ForegroundRunOpts {
+            compact_screen_budget: Some(COMPACT_SCREEN_BYTES),
+            reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
+            ..ForegroundRunOpts::default()
+        };
+        let req = ExecuteRequest {
+            command: "sleep 30".to_string(),
+            compact: Some(true),
+            ..ExecuteRequest::default()
+        };
+
+        // 1. Single-stream (stdout populated, stderr 0 bytes, merge_stderr=false):
+        //    handoff_budget must NOT be halved by the empty stderr stream.
+        let handle1 = make_handle().await;
+        handle1.stdout().push(&vec![b'A'; 4_000]);
+        let job1 = registry
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: Some("aud-handoff-n1-a".to_string()),
+                runtime: Runtime::Bash,
+                distro: None,
+                command: "sleep 30".to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                handle: Arc::clone(&handle1),
+                requested_timeout_ms: 60_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+
+        let res1 =
+            assemble_handoff_result(&handle1, &job1, &admitted, &req, &fg_opts, false, false);
+        let wire1 = compact_wire_len(&res1, false);
+        let shown1 = res1["stdout"].as_str().unwrap_or("");
+        assert!(
+            shown1.len() >= 1_200,
+            "single-stream handoff must not halve stdout preview (got {} B): {res1}",
+            shown1.len()
+        );
+        assert!(
+            wire1 <= COMPACT_SCREEN_BYTES,
+            "single-stream handoff must fit <= 4096 B, got {wire1}"
+        );
+
+        // 2. Extreme JSON escaping (2000 NUL bytes -> 6x JSON expansion):
+        //    safety tightening guarantees the serialized handoff stays <= 4096 B.
+        let handle2 = make_handle().await;
+        handle2.stdout().push(&vec![0u8; 2_000]);
+        let job2 = registry
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: Some("aud-handoff-n1-b".to_string()),
+                runtime: Runtime::Bash,
+                distro: None,
+                command: "sleep 30".to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                handle: Arc::clone(&handle2),
+                requested_timeout_ms: 60_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+
+        let res2 =
+            assemble_handoff_result(&handle2, &job2, &admitted, &req, &fg_opts, false, false);
+        let wire2 = compact_wire_len(&res2, false);
+        assert!(
+            wire2 <= COMPACT_SCREEN_BYTES,
+            "extreme-escape handoff must tighten to <= 4096 B, got {wire2}"
+        );
+        assert_eq!(res2["truncated"], true);
+        assert_eq!(res2["job_id"], job2.job_id);
+        assert!(res2["read_hint"].as_str().is_some());
+        assert!(res2["hint"].as_str().is_some());
+
+        registry.kill_all_jobs().await;
     }
 }

@@ -21,7 +21,7 @@ use crate::session::admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceProvider,
     admit_execution, build_exec_audit, finalize_failure_outcome, flush_session_audits,
 };
-use crate::session::batch::{BatchRequest, prepare_batch_items, run_batch};
+use crate::session::batch::{BatchRequest, BatchRunCtx, prepare_batch_items, run_batch_with_ctx};
 use crate::session::foreground::{ForegroundRunOpts, TrackedHandles};
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::ExecOutcome;
@@ -129,11 +129,20 @@ pub(super) fn build_job_registration(
     }
 }
 
+/// Per-item execution options passed from `exec_batch` workers into `ExecutionService`.
+pub(crate) struct BatchItemExecOpts {
+    pub(crate) filter: Option<Regex>,
+    pub(crate) batch_deadline: Instant,
+    pub(crate) omit_passing_output: bool,
+    pub(crate) compact_screen_budget: Option<usize>,
+    pub(crate) allow_roots: bool,
+}
 /// Shared per-call transport inputs threaded across foreground and background execution stages.
 pub(super) struct CallCtx<'a> {
     pub(super) cancel: CancellationToken,
     pub(super) heartbeat: Option<&'a dyn Heartbeat>,
     pub(super) compact_screen_budget: Option<usize>,
+    pub(super) allow_roots: bool,
 }
 
 /// Optional configuration for constructing an [`ExecutionService`].
@@ -328,12 +337,26 @@ impl ExecutionService {
         heartbeat: Option<&dyn Heartbeat>,
         compact_screen_budget: Option<usize>,
     ) -> Result<Value, String> {
+        self.execute_with_roots(req, cancel, heartbeat, compact_screen_budget, true)
+            .await
+    }
+
+    /// Execute one command with explicit control over whether client `roots/list` may be queried.
+    pub async fn execute_with_roots(
+        self: &Arc<Self>,
+        req: ExecuteRequest,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+        allow_roots: bool,
+    ) -> Result<Value, String> {
         let validated = validate_execute_request(&req)?;
         let one_shot = req.one_shot || self.one_shot_default;
         let call = CallCtx {
             cancel,
             heartbeat,
             compact_screen_budget,
+            allow_roots,
         };
         let (val, _, _) = self
             .execute_internal(
@@ -360,34 +383,56 @@ impl ExecutionService {
         heartbeat: Option<&dyn Heartbeat>,
         compact_screen_budget: Option<usize>,
     ) -> Result<Value, String> {
+        self.execute_batch_with_roots(req, cancel, heartbeat, compact_screen_budget, true)
+            .await
+    }
+
+    /// Validate and execute a batch with explicit control over whether client `roots/list` may be queried.
+    pub async fn execute_batch_with_roots(
+        self: &Arc<Self>,
+        req: BatchRequest,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+        allow_roots: bool,
+    ) -> Result<Value, String> {
         let items = prepare_batch_items(&req)?;
-        Ok(run_batch(self, &req, &items, cancel, heartbeat, compact_screen_budget).await)
+        Ok(run_batch_with_ctx(
+            self,
+            &req,
+            &items,
+            BatchRunCtx {
+                cancel,
+                heartbeat,
+                compact_screen_budget,
+                allow_roots,
+            },
+        )
+        .await)
     }
 
     pub(crate) async fn execute_batch_item(
         self: &Arc<Self>,
         req: &ExecuteRequest,
-        filter: Option<Regex>,
-        batch_deadline: Instant,
-        omit_passing_output: bool,
-        compact_screen_budget: Option<usize>,
+        opts: BatchItemExecOpts,
         cancel: CancellationToken,
     ) -> (Value, bool, Option<DeferredScreenLog>) {
         let call = CallCtx {
             cancel,
             heartbeat: None,
-            compact_screen_budget,
+            compact_screen_budget: opts.compact_screen_budget,
+            allow_roots: opts.allow_roots,
         };
         self.execute_internal(
             req,
             None,
             call,
             ForegroundRunOpts {
-                filter,
-                batch_deadline: Some(batch_deadline),
-                omit_passing_output,
-                compact_screen_budget,
-                defer_screen_log: compact_screen_budget.is_some(),
+                filter: opts.filter,
+                batch_deadline: Some(opts.batch_deadline),
+                omit_passing_output: opts.omit_passing_output,
+                compact_screen_budget: opts.compact_screen_budget,
+                defer_screen_log: opts.compact_screen_budget.is_some(),
                 reachable_exits: self.effective_exits(false),
                 ..ForegroundRunOpts::default()
             },
@@ -413,6 +458,7 @@ impl ExecutionService {
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
             session_id: Some(self.session_id),
+            no_roots: !call.allow_roots,
         };
 
         let admitted = match admit_execution(

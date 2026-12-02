@@ -7,11 +7,9 @@ use agyrs_core::paths::{
     rel_posix_under, resolve_checked_path, to_display_rel_path, to_posix_path,
 };
 use agyrs_core::workspace::{cmp_dfs_posix, is_agy_transient_file};
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkBuilder;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Maximum number of supported source files expanded from directory paths in one call.
@@ -44,9 +42,6 @@ pub(crate) struct ExpandedOutlineTargets {
     pub incomplete_reasons: Vec<String>,
 }
 
-type WalkedFileBatch = Vec<(String, PathBuf)>;
-type SharedWalkedBatches = Arc<Mutex<Vec<WalkedFileBatch>>>;
-
 struct DirWalkOutcome {
     files: Vec<(String, PathBuf)>,
     candidate_cap_hit: bool,
@@ -72,19 +67,16 @@ fn display_path_for_walked_file(base_cwd: &Path, path: &Path) -> String {
     rel_posix_under(base_cwd, path).unwrap_or_else(|| to_posix_path(&path.to_string_lossy()))
 }
 
-fn walk_supported_dir(
+fn walk_supported_dir_with_candidate_cap(
     dir_abs: &Path,
     base_cwd: &Path,
     analyzer: &dyn AstAnalyzer,
+    max_scan_candidates: usize,
 ) -> DirWalkOutcome {
     let in_git_repo = find_git_root(dir_abs).is_some();
-    let walk_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
 
     let mut builder = WalkBuilder::new(dir_abs);
     builder
-        .threads(walk_threads)
         .max_depth(Some(MAX_DIR_OUTLINE_DEPTH))
         .follow_links(false)
         .hidden(true)
@@ -93,7 +85,14 @@ fn walk_supported_dir(
         .git_global(false)
         .git_exclude(in_git_repo)
         .parents(in_git_repo)
-        .require_git(false);
+        .require_git(false)
+        // Single-threaded sorted pre-order DFS visits files in exact `cmp_dfs_posix` order,
+        // guaranteeing deterministic candidate selection even when `max_scan_candidates` is hit.
+        .sort_by_file_name(|a, b| {
+            a.to_string_lossy()
+                .cmp(&b.to_string_lossy())
+                .then_with(|| a.cmp(b))
+        });
 
     if !in_git_repo && rel_posix_under(base_cwd, dir_abs).is_some_and(|r| !r.is_empty()) {
         let mut ancestor_ignores = Vec::new();
@@ -128,115 +127,76 @@ fn walk_supported_dir(
         true
     });
 
-    let batches: SharedWalkedBatches = Arc::new(Mutex::new(Vec::new()));
-    let dir_count = Arc::new(AtomicUsize::new(0));
-    let file_count = Arc::new(AtomicUsize::new(0));
-    let skipped_errors = Arc::new(AtomicUsize::new(0));
-    let candidate_cap_hit = Arc::new(AtomicBool::new(false));
-    let dirs_cap_hit = Arc::new(AtomicBool::new(false));
-    let timed_out = Arc::new(AtomicBool::new(false));
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut dir_count = 0usize;
+    let mut file_count = 0usize;
+    let mut skipped_errors = 0usize;
+    let mut candidate_cap_hit = false;
+    let mut dirs_cap_hit = false;
+    let mut timed_out = false;
     let deadline = Instant::now() + Duration::from_millis(DEFAULT_DIR_WALK_TIMEOUT_MS);
-    let base_owned = base_cwd.to_path_buf();
+    let mut step_counter = 0usize;
 
-    builder.build_parallel().run(|| {
-        let batches = Arc::clone(&batches);
-        let dir_count = Arc::clone(&dir_count);
-        let file_count = Arc::clone(&file_count);
-        let skipped_errors = Arc::clone(&skipped_errors);
-        let candidate_cap_hit = Arc::clone(&candidate_cap_hit);
-        let dirs_cap_hit = Arc::clone(&dirs_cap_hit);
-        let timed_out = Arc::clone(&timed_out);
-        let base_ref = base_owned.clone();
-
-        struct LocalFlusher {
-            files: WalkedFileBatch,
-            batches: SharedWalkedBatches,
+    for entry_res in builder.build() {
+        step_counter += 1;
+        if step_counter.is_multiple_of(64) && Instant::now() >= deadline {
+            timed_out = true;
+            break;
         }
-        impl Drop for LocalFlusher {
-            fn drop(&mut self) {
-                if !self.files.is_empty()
-                    && let Ok(mut guard) = self.batches.lock()
-                {
-                    guard.push(std::mem::take(&mut self.files));
-                }
+
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => {
+                skipped_errors += 1;
+                continue;
             }
-        }
-
-        let mut flusher = LocalFlusher {
-            files: Vec::new(),
-            batches,
         };
-        let mut step_counter = 0usize;
+        if entry.depth() == 0 || entry.path_is_symlink() {
+            continue;
+        }
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            dir_count += 1;
+            if dir_count > DEFAULT_DIR_WALK_MAX_DIRS {
+                dirs_cap_hit = true;
+                break;
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
 
-        Box::new(move |entry_res| {
-            step_counter += 1;
-            if step_counter.is_multiple_of(64) && Instant::now() >= deadline {
-                timed_out.store(true, Ordering::Relaxed);
-                return WalkState::Quit;
-            }
+        let file_name = entry.file_name().to_string_lossy();
+        if is_agy_transient_file(&file_name) {
+            continue;
+        }
 
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(_) => {
-                    skipped_errors.fetch_add(1, Ordering::Relaxed);
-                    return WalkState::Continue;
-                }
-            };
-            if entry.depth() == 0 {
-                return WalkState::Continue;
-            }
-            if entry.path_is_symlink() {
-                return WalkState::Continue;
-            }
-            let Some(ft) = entry.file_type() else {
-                return WalkState::Continue;
-            };
-            if ft.is_dir() {
-                let seen_dirs = dir_count.fetch_add(1, Ordering::Relaxed) + 1;
-                if seen_dirs > DEFAULT_DIR_WALK_MAX_DIRS {
-                    dirs_cap_hit.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-                return WalkState::Continue;
-            }
-            if !ft.is_file() {
-                return WalkState::Continue;
-            }
+        let path = entry.path();
+        if is_lockfile_path(path) || !analyzer.is_supported_path(path) {
+            continue;
+        }
 
-            let file_name = entry.file_name().to_string_lossy();
-            if is_agy_transient_file(&file_name) {
-                return WalkState::Continue;
-            }
+        file_count += 1;
+        if file_count > max_scan_candidates {
+            candidate_cap_hit = true;
+            break;
+        }
 
-            let path = entry.path();
-            if is_lockfile_path(path) || !analyzer.is_supported_path(path) {
-                return WalkState::Continue;
-            }
+        let display_rel = display_path_for_walked_file(base_cwd, path);
+        files.push((display_rel, path.to_path_buf()));
+    }
 
-            let cur = file_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if cur > MAX_DIR_SCAN_CANDIDATES {
-                candidate_cap_hit.store(true, Ordering::Relaxed);
-                return WalkState::Quit;
-            }
-
-            let display_rel = display_path_for_walked_file(&base_ref, path);
-            flusher.files.push((display_rel, path.to_path_buf()));
-            WalkState::Continue
-        })
-    });
-
-    let mut files: Vec<(String, PathBuf)> = match batches.lock() {
-        Ok(mut guard) => guard.drain(..).flatten().collect(),
-        Err(poisoned) => poisoned.into_inner().drain(..).flatten().collect(),
-    };
     files.sort_unstable_by(|a, b| cmp_dfs_posix(&a.0, &b.0));
 
     DirWalkOutcome {
         files,
-        candidate_cap_hit: candidate_cap_hit.load(Ordering::Relaxed),
-        dirs_cap_hit: dirs_cap_hit.load(Ordering::Relaxed),
-        timed_out: timed_out.load(Ordering::Relaxed),
-        skipped_errors: skipped_errors.load(Ordering::Relaxed),
+        candidate_cap_hit,
+        dirs_cap_hit,
+        timed_out,
+        skipped_errors,
     }
 }
 
@@ -245,7 +205,13 @@ pub(crate) fn expand_outline_paths(
     base_cwd: &Path,
     analyzer: &dyn AstAnalyzer,
 ) -> ExpandedOutlineTargets {
-    expand_outline_paths_with_cap(raw_paths, base_cwd, analyzer, MAX_DIR_OUTLINE_FILES)
+    expand_outline_paths_with_caps(
+        raw_paths,
+        base_cwd,
+        analyzer,
+        MAX_DIR_OUTLINE_FILES,
+        MAX_DIR_SCAN_CANDIDATES,
+    )
 }
 
 pub(crate) fn expand_outline_paths_with_cap(
@@ -253,6 +219,22 @@ pub(crate) fn expand_outline_paths_with_cap(
     base_cwd: &Path,
     analyzer: &dyn AstAnalyzer,
     dir_file_cap: usize,
+) -> ExpandedOutlineTargets {
+    expand_outline_paths_with_caps(
+        raw_paths,
+        base_cwd,
+        analyzer,
+        dir_file_cap,
+        MAX_DIR_SCAN_CANDIDATES,
+    )
+}
+
+pub(crate) fn expand_outline_paths_with_caps(
+    raw_paths: &[String],
+    base_cwd: &Path,
+    analyzer: &dyn AstAnalyzer,
+    dir_file_cap: usize,
+    max_scan_candidates: usize,
 ) -> ExpandedOutlineTargets {
     let mut out = ExpandedOutlineTargets::default();
     let mut seen_canon: HashSet<String> = HashSet::new();
@@ -305,7 +287,12 @@ pub(crate) fn expand_outline_paths_with_cap(
 
         if meta.is_dir() {
             out.has_dir = true;
-            let walk = walk_supported_dir(&abs_path, base_cwd, analyzer);
+            let walk = walk_supported_dir_with_candidate_cap(
+                &abs_path,
+                base_cwd,
+                analyzer,
+                max_scan_candidates,
+            );
             hit_candidate_cap |= walk.candidate_cap_hit;
             hit_dirs_cap |= walk.dirs_cap_hit;
             hit_timeout |= walk.timed_out;

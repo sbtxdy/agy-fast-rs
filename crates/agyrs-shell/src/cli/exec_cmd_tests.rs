@@ -400,3 +400,107 @@ async fn real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[tokio::test]
+async fn real_git_bash_named_flags_tail_bytes_and_per_stream_encodings() {
+    if !has_git_bash().await {
+        return;
+    }
+    let work = std::env::temp_dir().join(format!("agyrs-cli-exec-n2-{}", Uuid::new_v4()));
+    fs::create_dir_all(&work).unwrap();
+
+    // 1. `--tail-bytes` returns only the trailing byte window.
+    let (out_tail, code_tail) = run_exec_with_args(
+        &ExecArgs {
+            command: Some("printf 'HEAD_SECTION_0123456789_TAIL_END_MARKER'".to_string()),
+            tail_bytes: Some(15),
+            ..ExecArgs::default()
+        },
+        None,
+        work.clone(),
+        AuditTarget::Disabled,
+        CancellationToken::new(),
+        Arc::new(Mutex::new(None)),
+    )
+    .await;
+    assert_eq!(code_tail, 0, "out_tail={out_tail}");
+    let v_tail: Value = serde_json::from_str(&out_tail).unwrap();
+    assert_eq!(v_tail["stdout"], "TAIL_END_MARKER");
+    assert_eq!(v_tail["truncated"], true);
+
+    // 2. `--stdout-encoding utf-16le` + `--stderr-encoding gb18030` decode distinct encodings cleanly.
+    //    "中文" in UTF-16LE: 2d 4e 87 65 ; "错误" in GB18030: b4 ed ce f3
+    let (out_enc, code_enc) = run_exec_with_args(
+        &ExecArgs {
+            command: Some(
+                r#"printf '\x2d\x4e\x87\x65'; printf '\xb4\xed\xce\xf3' >&2"#.to_string(),
+            ),
+            stdout_encoding: Some("utf-16le".to_string()),
+            stderr_encoding: Some("gb18030".to_string()),
+            ..ExecArgs::default()
+        },
+        None,
+        work.clone(),
+        AuditTarget::Disabled,
+        CancellationToken::new(),
+        Arc::new(Mutex::new(None)),
+    )
+    .await;
+    assert_eq!(code_enc, 0, "out_enc={out_enc}");
+    let v_enc: Value = serde_json::from_str(&out_enc).unwrap();
+    assert_eq!(v_enc["stdout"], "中文");
+    assert_eq!(v_enc["stderr"], "错误");
+
+    // 3. Invalid flag values report accurate flag names and exit 1.
+    for (args, expected_flag) in [
+        (
+            ExecArgs {
+                command: Some("echo hi".to_string()),
+                stdout_encoding: Some("bogus".to_string()),
+                ..ExecArgs::default()
+            },
+            "--stdout-encoding",
+        ),
+        (
+            ExecArgs {
+                command: Some("echo hi".to_string()),
+                stderr_encoding: Some("bogus".to_string()),
+                ..ExecArgs::default()
+            },
+            "--stderr-encoding",
+        ),
+        (
+            ExecArgs {
+                command: Some("echo hi".to_string()),
+                tail_bytes: Some(0),
+                ..ExecArgs::default()
+            },
+            "--tail-bytes",
+        ),
+    ] {
+        let (out_err, code_err) = run_exec_with_args(
+            &args,
+            None,
+            work.clone(),
+            AuditTarget::Disabled,
+            CancellationToken::new(),
+            Arc::new(Mutex::new(None)),
+        )
+        .await;
+        assert_eq!(
+            code_err, 1,
+            "expected exit 1 for {expected_flag}: {out_err}"
+        );
+        let v_err: Value = serde_json::from_str(&out_err).unwrap();
+        assert_eq!(v_err["ok"], false);
+        assert!(
+            v_err["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains(expected_flag),
+            "expected {expected_flag} in error: {out_err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&work);
+}

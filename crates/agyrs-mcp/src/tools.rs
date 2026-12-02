@@ -91,8 +91,16 @@ fn extract_apply_edits_abs_targets(args: &Map<String, Value>) -> Option<Vec<Path
         && let Some(verify) = args.get("verify")
     {
         match verify {
-            Value::String(s) if !s.trim().is_empty() => return None,
-            Value::Object(obj) => out.push(normalize_abs_target(obj.get("cwd"))?),
+            Value::String(s) if !s.trim().is_empty() => {
+                out.push(normalize_abs_target(args.get("verifyCwd"))?);
+            }
+            Value::Object(obj) => {
+                let cwd_val = obj
+                    .get("cwd")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| args.get("verifyCwd"));
+                out.push(normalize_abs_target(cwd_val)?);
+            }
             Value::Null => {}
             _ => return None,
         }
@@ -262,7 +270,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "apply_edits",
         "description": format!(
-            "Atomic CAS edits (UTF-16 BOM, 1-based). Hunks match original text; regex refs use $1/\\1. endTarget=whole-line range; insert=before|after (whole-line); syntaxCheck=off|warn|strict; rollbackOnVerifyFail. verify ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
+            "Atomic CAS edits (UTF-16 BOM, 1-based). Hunks match original text; regex refs use $1/\\1. endTarget=whole-line range; insert=before|after (whole-line); syntaxCheck=off|warn|strict; rollbackOnVerifyFail. verify/verifyCwd ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
         ),
         "annotations": mutating_annotations(),
         "inputSchema": {
@@ -309,25 +317,8 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "showDiff": { "type": "boolean" },
                 "syntaxCheck": { "type": "string", "enum": ["off", "warn", "strict"] },
                 "rollbackOnVerifyFail": { "type": "boolean" },
-                "verify": {
-                    "oneOf": [
-                        { "type": "string" },
-                        {
-                            "type": "object",
-                            "properties": {
-                                "command": { "type": "string" },
-                                "cwd": { "type": "string" },
-                                "timeoutSec": {
-                                    "type": "integer",
-                                    "minimum": 1,
-                                    "maximum": MCP_CALL_BUDGET_SEC
-                                }
-                            },
-                            "required": ["command"],
-                            "additionalProperties": false
-                        }
-                    ]
-                },
+                "verify": { "type": "string" },
+                "verifyCwd": { "type": "string" },
                 "verifyTimeoutSec": {
                     "type": "integer",
                     "minimum": 1,
@@ -350,7 +341,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "quick_outline",
         "description": format!(
-            "AST outlines for files (>800L; 30 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds, filter (Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
+            "AST outlines for files (>800L; 30 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter (Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": read_only_annotations(),
         "inputSchema": {

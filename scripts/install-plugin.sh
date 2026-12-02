@@ -512,7 +512,7 @@ elif [[ "${SKIP_RULES}" -eq 1 && -f "${PLUGIN_DIR}/rules/AGENTS.md" ]]; then
     if [[ "${dst_norm}" != "${src_norm}" ]]; then
       RULES_CUSTOMIZED="true"
     fi
-  elif [[ -f "${TARGET_INSTALL_MANIFEST}" ]] && grep -q '"rules_customized":[[:space:]]*true' "${TARGET_INSTALL_MANIFEST}" 2>/dev/null; then
+  elif [[ -f "${INSTALL_MANIFEST}" ]] && grep -q '"rules_customized":[[:space:]]*true' "${INSTALL_MANIFEST}" 2>/dev/null; then
     RULES_CUSTOMIZED="true"
   fi
 fi

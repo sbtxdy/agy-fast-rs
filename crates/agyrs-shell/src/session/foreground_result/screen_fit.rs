@@ -9,19 +9,25 @@ use crate::jobs::{
     JobRegistry, ReadTarget, RetainedLogRecord, RetainedLogRegistration, StreamPair,
     suggested_log_page_bytes,
 };
-use crate::output::{ReadHintArgs, ReadHintHandle, build_read_hint, preview_head_and_tail};
+use crate::output::{
+    ReadHintArgs, ReadHintHandle, build_read_hint, preview_head_and_tail, read_window,
+};
+use crate::session::admission::AdmittedLaunch;
 use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
+use crate::session::validate::ExecuteRequest;
 use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const MIN_FIT_BUDGET: usize = 64;
-const FIT_SEARCH_TOLERANCE: usize = 32;
+pub(in crate::session) const MIN_FIT_BUDGET: usize = 64;
+pub(in crate::session) const FIT_SEARCH_TOLERANCE: usize = 32;
 
 /// Parameters describing stream offsets and unread status for [`DeferredScreenLog::from_completed`].
 pub(super) struct DeferredScreenSpec {
     pub(super) use_head_offsets: bool,
     pub(super) fitted_within_screen: bool,
+    pub(super) was_fitted_for_screen: bool,
+    pub(super) preview_budget: usize,
     pub(super) head_next_offsets: (Option<u64>, Option<u64>),
     pub(super) clipped_starts: (Option<u64>, Option<u64>),
     pub(super) unread_streams: Vec<&'static str>,
@@ -36,6 +42,9 @@ pub struct DeferredScreenLog {
     strip_ansi: bool,
     compact_preference: Option<bool>,
     fit_read_hints: bool,
+    reachable_log_read: bool,
+    can_refit_head_tail: bool,
+    preview_budget: usize,
     head_offsets: (Option<u64>, Option<u64>),
     clipped_starts: (Option<u64>, Option<u64>),
     unread_streams: Vec<&'static str>,
@@ -54,6 +63,9 @@ impl DeferredScreenLog {
             strip_ansi: ctx.req.options.effective_strip_ansi(),
             compact_preference: ctx.req.compact,
             fit_read_hints: ctx.compact_screen_budget().is_some(),
+            reachable_log_read: ctx.fg_opts.reachable_exits.log_read,
+            can_refit_head_tail: spec.use_head_offsets && spec.was_fitted_for_screen,
+            preview_budget: spec.preview_budget,
             head_offsets: (
                 deferred_head_offset(
                     spec.use_head_offsets,
@@ -71,6 +83,19 @@ impl DeferredScreenLog {
             clipped_starts: spec.clipped_starts,
             unread_streams: spec.unread_streams,
         }
+    }
+
+    /// Read-only view of fields needed by `batch_fit` to refit a single already-fitted item.
+    pub(in crate::session) fn refit_context(&self) -> Option<BatchRefitContext<'_>> {
+        self.can_refit_head_tail.then_some(BatchRefitContext {
+            handle: &self.handle,
+            failed: self.reg.failed,
+            strip_ansi: self.strip_ansi,
+            compact_preference: self.compact_preference,
+            fit_read_hints: self.fit_read_hints,
+            reachable_log_read: self.reachable_log_read,
+            preview_budget: self.preview_budget,
+        })
     }
     /// Retain or reuse the log handle in `registry` and attach `log_id` + `read_hint` to `target`.
     pub fn retain_into(&self, registry: &JobRegistry, target: &mut Value) {
@@ -111,6 +136,16 @@ impl DeferredScreenLog {
     }
 }
 
+/// Read-only context exposed by [`DeferredScreenLog::refit_context`] for batch head+tail refit.
+pub(in crate::session) struct BatchRefitContext<'a> {
+    pub(in crate::session) handle: &'a Arc<ProcessHandle>,
+    pub(in crate::session) failed: bool,
+    pub(in crate::session) strip_ansi: bool,
+    pub(in crate::session) compact_preference: Option<bool>,
+    pub(in crate::session) fit_read_hints: bool,
+    pub(in crate::session) reachable_log_read: bool,
+    pub(in crate::session) preview_budget: usize,
+}
 pub(super) fn build_retained_log_reg(
     handle: &ProcessHandle,
     ctx: &CompletedResultContext<'_>,
@@ -130,7 +165,7 @@ pub(super) fn build_retained_log_reg(
     }
 }
 
-pub(super) fn captured_streams(handle: &ProcessHandle) -> Vec<&'static str> {
+pub(in crate::session) fn captured_streams(handle: &ProcessHandle) -> Vec<&'static str> {
     let mut out = Vec::with_capacity(2);
     if handle.stdout().total_bytes() > 0 {
         out.push("stdout");
@@ -174,17 +209,17 @@ pub(super) fn deferred_head_offset(
     }
 }
 
-pub(super) struct HeadTailRender {
-    pub(super) overlap: PreviewOverlap,
-    pub(super) head_next_offsets: (Option<u64>, Option<u64>),
-    pub(super) truncated: bool,
-    pub(super) exceeded_streams: Vec<&'static str>,
-    pub(super) gap_unread_streams: Vec<&'static str>,
+pub(in crate::session) struct HeadTailRender {
+    pub(in crate::session) overlap: PreviewOverlap,
+    pub(in crate::session) head_next_offsets: (Option<u64>, Option<u64>),
+    pub(in crate::session) truncated: bool,
+    pub(in crate::session) exceeded_streams: Vec<&'static str>,
+    pub(in crate::session) gap_unread_streams: Vec<&'static str>,
 }
 
 /// Render head+tail previews for `streams` into `outcome`, tracking overlap ranges, continuous
 /// head end offsets, truncation flags, and unread streams for both initial assembly and screen fit.
-pub(super) fn render_head_tail_streams(
+pub(in crate::session) fn render_head_tail_streams(
     handle: &ProcessHandle,
     streams: &[&'static str],
     budget: usize,
@@ -293,7 +328,7 @@ pub(super) fn exceeds_compact_screen_outcome(
     exceeds_screen_budget(&screen_measure_value(outcome, overlap, ctx), budget, false)
 }
 
-fn build_hint_for_log(
+pub(in crate::session) fn build_hint_for_log(
     log_rec: &Arc<RetainedLogRecord>,
     selected_streams: &[&str],
     head_offsets: (Option<u64>, Option<u64>),
@@ -474,43 +509,132 @@ pub(super) fn fit_outcome_to_compact_screen(
     let failed = snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out;
     let base_outcome = outcome.clone();
     let mut lo = MIN_FIT_BUDGET;
-    let mut best = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, lo)?;
-
-    // Jump close to the exact screen fit in 1–2 probes using the measured envelope overhead at `lo`,
-    // then refine any remaining range with standard binary search.
-    if let Some(budget) = ctx.compact_screen_budget()
-        && hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE
-    {
-        let slack = budget.saturating_sub(best.wire_len);
-        let active_count = captured_streams(handle).len().max(1);
-        let est = (lo + slack / active_count)
-            .saturating_sub(FIT_SEARCH_TOLERANCE)
-            .clamp(lo + 1, hi);
-        if let Some(cand) = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, est) {
-            best = cand;
-            lo = est;
-        } else {
-            hi = est.saturating_sub(1);
-        }
-    }
-
-    while hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE {
-        let mid = lo + (hi - lo) / 2;
-        if let Some(cand) = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, mid) {
-            best = cand;
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-    if hi > lo
-        && let Some(cand) = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, hi)
-    {
-        best = cand;
-    }
+    let best_lo = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, lo)?;
+    let est = ctx
+        .compact_screen_budget()
+        .filter(|_| hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE)
+        .map(|budget| {
+            let slack = budget.saturating_sub(best_lo.wire_len);
+            let active_count = captured_streams(handle).len().max(1);
+            (lo + slack / active_count)
+                .saturating_sub(FIT_SEARCH_TOLERANCE)
+                .clamp(lo + 1, hi)
+        });
+    let best = binary_search_fit(&mut lo, &mut hi, best_lo, est, |fit_budget| {
+        try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, fit_budget)
+    });
 
     *outcome = best.outcome;
     *overlap = best.overlap;
     *head_next_offsets = best.head_next_offsets;
     Some(best.gap_unread_streams)
+}
+
+pub(in crate::session) fn binary_search_fit<T>(
+    lo: &mut usize,
+    hi: &mut usize,
+    mut best: T,
+    initial_probe: Option<usize>,
+    mut try_fn: impl FnMut(usize) -> Option<T>,
+) -> T {
+    if let Some(probe) = initial_probe {
+        if let Some(cand) = try_fn(probe) {
+            best = cand;
+            *lo = probe;
+        } else {
+            *hi = probe.saturating_sub(1);
+        }
+    }
+    while hi.saturating_sub(*lo) > FIT_SEARCH_TOLERANCE {
+        let mid = *lo + (*hi - *lo) / 2;
+        if let Some(cand) = try_fn(mid) {
+            best = cand;
+            *lo = mid;
+        } else {
+            *hi = mid.saturating_sub(1);
+        }
+    }
+    if *hi > *lo
+        && let Some(cand) = try_fn(*hi)
+    {
+        best = cand;
+    }
+    best
+}
+
+fn compact_handoff_len(outcome: &ExecOutcome, admitted: &AdmittedLaunch) -> usize {
+    let mut val = serde_json::to_value(outcome).expect("ExecOutcome serialization is infallible");
+    if let Some(ref wsl) = admitted.wsl_context
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("shell".to_string(), json!("wsl"));
+        obj.insert("distro".to_string(), json!(wsl.distro));
+        obj.insert("cwd".to_string(), json!(admitted.cwd_display));
+    }
+    compact_wire_len(&val, false)
+}
+
+/// Safety-tighten a handoff preview if extreme JSON escaping or an explicit `tail_bytes` pushed
+/// the serialized compact payload above `screen_budget`.
+pub(super) fn tighten_handoff_to_compact_screen(
+    handle: &Arc<ProcessHandle>,
+    admitted: &AdmittedLaunch,
+    req: &ExecuteRequest,
+    outcome: &mut ExecOutcome,
+    budget_streams: &[&'static str],
+    initial_budget: usize,
+    screen_budget: usize,
+) {
+    let wire_len = compact_handoff_len(outcome, admitted);
+    if wire_len <= screen_budget || budget_streams.is_empty() {
+        return;
+    }
+    let from_tail = req.options.tail_bytes.is_some();
+    let strip_ansi_out = req.options.effective_strip_ansi();
+    let max_readable = budget_streams
+        .iter()
+        .map(|&s| stream_channel(handle, s).readable_bytes())
+        .max()
+        .unwrap_or(0) as usize;
+    let mut hi = initial_budget.min(max_readable).saturating_sub(1);
+
+    let try_budget = |raw_budget: usize| -> Option<ExecOutcome> {
+        let mut cand = outcome.clone();
+        let mut truncated = cand.truncated;
+        for &stream in budget_streams {
+            if raw_budget == 0 {
+                set_stream_text(&mut cand, stream, String::new());
+                truncated = true;
+            } else {
+                let ch = stream_channel(handle, stream);
+                let win = if from_tail {
+                    read_window(ch, None, raw_budget, true, strip_ansi_out)
+                } else {
+                    read_window(ch, Some(0), raw_budget, false, strip_ansi_out)
+                };
+                set_stream_text(&mut cand, stream, win.text);
+                truncated |= win.truncated || ch.readable_bytes() > raw_budget as u64;
+            }
+        }
+        cand.truncated = truncated;
+        (compact_handoff_len(&cand, admitted) <= screen_budget).then_some(cand)
+    };
+
+    let Some(best_zero) = try_budget(0) else {
+        for &stream in budget_streams {
+            set_stream_text(outcome, stream, String::new());
+        }
+        outcome.truncated = true;
+        return;
+    };
+    if hi == 0 {
+        *outcome = best_zero;
+        return;
+    }
+
+    let mut lo = 0usize;
+    let est = ((initial_budget as u128 * screen_budget as u128)
+        / (wire_len.max(screen_budget + 1) as u128)) as usize;
+    let probe = est.clamp(1, hi);
+    *outcome = binary_search_fit(&mut lo, &mut hi, best_zero, Some(probe), try_budget);
 }

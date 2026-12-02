@@ -92,8 +92,8 @@ try {
             }
             if ($WithE2e) {
                 Invoke-Step "L3 release build" { cargo build --release }
-                Invoke-Step "L3 code engine black-box E2E (S1-S11)" { node tests/run-blackbox-stress.mjs }
-                Invoke-Step "L3 Windows shell engine black-box E2E (15 cases)" {
+                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs }
+                Invoke-Step "L3 Windows shell engine black-box E2E (17 cases)" {
                     $prevShellBin = $env:AGYRS_SHELL_BIN
                     $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
                     try {
