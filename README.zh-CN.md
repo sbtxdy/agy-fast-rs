@@ -39,11 +39,11 @@
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs-shell exec --stdin-json` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、1 MiB stdin、前台超时/取消无损转后台 |
+| `exec` / `agyrs-shell exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、1 MiB stdin、前台超时/取消无损转后台；CLI 支持具名参数、位置 JSON 与 `--stdin-json` |
 | `exec_batch` | 1–8 路并行或串行命令门禁 | 最多 4 路并发，或 `concurrency: 1` + `fail_fast: true` + `omit_passing_output: true` 串行门禁 |
 | `log_read` | 日志快照、分页续读与正则筛选 | 64 MiB 磁盘转存、4 KiB 首屏拟合、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
-| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | 原生只读体检与故障排查 | 同内核暴露独立 CLI（`doctor`、`wsl-doctor`、`port-listeners`、`file-locks`、`audit`） |
+| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | 原生只读体检与故障排查 | 同内核暴露独立 CLI（`doctor`、`wsl-doctor`、`port-listeners`、`file-locks`、`audit`、`schema`） |
 
 ## 安装方式
 
@@ -140,7 +140,7 @@ printf '%s' '{"command":"echo ok"}' | agyrs-shell exec --stdin-json
 
 - **代码引擎（8 crate，`unsafe_code = "forbid"`，生产零 `#[allow(...)]`）**：`crates/agyrs-core`（L0）、`crates/agyrs-verify`（L1）、`crates/agyrs-search`、`crates/agyrs-outline`、`crates/agyrs-edits`、`crates/agyrs-analyze`、`crates/agyrs-snapshot`、`crates/agyrs-mcp`（产出 `agyrs`）。
 - **Windows 终端与诊断引擎（单 crate 7 层 DAG，`unsafe` 严锁在 `src/win32/`）**：`crates/agyrs-shell`（产出 `agyrs-shell`，非 Windows 平台下 `#[cfg(windows)]` 自动隔离，零额外依赖）。
-- **插件、技能与 SDD**：`plugin/`（清单、模板、Unix/Windows 路由规则）、`skills/`（`agyrs-recon`、`agyrs-atomic-refactor`、`agyrs-cli`、`agyrs-shell`）、`scripts/`（安装与热替换脚本）、`specs/`（`code/`、`shell/`、`plugin-packaging.md`）、`tests/`（代码 S1–S11 与终端 15 项端到端黑盒套件）。
+- **插件、技能与 SDD**：`plugin/`（清单、模板、Unix/Windows 路由规则）、`skills/`（`agyrs-recon`、`agyrs-atomic-refactor`、`agyrs-cli`、`agyrs-shell`）、`scripts/`（安装与热替换脚本）、`specs/`（`code/`、`shell/`、`plugin-packaging.md`）、`tests/`（代码 S1–S12 与终端 17 项端到端黑盒套件）。
 
 ## 开发与校验命令
 

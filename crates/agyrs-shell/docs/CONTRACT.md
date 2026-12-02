@@ -14,14 +14,14 @@
 
 ## 2. MCP 协议与 11 工具契约（由 `tests/contract_snapshot.rs` 守卫）
 
-- **传输层**：纯 stdio NDJSON JSON-RPC 2.0（单帧硬上限 16 MiB），日志输出严格走 `stderr`，`stdout` 仅用于协议帧；支持请求并发派发、双向 `roots/list` 查询（已校验根在客户端声明 `capabilities.roots.listChanged: true` 时缓存 `60 s`、回退及未声明时保持 `3 s`，收到 `notifications/roots/list_changed` 立即失效）、`notifications/cancelled` 取消与 `notifications/progress` 节流心跳。
-- **工具清单（精确 11 个）**：
+- **传输与双纪元协议**：纯 stdio NDJSON JSON-RPC 2.0（单帧硬上限 16 MiB），日志输出严格走 `stderr`，`stdout` 仅用于协议帧；向下兼容 2025-era `initialize`（双向 `roots/list` 查询：已校验根在客户端声明 `capabilities.roots.listChanged: true` 时缓存 `60 s`、回退及未声明时保持 `3 s`，收到 `notifications/roots/list_changed` 立即失效），同时支持 MCP `2026-07-28` 的 `server/discover`、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]`（未知版本返 `-32022`）、`resultType`/`cacheScope`/`ttlMs` 缓存标注与零 `roots/list`（完整保留 `AGYRS_SHELL_REQUIRE_CWD`、`--workspace` 与 `AGYRS_SHELL_DEFAULT_CWD` 语义）；支持请求并发派发、`notifications/cancelled` 取消与 `notifications/progress` 节流心跳。
+- **工具清单（精确 11 个，完整 4-hint `ToolAnnotations`）**：
   - 默认预加载（`_meta["anthropic/alwaysLoad"]: true`）：`exec`、`exec_batch`、`log_read`
   - 默认按需发现：`job_start`、`job_wait`、`job_list`、`job_kill`、`doctor`、`wsl_doctor`、`port_listeners`、`file_locks`
-- **按需暴露与懒加载过滤**：启动参数支持 `--tools <csv>` 与 `--eager-tools <csv|none>`（由 `ToolFilter::parse` 严格校验：拒绝空值、空逗号段、未知/退役工具名、未启用工具置为 eager 及与 CLI 子命令混用）；`tools/list` 仅输出启用子集与对应 `_meta`，`tools/call` 在入口拒绝未启用工具（`-32602`）。
-- **中立握手指引**：`INSTRUCTIONS` 仅客观陈述本服务能力，不宣称或抢占“全局默认 shell”。
-- **Schema 纪律**：全部 11 个工具采用内联 JSON Schema，禁止 `$ref`、`$defs`、`definitions`、`anyOf`、`oneOf` 与 `outputSchema`；全部对象 Schema 声明 `additionalProperties: false`。`tests/contract_snapshot.rs` 守卫序列化 Schema 字节预算（预加载 3 工具 `MAX_EAGER_SCHEMA_BYTES = 8_500`、全部 11 工具 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16_500`；超预算时仅精简冗余说明，不得削弱参数边界、枚举、`additionalProperties: false` 或互斥约束）。
-- **Prompt**：`prompts/list` / `prompts/get` 提供内嵌的 `agyrs-shell-guide`（来源 `skills/agyrs-shell/SKILL.md`，剥离 YAML frontmatter）。
+- **按需暴露、只读模式与懒加载过滤**：启动参数支持 `--tools <csv>`、`--eager-tools <csv|none>`、`--read-only`、`--workspace <DIR>` 与 `--build-info`（由 `ToolFilter::parse` 严格校验：拒绝空值、空逗号段、未知/退役工具名、未启用工具置为 eager、交集为空及与 CLI 子命令混用）；`tools/list` 仅输出启用子集与对应 `_meta`，`tools/call` 在入口拒绝未启用工具（`-32602`）。
+- **中立且出口可达的握手指引**：`INSTRUCTIONS` 仅客观陈述本服务能力，不宣称或抢占“全局默认 shell”；当 `--tools` 隐藏部分或全部诊断工具时，`instructions_for` 与 `ReachableExits` 自动将指引和运行时 `hint` 路由至始终可达的 CLI 诊断子命令。
+- **Schema 纪律**：全部 11 个工具采用手写内联 JSON Schema（SSOT 位于 `src/shared/schemas.rs`），禁止 `$ref`、`$defs`、`definitions`、`anyOf`、`oneOf` 与 `outputSchema`；全部对象 Schema 声明 `additionalProperties: false`。`tests/contract_snapshot.rs` 守卫序列化 Schema 字节预算（预加载 3 工具 `MAX_EAGER_SCHEMA_BYTES = 8_500`、全部 11 工具 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16_500`；超预算时仅精简冗余说明，不得削弱参数边界、枚举、`additionalProperties: false` 或互斥约束）。
+- **Prompt 与只读 `resources`**：`prompts/list` / `prompts/get` 提供内嵌的 `agyrs-shell-guide`（来源 `skills/agyrs-shell/SKILL.md`，剥离 YAML frontmatter）；`resources/list`、`resources/templates/list` 与 `resources/read` 暴露内嵌 `skill://agyrs-shell/SKILL.md`（带 `size` 与 `_meta.sha256`）及受 `1 MiB` 保护的会话日志模板 `agyrs-shell://logs/{id}`。
 - **错误与校验语义**：
   - 参数校验在占用并发名额前完成；可选字段允许传 JSON `null`（等价于省略），未知字段与已下线字段（`request_id`、`compact_mode`）由 `#[serde(deny_unknown_fields)]` 严格拒绝；无效参数或已退役工具（`job_output`、`request_status`）返回 MCP `-32602` 风格文本错误结果（`isError: true`，不含 `structuredContent`）。
   - 启动失败与命令非零退出返回普通 JSON 结果对象（含 `exit_code` 及可选 `error_code` / `hint`）：失败诊断放行 Windows 负值 NTSTATUS 崩溃码（仅跳过 `0` 与预检/准入哨兵 `-1`）；遇到 `0xC0000142`（`STATUS_DLL_INIT_FAILED`，`-1073741502`）或 `CreateFileMapping S-... Win32 error 5`（MSYS 共享段冲突）时提示排查残留外部 MSYS/Bash 进程、运行 `doctor` 并在核查状态后再决定是否重试；前台超时/取消强杀、后台作业超时（`JobStatus::Timeout`）及致命崩溃码（POSIX `137`/`139`/`134` 与 Windows `0xC0000005`/`0xC00000FD`/`0xC0000409`/`0xC0000142`）均附带副作用边界提示（重试前先核查现场状态）。
@@ -55,16 +55,16 @@
 
 - 单流内存保留 `CHANNEL_MEMORY_CAP_BYTES = 512 KiB` 头部 + 环形真尾 + `SPILL_CAP_BYTES = 64 MiB` 磁盘转存（64 KiB 缓冲写，会话保留转存上限 `256 MiB`，全局 GC 上限 `512 MiB`；MCP 常驻模式启动时异步触发节流孤儿转存清理，跳过当前进程活跃文件）；`OUTPUT_CAP_BYTES = 64 KiB` 作为单流 API 预览/分页与 GB18030 / Auto-GB 行首回溯对齐上限。
 - 支持 `auto`（UTF-8 优先 + `AGYRS_SHELL_OUTPUT_ENCODING` / Windows ACP 回退）、`gb18030`、`utf-16le`，并保持跨分片 ANSI/OSC 状态机（随机分页经 2 KiB 有界回看恢复）与 GB18030 / Auto-GB 行首回溯对齐；合并流要求两流有效编码一致。
-- 4 KiB 紧凑纯文本模式（`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096` + `AGYRS_SHELL_COMPACT_DEFAULT=1` + `AGYRS_SHELL_STRUCTURED_CONTENT=0`）按实际序列化 UTF-8 JSON 字节检查单条 `exec`、整批 `exec_batch` 与 `job_list` 首屏，超屏自动留档 `log_id` 并附带 `read_hint`：单条常规头尾预览超屏时自动在内存中二分拟合缩减预览预算以整体适配 `<= 4096` 字节首屏，并将 `read_hint` 起点推进到已展示连续开头之后的精确原始字节位置（不重放已展示开头、遇 `preview_overlap` 扣减重叠尾部且永不指向 EOF；若最小拟合预算仍溢出则回退 `0`）；无连续原始开头的模式（行过滤/`tail_lines`、`tail_bytes`、`omit_passing_output`）以及超屏留档的未截断短流保持从 `0`（或尾部匹配行首 `clipped_line_start`）起读；`read_hint` 的建议翻页大小（`options.tail_bytes`）对已落定合法 UTF-8 与 UTF-16LE 流基于前 4 KiB 采样实测 JSON 转义密度叠加 8% 安全余量（单流上限 `3072` 字节）估算，对未落定流、单字节未对齐 UTF-16LE 或非 UTF-8 流回退保守 2 倍估算。其中 `exec_batch` 开启 `omit_passing_output: true` 时，干净成功项直接按原始流是否超出预览预算或发生截断判定 `truncated` 并跳过冗余预览渲染，短输出通过项仅留 `log_id`、省略冗余 `read_hint`（超屏留档时仍维护 `success_log_summary`）。
+- 4 KiB 紧凑纯文本模式（`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096` + `AGYRS_SHELL_COMPACT_DEFAULT=1` + `AGYRS_SHELL_STRUCTURED_CONTENT=0`）按实际序列化 UTF-8 JSON 字节检查单条 `exec`（含前台移交）、整批 `exec_batch`、`log_read` 默认快照与 `job_list` 首屏，超屏自动留档 `log_id` 并附带 `read_hint`：单条常规头尾预览及 `log_read` 默认快照超屏时自动在内存中二分拟合缩减窗口以整体适配 `<= 4096` 字节首屏；`exec_batch` 超屏时按“留档 → 单项原位重拟合 → 收口已留档成功项 → 尾段预算裁剪失败项”分级收口至 `<= 4096` 字节；前台移交按当前有字节流分配预算（单流不被空流折半）并在极端 JSON 转义下兜底收缩；`read_hint` 起点推进到已展示连续开头之后的精确原始字节位置（不重放已展示开头、遇 `preview_overlap` 扣减重叠尾部且永不指向 EOF；若最小拟合预算仍溢出则回退 `0`）；无连续原始开头的模式（行过滤/`tail_lines`、`tail_bytes`、`omit_passing_output`）以及超屏留档的未截断短流保持从 `0`（或尾部匹配行首 `clipped_line_start`）起读；`read_hint` 的建议翻页大小（`options.tail_bytes`）对已落定合法 UTF-8 与 UTF-16LE 流基于前 4 KiB 采样实测 JSON 转义密度叠加 8% 安全余量（单流上限 `3072` 字节）估算，对未落定流、单字节未对齐 UTF-16LE 或非 UTF-8 流回退保守 2 倍估算。其中 `exec_batch` 开启 `omit_passing_output: true` 时，干净成功项直接按原始流是否超出预览预算或发生截断判定 `truncated` 并跳过冗余预览渲染，短输出通过项仅留 `log_id`、省略冗余 `read_hint`（超屏留档时仍维护 `success_log_summary`）。
 - 作业历史上限 32 条。
 
 ---
 
 ## 5. 本地 CLI 契约
 
-- **MCP 启动参数**：无参启动默认暴露全部 11 个工具；传入 `--tools <csv>` 与/或 `--eager-tools <csv|none>` 按过滤配置进入 MCP stdio 模式（不可与本地 CLI 子命令混用）。
-- **一次性 CLI（`exec` / `run`）**：读取 stdin UTF-8 JSON（允许 BOM，上限 16 MiB），经与 MCP 相同的 `ExecutionService` 执行；`--log-dir` 通过 `output::RawByteTap` 实时流式落盘完整原始字节（不受 64 MiB 转存上限截断）；返回子进程退出码、超时 `124`、错误 `1`、中断 `129/130/143`（Windows 下监听 Ctrl-C 即 `SIGINT` → `130`）。
-- **本地诊断 CLI（`doctor` / `wsl-doctor` / `port-listeners` / `file-locks`）**：`doctor` 支持 `--cwd` / `--which` / `--which-shell` / `--check-wsl` / `--port` / `--check-excluded` / `--file-locks` / `--json`；同时提供与 MCP 诊断工具一一对齐的 3 个独立子命令及下划线别名——`wsl-doctor`（`wsl_doctor`）、`port-listeners <PORT>`（`port_listeners`）与 `file-locks <PATH>`（`file_locks`），共享同一本地诊断内核；诊断成功退出码 `0`、失败或校验错误退出码 `1`。
+- **MCP 启动参数与自省**：无参启动默认暴露全部 11 个工具；传入 `--tools <csv>`、`--eager-tools <csv|none>`、`--read-only` 或 `--workspace <DIR>` 按过滤配置进入 MCP stdio 模式（不可与本地 CLI 子命令混用）；`--build-info` 输出编译期来源 JSON；`schema [TOOL] [--pretty]` 同步输出单源内联 Schema。
+- **一次性 CLI（`exec` / `run`）**：支持三种严格互斥模式——具名标志（`--command`/`--shell`/`--cwd`/`--tail-bytes`/`--stdout-encoding`/`--stderr-encoding` 等）、单个位置 JSON 参数或 `--stdin-json`/`-`（允许 BOM，上限 16 MiB），均支持 `--pretty` 与 `--log-dir`（经 `output::RawByteTap` 实时流式落盘完整原始字节，不受 64 MiB 转存上限截断），经与 MCP 相同的 `ExecutionService` 执行；返回子进程退出码、超时 `124`、错误 `1`、中断 `129/130/143`（Windows 下监听 Ctrl-C 即 `SIGINT` → `130`）。
+- **本地诊断 CLI（`doctor` / `wsl-doctor` / `port-listeners` / `file-locks`）**：`doctor` 支持 `--cwd` / `--which` / `--which-shell` / `--check-wsl` / `--port` / `--check-excluded` / `--file-locks` / `--json`（同时传 `--port` 与 `--cwd` 时完整执行宿主体检与端口查询，仅传 `--port` 才走纯端口快路径）；同时提供与 MCP 诊断工具一一对齐的 3 个独立子命令及下划线别名——`wsl-doctor`（`wsl_doctor`）、`port-listeners <PORT>`（`port_listeners`）与 `file-locks <PATH>`（`file_locks`），共享同一本地诊断内核；诊断成功退出码 `0`、失败或校验错误退出码 `1`。
 - **审计脱敏与查询（`audit` / `audit clean`）**：保留凭据变量名识别（`shared::credentials`）、PEM 私钥 / 已知 token 前缀 / JWT / Bearer / Basic 替换、高危登录与敏感 header/CLI 操作替换、quote-aware 凭据赋值与敏感标志脱敏及 URL 凭据原位脱敏（`python` 源码固定记为 `[python source omitted]`）。
 
 ---

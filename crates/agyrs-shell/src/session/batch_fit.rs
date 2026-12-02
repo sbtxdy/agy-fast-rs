@@ -1,0 +1,523 @@
+//! 4 KiB compact-screen fitting for `exec_batch`: deferred log retention, single-item
+//! head/tail refit, passing-item compaction, and failure-priority tail shrinking.
+
+use crate::exec::ProcessHandle;
+use crate::jobs::JobRegistry;
+use crate::session::foreground_result::{
+    BatchRefitContext, DeferredScreenLog, FIT_SEARCH_TOLERANCE, MIN_FIT_BUDGET, active_streams,
+    binary_search_fit, build_hint_for_log, captured_streams, render_head_tail_streams,
+    stream_channel,
+};
+use crate::session::outcomes::{BatchOutcome, BatchSuccessLogRow, ExecOutcome};
+use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
+use crate::shared::preview::{clip_json_utf8_bytes_tail, json_content_len};
+use serde_json::{Map, Value, json};
+
+const MIN_SINGLE_REFIT_ITEM_BUDGET: usize = 1_024;
+const INLINE_STREAM_KEYS: [&str; 4] = ["stdout", "stdout_tail", "stderr", "stderr_tail"];
+
+/// Fit a completed `exec_batch` outcome within `budget` (4 KiB compact screen) while retaining
+/// `log_id` handles, preserving `failure_summary`/`success_log_summary`, and keeping failing
+/// `stderr` tails readable.
+pub(super) fn fit_batch_to_compact_screen(
+    outcome: &mut BatchOutcome,
+    deferred_entries: &[(usize, DeferredScreenLog)],
+    registry: &JobRegistry,
+    omit_passing_output: bool,
+    budget: usize,
+) -> Value {
+    let initial =
+        serde_json::to_value(&*outcome).expect("BatchOutcome serialization is infallible");
+    if !exceeds_screen_budget(&initial, budget, false) {
+        return initial;
+    }
+
+    // Step 1: Retain log handles for all deferred items and link failure/success summaries.
+    retain_deferred_batch_logs(outcome, deferred_entries, registry, omit_passing_output);
+    let val = serialize_outcome(outcome);
+    let wire_len = compact_wire_len(&val, false);
+    if wire_len <= budget {
+        return val;
+    }
+
+    // Step 1.5: If exactly one item already underwent head+tail screen fitting and refitting it
+    // alone fits the full batch cleanly (e.g. one overflowed item + one short sibling), shrink
+    // that item's head+tail preview in place to preserve per-item read_hint offsets & stderr.
+    if let Some(fitted) =
+        try_single_item_refit(outcome, deferred_entries, registry, budget, wire_len)
+    {
+        return fitted;
+    }
+
+    // Step 2: Compact passing items that already have a retained `log_id` (strip inline
+    // stdout/stderr and redundant per-item `read_hint`, mark `output_omitted: true`).
+    compact_passing_items_with_log(outcome);
+    let val = serialize_outcome(outcome);
+    if compact_wire_len(&val, false) <= budget {
+        return val;
+    }
+
+    // Step 3: Shrink remaining failing/handoff inline streams while preserving `failure_summary`,
+    // `log_id`, and each failure's `stderr` tail.
+    shrink_remaining_items_to_budget(outcome, budget);
+    serialize_outcome(outcome)
+}
+
+fn serialize_outcome(outcome: &BatchOutcome) -> Value {
+    serde_json::to_value(outcome).expect("BatchOutcome serialization is infallible")
+}
+
+fn retain_deferred_batch_logs(
+    outcome: &mut BatchOutcome,
+    deferred_entries: &[(usize, DeferredScreenLog)],
+    registry: &JobRegistry,
+    omit_passing_output: bool,
+) {
+    for (idx, retainer) in deferred_entries {
+        let item = &mut outcome.results[*idx];
+        let keep_omitted_passing_compact = omit_passing_output
+            && item.get("log_id").and_then(Value::as_str).is_some()
+            && item.get("read_hint").is_none()
+            && item.get("stdout").is_none()
+            && item.get("stderr").is_none();
+        if !keep_omitted_passing_compact {
+            retainer.retain_into(registry, item);
+        }
+        if let Some(log_id) = item
+            .get("log_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            if let Some(fail_row) = outcome
+                .failure_summary
+                .iter_mut()
+                .find(|row| row.index == Some(*idx as u64))
+            {
+                fail_row.log_id = Some(log_id);
+            } else if !outcome
+                .success_log_summary
+                .iter()
+                .any(|row| row.index == *idx)
+            {
+                outcome.success_log_summary.push(BatchSuccessLogRow {
+                    index: *idx,
+                    log_id,
+                });
+            }
+        }
+    }
+}
+
+fn try_single_item_refit(
+    outcome: &mut BatchOutcome,
+    deferred_entries: &[(usize, DeferredScreenLog)],
+    registry: &JobRegistry,
+    budget: usize,
+    initial_wire_len: usize,
+) -> Option<Value> {
+    let refittable: Vec<(usize, BatchRefitContext<'_>)> = deferred_entries
+        .iter()
+        .filter_map(|(idx, retainer)| retainer.refit_context().map(|ctx| (*idx, ctx)))
+        .collect();
+    if refittable.len() != 1 {
+        return None;
+    }
+    let (idx, refit_ctx) = &refittable[0];
+    let original = outcome.results[*idx].clone();
+    let cur_item_len = compact_wire_len(&original, false);
+    let mut excess = initial_wire_len.saturating_sub(budget);
+    let mut target_budget = cur_item_len.saturating_sub(excess + 32);
+
+    for _ in 0..2 {
+        if target_budget < MIN_SINGLE_REFIT_ITEM_BUDGET {
+            break;
+        }
+        let mut trial = original.clone();
+        if !refit_item_to_budget(refit_ctx, registry, &mut trial, target_budget) {
+            break;
+        }
+        outcome.results[*idx] = trial;
+        let val = serialize_outcome(outcome);
+        let new_len = compact_wire_len(&val, false);
+        if new_len <= budget {
+            return Some(val);
+        }
+        excess = new_len.saturating_sub(budget);
+        target_budget = target_budget.saturating_sub(excess + 16);
+    }
+    outcome.results[*idx] = original;
+    None
+}
+
+fn refit_item_to_budget(
+    ctx: &BatchRefitContext<'_>,
+    registry: &JobRegistry,
+    target: &mut Value,
+    item_budget: usize,
+) -> bool {
+    let Some(existing_id) = target.get("log_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(log_rec) = registry.get_log(existing_id) else {
+        return false;
+    };
+    let streams = active_streams(ctx.handle.merge_stderr());
+    let max_stream_bytes = streams
+        .iter()
+        .map(|&s| stream_channel(ctx.handle, s).total_bytes())
+        .max()
+        .unwrap_or(0) as usize;
+    let mut hi = max_stream_bytes.min(ctx.preview_budget).saturating_sub(1);
+    if hi < MIN_FIT_BUDGET {
+        return false;
+    }
+
+    let try_cand = |fit_budget: usize| -> Option<(Value, usize)> {
+        let mut cand = target.clone();
+        let obj = cand.as_object_mut()?;
+        let (head_offsets, gap_unread) = render_head_tail_into_map(
+            ctx.handle,
+            streams,
+            fit_budget,
+            ctx.failed,
+            ctx.strip_ansi,
+            obj,
+        );
+        let fallback_streams;
+        let hint_streams: &[&str] = if !gap_unread.is_empty() {
+            gap_unread.as_slice()
+        } else {
+            fallback_streams = captured_streams(ctx.handle);
+            fallback_streams.as_slice()
+        };
+        if ctx.reachable_log_read && !hint_streams.is_empty() {
+            let hint = build_hint_for_log(
+                &log_rec,
+                hint_streams,
+                head_offsets,
+                (None, None),
+                ctx.fit_read_hints,
+                ctx.strip_ansi,
+                ctx.compact_preference,
+            );
+            obj.insert("read_hint".to_string(), json!(hint));
+        }
+        let wire_len = compact_wire_len(&cand, false);
+        (wire_len <= item_budget).then_some((cand, wire_len))
+    };
+
+    let mut lo = MIN_FIT_BUDGET;
+    let Some(best_lo) = try_cand(lo) else {
+        return false;
+    };
+    let est = if hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE {
+        let slack = item_budget.saturating_sub(best_lo.1);
+        let active_count = captured_streams(ctx.handle).len().max(1);
+        Some(
+            (lo + slack / active_count)
+                .saturating_sub(FIT_SEARCH_TOLERANCE)
+                .clamp(lo + 1, hi),
+        )
+    } else {
+        None
+    };
+    let best = binary_search_fit(&mut lo, &mut hi, best_lo, est, try_cand);
+    *target = best.0;
+    true
+}
+
+fn render_head_tail_into_map(
+    handle: &ProcessHandle,
+    streams: &[&'static str],
+    budget: usize,
+    failed: bool,
+    strip_ansi_out: bool,
+    obj: &mut Map<String, Value>,
+) -> ((Option<u64>, Option<u64>), Vec<&'static str>) {
+    let mut temp = ExecOutcome::default();
+    let rendered = render_head_tail_streams(
+        handle,
+        streams,
+        budget,
+        failed,
+        strip_ansi_out,
+        &mut temp,
+        None,
+    );
+    obj.insert("stdout".to_string(), json!(temp.stdout));
+    obj.insert("stderr".to_string(), json!(temp.stderr));
+    for (key, val) in [
+        ("stdout_tail", temp.stdout_tail),
+        ("stderr_tail", temp.stderr_tail),
+    ] {
+        if let Some(text) = val {
+            obj.insert(key.to_string(), json!(text));
+        } else {
+            obj.remove(key);
+        }
+    }
+    if let Some(ov) = rendered.overlap.into_option() {
+        obj.insert("previewOverlap".to_string(), json!(ov));
+    } else {
+        obj.remove("previewOverlap");
+    }
+    if rendered.truncated {
+        obj.insert("truncated".to_string(), json!(true));
+    }
+    (rendered.head_next_offsets, rendered.gap_unread_streams)
+}
+
+fn is_passing_item_with_log(item: &Value) -> bool {
+    item.get("exit_code").and_then(Value::as_i64) == Some(0)
+        && item.get("timed_out").and_then(Value::as_bool) != Some(true)
+        && item.get("kill_failed").and_then(Value::as_bool) != Some(true)
+        && item.get("still_running").and_then(Value::as_bool) != Some(true)
+        && item.get("log_id").and_then(Value::as_str).is_some()
+}
+
+fn compact_passing_items_with_log(outcome: &mut BatchOutcome) {
+    for item in &mut outcome.results {
+        if !is_passing_item_with_log(item) {
+            continue;
+        }
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let had_inline = INLINE_STREAM_KEYS.iter().any(|k| {
+            obj.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        }) || obj.contains_key("read_hint");
+        if !had_inline {
+            continue;
+        }
+        for key in INLINE_STREAM_KEYS {
+            obj.remove(key);
+        }
+        obj.remove("previewOverlap");
+        obj.remove("read_hint");
+        obj.remove("truncated");
+        obj.insert("output_omitted".to_string(), json!(true));
+    }
+}
+
+fn non_empty_str_len(item: &Value, key: &str) -> usize {
+    item.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map_or(0, json_content_len)
+}
+
+fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
+    // Phase 3a: Drop stdout/stdout_tail on items that also have stderr/stderr_tail (largest first).
+    let mut with_both: Vec<(usize, usize)> = outcome
+        .results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let has_stderr =
+                non_empty_str_len(item, "stderr") > 0 || non_empty_str_len(item, "stderr_tail") > 0;
+            let stdout_len =
+                non_empty_str_len(item, "stdout") + non_empty_str_len(item, "stdout_tail");
+            (has_stderr && stdout_len > 0).then_some((i, stdout_len))
+        })
+        .collect();
+    with_both.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (idx, _) in with_both {
+        if let Some(obj) = outcome.results[idx].as_object_mut() {
+            obj.remove("stdout");
+            obj.remove("stdout_tail");
+            drop_overlap_stream(obj, "stdout");
+            obj.insert("truncated".to_string(), json!(true));
+        }
+        if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
+            return;
+        }
+    }
+
+    // Phase 3b: On items with head + tail on the same stream, keep only the tail.
+    for item in &mut outcome.results {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        if obj
+            .get("stderr_tail")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            && obj.remove("stderr").is_some()
+        {
+            drop_overlap_stream(obj, "stderr");
+            changed = true;
+        }
+        if obj
+            .get("stdout_tail")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            && obj.remove("stdout").is_some()
+        {
+            drop_overlap_stream(obj, "stdout");
+            changed = true;
+        }
+        if changed {
+            obj.insert("truncated".to_string(), json!(true));
+        }
+    }
+    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
+        return;
+    }
+
+    // Phase 3c: Measure skeleton (without inline stream text); drop redundant per-item `read_hint`
+    // when items already have `log_id` and skeleton leaves too little room for inline tails.
+    let active_slots = collect_primary_text_slots(&outcome.results);
+    let mut skeleton_len = measure_skeleton_len(outcome);
+    if skeleton_len + active_slots.len() * 48 > budget {
+        for item in &mut outcome.results {
+            if let Some(obj) = item.as_object_mut()
+                && obj.get("log_id").and_then(Value::as_str).is_some()
+            {
+                obj.remove("read_hint");
+            }
+        }
+        skeleton_len = measure_skeleton_len(outcome);
+    }
+
+    let avail = budget.saturating_sub(skeleton_len);
+    if active_slots.is_empty() || avail < active_slots.len() * 24 {
+        for item in &mut outcome.results {
+            clear_inline_streams(item);
+        }
+        return;
+    }
+
+    let usable = avail.saturating_sub(active_slots.len() * 20);
+    let slot_budgets = water_fill_budgets(&active_slots, usable);
+    for ((idx, key, _), slot_cap) in active_slots.iter().zip(slot_budgets) {
+        if let Some(obj) = outcome.results[*idx].as_object_mut() {
+            for other in INLINE_STREAM_KEYS {
+                if other != *key {
+                    obj.remove(other);
+                }
+            }
+            obj.remove("previewOverlap");
+            if let Some(text) = obj.get(*key).and_then(Value::as_str) {
+                let (clipped, did_clip) = clip_json_utf8_bytes_tail(text, slot_cap);
+                if did_clip {
+                    obj.insert((*key).to_string(), json!(clipped));
+                    obj.insert("truncated".to_string(), json!(true));
+                    if obj.get("log_id").and_then(Value::as_str).is_some() {
+                        obj.remove("read_hint");
+                    }
+                }
+            }
+        }
+    }
+
+    // Final bounded safety pass in case key deltas slightly overshoot `budget`.
+    for _ in 0..4 {
+        let cur = compact_wire_len(&serialize_outcome(outcome), false);
+        if cur <= budget {
+            break;
+        }
+        let overshoot = cur - budget;
+        let Some((idx, key, len)) = collect_primary_text_slots(&outcome.results)
+            .into_iter()
+            .max_by_key(|(_, _, l)| *l)
+        else {
+            break;
+        };
+        if let Some(obj) = outcome.results[idx].as_object_mut() {
+            let new_cap = len.saturating_sub(overshoot + 16);
+            if new_cap <= 8 {
+                obj.remove(key);
+            } else if let Some(text) = obj.get(key).and_then(Value::as_str) {
+                let (clipped, _) = clip_json_utf8_bytes_tail(text, new_cap);
+                obj.insert(key.to_string(), json!(clipped));
+            }
+            obj.insert("truncated".to_string(), json!(true));
+        }
+    }
+}
+
+fn drop_overlap_stream(obj: &mut serde_json::Map<String, Value>, stream: &str) {
+    let empty_after = if let Some(ov) = obj.get_mut("previewOverlap").and_then(Value::as_object_mut)
+    {
+        ov.remove(stream);
+        ov.is_empty()
+    } else {
+        false
+    };
+    if empty_after {
+        obj.remove("previewOverlap");
+    }
+}
+
+fn clear_inline_streams(item: &mut Value) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    let mut cleared = false;
+    for key in INLINE_STREAM_KEYS {
+        if obj
+            .remove(key)
+            .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+            .unwrap_or(false)
+        {
+            cleared = true;
+        }
+    }
+    obj.remove("previewOverlap");
+    if cleared {
+        obj.insert("truncated".to_string(), json!(true));
+    }
+}
+
+fn collect_primary_text_slots(results: &[Value]) -> Vec<(usize, &'static str, usize)> {
+    const PRIORITY: [&str; 4] = ["stderr_tail", "stderr", "stdout_tail", "stdout"];
+    let mut slots = Vec::new();
+    for (idx, item) in results.iter().enumerate() {
+        for key in PRIORITY {
+            let len = non_empty_str_len(item, key);
+            if len > 0 {
+                slots.push((idx, key, len));
+                break;
+            }
+        }
+    }
+    slots
+}
+
+fn measure_skeleton_len(outcome: &BatchOutcome) -> usize {
+    let mut clone = outcome.clone();
+    for item in &mut clone.results {
+        if let Some(obj) = item.as_object_mut() {
+            for key in INLINE_STREAM_KEYS {
+                obj.remove(key);
+            }
+            obj.remove("previewOverlap");
+        }
+    }
+    compact_wire_len(&serialize_outcome(&clone), false)
+}
+
+fn water_fill_budgets(slots: &[(usize, &'static str, usize)], total_budget: usize) -> Vec<usize> {
+    let n = slots.len();
+    let mut caps = vec![0usize; n];
+    let mut remaining_budget = total_budget;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| slots[i].2);
+
+    for (pos, &idx) in order.iter().enumerate() {
+        let left = n - pos;
+        let share = remaining_budget / left;
+        let want = slots[idx].2;
+        if want <= share {
+            caps[idx] = want;
+            remaining_budget = remaining_budget.saturating_sub(want);
+        } else {
+            caps[idx] = share;
+            remaining_budget = remaining_budget.saturating_sub(share);
+        }
+    }
+    caps
+}

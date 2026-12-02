@@ -124,7 +124,7 @@ impl McpServer {
             if let Ok(mut st) = self.roots_state.try_lock() {
                 st.default_root = Some(root.clone());
             }
-            let _ = self.roots_tx.send(vec![root]);
+            self.roots_tx.send_replace(vec![root]);
         }
         self
     }
@@ -677,7 +677,7 @@ impl McpServer {
                     })
                     .collect();
                 st.default_root = valid_roots.first().cloned();
-                let _ = self.roots_tx.send(valid_roots);
+                self.roots_tx.send_replace(valid_roots);
             }
         }
         drop(st);

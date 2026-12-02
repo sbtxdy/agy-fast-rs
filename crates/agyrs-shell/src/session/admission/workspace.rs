@@ -48,6 +48,17 @@ pub trait WorkspaceProvider: Send + Sync {
         cancel: CancellationToken,
         shutdown: CancellationToken,
     ) -> WorkspaceFuture<'_>;
+
+    /// Resolve the default workspace using local-only policy (never issuing client `roots/list`),
+    /// while preserving `cwd_required`, `fallback_reason`, and fallback warning deduplication.
+    fn resolve_default_no_roots(
+        &self,
+        timeout: Duration,
+        cancel: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> WorkspaceFuture<'_> {
+        self.resolve_default(timeout, cancel, shutdown)
+    }
 }
 
 /// Simple static workspace provider for one-shot CLI execution and unit tests.
@@ -176,10 +187,12 @@ pub(super) async fn resolve_cwd_stage(
     if ws_budget.is_zero() {
         return Err(ctx.reject_preflight_timeout(ctx.foreground_budget_ms, ctx.elapsed_ms()));
     }
-    let ws = match workspace
-        .resolve_default(ws_budget, cancel.clone(), shutdown.clone())
-        .await
-    {
+    let ws_fut = if ctx.req.no_roots {
+        workspace.resolve_default_no_roots(ws_budget, cancel.clone(), shutdown.clone())
+    } else {
+        workspace.resolve_default(ws_budget, cancel.clone(), shutdown.clone())
+    };
+    let ws = match ws_fut.await {
         Ok(ws) => ws,
         Err(WorkspaceError::Closed) => {
             return Err(

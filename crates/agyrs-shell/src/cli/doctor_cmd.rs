@@ -182,6 +182,15 @@ pub async fn run_file_locks(args: FileLocksArgs) -> Result<i32, String> {
 
 /// CLI entrypoint for `agyrs-shell doctor`.
 pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
+    Ok(emit_diag_output(
+        run_doctor_core(args, CancellationToken::new()).await?,
+    ))
+}
+
+pub(crate) async fn run_doctor_core(
+    args: DoctorArgs,
+    cancel: CancellationToken,
+) -> Result<(String, i32), String> {
     let which_shell = match args.which_shell.as_deref() {
         None => None,
         Some(raw) => match WhichShell::parse(raw) {
@@ -211,12 +220,8 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
         return Err("Use --file-locks by itself with an absolute Windows file path.".to_string());
     }
 
-    let cancel = CancellationToken::new();
-
     if let Some(ref lock_path_raw) = args.file_locks {
-        return Ok(emit_diag_output(
-            run_file_locks_core(lock_path_raw, "doctor --file-locks", args.json, cancel).await?,
-        ));
+        return run_file_locks_core(lock_path_raw, "doctor --file-locks", args.json, cancel).await;
     }
 
     if args.check_wsl {
@@ -225,9 +230,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
                 "Use doctor --check-wsl by itself with optional --cwd and --json.".to_string(),
             );
         }
-        return Ok(emit_diag_output(
-            run_wsl_doctor_core(args.cwd.as_deref(), args.json, cancel).await,
-        ));
+        return Ok(run_wsl_doctor_core(args.cwd.as_deref(), args.json, cancel).await);
     }
 
     if let Some(ref prog) = args.which {
@@ -241,10 +244,9 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
 
     if let Some(p) = port
         && args.which.is_none()
+        && args.cwd.is_none()
     {
-        return Ok(emit_diag_output(
-            run_port_listeners_for_port(p, args.check_excluded, args.json, cancel).await,
-        ));
+        return Ok(run_port_listeners_for_port(p, args.check_excluded, args.json, cancel).await);
     }
 
     let host = diagnose_host(
@@ -265,7 +267,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
     };
 
     let overall_ok = host.ok && port_diag.as_ref().is_none_or(|d| d.ok);
-    if args.json {
+    let out = if args.json {
         let mut val = serde_json::to_value(&host).unwrap_or_else(|_| json!({ "ok": false }));
         if is_compact_default_enabled() {
             val = compact_doctor_value(val);
@@ -291,17 +293,13 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
                 );
             }
         }
-        println!(
-            "{}",
-            serde_json::to_string(&val).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
-        );
+        serde_json::to_string(&val).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
+    } else if let Some(pd) = port_diag {
+        format!("{}\n{}", host.report, pd.report)
     } else {
-        println!("{}", host.report);
-        if let Some(pd) = port_diag {
-            println!("{}", pd.report);
-        }
-    }
-    Ok(if overall_ok { 0 } else { 1 })
+        host.report
+    };
+    Ok((out, if overall_ok { 0 } else { 1 }))
 }
 
 #[cfg(test)]
@@ -459,5 +457,59 @@ mod tests {
             drop(handle);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn doctor_port_with_cwd_runs_host_and_port_while_port_alone_short_circuits() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let my_pid = std::process::id();
+        let dir = std::env::temp_dir();
+
+        // 1. `--port` alone (no `--which`, no `--cwd`) short-circuits to pure port report.
+        let (port_only_out, port_only_code) = run_doctor_core(
+            DoctorArgs {
+                port: Some(port.to_string()),
+                json: true,
+                ..DoctorArgs::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(port_only_code, 0, "port_only_out={port_only_out}");
+        let port_only_val: Value = serde_json::from_str(&port_only_out).unwrap();
+        assert_eq!(port_only_val["port"], json!(port));
+        assert!(port_only_val.get("bash_path").is_none());
+        assert!(port_only_val.get("cwd").is_none());
+
+        // 2. `--port` + `--cwd` runs host diagnostics with `cwd` AND attaches `port_listeners`.
+        let (combined_out, _combined_code) = run_doctor_core(
+            DoctorArgs {
+                port: Some(port.to_string()),
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                json: true,
+                ..DoctorArgs::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let combined_val: Value = serde_json::from_str(&combined_out).unwrap();
+        assert!(
+            combined_val.get("cwd").is_some() || combined_val.get("bash_path").is_some(),
+            "expected host doctor fields alongside --port --cwd, got {combined_out}"
+        );
+        assert!(
+            combined_val["port_listeners"]["listeners"]
+                .as_array()
+                .is_some_and(|rows| rows
+                    .iter()
+                    .any(|row| row["pid"].as_u64() == Some(u64::from(my_pid)))),
+            "expected port_listeners with current pid {my_pid} in {combined_out}"
+        );
+
+        drop(listener);
     }
 }

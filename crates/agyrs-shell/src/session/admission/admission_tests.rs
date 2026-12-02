@@ -13,6 +13,7 @@ fn sample_req(command: &str, cwd: Option<&str>) -> AdmissionRequest {
         audit_id: "audit-test-1".to_string(),
         batch_deadline: None,
         session_id: None,
+        no_roots: false,
     }
 }
 

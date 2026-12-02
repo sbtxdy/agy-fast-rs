@@ -32,6 +32,35 @@ pub fn clip_json_utf8_bytes(text: &str, max_utf8_bytes: usize) -> (String, bool)
     clip_by_weight(text, max_utf8_bytes, json_char_escaped_len)
 }
 
+/// Clip `text` from the front so its JSON-escaped tail (without surrounding quotes) stays within
+/// `max_utf8_bytes`, prepending `...` when clipped.
+pub fn clip_json_utf8_bytes_tail(text: &str, max_utf8_bytes: usize) -> (String, bool) {
+    if json_content_len(text) <= max_utf8_bytes {
+        return (text.to_string(), false);
+    }
+    const ELLIPSIS: &str = "...";
+    let budget = max_utf8_bytes.saturating_sub(ELLIPSIS.len());
+    let mut used = 0usize;
+    let mut start_byte = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let w = json_char_escaped_len(ch);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        start_byte = idx;
+    }
+    let prefix = if max_utf8_bytes >= ELLIPSIS.len() {
+        ELLIPSIS
+    } else {
+        ""
+    };
+    let mut out = String::with_capacity(prefix.len() + (text.len() - start_byte));
+    out.push_str(prefix);
+    out.push_str(&text[start_byte..]);
+    (out, true)
+}
+
 pub fn json_content_len(text: &str) -> usize {
     text.chars().map(json_char_escaped_len).sum()
 }
@@ -61,5 +90,11 @@ mod tests {
         assert!(clipped);
         assert!(json_content_len(&s) <= 8);
         assert!(s.ends_with("..."));
+
+        let (tail, tail_clipped) = clip_json_utf8_bytes_tail("alpha\nbeta\nerror-end\n", 14);
+        assert!(tail_clipped);
+        assert!(json_content_len(&tail) <= 14);
+        assert!(tail.starts_with("..."));
+        assert!(tail.ends_with("error-end\n"));
     }
 }

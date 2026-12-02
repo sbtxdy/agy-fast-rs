@@ -14,7 +14,7 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `src/main.rs` | 极薄入口：在 tokio 初始化前拦截 `__win32-console-break` 自调用助手并调用 `win32::suppress_wer_dialogs`；无参或仅传 `--tools`/`--eager-tools` 进 `mcp::run_stdio_server*`，其余子命令进 `cli::run_cli` |
+| `src/main.rs` | 极薄入口：在 tokio 初始化前拦截 `__win32-console-break` 自调用助手并调用 `win32::suppress_wer_dialogs`；无参或仅传 `--tools`/`--eager-tools`/`--read-only`/`--workspace` 进 `mcp::run_stdio_server*`，`--build-info` 输出构建指纹，其余子命令进 `cli::run_cli` |
 | `src/lib.rs` | 全局 `#![deny(unsafe_code)]` 与 7 层 11 个顶层模块导出根 |
 | `../../skills/agyrs-shell/SKILL.md` | `include_str!` 内嵌于 `src/shared/tools.rs`（`EMBEDDED_SKILL_MD`），供 `prompts/get`（`agyrs-shell-guide`）剥离 YAML frontmatter 后返回 |
 | `assets/wsl-probe.py` | `include_str!` 内嵌于 `src/shared/mod.rs`（`WSL_PROBE_PY`），供 `src/env/wsl.rs`（及经其调用的 `src/diag/wsl_doctor.rs`）探测 WSL 2 发行版与 systemd scope |
@@ -167,6 +167,7 @@
 | `src/session/foreground_result/mod.rs` | 前台完成与移交（保持 `timed_out: false`）结果组装、预览/行过滤渲染、静默提示、失败/崩溃副作用边界与活跃后台作业孤立长 `sleep` 提示，以及委托 `screen_fit` 完成 4 KiB 首屏拟合与延迟留档 |
 | `src/session/foreground_result/screen_fit.rs` | 4 KiB 紧凑首屏头尾预览二分拟合（`fit_outcome_to_compact_screen`）、共享头尾流渲染、延迟留档（`DeferredScreenLog`）与防重放/EOF 偏移计算（`effective_head_end_offset`、`deferred_head_offset`） |
 | `src/session/batch.rs` | `exec_batch` 并行引擎（1–8 项前置校验、共享前台期限、`fail_fast`、`omit_passing_output` 未截断干净成功项仅留 `log_id` 省 `read_hint`、4 KiB 摘要与超屏留档） |
+| `src/session/batch_fit.rs` | `exec_batch` 4 KiB 紧凑首屏拟合（延迟留档、单项头尾重拟合、成功项收口与失败项尾段预算裁剪） |
 | `src/session/validate.rs` | `ExecuteRequest` / `JobStartReady` 类型定义与 `exec`/`job_start`/`exec_batch`/一次性 CLI 共享的前置参数校验与正则预编译 |
 | `src/session/background.rs` | `job_start` 后台作业启动与可选 `ready.text`/`ready.port` 启动就绪观察 |
 | `src/session/foreground_queue.rs` | 前台 FIFO 并发名额获取、出队后 Windows 工作目录复核（未排队且已新鲜校验的本地默认根跳过重复 `check_windows_cwd`）与启动前预算/容量检查 |
@@ -195,7 +196,7 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/cli/mod.rs` | `clap` CLI 解析与路由：顶层 MCP 过滤参数（`--tools`/`--eager-tools` 返回 `CliAction::ServeMcp`）及本地子命令（`exec`/`run`、`schema`、`doctor`、`wsl-doctor`/`wsl_doctor`、`port-listeners`/`port_listeners`、`file-locks`/`file_locks`、`audit`） |
+| `src/cli/mod.rs` | `clap` CLI 解析与路由：顶层 MCP 过滤参数（`--tools`/`--eager-tools`/`--read-only`/`--workspace` 返回 `CliAction::ServeMcp`，`--build-info` 返回构建指纹）及本地子命令（`exec`/`run`、`schema`、`doctor`、`wsl-doctor`/`wsl_doctor`、`port-listeners`/`port_listeners`、`file-locks`/`file_locks`、`audit`） |
 | `src/cli/exec_args.rs` | `exec`/`run` 的 `ExecArgs` 解析、三模式（`--stdin-json`/`-`、位置 JSON、具名参数）互斥校验与 `ExecuteRequest` 组装 |
 | `src/cli/exec_cmd.rs` | 一次性 `exec` 执行管线（支持 `--pretty` 与通过 `output::RawByteTap` 直通 `ExecutionService` 实时落盘 `--log-dir` 原始字节） |
 | `src/cli/schema_cmd.rs` | `agyrs-shell schema [TOOL] [--pretty]` CLI 自省子命令（直读 Tier 0 `shared::schemas`，兼容连字符别名） |
@@ -212,7 +213,7 @@
 | 11 工具公开 MCP 契约、`ToolFilter`、Schema 不变量与字节预算守卫（`tests/contract_snapshot.rs`） | `cargo test --test contract_snapshot` |
 | 按模块跑单测（自动包含外置 `*_tests.rs`） | `cargo test shared::` / `win32::` / `env::` / `output::` / `audit::` / `exec::` / `jobs::` / `diag::` / `session::` / `mcp::` / `cli::` |
 | 全量静态门禁 + 单测 | `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` |
-| 零外部依赖 15 项端到端 MCP 黑盒测试（`tests/shell-blackbox/run.mjs`） | `AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs` |
+| 零外部依赖 17 项端到端 MCP 黑盒测试（`tests/shell-blackbox/run.mjs`） | `AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs` |
 
 ## 4. 高频改动剧本（Common Change Playbooks）
 
@@ -221,7 +222,7 @@
 1. **选项结构与校验（Tier 3 / Tier 4）**：更新 `src/exec/inputs.rs`（`ExecOptions` 字段、默认值与共用边界校验 `validate_common_option_bounds`）；若同时作用于 `log_read`/`job_wait`，同步更新 `src/jobs/service.rs`（`ReadOptions`）与 `src/jobs/read.rs`（`prepare_read` 校验）。
 2. **环境与启动透传（按需，Tier 2–5）**：若选项影响子进程环境或启动行为，同步 `src/env/child_env.rs`、`src/session/admission/mod.rs` 与 `src/exec/runner.rs`。
 3. **前置校验与消费（Tier 4–5）**：在 `src/session/validate.rs` 完成前置校验，并在 `src/session/foreground_result/mod.rs`、`src/session/batch.rs` 及 `src/jobs/read.rs` / `src/jobs/read_pages.rs` 接入渲染。
-4. **MCP Schema 与参数解析（Tier 6）**：更新 `src/mcp/schemas/mod.rs`（11 工具内联 Schema，确保仍无 `$ref`/`anyOf` 且保持 `additionalProperties: false`）与 `src/mcp/schemas/parse.rs`（严格参数解析）。
+4. **MCP Schema 与参数解析（Tier 0 + Tier 6）**：更新 `src/shared/schemas.rs`（11 工具内联 Schema 唯一真源，确保仍无 `$ref`/`anyOf`/`oneOf` 且保持 `additionalProperties: false`；`src/mcp/schemas/mod.rs` 负责具名重导出）与 `src/mcp/schemas/parse.rs`（严格参数解析）。
 5. **定向回归**：`cargo test exec::`、`cargo test jobs::`、`cargo test session::`、`cargo test mcp::` + `cargo test --test architecture --test contract_snapshot`。
 
 ### (b) 新增或修改诊断工具或检查项
@@ -233,7 +234,7 @@
    - 端口/文件锁与共享校验：`src/diag/system_checks.rs`；
    - 新增公共类型/函数统一经 `src/diag/mod.rs` 门面重导出。
 3. **错误码与紧凑呈现（按需，Tier 0）**：新增错误码加进 `src/shared/error_code.rs`；若影响健康态 `doctor` 裁剪或诊断键排序，更新 `src/shared/present.rs`。
-4. **MCP 暴露与取消追踪（Tier 6）**：若新增工具须先同步 `src/shared/tools.rs` 与 `tests/contract_snapshot.rs`；参数 Schema 与解析在 `src/mcp/schemas/mod.rs` 与 `src/mcp/schemas/parse.rs`，调度与 `DiagnosticsTracker` 取消追踪及 `pid_summary`/超时封装在 `src/mcp/server.rs` 与 `src/mcp/responses.rs`。
+4. **MCP 暴露与取消追踪（Tier 0 + Tier 6）**：若新增工具须先同步 `src/shared/tools.rs`、`src/shared/schemas.rs` 与 `tests/contract_snapshot.rs`；参数解析在 `src/mcp/schemas/parse.rs`（经 `src/mcp/schemas/mod.rs` 导出），调度与 `DiagnosticsTracker` 取消追踪及 `pid_summary`/超时封装在 `src/mcp/server.rs` 与 `src/mcp/responses.rs`。
 5. **CLI 入口（按需，Tier 6）**：子命令与参数在 `src/cli/mod.rs`，本地执行与 `--json` 输出在 `src/cli/doctor_cmd.rs`。
 6. **定向回归**：`cargo test diag::`、`cargo test mcp::`、`cargo test cli::` + `cargo test --test architecture --test contract_snapshot`。
 
@@ -243,6 +244,6 @@
 2. **续读页大小与头尾重叠（Tier 2）**：`read_hint` 生成与转义膨胀估算在 `src/output/read_hint.rs`；前台头尾预览与 `preview_overlap` 计算在 `src/output/window_read/preview.rs`。
 3. **各域载荷结构与超屏留档/裁剪（Tier 4–5）**：
    - 作业/日志：`src/jobs/outcomes.rs`、`src/jobs/read.rs`（超屏 `read_hint`）、`src/jobs/list.rs`（4 KiB 列表分页与超屏最小作业摘要回退）；
-   - 会话执行：`src/session/outcomes.rs`、`src/session/foreground_result/mod.rs`、`src/session/foreground_result/screen_fit.rs`（单条 4 KiB 首屏二分拟合与 `DeferredScreenLog` 留档）、`src/session/batch.rs`（批次超屏留档与 `omit_passing_output` 摘要）。
+   - 会话执行：`src/session/outcomes.rs`、`src/session/foreground_result/mod.rs`、`src/session/foreground_result/screen_fit.rs`（单条 4 KiB 首屏二分拟合与 `DeferredScreenLog` 留档）、`src/session/batch.rs` 与 `src/session/batch_fit.rs`（批次超屏留档、4 KiB 紧凑收口与 `omit_passing_output` 摘要）。
 4. **MCP 信封与顶层字段提升（Tier 6）**：`src/mcp/responses.rs`（`compact_text_budget`、`tool_ok_json`、`tool_ok_json_with_pid_summary`、`tool_read_ok_json`、`tool_error_json`）与调用点 `src/mcp/server.rs`。
 5. **定向回归**：`cargo test shared::present`、`cargo test output::read_hint`、`cargo test jobs::`、`cargo test session::`、`cargo test mcp::responses` + `cargo test --test architecture`。

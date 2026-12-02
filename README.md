@@ -39,11 +39,11 @@ A high-performance Rust **dual-engine (MCP + CLI)** AI coding workbench built in
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `exec` / `agyrs-shell exec --stdin-json` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; 1 MiB stdin; automatic foreground-to-background handoff |
+| `exec` / `agyrs-shell exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; 1 MiB stdin; automatic foreground-to-background handoff; CLI supports named flags, positional JSON, or `--stdin-json` |
 | `exec_batch` | 1–8 parallel or sequential commands | Up to 4 concurrent or sequential gates (`concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`) |
 | `log_read` | Snapshot, byte paging & RE2 regex filtering | 64 MiB spill-backed logs, 4 KiB compact screen fit, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
-| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | Native read-only Windows & WSL 2 diagnostics | Also exposed as direct CLI subcommands (`doctor`, `wsl-doctor`, `port-listeners`, `file-locks`, `audit`) |
+| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | Native read-only Windows & WSL 2 diagnostics | Also exposed as direct CLI subcommands (`doctor`, `wsl-doctor`, `port-listeners`, `file-locks`, `audit`, `schema`) |
 
 ## Installation
 
@@ -140,7 +140,7 @@ printf '%s' '{"command":"echo ok"}' | agyrs-shell exec --stdin-json
 
 - **Code engine (`unsafe_code = "forbid"`, zero `#[allow(...)]`)**: `crates/agyrs-core` (L0), `crates/agyrs-verify` (L1), `crates/agyrs-search`, `crates/agyrs-outline`, `crates/agyrs-edits`, `crates/agyrs-analyze`, `crates/agyrs-snapshot`, `crates/agyrs-mcp` (binary `agyrs`).
 - **Windows shell engine (`unsafe_code = "deny"`, `unsafe` quarantined to `src/win32/`, 7-tier DAG)**: `crates/agyrs-shell` (binary `agyrs-shell`, cleanly gated under `#[cfg(windows)]` so Linux/macOS workspace builds succeed with zero Windows deps).
-- **Distribution & SDD**: `plugin/` (manifest, templates, OS routing rules), `skills/` (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`), `scripts/` (Windows/Unix installers), `specs/` (`code/`, `shell/`, `plugin-packaging.md`), `tests/` (code S1–S11 + shell 15-case black-box suites).
+- **Distribution & SDD**: `plugin/` (manifest, templates, OS routing rules), `skills/` (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`), `scripts/` (Windows/Unix installers), `specs/` (`code/`, `shell/`, `plugin-packaging.md`), `tests/` (code S1–S12 + shell 17-case black-box suites).
 
 ## Verification Commands
 

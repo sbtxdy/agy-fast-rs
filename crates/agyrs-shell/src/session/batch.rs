@@ -5,20 +5,19 @@
 use crate::exec::{ExecOptions, Heartbeat, Runtime};
 use crate::output::strip_ansi;
 use crate::session::admission::elapsed_ms_since;
+use crate::session::batch_fit::fit_batch_to_compact_screen;
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::{
     BatchFailureRow, BatchHandoffRow, BatchNotStartedItem, BatchNotStartedRow, BatchOutcome,
-    BatchSuccessLogRow,
 };
 use crate::session::service::{
-    ExecuteRequest, ExecutionService, validate_execute_request_with_cache,
+    BatchItemExecOpts, ExecuteRequest, ExecutionService, validate_execute_request_with_cache,
 };
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
     FOREGROUND_MS, HEARTBEAT_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS,
     MIN_TIMEOUT_MS, QUEUE_FLOOR_MS,
 };
-use crate::shared::present::exceeds_screen_budget;
 use crate::shared::preview::{clip_json_utf8_bytes, clip_utf16};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -303,6 +302,7 @@ struct BatchWorkerShared {
     fail_fast: bool,
     omit_passing_output: bool,
     compact_screen_budget: Option<usize>,
+    allow_roots: bool,
 }
 
 async fn run_batch_worker(shared: Arc<BatchWorkerShared>) {
@@ -361,10 +361,13 @@ async fn run_batch_worker(shared: Arc<BatchWorkerShared>) {
             .svc
             .execute_batch_item(
                 &item.request,
-                item.filter.clone(),
-                shared.batch_deadline,
-                shared.omit_passing_output,
-                shared.compact_screen_budget,
+                BatchItemExecOpts {
+                    filter: item.filter.clone(),
+                    batch_deadline: shared.batch_deadline,
+                    omit_passing_output: shared.omit_passing_output,
+                    compact_screen_budget: shared.compact_screen_budget,
+                    allow_roots: shared.allow_roots,
+                },
                 shared.cancel.clone(),
             )
             .await;
@@ -401,6 +404,14 @@ async fn run_workers_parallel(worker_count: usize, shared: Arc<BatchWorkerShared
     while join_set.join_next().await.is_some() {}
 }
 
+/// Per-call runtime controls for [`run_batch_with_ctx`].
+pub(crate) struct BatchRunCtx<'a> {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) heartbeat: Option<&'a dyn Heartbeat>,
+    pub(crate) compact_screen_budget: Option<usize>,
+    pub(crate) allow_roots: bool,
+}
+
 /// Dispatch pre-validated batch items in parallel within a single shared foreground budget.
 pub async fn run_batch(
     service: &Arc<ExecutionService>,
@@ -410,6 +421,32 @@ pub async fn run_batch(
     heartbeat: Option<&dyn Heartbeat>,
     compact_screen_budget: Option<usize>,
 ) -> Value {
+    run_batch_with_ctx(
+        service,
+        req,
+        items,
+        BatchRunCtx {
+            cancel,
+            heartbeat,
+            compact_screen_budget,
+            allow_roots: true,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn run_batch_with_ctx(
+    service: &Arc<ExecutionService>,
+    req: &BatchRequest,
+    items: &[PreparedBatchItem],
+    ctx: BatchRunCtx<'_>,
+) -> Value {
+    let BatchRunCtx {
+        cancel,
+        heartbeat,
+        compact_screen_budget,
+        allow_roots,
+    } = ctx;
     let started = Instant::now();
     let effective_budget_ms = req
         .foreground_wait_ms
@@ -441,6 +478,7 @@ pub async fn run_batch(
         fail_fast,
         omit_passing_output,
         compact_screen_budget,
+        allow_roots,
     });
 
     let workers_fut = run_workers_parallel(worker_count, shared);
@@ -535,45 +573,16 @@ pub async fn run_batch(
     };
     deferred_entries.sort_by_key(|(idx, _)| *idx);
 
-    if !deferred_entries.is_empty() {
-        let Some(budget) = compact_screen_budget else {
-            return outcome.into_value();
-        };
-        let initial =
-            serde_json::to_value(&outcome).expect("BatchOutcome serialization is infallible");
-        if !exceeds_screen_budget(&initial, budget, false) {
-            return initial;
-        }
-
-        for (idx, retainer) in &deferred_entries {
-            let item = &mut outcome.results[*idx];
-            let keep_omitted_passing_compact = omit_passing_output
-                && item.get("log_id").and_then(Value::as_str).is_some()
-                && item.get("read_hint").is_none()
-                && item.get("stdout").is_none()
-                && item.get("stderr").is_none();
-            if !keep_omitted_passing_compact {
-                retainer.retain_into(service.jobs(), item);
-            }
-            if let Some(log_id) = item
-                .get("log_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            {
-                if let Some(fail_row) = outcome
-                    .failure_summary
-                    .iter_mut()
-                    .find(|row| row.index == Some(*idx as u64))
-                {
-                    fail_row.log_id = Some(log_id);
-                } else {
-                    outcome.success_log_summary.push(BatchSuccessLogRow {
-                        index: *idx,
-                        log_id,
-                    });
-                }
-            }
-        }
+    if !deferred_entries.is_empty()
+        && let Some(budget) = compact_screen_budget
+    {
+        return fit_batch_to_compact_screen(
+            &mut outcome,
+            &deferred_entries,
+            service.jobs(),
+            omit_passing_output,
+            budget,
+        );
     }
 
     outcome.into_value()

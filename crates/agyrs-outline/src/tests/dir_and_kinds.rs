@@ -1,8 +1,12 @@
 //! Unit and integration tests for directory scanning, `view: "names"`, and `kinds` filtering.
 
 use super::{TempWorkspace, block_on};
+use crate::dir_scan::{OutlineTarget, expand_outline_paths_with_caps};
 use crate::tool::run_quick_outline_with_dir_cap;
-use crate::{OutlineRenderMode, OutlineRuntimeConfig, QuickOutlineRequest, run_quick_outline};
+use crate::{
+    OutlineRenderMode, OutlineRuntimeConfig, QuickOutlineRequest, TreeSitterAstAnalyzer,
+    run_quick_outline,
+};
 use agyrs_core::encoding::RequestedEncoding;
 use serde_json::json;
 
@@ -597,4 +601,324 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
         "single oversized section must emit explicit truncation marker:\n{}",
         tight_single.text
     );
+}
+
+#[test]
+fn directory_scan_candidate_cap_is_deterministic_in_dfs_order() {
+    let ws = TempWorkspace::new("dir_scan_deterministic");
+    for sub in ["z", "m", "b", "a"] {
+        for idx in 0..10 {
+            ws.write(
+                &format!("tree/{sub}/f{idx:02}.rs"),
+                &format!("pub fn f_{sub}_{idx:02}() {{}}\n"),
+            );
+        }
+    }
+
+    let expected: Vec<String> = (0..10)
+        .map(|i| format!("tree/a/f{i:02}.rs"))
+        .chain((0..2).map(|i| format!("tree/b/f{i:02}.rs")))
+        .collect();
+    let analyzer = TreeSitterAstAnalyzer;
+
+    for run in 0..20 {
+        let expanded =
+            expand_outline_paths_with_caps(&["tree".to_string()], &ws.dir, &analyzer, 12, 20);
+        assert!(
+            expanded
+                .incomplete_reasons
+                .iter()
+                .any(|r| r.contains("capped at 12 supported files (8+ more omitted)")),
+            "run {run}: expected candidate-cap banner, got {:?}",
+            expanded.incomplete_reasons
+        );
+        let picked: Vec<String> = expanded
+            .targets
+            .into_iter()
+            .filter_map(|t| match t {
+                OutlineTarget::File { rel_display, .. } => Some(rel_display),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            picked, expected,
+            "run {run}: directory candidate cap must stay deterministic in DFS order"
+        );
+    }
+}
+
+#[test]
+fn common_base_dir_survives_mixed_static_targets_in_standard_and_names_views() {
+    let ws = TempWorkspace::new("common_base_mixed_static");
+    ws.write(
+        "packages/workspace-core/src/handlers/alpha.rs",
+        "pub fn alpha_handler() {}\n",
+    );
+    ws.write(
+        "packages/workspace-core/src/handlers/beta.rs",
+        "pub fn beta_handler() {}\n",
+    );
+    ws.write(
+        "packages/workspace-core/src/services/gamma.rs",
+        "pub fn gamma_service() {}\n",
+    );
+    ws.write("packages/workspace-core/src/notes.xyz", "plain text\n");
+    std::fs::create_dir_all(ws.dir.join("empty_sibling")).expect("mkdir empty_sibling");
+
+    let cfg = OutlineRuntimeConfig::default();
+
+    // 1. Standard mode: missing file + unsupported file mixed with 3 deep parsed files.
+    let std_mixed = block_on(run_quick_outline(
+        json!({
+            "paths": [
+                "packages/workspace-core/src/missing.rs",
+                "packages/workspace-core/src/handlers/alpha.rs",
+                "packages/workspace-core/src/notes.xyz",
+                "packages/workspace-core/src/handlers/beta.rs",
+                "packages/workspace-core/src/services/gamma.rs"
+            ]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!std_mixed.is_error, "unexpected error: {}", std_mixed.text);
+    assert!(
+        std_mixed
+            .text
+            .starts_with("[Base: \"packages/workspace-core/src\"]\n"),
+        "expected [Base] prefix despite static entries:\n{}",
+        std_mixed.text
+    );
+    assert!(
+        std_mixed.text.contains("## Outline: handlers/alpha.rs (")
+            && std_mixed.text.contains("## Outline: handlers/beta.rs (")
+            && std_mixed.text.contains("## Outline: services/gamma.rs ("),
+        "expected parsed entries to use folded paths:\n{}",
+        std_mixed.text
+    );
+    assert!(
+        !std_mixed
+            .text
+            .contains("## Outline: packages/workspace-core/src/handlers/alpha.rs"),
+        "parsed path should be folded:\n{}",
+        std_mixed.text
+    );
+    assert!(
+        std_mixed
+            .text
+            .contains("## Outline: packages/workspace-core/src/missing.rs\nERROR:")
+            && std_mixed.text.contains("unsupported file type '.xyz'"),
+        "static entries must remain intact:\n{}",
+        std_mixed.text
+    );
+
+    // 2. Names mode: empty directory mixed with deep directory still folds parsed files.
+    let names_mixed = block_on(run_quick_outline(
+        json!({ "paths": ["empty_sibling", "packages/workspace-core/src"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        !names_mixed.is_error,
+        "unexpected error: {}",
+        names_mixed.text
+    );
+    assert!(
+        names_mixed
+            .text
+            .starts_with("[Base: \"packages/workspace-core/src\"]\n"),
+        "expected [Base] prefix in names view despite empty dir:\n{}",
+        names_mixed.text
+    );
+    assert!(
+        names_mixed
+            .text
+            .contains("## Dir Outline: empty_sibling\n(no supported source files found)"),
+        "empty dir notice must remain intact:\n{}",
+        names_mixed.text
+    );
+    assert!(
+        names_mixed.text.contains("## handlers/alpha.rs (")
+            && names_mixed.text.contains("## handlers/beta.rs (")
+            && names_mixed.text.contains("## services/gamma.rs ("),
+        "expected folded paths in names view:\n{}",
+        names_mixed.text
+    );
+
+    // 3. Only 1 parsed file + 1 static entry must NOT emit [Base].
+    let single_parsed = block_on(run_quick_outline(
+        json!({
+            "paths": [
+                "packages/workspace-core/src/handlers/alpha.rs",
+                "packages/workspace-core/src/missing.rs"
+            ]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!single_parsed.is_error, "{}", single_parsed.text);
+    assert!(
+        !single_parsed.text.contains("[Base:"),
+        "single parsed file must not emit [Base]:\n{}",
+        single_parsed.text
+    );
+    assert!(
+        single_parsed
+            .text
+            .contains("## Outline: packages/workspace-core/src/handlers/alpha.rs ("),
+        "{}",
+        single_parsed.text
+    );
+}
+
+#[test]
+fn kinds_filter_keeps_method_independent_and_lists_available_kinds_on_zero_match() {
+    let ws = TempWorkspace::new("kinds_method_hint");
+    ws.write(
+        "methods_only/svc.go",
+        "package svc\n\ntype Server struct{}\n\nfunc (s *Server) Serve() {}\n",
+    );
+    ws.write(
+        "methods_only/worker.py",
+        "class Worker:\n    def run(self):\n        return 1\n",
+    );
+    ws.write(
+        "methods_only/client.ts",
+        "export class Client {\n  connect() { return true; }\n}\n",
+    );
+    ws.write(
+        "internal_go/svc.go",
+        "package internal\n\ntype svc struct{}\n\nfunc (s *svc) helper() {}\n",
+    );
+    ws.write(
+        "mixed/both.go",
+        "package mixed\n\ntype Runner struct{}\n\nfunc TopLevel() {}\n\nfunc (r *Runner) Execute() {}\n",
+    );
+    ws.write(
+        "mixed/both.py",
+        "def top_func():\n    return 1\n\nclass Handler:\n    def handle(self):\n        return 2\n",
+    );
+    ws.write(
+        "mixed/both.ts",
+        "export function createSvc() {}\nexport class Svc {\n  start() {}\n}\n",
+    );
+
+    let cfg = OutlineRuntimeConfig::default();
+
+    // 1. Go/Python/TS files with only class/struct/method: `kinds: "fn"` must NOT match `method`,
+    //    and empty-match notes must list `available kinds:` containing `method`.
+    for (file, banned_member) in [
+        ("methods_only/svc.go", "Serve"),
+        ("methods_only/worker.py", "run"),
+        ("methods_only/client.ts", "connect"),
+    ] {
+        let out = block_on(run_quick_outline(
+            json!({ "paths": [file], "kinds": "fn" }),
+            &ws.dir,
+            cfg,
+        ));
+        assert!(!out.is_error, "{file}: {}", out.text);
+        assert!(
+            !out.text.contains(banned_member),
+            "{file}: kinds=\"fn\" must keep method independent:\n{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("available kinds:") && out.text.contains("method"),
+            "{file}: expected available kinds hint with method:\n{}",
+            out.text
+        );
+    }
+
+    let names_file_zero = block_on(run_quick_outline(
+        json!({ "paths": ["methods_only/client.ts"], "view": "names", "kinds": "fn" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!names_file_zero.is_error, "{}", names_file_zero.text);
+    assert!(
+        names_file_zero
+            .text
+            .contains("available kinds: class, method"),
+        "expected sorted available kinds in names mode:\n{}",
+        names_file_zero.text
+    );
+
+    // 2. Directory query with `kinds: "fn"` yielding 0 matches across all files lists available kinds
+    //    in both default `names` mode and `view: "standard"`.
+    for view in ["auto", "standard"] {
+        let dir_zero = block_on(run_quick_outline(
+            json!({ "paths": ["methods_only"], "view": view, "kinds": "fn" }),
+            &ws.dir,
+            cfg,
+        ));
+        assert!(!dir_zero.is_error, "view={view}: {}", dir_zero.text);
+        assert!(
+            !dir_zero.text.contains("Serve")
+                && !dir_zero.text.contains("connect")
+                && !dir_zero.text.contains("Worker"),
+            "view={view}: kinds=\"fn\" must not match class/method:\n{}",
+            dir_zero.text
+        );
+        assert!(
+            dir_zero
+                .text
+                .contains("0 matching symbols across 3 files in directory")
+                && dir_zero
+                    .text
+                    .contains("available kinds: class, method, struct"),
+            "view={view}: expected directory available kinds hint:\n{}",
+            dir_zero.text
+        );
+    }
+
+    // Internal-only directory with default exportedOnly auto-fallback still surfaces `method`,
+    // while explicit `exportedOnly: true` does not falsely advertise unexported kinds.
+    let internal_dir_zero = block_on(run_quick_outline(
+        json!({ "paths": ["internal_go"], "kinds": "fn" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!internal_dir_zero.is_error, "{}", internal_dir_zero.text);
+    assert!(
+        internal_dir_zero
+            .text
+            .contains("available kinds: method, struct"),
+        "internal dir auto-fallback should report queryable kinds:\n{}",
+        internal_dir_zero.text
+    );
+
+    let strict_exp_zero = block_on(run_quick_outline(
+        json!({ "paths": ["internal_go/svc.go"], "kinds": "fn", "exportedOnly": true }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!strict_exp_zero.is_error, "{}", strict_exp_zero.text);
+    assert!(
+        !strict_exp_zero.text.contains("available kinds:"),
+        "explicit exportedOnly=true with 0 exported symbols must not list unexported kinds:\n{}",
+        strict_exp_zero.text
+    );
+
+    // 3. `kinds: "fn,method"` returns both top-level functions and methods across Go/Python/TS.
+    let both_out = block_on(run_quick_outline(
+        json!({ "paths": ["mixed"], "kinds": "fn,method" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!both_out.is_error, "{}", both_out.text);
+    for expected in [
+        "TopLevel",
+        "Execute",
+        "top_func",
+        "Handler.handle",
+        "createSvc",
+        "Svc.start",
+    ] {
+        assert!(
+            both_out.text.contains(expected),
+            "expected {expected} for kinds=\"fn,method\":\n{}",
+            both_out.text
+        );
+    }
 }

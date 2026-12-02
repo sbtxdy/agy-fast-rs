@@ -9,8 +9,9 @@ use agyrs_core::budget::{clamp_output_to_bytes, slice_safe_chars, slice_utf8_byt
 use agyrs_core::limits::MIN_VERIFY_MAX_CHARS;
 use agyrs_core::process::{
     ExecOutput, exec_binary_async, find_windows_git_bash, windows_git_bash_path_env,
+    windows_refreshed_path_env,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Capture up to 8 MiB per stream so 2+ MB noisy build/test logs are preserved in full
@@ -77,33 +78,41 @@ pub fn detect_watch_mode_hint(command: &str) -> Option<&'static str> {
     None
 }
 
-pub async fn execute_verify_shell(
+fn build_verify_shell_invocation<H, B, R>(
     command: &str,
-    cwd: &Path,
-    timeout_ms: u64,
-) -> (ExecOutput, u128) {
-    let started = Instant::now();
-    let mut env_pairs: Vec<(&str, &str)> = Vec::new();
-    if !has_env_ci("CI") {
-        env_pairs.push(("CI", "1"));
+    is_windows: bool,
+    has_env: H,
+    windows_bash: Option<PathBuf>,
+    bash_path_env: B,
+    refreshed_path_env: R,
+) -> (String, Vec<String>, Vec<(&'static str, String)>)
+where
+    H: Fn(&str) -> bool,
+    B: FnOnce(&Path) -> Option<String>,
+    R: FnOnce() -> Option<String>,
+{
+    let mut env_pairs: Vec<(&'static str, String)> = Vec::new();
+    if !has_env("CI") {
+        env_pairs.push(("CI", "1".to_string()));
     }
-    if !has_env_ci("NO_COLOR") {
-        env_pairs.push(("NO_COLOR", "1"));
+    if !has_env("NO_COLOR") {
+        env_pairs.push(("NO_COLOR", "1".to_string()));
     }
 
     let mut augmented_path: Option<String> = None;
-    let (program, args) = if cfg!(windows) {
-        if let Some(bash_path) = find_windows_git_bash() {
-            env_pairs.push(("MSYS_NO_PATHCONV", "1"));
-            if !has_env_ci("PYTHONUTF8") {
-                env_pairs.push(("PYTHONUTF8", "1"));
-            }
-            augmented_path = windows_git_bash_path_env(&bash_path);
+    let (program, args) = if is_windows {
+        if !has_env("PYTHONUTF8") {
+            env_pairs.push(("PYTHONUTF8", "1".to_string()));
+        }
+        if let Some(bash_path) = windows_bash {
+            env_pairs.push(("MSYS_NO_PATHCONV", "1".to_string()));
+            augmented_path = bash_path_env(&bash_path);
             (
                 bash_path.to_string_lossy().into_owned(),
                 vec!["-c".to_string(), "--".to_string(), command.to_string()],
             )
         } else {
+            augmented_path = refreshed_path_env();
             (
                 "cmd.exe".to_string(),
                 vec![
@@ -120,9 +129,31 @@ pub async fn execute_verify_shell(
             vec!["-c".to_string(), "--".to_string(), command.to_string()],
         )
     };
-    if let Some(ref path_val) = augmented_path {
-        env_pairs.push(("PATH", path_val.as_str()));
+    if let Some(path_val) = augmented_path {
+        env_pairs.push(("PATH", path_val));
     }
+    (program, args, env_pairs)
+}
+
+pub async fn execute_verify_shell(
+    command: &str,
+    cwd: &Path,
+    timeout_ms: u64,
+) -> (ExecOutput, u128) {
+    let started = Instant::now();
+    let (program, args, owned_env) = build_verify_shell_invocation(
+        command,
+        cfg!(windows),
+        has_env_ci,
+        if cfg!(windows) {
+            find_windows_git_bash()
+        } else {
+            None
+        },
+        windows_git_bash_path_env,
+        windows_refreshed_path_env,
+    );
+    let env_pairs: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
     let res = exec_binary_async(
         &program,
@@ -309,6 +340,73 @@ mod tests {
         assert!(
             !combined.contains("invalid option") && !combined.contains("illegal option"),
             "shell must pass `--` before command so leading `-` is never parsed as shell option: {combined}"
+        );
+    }
+
+    #[test]
+    fn verify_shell_invocation_sets_pythonutf8_and_refreshed_path_on_windows_branches() {
+        // 1. Windows Git Bash branch injects CI, NO_COLOR, PYTHONUTF8, MSYS_NO_PATHCONV, and PATH.
+        let (prog_bash, args_bash, env_bash) = build_verify_shell_invocation(
+            "pytest -q",
+            true,
+            |_| false,
+            Some(PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe")),
+            |_| Some(r"C:\proc;C:\reg;C:\Program Files\Git\usr\bin".to_string()),
+            || Some(r"C:\should_not_use".to_string()),
+        );
+        assert_eq!(prog_bash, r"C:\Program Files\Git\usr\bin\bash.exe");
+        assert_eq!(args_bash, vec!["-c", "--", "pytest -q"]);
+        assert!(env_bash.contains(&("CI", "1".to_string())));
+        assert!(env_bash.contains(&("NO_COLOR", "1".to_string())));
+        assert!(env_bash.contains(&("PYTHONUTF8", "1".to_string())));
+        assert!(env_bash.contains(&("MSYS_NO_PATHCONV", "1".to_string())));
+        assert!(env_bash.contains(&(
+            "PATH",
+            r"C:\proc;C:\reg;C:\Program Files\Git\usr\bin".to_string()
+        )));
+
+        // 2. Windows cmd.exe fallback injects PYTHONUTF8 and refreshed registry PATH (no MSYS_NO_PATHCONV).
+        let (prog_cmd, args_cmd, env_cmd) = build_verify_shell_invocation(
+            "python -c \"print(1)\"",
+            true,
+            |k| k.eq_ignore_ascii_case("CI"),
+            None,
+            |_| Some(r"C:\unused".to_string()),
+            || Some(r"C:\proc;C:\reg".to_string()),
+        );
+        assert_eq!(prog_cmd, "cmd.exe");
+        assert_eq!(args_cmd, vec!["/d", "/s", "/c", "python -c \"print(1)\""]);
+        assert!(!env_cmd.iter().any(|(k, _)| *k == "CI"));
+        assert!(env_cmd.contains(&("NO_COLOR", "1".to_string())));
+        assert!(env_cmd.contains(&("PYTHONUTF8", "1".to_string())));
+        assert!(!env_cmd.iter().any(|(k, _)| *k == "MSYS_NO_PATHCONV"));
+        assert!(env_cmd.contains(&("PATH", r"C:\proc;C:\reg".to_string())));
+
+        // 3. Respects existing PYTHONUTF8 env var on Windows and skips Windows-only env on Unix.
+        let (_, _, env_keep_py) = build_verify_shell_invocation(
+            "echo hi",
+            true,
+            |k| k.eq_ignore_ascii_case("PYTHONUTF8"),
+            None,
+            |_| None,
+            || None,
+        );
+        assert!(!env_keep_py.iter().any(|(k, _)| *k == "PYTHONUTF8"));
+
+        let (prog_unix, args_unix, env_unix) = build_verify_shell_invocation(
+            "echo hi",
+            false,
+            |_| false,
+            None,
+            |_| None,
+            || Some("unused".to_string()),
+        );
+        assert_eq!(prog_unix, "sh");
+        assert_eq!(args_unix, vec!["-c", "--", "echo hi"]);
+        assert!(
+            !env_unix
+                .iter()
+                .any(|(k, _)| *k == "PYTHONUTF8" || *k == "PATH")
         );
     }
 }

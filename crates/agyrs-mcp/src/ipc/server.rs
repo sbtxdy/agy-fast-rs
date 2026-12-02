@@ -131,13 +131,21 @@ fn is_safe_initial_root(dir: &Path, plugin_root: Option<&Path>) -> bool {
     true
 }
 
-fn collect_initial_roots(options: &IpcServerOptions) -> Vec<String> {
+fn format_existing_roots(roots: &[PathBuf]) -> Vec<String> {
+    roots
+        .iter()
+        .filter(|p| p.is_dir())
+        .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
+        .collect()
+}
+
+fn collect_initial_roots(options: &IpcServerOptions, server_roots: &[PathBuf]) -> Vec<String> {
     if let Some(explicit) = &options.initial_roots {
-        return explicit
-            .iter()
-            .filter(|p| p.is_dir())
-            .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
-            .collect();
+        return format_existing_roots(explicit);
+    }
+    let from_server = format_existing_roots(server_roots);
+    if !from_server.is_empty() {
+        return from_server;
     }
     if let Ok(cwd) = std::env::current_dir()
         && is_safe_initial_root(&cwd, options.plugin_root.as_deref())
@@ -189,7 +197,11 @@ pub async fn start_ipc_server_with_options(
     let pid = std::process::id();
     let discovery_path = runtime_dir.join(format!("session-{pid}.json"));
     let created_at_ms = now_unix_ms();
-    let initial_roots = collect_initial_roots(&options);
+    let roots_rx = server.subscribe_roots();
+    let initial_roots = {
+        let server_roots = roots_rx.borrow();
+        collect_initial_roots(&options, &server_roots)
+    };
 
     #[cfg(windows)]
     let (endpoint, first_pipe) = {
@@ -236,7 +248,7 @@ pub async fn start_ipc_server_with_options(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
     let ctx = AcceptLoopContext {
-        roots_rx: server.subscribe_roots(),
+        roots_rx,
         server,
         token: Arc::from(token.as_str()),
         sem: Arc::clone(&sem),
@@ -269,11 +281,7 @@ pub async fn start_ipc_server_with_options(
 
 fn update_discovery_roots(ctx: &mut AcceptLoopContext) {
     let latest = ctx.roots_rx.borrow_and_update().clone();
-    let formatted: Vec<String> = latest
-        .iter()
-        .filter(|p| p.is_dir())
-        .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
-        .collect();
+    let formatted = format_existing_roots(&latest);
     if ctx.record.roots != formatted {
         ctx.record.roots = formatted;
         let _ = write_discovery_file_atomic(&ctx.discovery_path, &ctx.record);

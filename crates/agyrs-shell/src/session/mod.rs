@@ -5,6 +5,7 @@
 mod admission;
 mod background;
 mod batch;
+mod batch_fit;
 mod foreground;
 mod foreground_queue;
 mod foreground_result;

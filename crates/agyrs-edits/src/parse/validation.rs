@@ -14,7 +14,7 @@ use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, FileEditInput, MAX_EDITS_PER_CALL, PreparedBatch,
     SyntaxCheckMode, VerifySpec,
 };
-use agyrs_core::args::{parse_clamped_usize, parse_optional_bool, with_validation_example};
+use agyrs_core::args::{parse_optional_bool, with_validation_example};
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
@@ -60,7 +60,7 @@ fn format_validation_errors_with_example(errors: &[String], max_bytes: usize) ->
     example_error_result(&formatted, max_bytes)
 }
 
-fn parse_positive_timeout_sec(val: &Value, field: &str) -> Result<u64, String> {
+fn parse_positive_u64(val: &Value, field: &str) -> Result<u64, String> {
     if let Value::Number(n) = val {
         if let Some(u) = n.as_u64()
             && u >= 1
@@ -88,6 +88,7 @@ struct TopLevelOptions {
     rollback_on_verify_fail: bool,
     syntax_check: SyntaxCheckMode,
     verify_timeout_sec: Option<u64>,
+    max_verify_chars: Option<usize>,
 }
 
 fn validate_top_level_options(
@@ -127,8 +128,24 @@ fn validate_top_level_options(
     };
     let verify_timeout_sec = match obj.get("verifyTimeoutSec") {
         None | Some(Value::Null) => None,
-        Some(v) => match parse_positive_timeout_sec(v, "verifyTimeoutSec") {
+        Some(v) => match parse_positive_u64(v, "verifyTimeoutSec") {
             Ok(secs) => Some(secs),
+            Err(err) => {
+                errors.push(err);
+                None
+            }
+        },
+    };
+    let verify_chars_upper = compute_max_verify_chars_upper(max_bytes);
+    let verify_chars_min = MIN_VERIFY_MAX_CHARS.min(verify_chars_upper);
+    let max_verify_chars = match obj.get("maxVerifyChars") {
+        None | Some(Value::Null) => None,
+        Some(v) => match parse_positive_u64(v, "maxVerifyChars") {
+            Ok(raw) => Some(
+                usize::try_from(raw)
+                    .unwrap_or(usize::MAX)
+                    .clamp(verify_chars_min, verify_chars_upper),
+            ),
             Err(err) => {
                 errors.push(err);
                 None
@@ -151,24 +168,46 @@ fn validate_top_level_options(
         rollback_on_verify_fail,
         syntax_check,
         verify_timeout_sec,
+        max_verify_chars,
     })
+}
+
+fn parse_top_verify_cwd(
+    obj: &Map<String, Value>,
+    max_bytes: usize,
+) -> Result<Option<String>, ToolOutput> {
+    match obj.get("verifyCwd") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        Some(Value::String(_)) => Err(example_error_result(
+            "Validation failed (0 files modified) [effects: none]:\n- 'verifyCwd' must be a non-empty string (omit or pass null to use workspace cwd).",
+            max_bytes,
+        )),
+        Some(_) => Err(example_error_result(
+            "Validation failed (0 files modified) [effects: none]:\n- 'verifyCwd' must be a non-empty string.",
+            max_bytes,
+        )),
+    }
 }
 
 fn parse_verify_spec_json(
     obj: &Map<String, Value>,
     max_bytes: usize,
 ) -> Result<Option<VerifySpec>, ToolOutput> {
-    match obj.get("verify") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- 'verify' must be a non-empty command string (omit or pass null to skip).",
-            max_bytes,
-        )),
-        Some(Value::String(s)) => Ok(Some(VerifySpec {
+    let top_verify_cwd = parse_top_verify_cwd(obj, max_bytes)?;
+    let parsed = match obj.get("verify") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            return Err(example_error_result(
+                "Validation failed (0 files modified) [effects: none]:\n- 'verify' must be a non-empty command string (omit or pass null to skip).",
+                max_bytes,
+            ));
+        }
+        Some(Value::String(s)) => Some(VerifySpec {
             command: s.clone(),
             cwd: None,
             timeout_sec: None,
-        })),
+        }),
         Some(Value::Object(map)) => {
             let unknown = collect_unknown_key_errors(map, VERIFY_SPEC_KEYS, &[], &[], "verify.");
             if !unknown.is_empty() {
@@ -201,7 +240,7 @@ fn parse_verify_spec_json(
             };
             let timeout_sec = match map.get("timeoutSec") {
                 None | Some(Value::Null) => None,
-                Some(v) => match parse_positive_timeout_sec(v, "verify.timeoutSec") {
+                Some(v) => match parse_positive_u64(v, "verify.timeoutSec") {
                     Ok(secs) => Some(secs),
                     Err(err) => {
                         return Err(example_error_result(
@@ -213,16 +252,39 @@ fn parse_verify_spec_json(
                     }
                 },
             };
-            Ok(Some(VerifySpec {
+            Some(VerifySpec {
                 command: cmd,
                 cwd,
                 timeout_sec,
-            }))
+            })
         }
-        Some(_) => Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- 'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
+        Some(_) => {
+            return Err(example_error_result(
+                "Validation failed (0 files modified) [effects: none]:\n- 'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
+                max_bytes,
+            ));
+        }
+    };
+
+    match (parsed, top_verify_cwd) {
+        (None, Some(_)) => Err(example_error_result(
+            "Validation failed (0 files modified) [effects: none]:\n- 'verifyCwd' requires 'verify'.",
             max_bytes,
         )),
+        (Some(mut spec), Some(top_cwd)) => {
+            if let Some(ref nested_cwd) = spec.cwd {
+                if nested_cwd != &top_cwd {
+                    return Err(example_error_result(
+                        "Validation failed (0 files modified) [effects: none]:\n- Conflicting 'verifyCwd' and 'verify.cwd' values (omit legacy 'verify.cwd' or pass matching paths).",
+                        max_bytes,
+                    ));
+                }
+            } else {
+                spec.cwd = Some(top_cwd);
+            }
+            Ok(Some(spec))
+        }
+        (spec, None) => Ok(spec),
     }
 }
 
@@ -288,16 +350,6 @@ pub fn parse_apply_edits_from_json(
         ));
     }
 
-    let verify_chars_upper = compute_max_verify_chars_upper(max_bytes);
-    let max_verify_chars = obj.get("maxVerifyChars").filter(|v| !v.is_null()).map(|v| {
-        parse_clamped_usize(
-            Some(v),
-            MIN_VERIFY_MAX_CHARS.min(verify_chars_upper),
-            verify_chars_upper,
-            DEFAULT_VERIFY_MAX_CHARS.min(verify_chars_upper),
-        )
-    });
-
     Ok(ApplyEditsRequest {
         edits,
         dry_run: opts.dry_run,
@@ -307,7 +359,7 @@ pub fn parse_apply_edits_from_json(
         rollback_on_verify_fail: opts.rollback_on_verify_fail,
         verify,
         verify_timeout_sec: opts.verify_timeout_sec,
-        max_verify_chars,
+        max_verify_chars: opts.max_verify_chars,
     })
 }
 
@@ -433,6 +485,12 @@ pub(crate) fn prepare_request_batch(
     if request.verify.as_ref().and_then(|v| v.timeout_sec) == Some(0) {
         return Err(example_error_result(
             "Validation failed (0 files modified) [effects: none]:\n- Invalid 'verify.timeoutSec': 0 (must be an integer >= 1)",
+            max_bytes,
+        ));
+    }
+    if request.max_verify_chars == Some(0) {
+        return Err(example_error_result(
+            "Validation failed (0 files modified) [effects: none]:\n- Invalid 'maxVerifyChars': 0 (must be an integer >= 1)",
             max_bytes,
         ));
     }

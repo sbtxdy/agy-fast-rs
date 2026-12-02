@@ -10,7 +10,7 @@
 
 - **11 工具公开契约与精简字节预算**（由 `crates/agyrs-shell/tests/contract_snapshot.rs` 锁定）：精确暴露 `11` 个工具，默认仅 `3` 个高频工具（`exec`、`exec_batch`、`log_read`）标记预加载；序列化 Schema 体积严格受 `MAX_EAGER_SCHEMA_BYTES = 8,500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16,500` 守卫。
 - **按需裁剪、只读模式与懒加载开关**：支持顶层启动参数 `--tools <csv>`、`--eager-tools <csv|none>`、`--read-only` 与 `--workspace <DIR>`；11 个工具均输出完整 4-hint `ToolAnnotations`；`--read-only` 仅暴露 7 个 `readOnlyHint: true` 工具（移除 `exec`/`exec_batch`/`job_start`/`job_kill`），与 `--tools` 交集为空时报错退出；未开启工具既不出现在 `tools/list`，调用时也在 `tools/call` 入口直接返回 `-32602` 拦截；`--eager-tools none` 可彻底移除所有 `_meta["anthropic/alwaysLoad"]`；非法工具名、空段或与 CLI 子命令混用均以退出码 `1` 报错退出。
-- **双纪元 MCP `2026-07-28` 协议**：保持 2025-era `initialize` 与既有返回零破坏，同时支持 MCP `2026-07-28` 的 `server/discover`、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]` 解析与未知版本 `-32022`（附 `data: { supported, requested }`）、`resultType: "complete"` 与 `ttlMs`/`cacheScope` 缓存语义（动态会话日志与 `resources/list` 标记 `"private"` + `ttlMs: 0`，静态工具/提示词/内嵌技能标记 `"public"`）；`2026-07-28` 模式下禁止反向发起 `roots/list`，改由 `--workspace <DIR>` / `AGYRS_SHELL_DEFAULT_CWD` 提供默认目录。
+- **双纪元 MCP `2026-07-28` 协议**：保持 2025-era `initialize` 与既有返回零破坏，同时支持 MCP `2026-07-28` 的 `server/discover`、无状态每请求 `_meta["io.modelcontextprotocol/protocolVersion"]` 解析与未知版本 `-32022`（附 `data: { supported, requested }`）、`resultType: "complete"` 与 `ttlMs`/`cacheScope` 缓存语义（动态会话日志与 `resources/list` 标记 `"private"` + `ttlMs: 0`，静态工具/提示词/内嵌技能标记 `"public"`）；`2026-07-28` 模式下（含无状态 `_meta`、省略或相对 `cwd` 及 `exec_batch` 单项相对 `cwd`）禁止反向发起 `roots/list`，并完整保留 `AGYRS_SHELL_REQUIRE_CWD=1`、`--workspace <DIR>`、`AGYRS_SHELL_DEFAULT_CWD` 与回退告警去重语义。
 - **中立与出口可达握手指引**：`INSTRUCTIONS` 仅客观说明 Windows 多运行时与诊断能力，不包含“覆盖/劫持客户端默认 shell”类指令，避免插件内多服务路由冲突；当 `--tools` 隐藏部分或全部诊断 MCP 工具时，`instructions_for` 与 `ReachableExits` 自动将握手指引和运行时故障 `hint` 路由至始终可达的 `agyrs-shell doctor|wsl-doctor|port-listeners|file-locks --json` CLI 出口。
 - **构建指纹自省**：支持顶层 `--build-info` 输出与 `agyrs --build-info` 同构的编译期来源 JSON（`name`/`version`/`git_sha`/`git_dirty`/`profile`/`target`），保持 `--version` 纯 semver 格式零破坏。
 - **协议帧与一次性输入上限**：MCP 入站单条 NDJSON 帧与 CLI `exec --stdin-json` 输入硬上限均为 `16 MiB`；超限帧返回 JSON-RPC `-32600` 并无缝恢复解析下一帧，不崩溃断连。
@@ -20,7 +20,7 @@
 
 1. **MCP 握手、按需过滤与实时协同**：客户端无参或带 `--tools`/`--eager-tools` 拉起 `agyrs-shell.exe` 走 stdio NDJSON JSON-RPC 2.0，支持并发请求、`prompts/get` 获取内嵌使用指南 `agyrs-shell-guide`、反向 `roots/list` 获取工作区、节流进度心跳与取消转后台（经 `job_list` 找回）。
 2. **严格入参防错**：所有工具在占用并发槽前完成参数校验；允许可选字段传 JSON `null`，严格拒绝未知字段、已下线字段（`request_id`、`compact_mode`）、非法类型、越界数值及退役工具名（`job_output`、`request_status`），统一返回 `-32602` 错误文本。
-3. **一次性终端执行、Schema 自省、本地诊断与审计**：`exec` 支持三种严格互斥入参模式（`--stdin-json`/`-`、位置 JSON 参数、具名标志 `--command`/`--shell`/`--cwd` 等，及 `--pretty` 美化输出）复用与 MCP 一致的执行引擎并支持 `--log-dir` 全量落盘；`schema [TOOL] [--pretty]` 直读 Tier 0 `src/shared/schemas.rs` 输出单源内联 Schema；本地子命令支持 `doctor`、`wsl-doctor`、`port-listeners`、`file-locks` 与 `audit`（含 `audit clean`）。
+3. **一次性终端执行、Schema 自省、本地诊断与审计**：`exec` 支持三种严格互斥入参模式（`--stdin-json`/`-`、位置 JSON 参数、具名标志 `--command`/`--shell`/`--cwd`/`--tail-bytes`/`--stdout-encoding`/`--stderr-encoding` 等，及 `--pretty` 美化输出）复用与 MCP 一致的执行引擎并支持 `--log-dir` 全量落盘；`schema [TOOL] [--pretty]` 直读 Tier 0 `src/shared/schemas.rs` 输出单源内联 Schema；本地子命令支持 `doctor`（含 `--port` + `--cwd` 同时执行宿主体检与端口查询）、`wsl-doctor`、`port-listeners`、`file-locks` 与 `audit`（含 `audit clean`）。
 4. **只读 MCP `resources` 暴露**：通过 `resources/list`、`resources/templates/list` 与 `resources/read` 提供内嵌 `skill://agyrs-shell/SKILL.md`（含 `size` 与 `_meta.sha256`）及模板 `agyrs-shell://logs/{id}`（仅限会话内句柄、支持 `stream`/`offset`/`limit` 且严格封顶 `1 MiB`）。
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
@@ -29,6 +29,7 @@
   - `locks_public_11_tool_mcp_contract`（`cargo test -p agyrs-shell --test contract_snapshot`）
   - `mcp::schemas::tests::tool_definitions_cover_exactly_11_closed_inline_tools_with_three_eager`
   - `mcp::schemas::tests::tool_definitions_for_applies_subset_and_eager_override`
+  - `shared::schemas::tests::looks_up_all_canonical_tool_definitions_by_name`
   - `shared::tools::tests::tool_filter_parses_subsets_eager_none_and_rejects_invalid`
   - `shared::tools::tests::reachable_exits_and_instructions_track_tool_filter_subsets`
   - `exec::failure_hint::tests::routes_failure_hints_to_cli_exits_when_mcp_diag_tools_are_hidden`
@@ -53,15 +54,17 @@
   - `mcp::workspace::tests::collects_ready_later_root_when_earlier_root_stalls_past_deadline`
   - `mcp::server::tests::roots_list_changed_capability_controls_workspace_cache_ttl`
   - `tests/shell-blackbox/run.mjs`（Case 9）
-- [x] **CLI 子命令解析（含 `schema`、`--tools`/`--eager-tools` 与拒绝已下线 `init`/`uninstall`/`update`）、一次性 `exec` 三模式互斥（`--stdin-json`/`-`/位置 JSON/具名参数 + `--pretty`）与 `--log-dir` 全量落盘**：
+- [x] **CLI 子命令解析（含 `schema`、`--tools`/`--eager-tools`、`doctor --port --cwd` 与拒绝已下线 `init`/`uninstall`/`update`）、一次性 `exec` 三模式互斥（`--stdin-json`/`-`/位置 JSON/具名参数含 `--tail-bytes`/`--stdout-encoding`/`--stderr-encoding` + `--pretty`）与 `--log-dir` 全量落盘**：
   - `cli::tests::parses_all_subcommands_aliases_version_and_mcp_filter_flags`
   - `cli::tests::run_cli_routes_mcp_tool_filter_and_rejects_invalid_combinations`
+  - `cli::doctor_cmd::tests::doctor_port_with_cwd_runs_host_and_port_while_port_alone_short_circuits`
   - `cli::schema_cmd::tests::renders_all_tools_compact_and_pretty`
   - `cli::schema_cmd::tests::resolves_canonical_names_and_hyphenated_aliases`
   - `cli::schema_cmd::tests::rejects_unknown_tool_name_listing_all_11_valid_tools`
   - `cli::exec_args::tests::named_args_build_exact_equivalent_execute_request_to_json`
   - `cli::exec_args::tests::rejects_missing_mode_mutual_exclusion_conflicts_and_invalid_values`
   - `cli::exec_cmd::tests::real_bash_exec_all_three_input_modes_pretty_and_options_match`
+  - `cli::exec_cmd::tests::real_git_bash_named_flags_tail_bytes_and_per_stream_encodings`
   - `cli::exec_cmd::tests::real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir`
   - `cli::exec_cmd::tests::rejects_missing_flag_unknown_fields_oversized_and_blank_log_dir`
   - `cli::audit_cmd::tests::audit_query_jsonl_filters_id_miss_and_clean`
@@ -70,8 +73,10 @@
   - `mcp::resources::tests::parses_valid_and_invalid_log_queries_and_validates_ids`
   - `mcp::server::tests::resources_expose_embedded_skill_and_bounded_session_logs_with_strict_error_codes`
   - `tests/shell-blackbox/run.mjs`（Case 17）
-- [x] **双纪元 MCP `2026-07-28`（`server/discover`、无状态 `_meta`、`-32022`、缓存标注与 `--workspace` 零 `roots/list`）**：
+- [x] **双纪元 MCP `2026-07-28`（`server/discover`、无状态 `_meta`、`-32022`、缓存标注、`AGYRS_SHELL_REQUIRE_CWD` 守卫与 `--workspace` 零 `roots/list`）**：
+  - `mcp::workspace::tests::no_roots_resolution_enforces_cwd_required_and_deduplicates_fallback_warning`
   - `mcp::server::tests::mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots`
+  - `mcp::server::tests::modern_2026_enforces_require_cwd_and_never_emits_roots_list_across_stateless_and_relative_cwd`
 - [x] **一次性 CLI 收到真实 `Ctrl-C`（`SIGINT`）清理整树并返回退出码 `130`**：
   - `tests/shell-blackbox/run.mjs`（Case 14）
 

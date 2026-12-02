@@ -61,7 +61,7 @@
 | 并发排队、批处理与后台作业 | [`specs/shell/session-and-jobs.md`](specs/shell/session-and-jobs.md) | `crates/agyrs-shell/src/{session,jobs}/` |
 | 流式解码、转存分页与 4 KiB 首屏 | [`specs/shell/output-and-logging.md`](specs/shell/output-and-logging.md) | `crates/agyrs-shell/src/output/`、`shared/{present,preview}.rs` |
 | 本机体检与端口/文件锁诊断 | [`specs/shell/diagnostics.md`](specs/shell/diagnostics.md) | `crates/agyrs-shell/src/diag/` |
-| 11 工具 MCP 接口与终端 CLI | [`specs/shell/mcp-and-cli.md`](specs/shell/mcp-and-cli.md) | `crates/agyrs-shell/src/{mcp,cli,main.rs}`、`skills/agyrs-shell/` |
+| 11 工具能力（默认包 7 MCP + 4 CLI 诊断）与终端 CLI | [`specs/shell/mcp-and-cli.md`](specs/shell/mcp-and-cli.md) | `crates/agyrs-shell/src/{mcp,cli,main.rs}`、`skills/agyrs-shell/` |
 | 脱敏审计、Win32 隔离与全局 SSOT | [`specs/shell/security-and-audit.md`](specs/shell/security-and-audit.md) | `crates/agyrs-shell/src/{audit,win32,shared,lib.rs}` |
 
 ### 统一打包与增量变更

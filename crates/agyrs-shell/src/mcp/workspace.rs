@@ -66,12 +66,19 @@ struct InFlightLookup {
     done_rx: watch::Receiver<LookupSignal>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct FallbackEnvOverrides {
+    default_cwd: Option<String>,
+    require_cwd: Option<bool>,
+}
+
 struct ResolverState {
     closed: bool,
     generation: u64,
     cached: Option<CachedEntry>,
     inflight: Option<Arc<InFlightLookup>>,
     warned_fallback: Option<String>,
+    env_overrides: FallbackEnvOverrides,
 }
 
 struct ResolverInner {
@@ -83,6 +90,35 @@ struct ResolverInner {
     list_changed_ttl: Duration,
     roots_timeout: Duration,
     state: Mutex<ResolverState>,
+}
+
+impl ResolverInner {
+    fn read_fallback_env(&self) -> (String, bool) {
+        let ov = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .env_overrides
+            .clone();
+        let default_cwd = ov.default_cwd.unwrap_or_else(configured_default_cwd);
+        let require_cwd = ov.require_cwd.unwrap_or_else(is_cwd_required);
+        (default_cwd, require_cwd)
+    }
+
+    fn select_workspace_outcome(
+        &self,
+        available: Option<PathBuf>,
+        fallback_reason: &str,
+    ) -> WorkspaceOutcome {
+        let (configured_default, cwd_required) = self.read_fallback_env();
+        select_workspace_with(
+            available,
+            self.explicit_workspace.as_deref(),
+            fallback_reason,
+            &configured_default,
+            cwd_required,
+        )
+    }
 }
 
 /// Session-scoped MCP workspace resolver implementing [`WorkspaceProvider`].
@@ -145,6 +181,7 @@ impl McpWorkspaceResolver {
                     cached: None,
                     inflight: None,
                     warned_fallback: None,
+                    env_overrides: FallbackEnvOverrides::default(),
                 }),
             }),
         }
@@ -223,15 +260,47 @@ impl McpWorkspaceResolver {
         self.reset_state(true, LookupSignal::Closed);
     }
 
-    /// Returns the local fallback workspace path (`--workspace` > `AGYRS_SHELL_DEFAULT_CWD` > cwd)
-    /// without issuing a server-to-client `roots/list` RPC.
-    pub fn fallback_workspace_path(&self) -> PathBuf {
-        select_workspace(
-            None,
-            self.inner.explicit_workspace.as_deref(),
-            "The client supplied no workspace roots.",
-        )
-        .path
+    fn resolve_local_outcome(
+        &self,
+        cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Result<WorkspaceOutcome, WorkspaceError> {
+        if shutdown.is_cancelled() {
+            return Err(WorkspaceError::Closed);
+        }
+        if cancel.is_cancelled() {
+            return Err(WorkspaceError::Cancelled);
+        }
+        let is_closed = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed;
+        if is_closed {
+            return Err(WorkspaceError::Closed);
+        }
+        Ok(self
+            .inner
+            .select_workspace_outcome(None, "The client supplied no workspace roots."))
+    }
+
+    fn finish_resolve_default(
+        &self,
+        outcome: WorkspaceOutcome,
+        from_fresh_lookup: bool,
+    ) -> WorkspaceDefault {
+        let freshly_verified = from_fresh_lookup
+            && outcome.fallback_reason.is_none()
+            && !is_network_path(&outcome.path.to_string_lossy());
+        let warn_fallback = if !outcome.cwd_required
+            && let Some(ref reason) = outcome.fallback_reason
+        {
+            self.should_warn_fallback(&outcome.path, reason, outcome.configured)
+        } else {
+            false
+        };
+        outcome.into_default(warn_fallback, freshly_verified)
     }
 
     /// Resolve the default workspace directory for diagnostics without consuming the session's
@@ -243,6 +312,17 @@ impl McpWorkspaceResolver {
         shutdown: CancellationToken,
     ) -> Result<WorkspaceDefault, WorkspaceError> {
         let (outcome, _) = self.resolve_raw(timeout, cancel, shutdown).await?;
+        Ok(outcome.into_default(false, false))
+    }
+
+    /// Resolve the local fallback workspace for diagnostics without issuing `roots/list` or
+    /// consuming the session's first-fallback execution warning.
+    pub async fn resolve_for_diagnostic_no_roots(
+        &self,
+        cancel: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> Result<WorkspaceDefault, WorkspaceError> {
+        let outcome = self.resolve_local_outcome(&cancel, &shutdown)?;
         Ok(outcome.into_default(false, false))
     }
 
@@ -262,23 +342,7 @@ impl McpWorkspaceResolver {
                 return Err(WorkspaceError::Cancelled);
             }
             if !self.inner.supports_roots.load(Ordering::Acquire) {
-                let is_closed = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .closed;
-                if is_closed {
-                    return Err(WorkspaceError::Closed);
-                }
-                return Ok((
-                    select_workspace(
-                        None,
-                        self.inner.explicit_workspace.as_deref(),
-                        "The client supplied no workspace roots.",
-                    ),
-                    false,
-                ));
+                return Ok((self.resolve_local_outcome(&cancel, &shutdown)?, false));
             }
 
             let mut rx = {
@@ -346,17 +410,19 @@ impl WorkspaceProvider for McpWorkspaceResolver {
     ) -> WorkspaceFuture<'_> {
         Box::pin(async move {
             let (outcome, from_fresh_lookup) = self.resolve_raw(timeout, cancel, shutdown).await?;
-            let freshly_verified = from_fresh_lookup
-                && outcome.fallback_reason.is_none()
-                && !is_network_path(&outcome.path.to_string_lossy());
-            let warn_fallback = if !outcome.cwd_required
-                && let Some(ref reason) = outcome.fallback_reason
-            {
-                self.should_warn_fallback(&outcome.path, reason, outcome.configured)
-            } else {
-                false
-            };
-            Ok(outcome.into_default(warn_fallback, freshly_verified))
+            Ok(self.finish_resolve_default(outcome, from_fresh_lookup))
+        })
+    }
+
+    fn resolve_default_no_roots(
+        &self,
+        _timeout: Duration,
+        cancel: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> WorkspaceFuture<'_> {
+        Box::pin(async move {
+            let outcome = self.resolve_local_outcome(&cancel, &shutdown)?;
+            Ok(self.finish_resolve_default(outcome, false))
         })
     }
 }
@@ -408,11 +474,7 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
     }
 
     lookup.cancel.cancel();
-    let outcome = select_workspace(
-        verified_root,
-        inner.explicit_workspace.as_deref(),
-        &fallback_reason,
-    );
+    let outcome = inner.select_workspace_outcome(verified_root, &fallback_reason);
 
     let signal = {
         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,10 +546,12 @@ async fn collect_first_available_root(
     None
 }
 
-fn select_workspace(
+fn select_workspace_with(
     available: Option<PathBuf>,
     explicit_workspace: Option<&Path>,
     fallback_reason: &str,
+    configured_default: &str,
+    cwd_required: bool,
 ) -> WorkspaceOutcome {
     if let Some(path) = available {
         return WorkspaceOutcome {
@@ -507,14 +571,14 @@ fn select_workspace(
         };
     }
 
-    let configured = configured_default_cwd();
+    let configured = configured_default.trim();
     if !configured.is_empty()
-        && (has_drive_root_prefix(&configured)
-            || is_bare_drive(&configured)
-            || is_network_path(&configured)
+        && (has_drive_root_prefix(configured)
+            || is_bare_drive(configured)
+            || is_network_path(configured)
             || configured.starts_with(r"\\?\"))
     {
-        let path = if is_bare_drive(&configured) {
+        let path = if is_bare_drive(configured) {
             PathBuf::from(format!("{configured}\\"))
         } else {
             PathBuf::from(configured.replace('/', "\\"))
@@ -532,7 +596,7 @@ fn select_workspace(
         path: cwd,
         fallback_reason: Some(fallback_reason.to_string()),
         configured: false,
-        cwd_required: is_cwd_required(),
+        cwd_required,
     }
 }
 
@@ -619,6 +683,34 @@ fn percent_decode(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    impl McpWorkspaceResolver {
+        pub(crate) fn set_fallback_env_for_test(
+            &self,
+            default_cwd: Option<String>,
+            require_cwd: Option<bool>,
+        ) {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.env_overrides = FallbackEnvOverrides {
+                default_cwd,
+                require_cwd,
+            };
+        }
+    }
+
+    fn select_workspace(
+        available: Option<PathBuf>,
+        explicit_workspace: Option<&Path>,
+        fallback_reason: &str,
+    ) -> WorkspaceOutcome {
+        select_workspace_with(
+            available,
+            explicit_workspace,
+            fallback_reason,
+            &configured_default_cwd(),
+            is_cwd_required(),
+        )
+    }
 
     #[test]
     fn decodes_file_uris_across_drive_localhost_unc_and_utf8() {
@@ -895,5 +987,125 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn no_roots_resolution_enforces_cwd_required_and_deduplicates_fallback_warning() {
+        let dir_root = std::env::temp_dir().join(format!("gbm-ws-nr-r-{}", uuid::Uuid::new_v4()));
+        let dir_def = std::env::temp_dir().join(format!("gbm-ws-nr-d-{}", uuid::Uuid::new_v4()));
+        let dir_exp = std::env::temp_dir().join(format!("gbm-ws-nr-e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_root).unwrap();
+        std::fs::create_dir_all(&dir_def).unwrap();
+        std::fs::create_dir_all(&dir_exp).unwrap();
+
+        let uri_root = format!("file:///{}", dir_root.to_string_lossy().replace('\\', "/"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let fetcher: RootsFetcher = Arc::new(move |_timeout, _cancel| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            let u = uri_root.clone();
+            Box::pin(async move { Ok(vec![u]) })
+        });
+
+        let resolver = McpWorkspaceResolver::with_ttls(
+            Arc::clone(&fetcher),
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+        );
+
+        // Prime the 2025 roots cache with `dir_root`.
+        let cached_2025 = resolver
+            .resolve_default(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_2025.path, dir_root);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 1. With AGYRS_SHELL_REQUIRE_CWD=1 and no default/explicit workspace, `resolve_default_no_roots`
+        //    must enforce cwd_required, never call roots/list, and never leak cached 2025 roots.
+        resolver.set_fallback_env_for_test(Some(String::new()), Some(true));
+        let req_cwd = resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(req_cwd.cwd_required);
+        assert!(!req_cwd.warn_fallback);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Diagnostic local resolution never triggers roots/list and never consumes the warning.
+        resolver
+            .set_fallback_env_for_test(Some(dir_def.to_string_lossy().into_owned()), Some(true));
+        let diag = resolver
+            .resolve_for_diagnostic_no_roots(CancellationToken::new(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(diag.path, dir_def);
+        assert!(!diag.warn_fallback);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. AGYRS_SHELL_DEFAULT_CWD resolves locally with first-call fallback warning deduplicated.
+        let first_def = resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_def.path, dir_def);
+        assert!(first_def.configured);
+        assert!(!first_def.cwd_required);
+        assert!(first_def.warn_fallback);
+        assert!(first_def.fallback_reason.is_some());
+
+        let second_def = resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_def.path, dir_def);
+        assert!(!second_def.warn_fallback);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 4. Explicit `--workspace` overrides env and needs no fallback warning.
+        let exp_resolver = McpWorkspaceResolver::with_ttls_and_workspace(
+            fetcher,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            Some(dir_exp.clone()),
+        );
+        exp_resolver.set_fallback_env_for_test(Some(String::new()), Some(true));
+        let exp_ws = exp_resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_ws.path, dir_exp);
+        assert!(exp_ws.configured);
+        assert!(!exp_ws.cwd_required);
+        assert!(exp_ws.fallback_reason.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir_root);
+        let _ = std::fs::remove_dir_all(&dir_def);
+        let _ = std::fs::remove_dir_all(&dir_exp);
     }
 }

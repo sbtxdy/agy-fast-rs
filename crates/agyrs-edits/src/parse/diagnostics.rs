@@ -13,6 +13,7 @@ pub const TOP_LEVEL_KEYS: &[&str] = &[
     "syntaxCheck",
     "rollbackOnVerifyFail",
     "verify",
+    "verifyCwd",
     "verifyTimeoutSec",
     "maxVerifyChars",
 ];

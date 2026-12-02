@@ -2,7 +2,7 @@
 
 use agyrs_core::OutlineSymbol;
 use regex::{Regex, RegexBuilder};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FlatSymbol {
@@ -46,7 +46,7 @@ impl KindFilter {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'@'))
                 {
                     return Err(format!(
-                        "invalid symbol kind '{token}' in 'kinds' (use comma-separated kind names like 'struct,enum,fn')"
+                        "invalid symbol kind '{token}' in 'kinds' (use comma-separated kind names like 'struct,enum,fn,method')"
                     ));
                 }
                 expand_kind_synonyms(&token, &mut allowed);
@@ -54,7 +54,8 @@ impl KindFilter {
         }
         if allowed.is_empty() {
             return Err(
-                "'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn')".to_string(),
+                "'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn,method')"
+                    .to_string(),
             );
         }
         Ok(Some(Self { allowed }))
@@ -101,6 +102,46 @@ impl FlatSymbol {
 
 pub(crate) fn count_symbols(symbols: &[OutlineSymbol]) -> usize {
     symbols.iter().map(|s| 1 + count_symbols(&s.children)).sum()
+}
+
+const MAX_AVAILABLE_KINDS_HINT: usize = 12;
+
+/// Collects distinct symbol kinds present before applying `KindFilter`, honoring active
+/// `exported_only`, `filter`, and `line_range` constraints.
+pub(crate) fn collect_available_kinds_into(
+    symbols: &[OutlineSymbol],
+    exported_only: bool,
+    filter: Option<&SymbolFilter>,
+    line_range: Option<LineRange>,
+    out: &mut BTreeSet<String>,
+) {
+    let flat = filter_and_flatten_symbols(symbols, exported_only, filter, None, line_range);
+    for sym in flat {
+        if sym.is_match && !sym.kind.is_empty() {
+            out.insert(sym.kind);
+        }
+    }
+}
+
+pub(crate) fn format_available_kinds(kinds: &BTreeSet<String>) -> Option<String> {
+    if kinds.is_empty() {
+        return None;
+    }
+    let total = kinds.len();
+    if total <= MAX_AVAILABLE_KINDS_HINT {
+        Some(kinds.iter().cloned().collect::<Vec<_>>().join(", "))
+    } else {
+        let shown = kinds
+            .iter()
+            .take(MAX_AVAILABLE_KINDS_HINT)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "{shown}, ... (+{} more)",
+            total - MAX_AVAILABLE_KINDS_HINT
+        ))
+    }
 }
 
 pub(crate) enum SymbolFilter {

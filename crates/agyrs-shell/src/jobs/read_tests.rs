@@ -733,3 +733,125 @@ Start-Sleep -Milliseconds 150
     let _ = quiet_job.handle.stop(KillReason::Kill, 0).await;
     reg.discard_job(&quiet_job.job_id);
 }
+
+#[tokio::test]
+async fn default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint() {
+    let reg = test_registry();
+
+    // 1. Single-stream 20 KiB stdout log: default snapshot fits <= 4096 B in place with tail + read_hint.
+    let mut big_stdout = String::new();
+    for i in 0..400 {
+        big_stdout.push_str(&format!(
+            "LINE-{i:04}: 0123456789abcdefghijklmnopqrstuvwxyzABC\n"
+        ));
+    }
+    big_stdout.push_str("SNAPSHOT_TAIL_END_MARKER\n");
+    assert!(big_stdout.len() > 20_000);
+
+    let out_ch = OutputChannel::new(StreamEncoding::Auto, true);
+    out_ch.push(big_stdout.as_bytes());
+    out_ch.finish();
+    let log_one = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-20k-single".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: out_ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let snap_one = read_job(
+        &ReadJobRequest {
+            log_id: Some(log_one.log_id.clone()),
+            compact: Some(true),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let wire_strict = compact_wire_len(&snap_one, false);
+    let wire_omitted = compact_wire_len(&snap_one, true);
+    assert!(
+        wire_strict <= COMPACT_SCREEN_BYTES && wire_omitted <= COMPACT_SCREEN_BYTES,
+        "20 KiB default log_read must fit <= 4096 B (strict={wire_strict}, omitted={wire_omitted})"
+    );
+    let shown = snap_one["stdout"].as_str().unwrap();
+    assert!(shown.ends_with("SNAPSHOT_TAIL_END_MARKER\n"));
+    let off = snap_one["stdout_offset"].as_u64().unwrap();
+    let next = snap_one["next_offset"].as_u64().unwrap();
+    assert!(off > 0 && off < next);
+    assert_eq!(next, big_stdout.len() as u64);
+    assert_eq!(shown.as_bytes(), &big_stdout.as_bytes()[off as usize..]);
+    let rh = snap_one["read_hint"]
+        .as_str()
+        .expect("fitted default snapshot must keep read_hint inside 4 KiB");
+    assert!(rh.contains("\"offset_bytes\":0"), "rh={rh}");
+
+    // 2. Dual-stream 20 KiB stdout + 20 KiB stderr log: both tails fit together within <= 4096 B.
+    let mut big_stderr = String::new();
+    for i in 0..400 {
+        big_stderr.push_str(&format!(
+            "ERRR-{i:04}: 0123456789abcdefghijklmnopqrstuvwxyzABC\n"
+        ));
+    }
+    big_stderr.push_str("STDERR_TAIL_END_MARKER\n");
+
+    let out_ch2 = OutputChannel::new(StreamEncoding::Auto, true);
+    out_ch2.push(big_stdout.as_bytes());
+    out_ch2.finish();
+    let err_ch2 = OutputChannel::new(StreamEncoding::Auto, true);
+    err_ch2.push(big_stderr.as_bytes());
+    err_ch2.finish();
+    let log_two = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-20k-dual".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: out_ch2,
+        stderr: err_ch2,
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let snap_two = read_job(
+        &ReadJobRequest {
+            log_id: Some(log_two.log_id.clone()),
+            compact: Some(true),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let wire_two = compact_wire_len(&snap_two, false);
+    assert!(
+        wire_two <= COMPACT_SCREEN_BYTES,
+        "dual-stream 20 KiB default log_read must fit <= 4096 B, got {wire_two}"
+    );
+    assert!(
+        snap_two["stdout"]
+            .as_str()
+            .unwrap()
+            .ends_with("SNAPSHOT_TAIL_END_MARKER\n")
+    );
+    assert!(
+        snap_two["stderr"]
+            .as_str()
+            .unwrap()
+            .ends_with("STDERR_TAIL_END_MARKER\n")
+    );
+    assert!(snap_two["read_hint"].as_str().is_some());
+}

@@ -39,18 +39,28 @@ fn schema_property_keys(schema: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-fn apply_edits_verify_object_schema(apply_schema: &Value) -> &Value {
-    let variants = apply_schema["properties"]["verify"]["oneOf"]
-        .as_array()
-        .expect("apply_edits verify oneOf array");
-    assert!(
-        variants.iter().any(|v| v["type"] == "string"),
-        "apply_edits verify oneOf must allow string command"
-    );
-    variants
-        .iter()
-        .find(|v| v["type"] == "object")
-        .expect("apply_edits verify oneOf must allow object spec")
+fn assert_schema_forbids_composite_keywords(tool_name: &str, path: &str, value: &Value) {
+    match value {
+        Value::Object(map) => {
+            for forbidden in ["oneOf", "anyOf", "$ref"] {
+                assert!(
+                    !map.contains_key(forbidden),
+                    "MCP tool '{tool_name}' schema at '{path}' must not use forbidden keyword '{forbidden}'"
+                );
+            }
+            for (k, v) in map {
+                let next_path = format!("{path}.{k}");
+                assert_schema_forbids_composite_keywords(tool_name, &next_path, v);
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let next_path = format!("{path}[{idx}]");
+                assert_schema_forbids_composite_keywords(tool_name, &next_path, item);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[test]
@@ -127,14 +137,10 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
 
     let edits = registered_schema_by_name("apply_edits");
     assert_eq!(edits["properties"]["edits"]["maxItems"], MAX_EDITS_PER_CALL);
+    assert_eq!(edits["properties"]["verify"]["type"], "string");
+    assert_eq!(edits["properties"]["verifyCwd"]["type"], "string");
     assert_eq!(
         edits["properties"]["verifyTimeoutSec"]["maximum"],
-        MCP_CALL_BUDGET_SEC
-    );
-    let verify_obj = apply_edits_verify_object_schema(&edits);
-    assert_eq!(verify_obj["properties"]["timeoutSec"]["minimum"], 1);
-    assert_eq!(
-        verify_obj["properties"]["timeoutSec"]["maximum"],
         MCP_CALL_BUDGET_SEC
     );
 
@@ -265,18 +271,9 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("syntaxCheck", "--syntax-check"),
             ("rollbackOnVerifyFail", "--rollback-on-verify-fail"),
             ("verify", "--verify"),
+            ("verifyCwd", "--verify-cwd"),
             ("verifyTimeoutSec", "--verify-timeout"),
             ("maxVerifyChars", "--max-verify-chars"),
-        ],
-    );
-    assert_schema_props_documented_in_help(
-        "apply_edits.verify",
-        "apply",
-        apply_edits_verify_object_schema(&edits),
-        &[
-            ("command", "--verify"),
-            ("cwd", "--verify-cwd"),
-            ("timeoutSec", "--verify-timeout"),
         ],
     );
 
@@ -691,16 +688,19 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
         hunk_schema_keys, hunk_whitelist,
         "apply_edits hunk schema properties drifted from HUNK_KEYS"
     );
+}
 
-    let verify_obj = apply_edits_verify_object_schema(apply_schema);
-    assert_eq!(verify_obj["additionalProperties"], Value::Bool(false));
-    assert_eq!(verify_obj["required"], serde_json::json!(["command"]));
-    let verify_schema_keys = collect_props(verify_obj);
-    let verify_whitelist: BTreeSet<&str> = agyrs_edits::VERIFY_SPEC_KEYS.iter().copied().collect();
-    assert_eq!(
-        verify_schema_keys, verify_whitelist,
-        "apply_edits verify object schema properties drifted from VERIFY_SPEC_KEYS"
-    );
+#[test]
+fn mcp_tool_schemas_forbid_one_of_any_of_and_ref() {
+    let tools = register_default_tools(None, None);
+    assert_eq!(tools.len(), TOOL_SPECS.len());
+    for tool in &tools {
+        assert_schema_forbids_composite_keywords(
+            &tool.name,
+            "inputSchema",
+            &tool.definition["inputSchema"],
+        );
+    }
 }
 
 #[test]

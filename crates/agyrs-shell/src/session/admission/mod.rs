@@ -46,6 +46,7 @@ pub struct AdmissionRequest {
     pub audit_id: String,
     pub batch_deadline: Option<Instant>,
     pub session_id: Option<u64>,
+    pub no_roots: bool,
 }
 
 /// Verified execution parameters ready for process launch or FIFO queuing.

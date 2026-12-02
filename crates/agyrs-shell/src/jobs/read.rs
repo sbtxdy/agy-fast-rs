@@ -3,7 +3,7 @@
 
 use crate::exec::{Heartbeat, Runtime, validate_common_option_bounds};
 use crate::jobs::outcomes::MissingHandleOutcome;
-use crate::jobs::read_pages::select_pages;
+use crate::jobs::read_pages::{SnapshotFitCtx, fit_default_snapshot_in_place, select_pages};
 use crate::jobs::registry::{JobRegistry, wait_for_job_event};
 use crate::jobs::service::{
     PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, StreamSelection, UNKNOWN_JOB_HINT,
@@ -255,11 +255,8 @@ pub async fn read_prepared_job(
         "running"
     };
 
-    let (mut result, clipped_starts) = match &prepared.target {
-        ReadTarget::Missing => (
-            missing_handle_payload(req, registry),
-            ClippedLineStarts::default(),
-        ),
+    let mut body = match &prepared.target {
+        ReadTarget::Missing => ReadBody::missing(missing_handle_payload(req, registry)),
         ReadTarget::Log(_) => read_target_body(req, &prepared.target, &prepared, cancel).await,
         ReadTarget::Job(job) => {
             let fut = read_target_body(req, &prepared.target, &prepared, cancel);
@@ -271,13 +268,31 @@ pub async fn read_prepared_job(
         attach_job_read_hint(
             &prepared.target,
             req,
-            &mut result,
-            &clipped_starts,
+            &prepared,
+            &mut body,
             compact_screen_budget,
         );
     }
 
-    result
+    body.payload
+}
+
+struct ReadBody {
+    payload: Value,
+    clipped_starts: ClippedLineStarts,
+    render_opts: PayloadRenderOptions,
+    observation: Map<String, Value>,
+}
+
+impl ReadBody {
+    fn missing(payload: Value) -> Self {
+        Self {
+            payload,
+            clipped_starts: ClippedLineStarts::default(),
+            render_opts: PayloadRenderOptions::default(),
+            observation: Map::new(),
+        }
+    }
 }
 
 fn missing_handle_payload(req: &ReadJobRequest, registry: &JobRegistry) -> Value {
@@ -311,7 +326,7 @@ async fn read_target_body(
     target: &ReadTarget,
     prepared: &PreparedRead,
     cancel: CancellationToken,
-) -> (Value, ClippedLineStarts) {
+) -> ReadBody {
     let readiness = req.ready.is_some();
     let include_output = req.include_output.unwrap_or(!readiness);
     let wait_ms = req
@@ -422,20 +437,27 @@ async fn read_target_body(
     }
 
     let mut map = build_target_payload(target, &render_opts, pages.as_ref());
-    for (k, v) in observation {
-        map.insert(k, v);
+    for (k, v) in &observation {
+        map.insert(k.clone(), v.clone());
     }
 
-    (Value::Object(map), clipped_starts)
+    ReadBody {
+        payload: Value::Object(map),
+        clipped_starts,
+        render_opts,
+        observation,
+    }
 }
 
 fn attach_job_read_hint(
     target: &ReadTarget,
     req: &ReadJobRequest,
-    result: &mut Value,
-    clipped: &ClippedLineStarts,
+    prepared: &PreparedRead,
+    body: &mut ReadBody,
     compact_screen_budget: Option<usize>,
 ) {
+    let clipped = &body.clipped_starts;
+    let result = &mut body.payload;
     let handle = match target {
         ReadTarget::Job(job) => ReadHintHandle::JobId(job.job_id.clone()),
         ReadTarget::Log(log) => ReadHintHandle::LogId(log.log_id.clone()),
@@ -567,6 +589,21 @@ fn attach_job_read_hint(
         stderr_offset,
         Some(effective_page),
     );
+
+    if !paging && !body.render_opts.summary && req.compact != Some(false) {
+        let fit_ctx = SnapshotFitCtx {
+            target,
+            req,
+            prepared,
+            render_opts: &body.render_opts,
+            observation: &body.observation,
+            handle: &handle,
+            streams: &streams,
+            effective_page,
+            screen_budget,
+        };
+        fit_default_snapshot_in_place(&fit_ctx, result);
+    }
 }
 
 #[cfg(test)]

@@ -106,7 +106,7 @@ fn parse_kinds_from_json(raw: Option<&Value>) -> Result<Option<Vec<String>>, Too
                 .collect();
             if items.is_empty() {
                 return Err(ToolOutput::err(
-                    "Error: 'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn').",
+                    "Error: 'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn,method').",
                 ));
             }
             Ok(Some(items))
@@ -129,7 +129,7 @@ fn parse_kinds_from_json(raw: Option<&Value>) -> Result<Option<Vec<String>>, Too
             }
             if items.is_empty() {
                 return Err(ToolOutput::err(
-                    "Error: 'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn').",
+                    "Error: 'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn,method').",
                 ));
             }
             Ok(Some(items))
