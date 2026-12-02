@@ -22,7 +22,8 @@ use crate::render::format::{
 };
 use crate::render::inline_verify::{InlineVerifyContext, run_inline_verify};
 use crate::render::{
-    SuccessFormatParams, format_success_without_verify, render_syntax_warnings_budgeted,
+    SuccessFormatParams, format_success_without_verify, render_cleanup_warnings_budgeted,
+    render_syntax_warnings_budgeted,
 };
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -250,9 +251,16 @@ async fn run_apply_edits_request_inner(
                 "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
             )
         };
+        let cleanup_warnings: &[String] = commit_receipt
+            .as_ref()
+            .map(|r| r.cleanup_warnings.as_slice())
+            .unwrap_or(&[]);
+        let cleanup_section = render_cleanup_warnings_budgeted(cleanup_warnings, max_bytes);
         let warnings_section =
             render_syntax_warnings_budgeted(&syntax_warnings, max_bytes, 25, 140, max_bytes / 3);
-        let partial_budget = max_bytes.saturating_sub(warnings_section.len()).max(256);
+        let partial_budget = max_bytes
+            .saturating_sub(warnings_section.len() + cleanup_section.len())
+            .max(256);
         let mut partial_text = format_best_effort_partial_result(&PartialResultParams {
             partial_header: &partial_header,
             errors: &errors,
@@ -263,8 +271,9 @@ async fn run_apply_edits_request_inner(
             max_bytes: partial_budget,
         });
         if batch.show_diff {
-            let rem_for_diff =
-                max_bytes.saturating_sub(partial_text.len() + warnings_section.len());
+            let rem_for_diff = max_bytes.saturating_sub(
+                partial_text.len() + warnings_section.len() + cleanup_section.len(),
+            );
             if rem_for_diff >= 140 {
                 let fitted_diff = build_plans_diff_section(&active_plans, rem_for_diff);
                 if !fitted_diff.is_empty() {
@@ -274,6 +283,9 @@ async fn run_apply_edits_request_inner(
         }
         if !warnings_section.is_empty() {
             partial_text.push_str(&warnings_section);
+        }
+        if !cleanup_section.is_empty() {
+            partial_text.push_str(&cleanup_section);
         }
         return clamp_output_to_bytes(ToolOutput::err(partial_text), max_bytes);
     }
@@ -329,6 +341,10 @@ async fn run_apply_edits_request_inner(
         return out;
     }
 
+    let cleanup_warnings: &[String] = commit_receipt
+        .as_ref()
+        .map(|r| r.cleanup_warnings.as_slice())
+        .unwrap_or(&[]);
     format_success_without_verify(&SuccessFormatParams {
         dry_run: batch.dry_run,
         show_diff: batch.show_diff,
@@ -338,6 +354,7 @@ async fn run_apply_edits_request_inner(
         summary_lines: &summary_lines,
         no_op_count,
         syntax_warnings: &syntax_warnings,
+        cleanup_warnings,
         max_bytes,
     })
 }

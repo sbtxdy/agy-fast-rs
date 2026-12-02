@@ -86,6 +86,11 @@ Windows 双引擎配置示例（macOS / Linux 仅需配置 `code` 项）：
       "args": ["--tools", "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"],
       "env": {
         "AGYRS_MAX_INLINE_BYTES": "9800"
+      },
+      "tools": {
+        "batch_search": { "eager": true },
+        "apply_edits": { "eager": true },
+        "quick_outline": { "eager": true }
       }
     },
     "shell": {

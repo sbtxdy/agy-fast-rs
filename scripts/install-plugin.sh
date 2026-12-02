@@ -152,12 +152,17 @@ if [[ -f "${CARGO_TOML}" ]]; then
   fi
 
   if [[ -f "${SOURCE_MANIFEST}" ]]; then
+    PLUGIN_NAME="$(sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SOURCE_MANIFEST}" | head -n 1)"
+    if [[ "${PLUGIN_NAME}" != "agyrs" ]]; then
+      echo "Error: plugin name mismatch: plugin/plugin.json has '${PLUGIN_NAME}' (expected 'agyrs')." >&2
+      exit 1
+    fi
     PLUGIN_VER="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SOURCE_MANIFEST}" | head -n 1)"
     if [[ "${CARGO_VER}" != "${PLUGIN_VER}" ]]; then
       echo "Error: version mismatch: Cargo.toml has '${CARGO_VER}' but plugin/plugin.json has '${PLUGIN_VER}'." >&2
       exit 1
     fi
-    echo "==> Verified Cargo.toml & plugin/plugin.json version alignment (${CARGO_VER})"
+    echo "==> Verified Cargo.toml & plugin/plugin.json identity & version alignment (${PLUGIN_NAME} ${CARGO_VER})"
   fi
 fi
 

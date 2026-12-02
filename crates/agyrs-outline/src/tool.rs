@@ -1,7 +1,8 @@
 //! `quick_outline` domain request, JSON adapter, parallel Rayon extraction, and budget packing.
 
 use agyrs_core::args::{
-    PathListOptions, parse_optional_bool, parse_optional_usize, parse_path_list,
+    PathListOptions, collect_unknown_key_errors, describe_value_type, format_unknown_keys_error,
+    parse_optional_bool, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
     with_validation_example,
 };
 use agyrs_core::encoding::{
@@ -409,6 +410,26 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         return Err(missing_paths_error());
     };
 
+    const TOP_LEVEL_KEYS: &[&str] = &[
+        "cwd",
+        "paths",
+        "filter",
+        "exportedOnly",
+        "signatures",
+        "includeBody",
+        "encoding",
+        "maxChars",
+    ];
+    const EXTRA_ALLOWED: &[&str] = &["toolSummary", "outlines", "files"];
+    const ALIAS_HINTS: &[(&str, &str)] = &[("outlines", "paths"), ("files", "paths")];
+    let unknown = collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, EXTRA_ALLOWED, ALIAS_HINTS, "");
+    if !unknown.is_empty() {
+        return Err(ToolOutput::err(format_unknown_keys_error(
+            "quick_outline",
+            &unknown,
+        )));
+    }
+
     let raw_paths = obj
         .get("paths")
         .or_else(|| obj.get("outlines"))
@@ -440,10 +461,17 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         }
     };
 
-    let max_chars = parse_optional_usize(obj.get("maxChars"));
-    let exported_only = parse_optional_bool(obj.get("exportedOnly")).unwrap_or(false);
-    let signatures = parse_optional_bool(obj.get("signatures")).unwrap_or(false);
-    let include_body = parse_optional_bool(obj.get("includeBody")).unwrap_or(false);
+    let max_chars =
+        parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
+    let exported_only = parse_strict_optional_bool(obj.get("exportedOnly"), "exportedOnly")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(false);
+    let signatures = parse_strict_optional_bool(obj.get("signatures"), "signatures")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(false);
+    let include_body = parse_strict_optional_bool(obj.get("includeBody"), "includeBody")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(false);
     let mode = if include_body {
         OutlineRenderMode::IncludeBody
     } else if signatures {
@@ -451,12 +479,19 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
     } else {
         OutlineRenderMode::Standard
     };
-    let filter = obj
-        .get("filter")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let filter = match obj.get("filter") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(other) => {
+            return Err(ToolOutput::err(format!(
+                "Error: 'filter' must be a string (got {}).",
+                describe_value_type(Some(other))
+            )));
+        }
+    };
 
     Ok(QuickOutlineRequest {
         paths,
@@ -550,4 +585,38 @@ pub async fn run_quick_outline(
         Err(err) => return err,
     };
     run_quick_outline_request_inner(request, base_cwd, config, both_sigs_and_body).await
+}
+
+#[cfg(test)]
+mod strict_arg_tests {
+    use super::parse_quick_outline_from_json;
+    use serde_json::json;
+
+    #[test]
+    fn quick_outline_rejects_unknown_keys_and_bad_types_but_allows_aliases_and_tool_summary() {
+        let ok = parse_quick_outline_from_json(&json!({
+            "files": ["a.rs"],
+            "toolSummary": "Outline a.rs",
+            "signatures": true
+        }));
+        assert!(ok.is_ok(), "legacy alias + toolSummary should pass");
+
+        let typo = parse_quick_outline_from_json(&json!({
+            "paths": ["a.rs"],
+            "exported_only": true
+        }))
+        .unwrap_err();
+        assert!(
+            typo.text.contains("did you mean 'exportedOnly'"),
+            "{}",
+            typo.text
+        );
+
+        let bad_type = parse_quick_outline_from_json(&json!({
+            "paths": ["a.rs"],
+            "maxChars": "not-a-number"
+        }))
+        .unwrap_err();
+        assert!(bad_type.text.contains("'maxChars'"), "{}", bad_type.text);
+    }
 }

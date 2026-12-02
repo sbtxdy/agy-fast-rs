@@ -81,6 +81,11 @@ while True:
                     )
                 except (OSError, ValueError):
                     emit("REPLY " + seq + " 1")
+                finally:
+                    try:
+                        os.chdir("/")
+                    except OSError:
+                        pass
             elif cmd == "STATE" and len(parts) == 3:
                 seq, u = parts[1], parts[2]
                 rc, st = scope_state(u)

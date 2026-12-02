@@ -19,7 +19,10 @@ use crate::scan::indexed::{
     IndexedTextSearchParams, eligible_repo_sub_prefix, try_run_indexed_glob,
     try_run_indexed_text_or_regex,
 };
-use agyrs_core::args::{parse_clamped_usize, with_validation_example};
+use agyrs_core::args::{
+    HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
+    parse_clamped_usize, parse_strict_optional_usize, with_validation_example,
+};
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{resolve_checked_path, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
@@ -691,6 +694,20 @@ pub async fn run_batch_search(
             EXAMPLE_BATCH_SEARCH,
         ));
     };
+    const TOP_LEVEL_KEYS: &[&str] = &["cwd", "queries", "maxChars"];
+    let unknown = collect_unknown_key_errors(
+        &args_obj,
+        TOP_LEVEL_KEYS,
+        HOST_TOP_LEVEL_EXTRA_KEYS,
+        &[],
+        "",
+    );
+    if !unknown.is_empty() {
+        return ToolOutput::err(format_unknown_keys_error("batch_search", &unknown));
+    }
+    if let Err(msg) = parse_strict_optional_usize(args_obj.get("maxChars"), "maxChars") {
+        return ToolOutput::err(msg);
+    }
     let raw_queries = match parse_batch_queries(args_obj.get("queries")) {
         Ok(q) => q,
         Err(msg) => return ToolOutput::err(msg),

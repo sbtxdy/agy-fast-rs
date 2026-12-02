@@ -491,3 +491,25 @@ fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chu
         assert!(res.text.contains("ANCHOR_END"));
     }
 }
+
+#[test]
+fn block_prefilter_terminates_cleanly_on_empty_matching_regexes() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(b"alpha\n\nbeta\nERR line\ngamma\n");
+    ch.finish();
+
+    for (pat, expected_matches) in [(".*", 5), ("^$", 1), ("$", 5), ("^", 5), ("ERR|", 5)] {
+        let re = compile_log_pattern(pat, false).expect("compile regex");
+        let res = select_log_lines(
+            &ch,
+            &LineSelectParams {
+                filter_regex: Some(re),
+                ..LineSelectParams::default()
+            },
+        );
+        assert_eq!(
+            res.match_count, expected_matches,
+            "empty-matching pattern {pat:?} must terminate with exact match count"
+        );
+    }
+}

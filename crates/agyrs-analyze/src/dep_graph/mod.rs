@@ -9,8 +9,9 @@ use crate::workspace_io::{
     read_bounded_text, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::args::{
-    PathListOptions, parse_optional_bool, parse_optional_usize, parse_path_list,
-    with_validation_example,
+    HOST_TOP_LEVEL_EXTRA_KEYS, PathListOptions, collect_unknown_key_errors,
+    format_unknown_keys_error, parse_path_list, parse_strict_optional_bool,
+    parse_strict_optional_usize, with_validation_example,
 };
 use agyrs_core::lang::{detect_file_lang, is_lockfile_path};
 use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
@@ -539,6 +540,24 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         )));
     };
 
+    const TOP_LEVEL_KEYS: &[&str] = &[
+        "cwd",
+        "paths",
+        "direction",
+        "depth",
+        "detectCycles",
+        "includeExternal",
+        "maxChars",
+    ];
+    let unknown =
+        collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, HOST_TOP_LEVEL_EXTRA_KEYS, &[], "");
+    if !unknown.is_empty() {
+        return Err(ToolOutput::err(format_unknown_keys_error(
+            "dep_graph",
+            &unknown,
+        )));
+    }
+
     let Some(raw_paths_val) = obj.get("paths") else {
         return Err(ToolOutput::err(with_validation_example(
             "Error: provide 1-20 file or directory paths in 'paths'.",
@@ -584,10 +603,18 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         }
     };
 
-    let depth = parse_optional_usize(obj.get("depth")).unwrap_or(DEFAULT_DEP_GRAPH_DEPTH);
-    let detect_cycles = parse_optional_bool(obj.get("detectCycles")).unwrap_or(true);
-    let include_external = parse_optional_bool(obj.get("includeExternal")).unwrap_or(false);
-    let max_chars = parse_optional_usize(obj.get("maxChars"));
+    let depth = parse_strict_optional_usize(obj.get("depth"), "depth")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(DEFAULT_DEP_GRAPH_DEPTH);
+    let detect_cycles = parse_strict_optional_bool(obj.get("detectCycles"), "detectCycles")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(true);
+    let include_external =
+        parse_strict_optional_bool(obj.get("includeExternal"), "includeExternal")
+            .map_err(ToolOutput::err)?
+            .unwrap_or(false);
+    let max_chars =
+        parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
 
     Ok(DepGraphRequest {
         paths,
@@ -695,4 +722,37 @@ pub async fn run_dep_graph(
         Err(err) => return err,
     };
     run_dep_graph_request(request, base_cwd, config, ast_analyzer).await
+}
+
+#[cfg(test)]
+mod strict_arg_tests {
+    use super::parse_dep_graph_from_json;
+    use serde_json::json;
+
+    #[test]
+    fn dep_graph_rejects_unknown_keys_and_bad_types() {
+        let ok = parse_dep_graph_from_json(&json!({
+            "paths": ["src/lib.rs"],
+            "toolSummary": "Trace deps"
+        }));
+        assert!(ok.is_ok());
+
+        let typo = parse_dep_graph_from_json(&json!({
+            "paths": ["src/lib.rs"],
+            "detect_cycles": false
+        }))
+        .unwrap_err();
+        assert!(
+            typo.text.contains("did you mean 'detectCycles'"),
+            "{}",
+            typo.text
+        );
+
+        let bad_depth = parse_dep_graph_from_json(&json!({
+            "paths": ["src/lib.rs"],
+            "depth": "deep"
+        }))
+        .unwrap_err();
+        assert!(bad_depth.text.contains("'depth'"), "{}", bad_depth.text);
+    }
 }

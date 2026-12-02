@@ -66,8 +66,17 @@ pub enum ForegroundOutcome {
 }
 
 fn cleanup_failed_temp_script(temp_script: Option<PathBuf>) {
-    if let Some(path) = temp_script {
-        let _ = std::fs::remove_file(&path);
+    if let Some(path) = temp_script
+        && let Err(err) = std::fs::remove_file(&path)
+        && crate::shared::win_path::is_transient_sharing_error(&err)
+    {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                let _ = crate::shared::win_path::remove_file_with_retry(&path);
+            });
+        } else {
+            let _ = crate::shared::win_path::remove_file_with_retry(&path);
+        }
     }
 }
 
@@ -330,15 +339,15 @@ pub async fn run_with_foreground_budget(
                     if stop_res.kill_failed && !handle.is_settled() && !handle.is_exited() {
                         return kill_failed_handoff();
                     }
-                } else {
-                    // Wait for the already in-flight timeout kill to settle or fail.
+                } else if !handle.kill_failed() {
+                    // Wait for the already in-flight timeout kill to settle or fail, reusing the
+                    // pre-subscribed `kill_fail_rx` so a racing `record_kill_failure()` cannot be missed.
                     let mut done_wait = handle.subscribe_done();
-                    let mut fail_wait = handle.subscribe_kill_failure();
                     let wake_in_flight = tokio::select! {
                         biased;
                         () = shutdown.cancelled() => None,
                         res = done_wait.wait_for(|v| v.is_some()) => Some(res.ok().and_then(|g| g.clone())),
-                        _ = fail_wait.changed() => Some(None),
+                        _ = kill_fail_rx.changed() => Some(None),
                     };
                     match wake_in_flight {
                         None => return handle_stop(handle, KillReason::Shutdown).await,

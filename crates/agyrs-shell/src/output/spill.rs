@@ -2,7 +2,7 @@
 //! `.log` and script files.
 
 use crate::shared::limits::SPILL_TOTAL_CAP_BYTES;
-use crate::shared::win_path::retry_sharing;
+use crate::shared::win_path::{remove_file_with_retry, retry_sharing};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -124,7 +124,7 @@ pub fn write_command_script_in_dir(
         .and_then(|()| file.flush())
     {
         drop(file);
-        let _ = fs::remove_file(&path);
+        let _ = remove_file_with_retry(&path);
         return Err(format!("Could not write the temporary script: {err}"));
     }
     Ok(path)
@@ -173,7 +173,7 @@ impl SpillSink {
         self.writer = None;
         self.cached_reader = None;
         if let Some(path) = self.path.as_deref() {
-            let _ = fs::remove_file(path);
+            let _ = remove_file_with_retry(path);
         }
     }
 
@@ -257,7 +257,7 @@ impl SpillSink {
         self.writer = None;
         self.cached_reader = None;
         if let Some(path) = self.path.as_deref() {
-            let _ = fs::remove_file(path);
+            let _ = remove_file_with_retry(path);
         }
     }
 
@@ -498,6 +498,20 @@ pub fn clean_spill_dir(force: bool) -> SpillCleanReport {
     clean_spill_dir_at(&spill_root_dir(), force)
 }
 
+/// Automatic background GC for MCP sessions: enforces `SPILL_TOTAL_CAP_BYTES` and dead-owner
+/// expiration while leaving files owned by this live server process untouched.
+pub fn clean_orphaned_spill_dir() -> SpillCleanReport {
+    clean_spill_dir_at_with_policy(
+        &spill_root_dir(),
+        false,
+        true,
+        now_epoch_ms(),
+        SPILL_TOTAL_CAP_BYTES,
+        crate::win32::is_pid_alive,
+        crate::win32::process_start_ms,
+    )
+}
+
 pub fn clean_spill_dir_at(dir: &Path, force: bool) -> SpillCleanReport {
     clean_spill_dir_at_with(
         dir,
@@ -517,18 +531,26 @@ struct CleanCandidate {
 }
 
 /// Deterministic spill garbage collection entry point accepting custom clock, budget, and liveness probes.
-pub fn clean_spill_dir_at_with<FAlive, FStart>(
+pub fn clean_spill_dir_at_with<FAlive: Fn(u32) -> bool, FStart: Fn(u32) -> Option<u64>>(
     dir: &Path,
     force: bool,
     now_ms: u64,
     cap_bytes: u64,
     is_alive: FAlive,
     start_ms: FStart,
-) -> SpillCleanReport
-where
-    FAlive: Fn(u32) -> bool,
-    FStart: Fn(u32) -> Option<u64>,
-{
+) -> SpillCleanReport {
+    clean_spill_dir_at_with_policy(dir, force, false, now_ms, cap_bytes, is_alive, start_ms)
+}
+
+fn clean_spill_dir_at_with_policy<FAlive: Fn(u32) -> bool, FStart: Fn(u32) -> Option<u64>>(
+    dir: &Path,
+    force: bool,
+    skip_current_pid: bool,
+    now_ms: u64,
+    cap_bytes: u64,
+    is_alive: FAlive,
+    start_ms: FStart,
+) -> SpillCleanReport {
     let mut report = SpillCleanReport {
         spill_dir: dir.to_path_buf(),
         removed: 0,
@@ -604,6 +626,9 @@ where
         };
         report.total_bytes = report.total_bytes.saturating_add(bytes);
 
+        if skip_current_pid && info.owner_pid == Some(current_pid) {
+            continue;
+        }
         let foreign_pid = info.owner_pid.filter(|&pid| pid != current_pid);
         let dead_owner = if let Some(pid) = foreign_pid {
             let (alive, proc_start) = *owners.entry(pid).or_insert_with(|| {

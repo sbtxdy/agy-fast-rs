@@ -221,3 +221,62 @@ fn clean_spill_dir_enforces_multi_session_global_cap_protecting_live_owners() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn background_orphan_spill_gc_skips_current_pid_and_reclaims_dead_owner() {
+    let dir = temp_test_dir("orphan-gc");
+    let now = now_epoch_ms();
+    let cur_pid = std::process::id();
+    let dead_pid = cur_pid.saturating_add(900_000);
+
+    let own = dir.join(format!("{cur_pid}-{now}-aaaaaaaa.log"));
+    let dead = dir.join(format!("{dead_pid}-{}-bbbbbbbb.log", now - 3 * 3_600_000));
+    fs::write(&own, vec![b'a'; 1_200]).unwrap();
+    fs::write(&dead, vec![b'b'; 1_200]).unwrap();
+
+    let report =
+        clean_spill_dir_at_with_policy(&dir, false, true, now + 1_000, 1_000, |_| false, |_| None);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(
+        own.exists(),
+        "background GC must never evict active current-PID spill"
+    );
+    assert!(
+        !dead.exists(),
+        "background GC must reclaim dead-owner spill over budget"
+    );
+    assert_eq!(report.removed, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_file_with_retry_recovers_from_transient_windows_sharing_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = temp_test_dir("retry-remove");
+    let script = dir.join("cmd-transient.sh");
+    fs::write(&script, "echo hi\n").unwrap();
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&script)
+        .expect("open FILE_SHARE_READ handle");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b2 = std::sync::Arc::clone(&barrier);
+    let releaser = std::thread::spawn(move || {
+        b2.wait();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(lock);
+    });
+    barrier.wait();
+
+    crate::shared::win_path::remove_file_with_retry(&script)
+        .expect("transient Windows sharing lock must clear within retry window");
+    releaser.join().unwrap();
+    assert!(!script.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

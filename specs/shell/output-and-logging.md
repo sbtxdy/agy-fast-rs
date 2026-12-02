@@ -36,9 +36,10 @@
   - `output::window_read::tests::restores_cross_page_csi_and_long_osc_ansi_states`
   - `output::window_read::tests::read_auto_window_aligns_gb18030_without_newlines_under_64kib`
   - `output::window_read::tests::preview_head_and_tail_computes_overlap_and_failure_tail`
-- [x] **正则行过滤、块级快速跳扫与被截断行首直跳**：
+- [x] **正则行过滤、块级快速跳扫（含零宽/空匹配正则防死循环）与被截断行首直跳**：
   - `output::log_lines::tests::filters_regex_with_deduplicated_context_and_ansi_stripping`
   - `output::log_lines::tests::block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chunk_context`
+  - `output::log_lines::tests::block_prefilter_terminates_cleanly_on_empty_matching_regexes`
   - `output::log_lines::tests::tail_bytes_without_offset_selects_newest_and_sets_clipped_line_start`
   - `tests/shell-blackbox/run.mjs`（Case 5）
 - [x] **4 KiB 首屏拟合、实测转义页长与无损重构**：
@@ -49,11 +50,13 @@
   - `session::service::tests::real_git_bash_compact_screen_fit_advances_read_hint_without_replaying_head`
   - `session::service::tests::real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reconstructs_exact_bytes`
   - `jobs::read::tests::heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly`
-- [x] **致命退出码识别、静默交互提示只读探测与多会话全局转存配额保护**：
+- [x] **致命退出码识别、静默交互提示只读探测、Windows 抢锁删除重试与多会话自动孤儿转存 GC**：
   - `output::tests::describes_known_posix_and_windows_fatal_exit_codes`
   - `output::silence::tests::matches_all_expected_interactive_prompt_patterns`
   - `output::silence::tests::selects_latest_channel_by_sequence_and_enforces_silence_threshold`
   - `output::spill::tests::clean_spill_dir_enforces_multi_session_global_cap_protecting_live_owners`
+  - `output::spill::tests::remove_file_with_retry_recovers_from_transient_windows_sharing_lock`
+  - `output::spill::tests::background_orphan_spill_gc_skips_current_pid_and_reclaims_dead_owner`
 
 ## 5. 明确不做什么（Non-Goals）
 

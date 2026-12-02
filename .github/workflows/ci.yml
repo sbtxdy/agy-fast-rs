@@ -50,10 +50,12 @@ jobs:
         shell: bash
         run: |
           CARGO_VER="$(awk '/^\[workspace\.package\]/{in_sec=1;next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}' Cargo.toml)"
+          PLUGIN_NAME="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugin/plugin.json","utf8")).name)')"
           PLUGIN_VER="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugin/plugin.json","utf8")).version)')"
           echo "Cargo.toml version:  ${CARGO_VER}"
+          echo "plugin.json name:    ${PLUGIN_NAME}"
           echo "plugin.json version: ${PLUGIN_VER}"
-          test -n "${CARGO_VER}" && test "${CARGO_VER}" = "${PLUGIN_VER}"
+          test "${PLUGIN_NAME}" = "agyrs" && test -n "${CARGO_VER}" && test "${CARGO_VER}" = "${PLUGIN_VER}"
 
       - name: Run hygiene guard (SDD, links, boundaries, cycles)
         run: node scripts/check-hygiene.mjs

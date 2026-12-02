@@ -465,14 +465,19 @@ impl ProcessHandle {
             let Some(handle) = weak.upgrade() else {
                 return;
             };
-            // Verify generation matches before spawning the un-abortable stop task so a
-            // racing `clear_timeout()` / `arm_timeout()` can neither abort `stop()` mid-flight
-            // nor let a cleared default timer kill a handed-off process.
+            // Verify generation matches and mark `kill_pending` atomically under `state`
+            // before spawning the un-abortable stop task so a racing foreground budget
+            // expiry cannot observe `!is_kill_pending()` and hand off a doomed process.
             let should_stop = {
-                let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.timeout_gen == my_gen
+                let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                let eligible = st.timeout_gen == my_gen
                     && st.lifecycle != LifecycleState::Settled
-                    && !st.direct_exited
+                    && !st.direct_exited;
+                if eligible {
+                    st.kill_pending = true;
+                    st.kill_failed = false;
+                }
+                eligible
             };
             if should_stop {
                 tokio::spawn(async move {
@@ -504,8 +509,17 @@ impl ProcessHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(script) = path {
-            let _ = std::fs::remove_file(&script);
+        if let Some(script) = path
+            && let Err(err) = std::fs::remove_file(&script)
+            && crate::shared::win_path::is_transient_sharing_error(&err)
+        {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    let _ = crate::shared::win_path::remove_file_with_retry(&script);
+                });
+            } else {
+                let _ = crate::shared::win_path::remove_file_with_retry(&script);
+            }
         }
     }
 

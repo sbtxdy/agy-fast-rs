@@ -241,6 +241,13 @@ impl ProcessHandle {
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.kill_pending = false;
+                    if st.lifecycle == LifecycleState::Killing {
+                        st.lifecycle = if st.direct_exited {
+                            LifecycleState::Draining
+                        } else {
+                            LifecycleState::Running
+                        };
+                    }
                 }
                 drop(in_flight_guard);
 

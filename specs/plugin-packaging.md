@@ -20,8 +20,8 @@
 
 ## 4. 验收标准（Acceptance Criteria）
 
-- **版本号与品牌名严格对齐门禁**：`Cargo.toml` 与 `plugin/plugin.json` 版本不一致或 `plugin.json` `name != "agyrs"` 时，单元测试、CI、发版流程及两端同步脚本均立即报错退出；推送 `v*` 标签时还强制校验 `tag == v<version>`。
-  - 挂钩测试与检查：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`、`.github/workflows/ci.yml`（`Verify Cargo.toml and plugin/plugin.json version alignment`）、`.github/workflows/release.yml`（`Resolve release tag and verify version alignment`）
+- **版本号与品牌名严格对齐门禁**：`Cargo.toml` 与 `plugin/plugin.json` 版本不一致或 `plugin.json` `name != "agyrs"` 时，单元测试、`scripts/check-hygiene.mjs`、CI、发版流程及两端同步脚本均立即报错退出；推送 `v*` 标签时还强制校验 `tag == v<version>`。
+  - 挂钩测试与检查：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`、`scripts/check-hygiene.mjs`、`.github/workflows/ci.yml`（`Verify Cargo.toml and plugin/plugin.json version alignment`）、`.github/workflows/release.yml`（`Resolve release tag and verify version alignment`）
 - **Windows 统一双二进制安全热替换与同步（`scripts/sync-plugin.ps1`）**：
   - 默认目标目录为 `~/.gemini/config/plugins/agyrs`；默认先跑 `cargo clippy`、`cargo test` 与 `cargo build --release` 同时产出 `agyrs.exe` 与 `agyrs-shell.exe`（可用 `-SkipChecks` / `-BinaryPath` / `-ShellBinaryPath` / `-SkipShell` 定制；在无 `Cargo.toml` 的 Release 解压目录内自动探测同级 `agyrs.exe` 与 `agyrs-shell.exe`）；`-DryRun` 不修改任何磁盘文件；相对 `-PluginDir` 自动转为绝对路径；全链路使用 `-LiteralPath` 防 `[`/`]` 通配符故障，JSON 拼接采用索引切分保 `$&`/`$$` 字面量原样。
   - 目标 `agyrs.exe` / `agyrs-shell.exe` 存在时先改名为带时间戳与 PID 的 `*.old.<stamp>-<PID>` 再复制新文件，复制失败自动把旧备份移回原位；下次同步自动清理残留 `.old.*` 文件。

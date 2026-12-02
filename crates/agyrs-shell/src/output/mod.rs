@@ -30,7 +30,10 @@ pub use read_hint::{
     ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_channels,
 };
 pub use silence::{SilenceDiagnosis, probe_silence};
-pub use spill::{SpillCleanReport, clean_spill_dir, clean_spill_dir_at, write_command_script};
+pub use spill::{
+    SpillCleanReport, clean_orphaned_spill_dir, clean_spill_dir, clean_spill_dir_at,
+    write_command_script,
+};
 pub(crate) use window_read::ansi_state_at_with_fallback;
 pub use window_read::{ansi_state_at, preview_head_and_tail, read_retained_tail_text, read_window};
 

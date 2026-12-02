@@ -165,7 +165,12 @@ impl<'a> LineScanCtx<'a> {
                 let block_str = std::str::from_utf8(complete).ok()?;
                 let mut search_pos = 0usize;
                 let mut emitted_up_to = 0usize;
-                while let Some(m) = prefilter.find_at(block_str, search_pos) {
+                while search_pos < complete_len
+                    && let Some(m) = prefilter.find_at(block_str, search_pos)
+                {
+                    if m.start() >= complete_len {
+                        break;
+                    }
                     let l_rel_start =
                         memchr::memrchr(b'\n', &complete[..m.start()]).map_or(0, |i| i + 1);
                     let l_rel_end = memchr::memchr(b'\n', &complete[m.start()..])

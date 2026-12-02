@@ -489,11 +489,16 @@ pub(crate) fn assemble_handoff_result(
             }
         }
     } else {
+        let handoff_budget = if options.tail_bytes.is_none() && compact_screen_budget.is_some() {
+            suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), streams).min(preview_budget)
+        } else {
+            preview_budget
+        };
         for &stream in streams {
             let ch = stream_channel(handle, stream);
             let win = match options.tail_bytes {
                 Some(tb) => read_window(ch, None, tb, true, strip_ansi_out),
-                None => read_window(ch, Some(0), preview_budget, false, strip_ansi_out),
+                None => read_window(ch, Some(0), handoff_budget, false, strip_ansi_out),
             };
             set_stream_text(&mut outcome, stream, win.text);
             any_truncated |= win.truncated;

@@ -18,7 +18,7 @@
 1. **宿主环境一键体检（`doctor`）**：核查 Git Bash、PowerShell 7、Python、常用开发工具、审计目录可写性、Windows Job Object 能力与工作目录状态；同时强刷注册表 `Path`，若宿主进程缺少新装工具目录则在 `warnings` 中预警（最多预览 3 条并附剩余数）。
 2. **定向查工具路径（`which`）**：支持在 Bash 或 PowerShell 7（`which_shell: "pwsh"`，识别应用/Cmdlet/别名/通配符）下定位具体命令并规避 Windows `System32` 同名 `find`/`sort` 干扰。
 3. **WSL 2 环境体检（`wsl_doctor`）**：核查目标发行版是否为 WSL 2、cgroup v2、systemd user scope、磁盘挂载、Windows interop 与 Linux 工具链可用性，并先校验工作目录有效性再决定是否拉起 WSL。
-4. **端口占用与文件锁排障（`port_listeners` / `file_locks`）**：列出占用指定端口的本机进程（含脱敏命令行、防 PID 复用校验与精简 `pid_summary`）及中英文系统 `netsh` 排除端口段；列出锁住指定绝对路径文件的进程。
+4. **端口占用与文件锁排障（`port_listeners` / `file_locks`）**：列出占用指定端口的本机进程（含脱敏且统一裁剪至 256 字符的命令行、防 PID 复用校验、高权限进程归属经 `CommandJob::job_pids()` 回退避免误判与精简 `pid_summary`）及中英文系统 `netsh` 排除端口段；列出锁住指定绝对路径文件的进程。
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 

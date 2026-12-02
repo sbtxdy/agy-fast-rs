@@ -38,7 +38,7 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 Chain blast-radius checks, dry-run validation, atomic commit + fast verify, and post-edit verification in one tight loop:
 
 ```js
-// 1. Pre-edit baseline: inspect current symbol diff & caller blast radius
+// 1. Pre-edit baseline: inspect current symbol diff & caller blast radius (use Windows abs path e.g. "D:/repo" on Windows)
 diff_impact({ cwd: "/abs/path/to/repo", base: "HEAD" })
 
 // 2. Dry-run gate: preview unified diff & block net-new AST syntax errors (zero writes)

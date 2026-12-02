@@ -17,6 +17,7 @@ pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOut
     let mut timeout_sec = DEFAULT_VERIFY_TIMEOUT_SEC;
     let mut max_chars = DEFAULT_VERIFY_MAX_CHARS;
     let mut max_bytes = resolve_inline_max_bytes(None);
+    let mut max_bytes_explicit = false;
     let mut cmd_parts: Vec<String> = Vec::new();
     let mut i = 0;
 
@@ -47,6 +48,7 @@ pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOut
             "--max-bytes" => {
                 let raw = take_value(args, &mut i, inline_val, "--max-bytes")?;
                 max_bytes = parse_int_flag(&raw, "--max-bytes", 256, CLI_MAX_BYTES_CEILING)?;
+                max_bytes_explicit = true;
             }
             other if other.starts_with('-') => {
                 return Err(CliOutcome::usage_err(format!(
@@ -71,6 +73,11 @@ pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOut
 
     let command = join_shell_tokens(&cmd_parts);
     let base_cwd = resolve_cli_cwd(cwd.as_deref(), None)?;
+    if !max_bytes_explicit {
+        max_bytes = max_bytes
+            .max(max_chars.saturating_add(512))
+            .min(CLI_MAX_BYTES_CEILING);
+    }
 
     let out = run_standalone_verify(
         &command,

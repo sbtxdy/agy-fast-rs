@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-const PORT_COMMAND_LINE_MAX_CHARS: usize = 2_048;
+const PORT_COMMAND_LINE_MAX_CHARS: usize = 256;
 const FILE_LOCK_COMMAND_LINE_MAX_CHARS: usize = 256;
 const NETSH_TIMEOUT: Duration = Duration::from_millis(4_000);
 const MAX_PID_SUMMARY: usize = 16;

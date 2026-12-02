@@ -9,7 +9,7 @@
 ## 2. 可量化达标标准（Metrics）
 
 - **唯一启动与输入边界**：四类运行时统一经 `exec::runner::launch` 直接冷启（零常驻空闲预热进程）；单次 `stdin` 硬上限 `1 MiB` UTF-8（写完即关闭）。
-- **长脚本分级传输阈值**：Bash 超 `7,000` 字节或含 `\\` 时，非登录且无 `BASH_ENV` 在 `<= 16 KiB` 走环境变量单进程传输、超 `16 KiB` 走临时脚本；PowerShell 超 `24,000` 字节、Python 超 `7,000` 字节自动转临时脚本，退出与失败时自动清理。
+- **长脚本分级传输阈值**：Bash 超 `7,000` 字节或含 `\\` 时，非登录且无 `BASH_ENV` 在 `<= 16 KiB` 走环境变量单进程传输、超 `16 KiB` 走临时脚本；PowerShell 经 UTF-16LE Base64 编码后超 `24,000` 字符、Python 超 `7,000` 字节自动转临时脚本，退出与失败时经 Windows 抢锁重试自动清理。
 - **探测缓存与守卫时限**：Windows 注册表 `Path` 缓存 TTL `5 s`；WSL 发行版探测缓存 TTL `60 s`；会话级 WSL 守卫就绪上限 `5 s`，停机等待上限 `3,000 ms` 超时即强杀。
 - **默认环境保真**：宿主未设非空 `LANG`/`LC_ALL` 时注入 `LANG=C.UTF-8`；默认关闭 MSYS2 路径转换（`MSYS_NO_PATHCONV=1`）；非 ASCII `USERPROFILE` 自动补 UTF-8 `$HOME`。
 
@@ -53,10 +53,12 @@
   - `exec::failure_hint::tests::diagnoses_store_python_wsl_crlf_and_encoding_override`
   - `exec::runner::tests::launch_reports_enoent_and_invalidates_missing_executable`
   - `exec::pathconv::tests::warns_when_direct_cmd_switch_conflicts_with_session_pathconv`
-- [x] **WSL 2 会话级常驻守卫协议、崩溃回退与超时清理**：
+- [x] **WSL 2 会话级常驻守卫协议（含 `CWD` 探测后复位 `/` 防锁目录）、崩溃回退与超时清理**：
   - `exec::wsl_session_guard::tests::session_guard_rpc_protocol_handles_cwd_state_grace_stop_and_watchers`
   - `exec::wsl_session_guard::tests::session_guard_crash_unblocks_rpcs_preserves_unconfirmed_watchers_and_falls_back`
   - `exec::wsl_session_guard::tests::acquire_session_guard_handles_cancel_missing_exe_and_sync_drain_kills_hung_daemon`
+- [x] **高并发 Git Bash 冷启与超时结算边界无丢通知/无挂起**：
+  - `session::service::tests::real_git_bash_high_concurrency_cold_start_and_timeout_settlement`
 
 ## 5. 明确不做什么（Non-Goals）
 

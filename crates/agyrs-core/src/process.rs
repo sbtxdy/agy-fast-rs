@@ -1,11 +1,179 @@
 //! Safe async subprocess execution with timeout, output capping, and Windows Git Bash lookup.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn configure_command_platform(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+}
+
+/// Bounded head + circular ring-tail byte buffer so large build/test logs keep both
+/// initial setup context and the trailing root-cause failure lines within `max_bytes`.
+#[derive(Debug)]
+struct HeadTailBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_cap: usize,
+    tail_cap: usize,
+    dropped_bytes: usize,
+}
+
+impl HeadTailBuffer {
+    fn new(max_bytes: usize) -> Self {
+        let head_cap = if max_bytes >= 4 {
+            max_bytes / 4
+        } else {
+            max_bytes
+        };
+        let tail_cap = max_bytes.saturating_sub(head_cap);
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            head_cap,
+            tail_cap,
+            dropped_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.head.len() < self.head_cap {
+            let take = (self.head_cap - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+        }
+        if chunk.is_empty() {
+            return;
+        }
+        if self.tail_cap == 0 {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(chunk.len());
+            return;
+        }
+        if chunk.len() >= self.tail_cap {
+            let skip = chunk.len() - self.tail_cap;
+            self.dropped_bytes = self
+                .dropped_bytes
+                .saturating_add(self.tail.len())
+                .saturating_add(skip);
+            self.tail.clear();
+            self.tail.extend(&chunk[skip..]);
+            return;
+        }
+        let overflow = (self.tail.len() + chunk.len()).saturating_sub(self.tail_cap);
+        if overflow > 0 {
+            self.tail.drain(..overflow);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(overflow);
+        }
+        self.tail.extend(chunk);
+    }
+
+    fn into_string(mut self) -> String {
+        if self.dropped_bytes == 0 {
+            self.head.reserve(self.tail.len());
+            let (a, b) = self.tail.as_slices();
+            self.head.extend_from_slice(a);
+            self.head.extend_from_slice(b);
+            return decode_process_bytes(self.head);
+        }
+        let head_str = decode_process_segment(&self.head, false, true);
+        let tail_bytes: Vec<u8> = self.tail.into_iter().collect();
+        let tail_str = decode_process_segment(&tail_bytes, true, false);
+        format!(
+            "{head_str}\n...[truncated {} bytes]...\n{tail_str}",
+            self.dropped_bytes
+        )
+    }
+}
+
+fn trim_utf8_cut_edges(raw: &[u8], trim_start: bool, trim_end: bool) -> &[u8] {
+    let mut start = 0usize;
+    if trim_start {
+        let limit = raw.len().min(3);
+        while start < limit && (raw[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+    }
+    let slice = &raw[start..];
+    if !trim_end || slice.is_empty() {
+        return slice;
+    }
+    let mut check_from = slice.len().saturating_sub(4);
+    // Advance past up to 3 UTF-8 continuation bytes so we start checking at a valid character
+    // lead byte; otherwise a complete multibyte char right before an incomplete trailing sequence
+    // reports `error_len() == Some(1)` instead of `None` and prevents trimming.
+    let mut skipped = 0usize;
+    while check_from < slice.len() && skipped < 3 && (slice[check_from] & 0xC0) == 0x80 {
+        check_from += 1;
+        skipped += 1;
+    }
+    match std::str::from_utf8(&slice[check_from..]) {
+        Ok(_) => slice,
+        Err(err) if err.error_len().is_none() => &slice[..check_from + err.valid_up_to()],
+        Err(_) => slice,
+    }
+}
+
+fn decode_gb18030_strict_with_seam(raw: &[u8], trim_start: bool, trim_end: bool) -> Option<String> {
+    if let Some(cow) = encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw)
+    {
+        return Some(cow.into_owned());
+    }
+    let max_start = if trim_start { raw.len().min(3) } else { 0 };
+    let max_end = if trim_end { raw.len().min(3) } else { 0 };
+    for s in 0..=max_start {
+        for e in 0..=max_end {
+            if (s == 0 && e == 0) || s + e >= raw.len() {
+                continue;
+            }
+            if let Some(cow) = encoding_rs::GB18030
+                .decode_without_bom_handling_and_without_replacement(&raw[s..raw.len() - e])
+            {
+                return Some(cow.into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn decode_process_bytes(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            let raw = err.into_bytes();
+            decode_gb18030_strict_with_seam(&raw, false, false)
+                .unwrap_or_else(|| String::from_utf8_lossy(&raw).into_owned())
+        }
+    }
+}
+
+fn decode_process_segment(raw: &[u8], trim_start: bool, trim_end: bool) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    let trimmed = trim_utf8_cut_edges(raw, trim_start, trim_end);
+    if let Ok(s) = std::str::from_utf8(trimmed) {
+        return s.to_string();
+    }
+    decode_gb18030_strict_with_seam(raw, trim_start, trim_end)
+        .unwrap_or_else(|| String::from_utf8_lossy(trimmed).into_owned())
+}
 
 #[derive(Debug, Clone)]
 pub struct ExecOutput {
@@ -18,8 +186,7 @@ pub struct ExecOutput {
 
 async fn read_capped_into<R: AsyncReadExt + Unpin>(
     mut reader: R,
-    max_bytes: usize,
-    sink: Arc<Mutex<Vec<u8>>>,
+    sink: Arc<Mutex<HeadTailBuffer>>,
 ) {
     let mut buf = [0u8; 8192];
     loop {
@@ -29,10 +196,7 @@ async fn read_capped_into<R: AsyncReadExt + Unpin>(
                 let mut guard = sink
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.len() < max_bytes {
-                    let keep = (max_bytes - guard.len()).min(n);
-                    guard.extend_from_slice(&buf[..keep]);
-                }
+                guard.push(&buf[..n]);
             }
         }
     }
@@ -47,11 +211,25 @@ async fn kill_process_tree(pid: Option<u32>) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        configure_command_platform(&mut tk);
         if let Ok(mut tk_child) = tk.spawn() {
             let _ = tokio::time::timeout(Duration::from_millis(2000), tk_child.wait()).await;
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let mut kill_cmd = Command::new("kill");
+        kill_cmd
+            .args(["-9", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Ok(mut k_child) = kill_cmd.spawn() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), k_child.wait()).await;
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = pid;
     }
@@ -72,6 +250,7 @@ pub async fn exec_binary_async(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_command_platform(&mut cmd);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -90,15 +269,15 @@ pub async fn exec_binary_async(
     };
     let child_pid = child.id();
 
-    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let stdout_buf = Arc::new(Mutex::new(HeadTailBuffer::new(max_output_bytes)));
+    let stderr_buf = Arc::new(Mutex::new(HeadTailBuffer::new(max_output_bytes)));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_task = tokio::spawn({
         let sink = Arc::clone(&stdout_buf);
         async move {
             if let Some(p) = stdout_pipe {
-                read_capped_into(p, max_output_bytes, sink).await;
+                read_capped_into(p, sink).await;
             }
         }
     });
@@ -106,7 +285,7 @@ pub async fn exec_binary_async(
         let sink = Arc::clone(&stderr_buf);
         async move {
             if let Some(p) = stderr_pipe {
-                read_capped_into(p, max_output_bytes, sink).await;
+                read_capped_into(p, sink).await;
             }
         }
     });
@@ -127,52 +306,321 @@ pub async fn exec_binary_async(
             };
         }
         Err(_) => {
-            kill_process_tree(child_pid).await;
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            if child.try_wait().ok().flatten().is_none() {
+                kill_process_tree(child_pid).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            }
             (None, true)
         }
     };
 
-    // Bound pipe drain so an orphaned grandchild keeping stdio handles open can never
-    // deadlock the MCP tool call; already-captured bytes remain preserved in the shared buffers.
-    let drain_window = Duration::from_millis(400);
+    // Drain stdout and stderr concurrently under a single bounded window so an orphaned
+    // grandchild keeping stdio handles open can never deadlock the tool call.
+    let drain_window = if timed_out {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(400)
+    };
     let mut stdout_task = stdout_task;
-    if tokio::time::timeout(drain_window, &mut stdout_task)
-        .await
-        .is_err()
-    {
-        stdout_task.abort();
-    }
     let mut stderr_task = stderr_task;
-    if tokio::time::timeout(drain_window, &mut stderr_task)
-        .await
-        .is_err()
+    if tokio::time::timeout(drain_window, async {
+        let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+    })
+    .await
+    .is_err()
     {
-        stderr_task.abort();
+        if !stdout_task.is_finished() {
+            stdout_task.abort();
+        }
+        if !stderr_task.is_finished() {
+            stderr_task.abort();
+        }
     }
 
-    let stdout_bytes = std::mem::take(
+    let stdout_state = std::mem::replace(
         &mut *stdout_buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
+        HeadTailBuffer::new(0),
     );
-    let stderr_bytes = std::mem::take(
+    let stderr_state = std::mem::replace(
         &mut *stderr_buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
+        HeadTailBuffer::new(0),
     );
-    let bytes_to_string = |bytes: Vec<u8>| match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    };
     ExecOutput {
         exit_code,
-        stdout: bytes_to_string(stdout_bytes),
-        stderr: bytes_to_string(stderr_bytes),
+        stdout: stdout_state.into_string(),
+        stderr: stderr_state.into_string(),
         timed_out,
         error: None,
     }
+}
+
+fn is_wsl_bash_shim_path(path: &Path) -> bool {
+    let lower = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if !lower.ends_with("\\bash.exe") {
+        return false;
+    }
+    lower.contains("\\windows\\system32\\")
+        || lower.contains("\\windows\\sysnative\\")
+        || lower.contains("\\windows\\syswow64\\")
+        || lower.contains("\\microsoft\\windowsapps\\")
+}
+
+fn dir_name_eq_ci(path: &Path, expected: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(expected))
+}
+
+fn clean_env_override_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn upgrade_git_bin_wrapper_with<F>(path: &Path, is_file: &F) -> PathBuf
+where
+    F: Fn(&Path) -> bool,
+{
+    let Some(bin_dir) = path.parent().filter(|p| dir_name_eq_ci(p, "bin")) else {
+        return path.to_path_buf();
+    };
+    let Some(root) = bin_dir.parent() else {
+        return path.to_path_buf();
+    };
+    let direct = root.join("usr").join("bin").join("bash.exe");
+    if is_file(&root.join("git-bash.exe")) && is_file(&direct) {
+        direct
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn infer_git_root_from_git_exe(git_exe: &Path) -> Option<PathBuf> {
+    if let Some(parent) = git_exe.parent()
+        && dir_name_eq_ci(parent, "shims")
+        && let Some(scoop_root) = parent.parent()
+    {
+        return Some(scoop_root.join("apps").join("git").join("current"));
+    }
+    let two_up = git_exe.parent()?.parent()?;
+    const MSYS_SUBDIRS: [&str; 7] = [
+        "usr",
+        "ucrt64",
+        "mingw64",
+        "mingw32",
+        "clang64",
+        "clangarm64",
+        "clang32",
+    ];
+    if two_up
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| MSYS_SUBDIRS.iter().any(|s| name.eq_ignore_ascii_case(s)))
+    {
+        return two_up.parent().map(Path::to_path_buf);
+    }
+    Some(two_up.to_path_buf())
+}
+
+fn push_install_root_candidates(root: &Path, out: &mut Vec<PathBuf>) {
+    out.push(root.join("usr").join("bin").join("bash.exe"));
+    out.push(root.join("bin").join("bash.exe"));
+}
+
+fn find_windows_git_bash_in<G, F>(get_env: G, path_dirs: &[PathBuf], is_file: F) -> Option<PathBuf>
+where
+    G: Fn(&str) -> Option<String>,
+    F: Fn(&Path) -> bool,
+{
+    // 1. Explicit AGYRS_SHELL_BASH override (aligned with agyrs-shell)
+    if let Some(raw_env) = get_env("AGYRS_SHELL_BASH") {
+        let cleaned = clean_env_override_path(&raw_env);
+        if !cleaned.is_empty() {
+            let candidate = PathBuf::from(&cleaned);
+            if !is_wsl_bash_shim_path(&candidate) && is_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 2. Standard Git for Windows install roots (prefer direct `usr\bin\bash.exe` over `bin\bash.exe`)
+    let mut std_candidates = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = get_env(key).filter(|v| !v.trim().is_empty()) {
+            push_install_root_candidates(&PathBuf::from(base).join("Git"), &mut std_candidates);
+        }
+    }
+    if let Some(local_app_data) = get_env("LOCALAPPDATA").filter(|v| !v.trim().is_empty()) {
+        push_install_root_candidates(
+            &PathBuf::from(local_app_data).join("Programs").join("Git"),
+            &mut std_candidates,
+        );
+    }
+    for fallback in [r"C:\Program Files\Git", r"C:\Program Files (x86)\Git"] {
+        push_install_root_candidates(Path::new(fallback), &mut std_candidates);
+    }
+    for cand in std_candidates {
+        if is_file(&cand) {
+            return Some(cand);
+        }
+    }
+
+    // 3. Infer Git install roots from `git.exe` on PATH
+    let mut inferred = Vec::new();
+    for dir in path_dirs {
+        let git_exe = dir.join("git.exe");
+        if is_file(&git_exe)
+            && let Some(root) = infer_git_root_from_git_exe(&git_exe)
+        {
+            push_install_root_candidates(&root, &mut inferred);
+        }
+    }
+    for cand in inferred {
+        if !is_wsl_bash_shim_path(&cand) && is_file(&cand) {
+            return Some(cand);
+        }
+    }
+
+    // 4. `bash.exe` directly on PATH (skip WSL shims; upgrade Scoop/Git wrappers to direct bash)
+    for dir in path_dirs {
+        let cand = dir.join("bash.exe");
+        if is_wsl_bash_shim_path(&cand) || !is_file(&cand) {
+            continue;
+        }
+        if dir_name_eq_ci(dir, "shims")
+            && let Some(scoop_root) = dir.parent()
+        {
+            let mut scoop_cands = Vec::new();
+            push_install_root_candidates(
+                &scoop_root.join("apps").join("git").join("current"),
+                &mut scoop_cands,
+            );
+            for sc in scoop_cands {
+                if is_file(&sc) {
+                    return Some(sc);
+                }
+            }
+        }
+        return Some(upgrade_git_bin_wrapper_with(&cand, &is_file));
+    }
+
+    // 5. Scoop, MSYS2, and Cygwin fallbacks
+    let mut extra = Vec::new();
+    for key in ["SCOOP_GLOBAL", "SCOOP"] {
+        if let Some(root) = get_env(key).filter(|v| !v.trim().is_empty()) {
+            let base = PathBuf::from(root);
+            push_install_root_candidates(
+                &base.join("apps").join("git").join("current"),
+                &mut extra,
+            );
+            extra.push(base.join("shims").join("bash.exe"));
+        }
+    }
+    if let Some(profile) = get_env("USERPROFILE").filter(|v| !v.trim().is_empty()) {
+        let base = PathBuf::from(profile).join("scoop");
+        push_install_root_candidates(&base.join("apps").join("git").join("current"), &mut extra);
+        extra.push(base.join("shims").join("bash.exe"));
+    }
+    let raw_drive = get_env("SystemDrive")
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+    let drive = if raw_drive.ends_with(['\\', '/']) {
+        raw_drive
+    } else {
+        format!(r"{raw_drive}\")
+    };
+    extra.push(PathBuf::from(&drive).join(r"msys64\usr\bin\bash.exe"));
+    extra.push(PathBuf::from(&drive).join(r"cygwin64\bin\bash.exe"));
+    for cand in extra {
+        if !is_wsl_bash_shim_path(&cand) && is_file(&cand) {
+            return Some(upgrade_git_bin_wrapper_with(&cand, &is_file));
+        }
+    }
+
+    None
+}
+
+/// Builds an augmented Windows `PATH` value ensuring `bash_path`'s directory (e.g. `Git\usr\bin`)
+/// and sibling MSYS companion bin directories are available when invoking direct `usr\bin\bash.exe`
+/// without the `Git\bin\bash.exe` wrapper hop. Appends missing directories so user Windows tools
+/// keep precedence.
+pub fn windows_git_bash_path_env(bash_path: &Path) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut extras: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = bash_path.parent()
+        && parent.is_dir()
+    {
+        extras.push(parent.to_path_buf());
+        if dir_name_eq_ci(parent, "bin")
+            && let Some(usr_or_root) = parent.parent()
+        {
+            if dir_name_eq_ci(usr_or_root, "usr") {
+                if let Some(root) = usr_or_root.parent() {
+                    for sub in ["ucrt64", "mingw64", "mingw32", "clang64"] {
+                        let bin = root.join(sub).join("bin");
+                        if bin.is_dir() {
+                            extras.push(bin);
+                        }
+                    }
+                }
+            } else {
+                let usr_bin = usr_or_root.join("usr").join("bin");
+                if usr_bin.is_dir() {
+                    extras.push(usr_bin);
+                }
+            }
+        }
+    }
+    if extras.is_empty() {
+        return None;
+    }
+
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = dirs
+        .iter()
+        .map(|p| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let mut added = false;
+    for dir in extras {
+        let key = dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            dirs.push(dir);
+            added = true;
+        }
+    }
+    if !added {
+        return None;
+    }
+    std::env::join_paths(dirs)
+        .ok()
+        .map(|os| os.to_string_lossy().into_owned())
 }
 
 /// Locates Git Bash (`bash.exe`) on Windows for `agyrs-verify` (`apply_edits` inline verify and `agyrs verify`).
@@ -180,29 +628,10 @@ pub fn find_windows_git_bash() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let candidates = [
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files\Git\usr\bin\bash.exe",
-        r"C:\Program Files (x86)\Git\bin\bash.exe",
-    ];
-    for c in candidates {
-        let p = PathBuf::from(c);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("bash.exe");
-            if cand.is_file() {
-                let lower = cand.to_string_lossy().to_ascii_lowercase();
-                if !lower.contains("\\system32\\") {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    find_windows_git_bash_in(|k| std::env::var(k).ok(), &path_dirs, Path::is_file)
 }
 
 #[cfg(test)]
@@ -212,12 +641,15 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_process_tree_and_does_not_deadlock_on_inherited_stdout() {
         let dir = std::env::temp_dir();
+        let mut extra_path: Option<String> = None;
         let (prog, args): (String, Vec<String>) = if cfg!(windows) {
             if let Some(bash) = find_windows_git_bash() {
+                extra_path = windows_git_bash_path_env(&bash);
                 (
                     bash.to_string_lossy().into_owned(),
                     vec![
                         "-c".to_string(),
+                        "--".to_string(),
                         "echo before_sleep; sleep 10 & wait".to_string(),
                     ],
                 )
@@ -235,18 +667,220 @@ mod tests {
                 "sh".to_string(),
                 vec![
                     "-c".to_string(),
+                    "--".to_string(),
                     "echo before_sleep; sleep 10 & wait".to_string(),
                 ],
             )
         };
 
+        let mut env_pairs: Vec<(&str, &str)> = Vec::new();
+        if let Some(ref p) = extra_path {
+            env_pairs.push(("PATH", p.as_str()));
+        }
+
         let started = std::time::Instant::now();
-        let out = exec_binary_async(&prog, &args, &dir, 300, 64 * 1024, &[]).await;
+        let out = exec_binary_async(&prog, &args, &dir, 300, 64 * 1024, &env_pairs).await;
         let elapsed = started.elapsed();
         assert!(out.timed_out, "expected command to time out");
         assert!(
             elapsed < Duration::from_secs(5),
             "process timeout must not hang waiting on grandchild pipe EOF (took {elapsed:?})"
         );
+    }
+
+    #[test]
+    fn head_tail_buffer_preserves_head_and_true_tail_and_decodes_gb18030() {
+        // 1. Exact passthrough when within max_bytes.
+        let mut exact = HeadTailBuffer::new(64);
+        exact.push(b"hello world\n");
+        assert_eq!(exact.into_string(), "hello world\n");
+
+        // 2. Overflow keeps head + true trailing error lines + dropped byte count.
+        let mut capped = HeadTailBuffer::new(120);
+        capped.push(b"HEAD_SETUP_OK\n");
+        for i in 0..50 {
+            capped.push(format!("   Compiling noise-crate-{i:02} v0.1.0\n").as_bytes());
+        }
+        capped.push(b"error[E0425]: TAIL_ROOT_CAUSE\n");
+        let rendered = capped.into_string();
+        assert!(
+            rendered.contains("HEAD_SETUP_OK"),
+            "missing head: {rendered}"
+        );
+        assert!(
+            rendered.contains("TAIL_ROOT_CAUSE"),
+            "missing true tail error: {rendered}"
+        );
+        assert!(
+            rendered.contains("...[truncated "),
+            "missing truncation marker: {rendered}"
+        );
+
+        // 3. UTF-8 multibyte character split right across truncation cut stays UTF-8 (never
+        // mis-decoded as GB18030 mojibake).
+        let mut utf8_cut = HeadTailBuffer::new(20);
+        let repeated = "中文测试行\n".repeat(10);
+        utf8_cut.push(repeated.as_bytes());
+        let utf8_rendered = utf8_cut.into_string();
+        assert!(
+            !utf8_rendered.contains('\u{FFFD}'),
+            "split UTF-8 seam should trim cleanly without replacement chars: {utf8_rendered}"
+        );
+        assert!(
+            utf8_rendered.starts_with("中\n...[truncated "),
+            "head split mid-UTF-8 after 3-byte char must preserve UTF-8 '中', got: {utf8_rendered:?}"
+        );
+        assert!(utf8_rendered.contains("测试行"), "{utf8_rendered:?}");
+
+        // 4-byte emoji split across head cap (28 / 4 = 7 bytes: 4-byte 🚀 + 3 bytes of 🔥).
+        let mut emoji_cut = HeadTailBuffer::new(28);
+        let emojis = "🚀🔥✨\n".repeat(10);
+        emoji_cut.push(emojis.as_bytes());
+        let emoji_rendered = emoji_cut.into_string();
+        assert!(
+            emoji_rendered.starts_with("🚀\n...[truncated "),
+            "head split mid-emoji must preserve leading 🚀, got: {emoji_rendered:?}"
+        );
+        assert!(emoji_rendered.contains("🔥✨"), "{emoji_rendered:?}");
+
+        // 4. Valid GB18030 output decodes cleanly to Chinese text without mojibake.
+        let (gb_bytes, _, _) = encoding_rs::GB18030.encode("编译失败：找不到符号\n");
+        let mut gb_buf = HeadTailBuffer::new(1024);
+        gb_buf.push(&gb_bytes);
+        assert_eq!(gb_buf.into_string(), "编译失败：找不到符号\n");
+    }
+
+    #[test]
+    fn find_windows_git_bash_honors_override_usr_bin_priority_scoop_and_skips_wsl_shims() {
+        use std::collections::{HashMap, HashSet};
+
+        let make_set = |paths: &[&str]| -> HashSet<String> {
+            paths
+                .iter()
+                .map(|p| p.replace('/', "\\").to_ascii_lowercase())
+                .collect()
+        };
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+
+        // 1. Explicit AGYRS_SHELL_BASH override takes priority over standard paths (and strips quotes).
+        let env1: HashMap<&str, &str> = HashMap::from([
+            ("AGYRS_SHELL_BASH", r#""D:\CustomGit\usr\bin\bash.exe""#),
+            ("ProgramFiles", r"C:\Program Files"),
+        ]);
+        let files1 = make_set(&[
+            r"D:\CustomGit\usr\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ]);
+        let found1 = find_windows_git_bash_in(
+            |k| env1.get(k).map(|v| (*v).to_string()),
+            &[],
+            |p| files1.contains(&norm(p)),
+        );
+        assert_eq!(
+            found1,
+            Some(PathBuf::from(r"D:\CustomGit\usr\bin\bash.exe"))
+        );
+
+        // 2. Standard install prefers `usr\bin\bash.exe` before `bin\bash.exe`.
+        let env2: HashMap<&str, &str> = HashMap::from([("ProgramFiles", r"C:\Program Files")]);
+        let files2 = make_set(&[
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ]);
+        let found2 = find_windows_git_bash_in(
+            |k| env2.get(k).map(|v| (*v).to_string()),
+            &[],
+            |p| files2.contains(&norm(p)),
+        );
+        assert_eq!(
+            found2,
+            Some(PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe"))
+        );
+
+        // 3. Skips System32 / WindowsApps WSL shims and infers Scoop Git install from `shims\git.exe`.
+        let files3 = make_set(&[
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Users\me\scoop\shims\git.exe",
+            r"C:\Users\me\scoop\apps\git\current\usr\bin\bash.exe",
+        ]);
+        let path_dirs3 = vec![
+            PathBuf::from(r"C:\Windows\System32"),
+            PathBuf::from(r"C:\Users\me\AppData\Local\Microsoft\WindowsApps"),
+            PathBuf::from(r"C:\Users\me\scoop\shims"),
+        ];
+        let found3 = find_windows_git_bash_in(|_| None, &path_dirs3, |p| files3.contains(&norm(p)));
+        assert_eq!(
+            found3,
+            Some(PathBuf::from(
+                r"C:\Users\me\scoop\apps\git\current\usr\bin\bash.exe"
+            ))
+        );
+
+        // 4. Direct `Git\bin\bash.exe` on PATH upgrades to sibling `Git\usr\bin\bash.exe` when git-bash.exe exists.
+        let files4 = make_set(&[
+            r"D:\Tools\Git\git-bash.exe",
+            r"D:\Tools\Git\bin\bash.exe",
+            r"D:\Tools\Git\usr\bin\bash.exe",
+        ]);
+        let path_dirs4 = vec![PathBuf::from(r"D:\Tools\Git\bin")];
+        let found4 = find_windows_git_bash_in(|_| None, &path_dirs4, |p| files4.contains(&norm(p)));
+        assert_eq!(
+            found4,
+            Some(PathBuf::from(r"D:\Tools\Git\usr\bin\bash.exe"))
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_binary_async_preserves_trailing_error_under_small_cap_and_decodes_gb18030() {
+        let dir = std::env::temp_dir();
+        let (prog, large_args, gb_args): (String, Vec<String>, Vec<String>) = if cfg!(windows) {
+            if let Some(bash) = find_windows_git_bash() {
+                let p = bash.to_string_lossy().into_owned();
+                (
+                    p,
+                    vec![
+                        "-c".to_string(),
+                        "--".to_string(),
+                        "echo HEAD_LINE; i=0; while [ $i -lt 400 ]; do echo \"noise-line-$i-0123456789\"; i=$((i+1)); done; echo TAIL_ERROR_SENTINEL".to_string(),
+                    ],
+                    vec![
+                        "-c".to_string(),
+                        "--".to_string(),
+                        r"printf '\xb1\xe0\xd2\xeb\xca\xa7\xb0\xdc\n'".to_string(),
+                    ],
+                )
+            } else {
+                return;
+            }
+        } else {
+            (
+                "sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    "--".to_string(),
+                    "echo HEAD_LINE; i=0; while [ $i -lt 400 ]; do echo \"noise-line-$i-0123456789\"; i=$((i+1)); done; echo TAIL_ERROR_SENTINEL".to_string(),
+                ],
+                vec![
+                    "-c".to_string(),
+                    "--".to_string(),
+                    r"printf '\261\340\322\353\312\247\260\334\n'".to_string(),
+                ],
+            )
+        };
+
+        let large = exec_binary_async(&prog, &large_args, &dir, 10_000, 512, &[]).await;
+        assert_eq!(large.exit_code, Some(0));
+        assert!(large.stdout.contains("HEAD_LINE"), "{}", large.stdout);
+        assert!(
+            large.stdout.contains("TAIL_ERROR_SENTINEL"),
+            "{}",
+            large.stdout
+        );
+        assert!(large.stdout.contains("...[truncated "), "{}", large.stdout);
+
+        let gb = exec_binary_async(&prog, &gb_args, &dir, 5_000, 1024, &[]).await;
+        assert_eq!(gb.exit_code, Some(0));
+        assert!(gb.stdout.contains("编译失败"), "gb stdout={:?}", gb.stdout);
     }
 }

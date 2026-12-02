@@ -106,9 +106,25 @@ function parseWorkspaceVersion(cargoToml) {
 }
 
 function parseCrateDependenciesSection(cargoToml) {
-  const sec = cargoToml.match(/^\[dependencies\]([\s\S]*?)(?:\n\[|$)/m);
-  if (!sec) return [];
-  return [...sec[1].matchAll(/^\s*([a-zA-Z0-9_-]+)\s*=/gm)].map((x) => x[1]);
+  const deps = [];
+  const lines = splitFileLines(cargoToml);
+  let inDepSection = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const header = trimmed.match(/^\[([^\]]+)\]$/);
+    if (header) {
+      const sec = header[1].trim();
+      inDepSection =
+        sec === "dependencies" ||
+        /^target\.[^.]+\.dependencies$/.test(sec) ||
+        /^target\.['"][^'"]+['"]\.dependencies$/.test(sec);
+      continue;
+    }
+    if (!inDepSection || trimmed.startsWith("#")) continue;
+    const m = trimmed.match(/^([a-zA-Z0-9_-]+)\s*=/);
+    if (m) deps.push(m[1]);
+  }
+  return deps;
 }
 
 function isTestOnlyRs(filePath, srcDir) {
@@ -384,6 +400,13 @@ function checkDocsAndManifests(members) {
   const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
   const wsVersion = parseWorkspaceVersion(rootCargo);
   const pluginJson = JSON.parse(readUtf8(path.join(ROOT, "plugin", "plugin.json")));
+  if (pluginJson.name !== "agyrs") {
+    addError(
+      "PLUGIN_NAME_LOCK",
+      `plugin/plugin.json name is "${pluginJson.name}" (expected "agyrs")`,
+      'Keep "name": "agyrs" in plugin/plugin.json.'
+    );
+  }
   if (!wsVersion || wsVersion !== pluginJson.version) {
     addError(
       "VERSION_LOCKSTEP",
@@ -419,8 +442,11 @@ function checkDocsAndManifests(members) {
 function checkMarkdownLinksAndSpecs(members) {
   const mdFiles = [
     path.join(ROOT, "AGENTS.md"),
+    path.join(ROOT, "README.md"),
+    path.join(ROOT, "README.zh-CN.md"),
     ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "crates", "agyrs-shell", "docs"), (_, n) => n.endsWith(".md")),
     ...members
       .map((m) => path.join(ROOT, m, "README.md"))
       .filter((p) => fs.existsSync(p)),

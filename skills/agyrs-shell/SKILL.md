@@ -29,7 +29,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 
 | Goal | Exact `options` shape | Notes |
 | :--- | :--- | :--- |
-| Search newest matching lines | `{"options":{"tail_lines":200,"filter_regex":"ERR","max_matches":50}}` | Omit stream byte cursor for latest matches; pass an explicit cursor (including `0`) to search forward from that offset. |
+| Search newest matching lines (`log_read` / `job_wait`) | `{"options":{"tail_lines":200,"filter_regex":"ERR","max_matches":50}}` | `max_matches` is supported only on `log_read` and `job_wait` (omit it on `exec`/`exec_batch`). Omit stream byte cursor for latest matches; pass an explicit cursor (including `0`) to search forward from that offset. |
 | Page a 4 KiB text-only retained log | `log_read` `{"log_id":"...","stream":"stdout","offset_bytes":0,"options":{"tail_bytes":512}}` | Follow `read_hint` when present (including `offset_bytes` line-start jumps). Use `stderr_offset_bytes` for separate stderr; merged output uses `stdout`. |
 
 ## Batches & Background Jobs

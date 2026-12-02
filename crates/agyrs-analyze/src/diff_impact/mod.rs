@@ -11,8 +11,9 @@ pub(crate) mod symbols;
 
 use crate::workspace_io::{validate_checked_cwd, validate_request_paths};
 use agyrs_core::args::{
-    PathListOptions, parse_optional_bool, parse_optional_usize, parse_path_list,
-    with_validation_example,
+    HOST_TOP_LEVEL_EXTRA_KEYS, PathListOptions, collect_unknown_key_errors,
+    format_unknown_keys_error, parse_path_list, parse_strict_optional_bool,
+    parse_strict_optional_usize, with_validation_example,
 };
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::lang::is_lockfile_path;
@@ -193,11 +194,36 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         }
     };
 
-    let staged = parse_optional_bool(obj.get("staged")).unwrap_or(false);
-    let with_callers = parse_optional_bool(obj.get("withCallers")).unwrap_or(true);
+    const TOP_LEVEL_KEYS: &[&str] = &[
+        "cwd",
+        "base",
+        "staged",
+        "paths",
+        "withCallers",
+        "maxCallersPerSymbol",
+        "maxChars",
+    ];
+    let unknown =
+        collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, HOST_TOP_LEVEL_EXTRA_KEYS, &[], "");
+    if !unknown.is_empty() {
+        return Err(ToolOutput::err(format_unknown_keys_error(
+            "diff_impact",
+            &unknown,
+        )));
+    }
+
+    let staged = parse_strict_optional_bool(obj.get("staged"), "staged")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(false);
+    let with_callers = parse_strict_optional_bool(obj.get("withCallers"), "withCallers")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(true);
     let max_callers_per_symbol =
-        parse_optional_usize(obj.get("maxCallersPerSymbol")).unwrap_or(DEFAULT_CALLERS_PER_SYMBOL);
-    let max_chars = parse_optional_usize(obj.get("maxChars"));
+        parse_strict_optional_usize(obj.get("maxCallersPerSymbol"), "maxCallersPerSymbol")
+            .map_err(ToolOutput::err)?
+            .unwrap_or(DEFAULT_CALLERS_PER_SYMBOL);
+    let max_chars =
+        parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
 
     let base = match obj.get("base") {
         None | Some(Value::Null) => None,
@@ -780,4 +806,27 @@ pub async fn run_diff_impact(
         Err(err) => return err,
     };
     run_diff_impact_request(request, base_cwd, config, ast_analyzer).await
+}
+
+#[cfg(test)]
+mod strict_arg_tests {
+    use super::parse_diff_impact_from_json;
+    use serde_json::json;
+
+    #[test]
+    fn diff_impact_rejects_unknown_keys_and_bad_types() {
+        let ok =
+            parse_diff_impact_from_json(&json!({ "toolSummary": "Check diff", "staged": true }));
+        assert!(ok.is_ok());
+
+        let typo = parse_diff_impact_from_json(&json!({ "withCaller": false })).unwrap_err();
+        assert!(
+            typo.text.contains("did you mean 'withCallers'"),
+            "{}",
+            typo.text
+        );
+
+        let bad_bool = parse_diff_impact_from_json(&json!({ "staged": "yes" })).unwrap_err();
+        assert!(bad_bool.text.contains("'staged'"), "{}", bad_bool.text);
+    }
 }

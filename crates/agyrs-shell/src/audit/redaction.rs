@@ -59,7 +59,7 @@ static CLI_OPERANDS: LazyLock<Vec<(Regex, Regex)>> = LazyLock::new(|| {
         (
             Regex::new(r"(?i)\bcurl\b").expect("curl regex"),
             Regex::new(
-                r"(?i)(?:^|\s)-(?:[^-\s]*[bEuxU]|-(?:cert|cookie|oauth2?-bearer|(?:proxy-|tls|proxy-tls)?pass(?:word)?|(?:pre)?proxy|socks(?:4a?|5(?:-hostname)?)?|user|proxy-user)(?:[=:\s]|$))",
+                r"(?:^|\s)-(?:[^-\s]*[bEuxU]|(?i:-(?:cert|cookie|oauth2?-bearer|(?:proxy-|tls|proxy-tls)?pass(?:word)?|(?:pre)?proxy|socks(?:4a?|5(?:-hostname)?)?|user|proxy-user)(?:[=:\s]|$)))",
             )
             .expect("curl operand regex"),
         ),
