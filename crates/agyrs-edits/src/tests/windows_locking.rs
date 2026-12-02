@@ -2,7 +2,7 @@
 
 use super::{TestDir, default_cfg};
 use crate::commit::file_lock::acquire_for_paths_with_timeout;
-use crate::commit::fs_ops::{CappedReadError, read_file_bytes_capped, rename_with_retry};
+use crate::commit::fs_ops::{CappedReadError, read_file_bytes_capped};
 use crate::commit::transaction::{
     CommitWriteError, RollbackFailure, clean_backup_files_collect_warnings,
     restore_regular_file_bytes,
@@ -14,6 +14,8 @@ use serde_json::json;
 use std::fs;
 use std::time::Duration;
 
+#[cfg(windows)]
+use crate::commit::fs_ops::rename_with_retry;
 #[cfg(windows)]
 use std::fs::OpenOptions;
 #[cfg(windows)]
