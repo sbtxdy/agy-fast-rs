@@ -495,6 +495,8 @@ mod tests {
 
         // --read-only and --workspace route to ServeMcp cleanly.
         let temp_ws = std::env::temp_dir();
+        let expected_ws = canonicalize_workspace_dir(&temp_ws)
+            .expect("temp_dir must canonicalize as an existing directory");
         let ro_ws_action = run_cli(vec![
             "--read-only".to_string(),
             "--workspace".to_string(),
@@ -505,7 +507,7 @@ mod tests {
             CliAction::ServeMcp { filter, workspace } => {
                 assert!(!filter.is_enabled("exec"));
                 assert!(filter.is_enabled("doctor"));
-                assert_eq!(workspace.as_deref(), Some(temp_ws.as_path()));
+                assert_eq!(workspace.as_deref(), Some(expected_ws.as_path()));
             }
             CliAction::Exit(code) => panic!("expected ServeMcp, got Exit({code})"),
         }

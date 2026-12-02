@@ -50,11 +50,59 @@ fn system_exe(name: &str) -> PathBuf {
 }
 
 #[cfg(windows)]
+async fn resolve_mock_guard_command(
+    py_script: &str,
+    ps_script: &str,
+) -> Option<(PathBuf, Vec<String>, Duration)> {
+    // Prefer lightweight Python when available so parallel CI tests do not stall on four
+    // concurrent .NET Framework `powershell.exe` cold starts; fall back to PowerShell otherwise.
+    if let Ok(py_exe) =
+        crate::env::detect_python(false, Duration::from_secs(5), CancellationToken::new()).await
+    {
+        return Some((
+            py_exe,
+            vec!["-u".to_string(), "-c".to_string(), py_script.to_string()],
+            Duration::from_secs(10),
+        ));
+    }
+    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    if ps_exe.is_file() {
+        return Some((
+            ps_exe,
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                ps_script.to_string(),
+            ],
+            Duration::from_secs(20),
+        ));
+    }
+    None
+}
+
+#[cfg(windows)]
+struct MockGuard {
+    control: Arc<WslScopeControl>,
+    pid: u32,
+    monitor: std::thread::JoinHandle<()>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+#[cfg(windows)]
+impl MockGuard {
+    fn stderr_text(&self) -> String {
+        let bytes = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[cfg(windows)]
 fn spawn_monitored_mock_guard(
     executable: PathBuf,
     args: Vec<String>,
     opened_initially: bool,
-) -> (Arc<WslScopeControl>, u32, std::thread::JoinHandle<()>) {
+) -> MockGuard {
     let mut guard = spawn_process_no_console(&SpawnSpec {
         executable,
         args,
@@ -66,7 +114,9 @@ fn spawn_monitored_mock_guard(
     })
     .expect("spawn mock WSL guard process");
 
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     if let Some(mut guard_stderr) = guard.stderr.take() {
+        let stderr_capture = Arc::clone(&stderr_buf);
         let _ = std::thread::Builder::new()
             .name("gitbash-test-wsl-guard-err".to_string())
             .spawn(move || {
@@ -74,6 +124,11 @@ fn spawn_monitored_mock_guard(
                 while let Ok(n) = guard_stderr.read(&mut sink) {
                     if n == 0 {
                         break;
+                    }
+                    let mut buf = stderr_capture.lock().unwrap_or_else(|e| e.into_inner());
+                    if buf.len() < 4096 {
+                        let keep = n.min(4096 - buf.len());
+                        buf.extend_from_slice(&sink[..keep]);
                     }
                 }
             });
@@ -106,7 +161,7 @@ fn spawn_monitored_mock_guard(
 
     let monitor_ctrl = Arc::clone(&control);
     let monitor_proc = Arc::clone(&guard_proc);
-    let monitor_thread = std::thread::Builder::new()
+    let monitor = std::thread::Builder::new()
         .name("gitbash-test-wsl-guard".to_string())
         .spawn(move || {
             run_wsl_guard_monitor(
@@ -120,7 +175,12 @@ fn spawn_monitored_mock_guard(
         })
         .expect("spawn guard monitor thread");
 
-    (control, pid, monitor_thread)
+    MockGuard {
+        control,
+        pid,
+        monitor,
+        stderr: stderr_buf,
+    }
 }
 
 #[cfg(windows)]
@@ -153,182 +213,165 @@ async fn drain_wsl_guards_is_noop_when_session_has_no_guards() {
 #[cfg(windows)]
 #[tokio::test]
 async fn guard_clean_exit_zero_after_finished_marks_confirmed_stopped() {
-    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
-    if !ps_exe.is_file() {
+    let py_script = "import sys; sys.stdout.buffer.write(b'ready\\n'); sys.stdout.buffer.flush(); \
+                     s = sys.stdin.readline().strip(); sys.exit(0 if s == 'finished' else 2)";
+    let ps_script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
+                     $s = [Console]::In.ReadLine(); if ($s -eq 'finished') { exit 0 } else { exit 2 }";
+    let Some((exe, args, timeout)) = resolve_mock_guard_command(py_script, ps_script).await else {
         return;
-    }
-    let script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
-                  $s = [Console]::In.ReadLine(); if ($s -eq 'finished') { exit 0 } else { exit 2 }";
-    let (control, _pid, monitor) = spawn_monitored_mock_guard(
-        ps_exe,
-        vec![
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-Command".to_string(),
-            script.to_string(),
-        ],
-        false,
-    );
+    };
+    let guard = spawn_monitored_mock_guard(exe, args, false);
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control
-            .opened
-            .load(Ordering::Acquire))
-        .await,
-        "mock guard must emit ready\\n and open the launch gate"
+        wait_for_condition(timeout, || guard.control.opened.load(Ordering::Acquire)).await,
+        "mock guard must emit ready\\n and open the launch gate; stderr={:?}",
+        guard.stderr_text()
     );
-    assert!(!control.is_confirmed_stopped());
-    assert_eq!(control.has_live_wsl_members(), Some(false));
+    assert!(!guard.control.is_confirmed_stopped());
+    assert_eq!(guard.control.has_live_wsl_members(), Some(false));
 
-    control.notify_shell_exited();
+    guard.control.notify_shell_exited();
     assert!(
-        control.wait_guard_ended(Duration::from_secs(8)).await,
-        "mock guard must exit cleanly after receiving finished\\n"
+        guard.control.wait_guard_ended(timeout).await,
+        "mock guard must exit cleanly after receiving finished\\n; stderr={:?}",
+        guard.stderr_text()
     );
-    monitor.join().expect("monitor thread must finish cleanly");
+    guard
+        .monitor
+        .join()
+        .expect("monitor thread must finish cleanly");
 
     assert!(
-        control.is_confirmed_stopped(),
+        guard.control.is_confirmed_stopped(),
         "clean exit 0 after finished\\n must mark confirmed_stopped"
     );
-    assert_eq!(control.has_live_wsl_members(), Some(false));
+    assert_eq!(guard.control.has_live_wsl_members(), Some(false));
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn guard_retained_signal_reports_live_members_and_never_confirms_stopped() {
-    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
-    if !ps_exe.is_file() {
+    let py_script = concat!(
+        "import sys\n",
+        "sys.stdout.buffer.write(b'ready\\n')\n",
+        "sys.stdout.buffer.flush()\n",
+        "if sys.stdin.readline().strip() == 'finished':\n",
+        "    sys.stdout.buffer.write(b'retained\\n')\n",
+        "    sys.stdout.buffer.flush()\n",
+        "    sys.stdin.readline()\n",
+        "sys.exit(0)\n",
+    );
+    let ps_script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
+                     $s = [Console]::In.ReadLine(); \
+                     if ($s -eq 'finished') { \
+                       [Console]::Out.Write('retained' + [char]10); [Console]::Out.Flush(); \
+                       $null = [Console]::In.ReadLine(); \
+                     }; exit 0";
+    let Some((exe, args, timeout)) = resolve_mock_guard_command(py_script, ps_script).await else {
         return;
-    }
-    let script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
-                  $s = [Console]::In.ReadLine(); \
-                  if ($s -eq 'finished') { \
-                    [Console]::Out.Write('retained' + [char]10); [Console]::Out.Flush(); \
-                    $null = [Console]::In.ReadLine(); \
-                  }; exit 0";
-    let (control, _pid, monitor) = spawn_monitored_mock_guard(
-        ps_exe,
-        vec![
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-Command".to_string(),
-            script.to_string(),
-        ],
-        false,
-    );
+    };
+    let guard = spawn_monitored_mock_guard(exe, args, false);
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control
-            .opened
-            .load(Ordering::Acquire))
-        .await,
-        "mock guard must open gate"
+        wait_for_condition(timeout, || guard.control.opened.load(Ordering::Acquire)).await,
+        "mock guard must open gate; stderr={:?}",
+        guard.stderr_text()
     );
-    control.notify_shell_exited();
+    guard.control.notify_shell_exited();
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control.has_live_wsl_members()
+        wait_for_condition(timeout, || guard.control.has_live_wsl_members()
             == Some(true))
         .await,
-        "retained\\n must set has_live_wsl_members() == Some(true)"
+        "retained\\n must set has_live_wsl_members() == Some(true); stderr={:?}",
+        guard.stderr_text()
     );
-    assert!(!control.is_confirmed_stopped());
+    assert!(!guard.control.is_confirmed_stopped());
 
     // Closing the guard without verified stop leaves the scope unconfirmed (`None`).
-    control.close_guard();
-    assert!(control.wait_guard_ended(Duration::from_secs(8)).await);
-    monitor.join().expect("monitor thread must finish");
+    guard.control.close_guard();
+    assert!(guard.control.wait_guard_ended(timeout).await);
+    guard.monitor.join().expect("monitor thread must finish");
 
-    assert!(!control.is_confirmed_stopped());
-    assert_eq!(control.has_live_wsl_members(), None);
+    assert!(!guard.control.is_confirmed_stopped());
+    assert_eq!(guard.control.has_live_wsl_members(), None);
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn guard_retained_then_natural_exit_zero_marks_confirmed_stopped() {
-    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
-    if !ps_exe.is_file() {
-        return;
-    }
     // Simulate a short-lived background descendant: guard emits `retained\n`, waits briefly
     // without `close_guard()`, then exits 0 once systemd `is-active` turns false.
-    let script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
-                  $s = [Console]::In.ReadLine(); \
-                  if ($s -eq 'finished') { \
-                    [Console]::Out.Write('retained' + [char]10); [Console]::Out.Flush(); \
-                    Start-Sleep -Milliseconds 150; \
-                    exit 0; \
-                  }; exit 1";
-    let (control, _pid, monitor) = spawn_monitored_mock_guard(
-        ps_exe,
-        vec![
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-Command".to_string(),
-            script.to_string(),
-        ],
-        false,
+    let py_script = concat!(
+        "import sys, time\n",
+        "sys.stdout.buffer.write(b'ready\\n')\n",
+        "sys.stdout.buffer.flush()\n",
+        "if sys.stdin.readline().strip() == 'finished':\n",
+        "    sys.stdout.buffer.write(b'retained\\n')\n",
+        "    sys.stdout.buffer.flush()\n",
+        "    time.sleep(0.15)\n",
+        "    sys.exit(0)\n",
+        "sys.exit(1)\n",
     );
+    let ps_script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
+                     $s = [Console]::In.ReadLine(); \
+                     if ($s -eq 'finished') { \
+                       [Console]::Out.Write('retained' + [char]10); [Console]::Out.Flush(); \
+                       Start-Sleep -Milliseconds 150; \
+                       exit 0; \
+                     }; exit 1";
+    let Some((exe, args, timeout)) = resolve_mock_guard_command(py_script, ps_script).await else {
+        return;
+    };
+    let guard = spawn_monitored_mock_guard(exe, args, false);
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control
-            .opened
-            .load(Ordering::Acquire))
-        .await,
-        "mock guard must open gate"
+        wait_for_condition(timeout, || guard.control.opened.load(Ordering::Acquire)).await,
+        "mock guard must open gate; stderr={:?}",
+        guard.stderr_text()
     );
-    control.notify_shell_exited();
+    guard.control.notify_shell_exited();
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control.has_live_wsl_members()
+        wait_for_condition(timeout, || guard.control.has_live_wsl_members()
             == Some(true))
         .await,
-        "retained\\n must initially report live members"
+        "retained\\n must initially report live members; stderr={:?}",
+        guard.stderr_text()
     );
-    assert!(!control.is_confirmed_stopped());
+    assert!(!guard.control.is_confirmed_stopped());
 
     // Without calling `close_guard()`, natural exit 0 must confirm stopped.
-    assert!(control.wait_guard_ended(Duration::from_secs(8)).await);
-    monitor.join().expect("monitor thread must finish");
+    assert!(guard.control.wait_guard_ended(timeout).await);
+    guard.monitor.join().expect("monitor thread must finish");
 
-    assert!(control.is_confirmed_stopped());
-    assert_eq!(control.has_live_wsl_members(), Some(false));
+    assert!(guard.control.is_confirmed_stopped());
+    assert_eq!(guard.control.has_live_wsl_members(), Some(false));
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn guard_nonzero_exit_remains_unconfirmed_with_unknown_members() {
-    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
-    if !ps_exe.is_file() {
+    let py_script = "import sys; sys.stdout.buffer.write(b'ready\\n'); sys.stdout.buffer.flush(); \
+                     sys.stdin.readline(); sys.exit(7)";
+    let ps_script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
+                     $null = [Console]::In.ReadLine(); exit 7";
+    let Some((exe, args, timeout)) = resolve_mock_guard_command(py_script, ps_script).await else {
         return;
-    }
-    let script = "[Console]::Out.Write('ready' + [char]10); [Console]::Out.Flush(); \
-                  $null = [Console]::In.ReadLine(); exit 7";
-    let (control, _pid, monitor) = spawn_monitored_mock_guard(
-        ps_exe,
-        vec![
-            "-NoProfile".to_string(),
-            "-NonInteractive".to_string(),
-            "-Command".to_string(),
-            script.to_string(),
-        ],
-        false,
-    );
+    };
+    let guard = spawn_monitored_mock_guard(exe, args, false);
 
     assert!(
-        wait_for_condition(Duration::from_secs(8), || control
-            .opened
-            .load(Ordering::Acquire))
-        .await,
-        "mock guard must open gate"
+        wait_for_condition(timeout, || guard.control.opened.load(Ordering::Acquire)).await,
+        "mock guard must open gate; stderr={:?}",
+        guard.stderr_text()
     );
-    control.notify_shell_exited();
-    assert!(control.wait_guard_ended(Duration::from_secs(8)).await);
-    monitor.join().expect("monitor thread must finish");
+    guard.control.notify_shell_exited();
+    assert!(guard.control.wait_guard_ended(timeout).await);
+    guard.monitor.join().expect("monitor thread must finish");
 
-    assert!(!control.is_confirmed_stopped());
-    assert_eq!(control.has_live_wsl_members(), None);
+    assert!(!guard.control.is_confirmed_stopped());
+    assert_eq!(guard.control.has_live_wsl_members(), None);
 }
 
 #[cfg(windows)]
@@ -336,11 +379,12 @@ async fn guard_nonzero_exit_remains_unconfirmed_with_unknown_members() {
 async fn stop_wsl_scope_force_terminates_hung_guard_ignoring_stdin_eof() {
     // `ping.exe` ignores stdin EOF for ~29s, forcing `stop_wsl_scope_with_exit` to escalate to
     // `terminate_process_handle(&self.guard_proc, 1)` after `WSL_GUARD_RELEASE_TIMEOUT`.
-    let (control, guard_pid, monitor) = spawn_monitored_mock_guard(
+    let guard = spawn_monitored_mock_guard(
         system_exe("ping.exe"),
         vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
         true,
     );
+    let (control, guard_pid, monitor) = (guard.control, guard.pid, guard.monitor);
     assert!(crate::win32::is_pid_alive(guard_pid));
 
     let started = Instant::now();
