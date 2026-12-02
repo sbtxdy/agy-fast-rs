@@ -2,7 +2,7 @@
 
 use crate::commit::fs_ops::{
     anchor_workspace_boundary, canonicalize_link_path, canonicalize_target_path,
-    is_git_internal_path, is_path_within_dir, normalize_path_key,
+    find_matching_read_only_dir, is_git_internal_path, is_path_within_dir, normalize_path_key,
 };
 use crate::types::{FileEditInput, MergedEditEntry};
 use agyrs_core::paths::{
@@ -121,6 +121,7 @@ fn resolve_safe_paths(
     check_extra_boundary: bool,
     is_rename: bool,
     boundary: Option<CwdBoundary<'_>>,
+    read_only_dirs: &[(PathBuf, PathBuf)],
 ) -> Result<PathBuf, String> {
     if is_windows_reserved_device_path(&abs_path.to_string_lossy()) {
         let dev_verb = if is_rename { "rename into" } else { "access" };
@@ -170,6 +171,15 @@ fn resolve_safe_paths(
             .then_some(extra_check.as_deref())
             .flatten();
         check_outside_cwd_boundary(abs_path, &chosen, extra_to_check, bound, rel_path, verb)?;
+    }
+    if let Some(ro_dir) =
+        find_matching_read_only_dir(abs_path, &chosen, extra_check.as_deref(), read_only_dirs)
+    {
+        let verb = if is_rename { "rename into" } else { "modify" };
+        let ro_display = to_posix_path(&ro_dir.to_string_lossy());
+        return Err(format!(
+            "{rel_path}: refusing to {verb} inside read-only directory ({ro_display})"
+        ));
     }
     Ok(chosen)
 }
@@ -258,6 +268,7 @@ pub(crate) fn merge_and_validate_entries(
     edits: Vec<FileEditInput>,
     base_cwd: &Path,
     allow_outside_cwd: bool,
+    read_only_dirs: &[(PathBuf, PathBuf)],
 ) -> (Vec<MergedEditEntry>, Vec<String>) {
     let (norm_base, canon_base) = anchor_workspace_boundary(base_cwd);
     let effective_base = norm_base.as_path();
@@ -344,6 +355,7 @@ pub(crate) fn merge_and_validate_entries(
             has_hunks,
             false,
             boundary,
+            read_only_dirs,
         ) {
             Ok(path) => path,
             Err(err) => {
@@ -383,7 +395,15 @@ pub(crate) fn merge_and_validate_entries(
         let mut rename_target_path = None;
         let mut rename_rel_path = None;
         if let Some(ren_abs) = resolved_rename_abs {
-            match resolve_safe_paths(&ren_abs, &rel_path, true, false, true, boundary) {
+            match resolve_safe_paths(
+                &ren_abs,
+                &rel_path,
+                true,
+                false,
+                true,
+                boundary,
+                read_only_dirs,
+            ) {
                 Ok(ren_link) => {
                     rename_rel_path = Some(format_edit_display_path(effective_base, &ren_abs));
                     rename_target_path = Some(ren_link);

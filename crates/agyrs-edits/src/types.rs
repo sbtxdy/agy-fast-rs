@@ -99,6 +99,9 @@ pub(crate) struct PreparedBatch {
     pub(crate) verify: Option<VerifySpec>,
     pub(crate) verify_timeout_sec: u64,
     pub(crate) max_verify_chars: usize,
+    pub(crate) norm_base: PathBuf,
+    pub(crate) canon_base: PathBuf,
+    pub(crate) read_only_dirs: Vec<(PathBuf, PathBuf)>,
     pub(crate) all_entries: Vec<MergedEditEntry>,
 }
 
@@ -160,6 +163,7 @@ pub(crate) struct PlannedWrite {
     pub(crate) hunk_count: usize,
     pub(crate) line_delta: isize,
     pub(crate) created: bool,
+    pub(crate) replace_symlink_entry: bool,
     pub(crate) is_no_op: bool,
     pub(crate) match_notes: Vec<String>,
     pub(crate) diff_old_text: Option<String>,
@@ -189,6 +193,7 @@ impl PlannedWrite {
             hunk_count: 0,
             line_delta: 0,
             created: false,
+            replace_symlink_entry: false,
             is_no_op: false,
             match_notes: Vec::new(),
             diff_old_text: None,

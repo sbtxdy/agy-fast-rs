@@ -2,10 +2,76 @@
 
 use crate::types::MAX_EDIT_FILE_BYTES;
 use agyrs_core::encoding::is_likely_binary_text_buffer;
-use agyrs_core::paths::{normalize_lexical, rel_posix_under, strip_windows_verbatim};
+use agyrs_core::paths::{normalize_lexical, rel_posix_under, resolve_path, strip_windows_verbatim};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
+
+static PROCESS_READ_ONLY_DIRS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// Registers process-wide `--read-only-dir` boundaries enforced on every `apply_edits` call.
+pub fn set_process_read_only_dirs(dirs: Vec<PathBuf>) {
+    let mut guard = PROCESS_READ_ONLY_DIRS
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = dirs;
+}
+
+/// Collects and anchors all active read-only directory boundaries from process flags,
+/// `AGYRS_READ_ONLY_DIRS`, and per-call overrides relative to `base_cwd`.
+pub(crate) fn collect_read_only_dir_boundaries(
+    base_cwd: &Path,
+    extra_dirs: &[PathBuf],
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut raw_dirs = PROCESS_READ_ONLY_DIRS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(env_val) = std::env::var_os(ENV_READ_ONLY_DIRS) {
+        for dir in std::env::split_paths(&env_val) {
+            if !dir.as_os_str().is_empty() {
+                raw_dirs.push(dir);
+            }
+        }
+    }
+    raw_dirs.extend(extra_dirs.iter().cloned());
+
+    let mut anchored = Vec::with_capacity(raw_dirs.len());
+    for raw in raw_dirs {
+        let trimmed = raw.to_string_lossy().trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = resolve_path(&trimmed, base_cwd);
+        anchored.push(anchor_workspace_boundary(&resolved));
+    }
+    anchored
+}
+
+/// Returns the first anchored read-only directory matched by any of the lexical, chosen, or
+/// secondary (symlink/real) paths.
+pub(crate) fn find_matching_read_only_dir<'a>(
+    abs_path: &Path,
+    chosen: &Path,
+    extra_check: Option<&Path>,
+    read_only_dirs: &'a [(PathBuf, PathBuf)],
+) -> Option<&'a Path> {
+    for (norm_ro, canon_ro) in read_only_dirs {
+        let hit = is_path_within_dir(abs_path, norm_ro)
+            || is_path_within_dir(chosen, canon_ro)
+            || is_path_within_dir(chosen, norm_ro)
+            || extra_check.is_some_and(|other| {
+                is_path_within_dir(other, canon_ro) || is_path_within_dir(other, norm_ro)
+            });
+        if hit {
+            return Some(norm_ro.as_path());
+        }
+    }
+    None
+}
 
 const WINDOWS_FILE_LOCK_HINT: &str =
     " (Windows file lock suspected; inspect holding processes via file_locks before retrying)";

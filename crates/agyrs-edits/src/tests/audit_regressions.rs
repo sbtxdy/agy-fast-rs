@@ -1234,3 +1234,123 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
         null_cwd.text
     );
 }
+
+#[tokio::test]
+async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_guard_holds() {
+    use crate::commit::cas::{LockBoundaryPolicy, verify_plans_boundaries_under_lock};
+    use crate::commit::fs_ops::anchor_workspace_boundary;
+    use crate::{parse_apply_edits_from_json, run_apply_edits_request_with_read_only_dirs};
+    use std::path::PathBuf;
+
+    let dir = TestDir::new("ro-dir-toctou");
+    let locked_dir = dir.path().join("locked");
+    let writable_dir = dir.path().join("writable");
+    fs::create_dir_all(&locked_dir).expect("mkdir locked");
+    fs::create_dir_all(&writable_dir).expect("mkdir writable");
+
+    let locked_file = locked_dir.join("policy.toml");
+    let writable_file = writable_dir.join("app.rs");
+    fs::write(&locked_file, "version = 1\n").expect("seed policy.toml");
+    fs::write(&writable_file, "fn main() {}\n").expect("seed app.rs");
+
+    let ro_dirs = vec![PathBuf::from("locked")];
+
+    // 1. Direct edit, delete, create, rename source, and rename destination under read-only dir are blocked at Phase 0.
+    let blocked_cases = [
+        json!({ "edits": [{ "path": "locked/policy.toml", "hunks": [{ "target": "version = 1", "replacement": "version = 2" }] }] }),
+        json!({ "edits": [{ "path": "locked/policy.toml", "delete": true }] }),
+        json!({ "edits": [{ "path": "locked/new.toml", "create": "x = 1\n" }] }),
+        json!({ "edits": [{ "path": "locked/policy.toml", "renameTo": "writable/moved.toml" }] }),
+        json!({ "edits": [{ "path": "writable/app.rs", "renameTo": "locked/stolen.rs" }] }),
+    ];
+    for payload in blocked_cases {
+        let req = parse_apply_edits_from_json(&payload, default_cfg().inline_max_bytes)
+            .expect("valid request");
+        let out = run_apply_edits_request_with_read_only_dirs(
+            req,
+            dir.path(),
+            default_cfg(),
+            None,
+            &ro_dirs,
+        )
+        .await;
+        assert!(
+            out.is_error
+                && out.text.contains("read-only directory")
+                && out.text.contains("[effects: none]"),
+            "expected read-only directory rejection for {payload}, got: {}",
+            out.text
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&locked_file).expect("read"),
+        "version = 1\n"
+    );
+    assert!(!locked_dir.join("new.toml").exists());
+
+    // 2. Writes to sibling writable directory still succeed.
+    let ok_req = parse_apply_edits_from_json(
+        &json!({ "edits": [{ "path": "writable/app.rs", "hunks": [{ "target": "fn main() {}", "replacement": "fn main() { /* ok */ }" }] }] }),
+        default_cfg().inline_max_bytes,
+    )
+    .expect("valid writable req");
+    let ok_out = run_apply_edits_request_with_read_only_dirs(
+        ok_req,
+        dir.path(),
+        default_cfg(),
+        None,
+        &ro_dirs,
+    )
+    .await;
+    assert!(!ok_out.is_error, "writable edit failed: {}", ok_out.text);
+    assert_eq!(
+        fs::read_to_string(&writable_file).expect("read writable"),
+        "fn main() { /* ok */ }\n"
+    );
+
+    // 3. Lock-held TOCTOU boundary re-verification catches post-plan boundary/read-only violations.
+    let args = json!({
+        "edits": [{
+            "path": "writable/app.rs",
+            "hunks": [{ "target": "/* ok */", "replacement": "/* toctou */" }]
+        }]
+    });
+    let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errs) = plan_batch_entries(&batch.all_entries);
+    assert!(errs.is_empty(), "plan errs: {errs:?}");
+
+    let (norm_ws, canon_ws) = anchor_workspace_boundary(dir.path());
+    let (norm_ro_writable, canon_ro_writable) = anchor_workspace_boundary(&writable_dir);
+
+    // Simulate writable_dir being protected or plan escaping a tighter boundary under lock.
+    let ro_hit = verify_plans_boundaries_under_lock(
+        plans.clone(),
+        &LockBoundaryPolicy {
+            cwd_boundary: Some((&norm_ws, &canon_ws)),
+            read_only_dirs: &[(norm_ro_writable, canon_ro_writable)],
+        },
+    );
+    assert_eq!(ro_hit.stale_count, 1);
+    assert!(
+        ro_hit.errors[0].contains("read-only directory")
+            && ro_hit.errors[0].contains("TOCTOU guard"),
+        "unexpected ro TOCTOU error: {:?}",
+        ro_hit.errors
+    );
+
+    let (norm_locked, canon_locked) = anchor_workspace_boundary(&locked_dir);
+    let cwd_escape = verify_plans_boundaries_under_lock(
+        plans,
+        &LockBoundaryPolicy {
+            cwd_boundary: Some((&norm_locked, &canon_locked)),
+            read_only_dirs: &[],
+        },
+    );
+    assert_eq!(cwd_escape.stale_count, 1);
+    assert!(
+        cwd_escape.errors[0].contains("escaped workspace cwd")
+            && cwd_escape.errors[0].contains("TOCTOU boundary guard"),
+        "unexpected cwd TOCTOU error: {:?}",
+        cwd_escape.errors
+    );
+}

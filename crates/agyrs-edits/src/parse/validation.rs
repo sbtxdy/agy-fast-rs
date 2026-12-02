@@ -1,7 +1,8 @@
 //! Phase 0 argument parsing, option validation, and typed batch preparation.
 
 use crate::commit::fs_ops::{
-    anchor_workspace_boundary, canonicalize_target_path, is_path_within_dir,
+    anchor_workspace_boundary, canonicalize_target_path, collect_read_only_dir_boundaries,
+    is_path_within_dir,
 };
 use crate::parse::batch_merge::merge_and_validate_entries;
 use crate::parse::diagnostics::{
@@ -24,7 +25,7 @@ use agyrs_core::paths::{
 };
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn example_error_result(message: &str, max_bytes: usize) -> ToolOutput {
     clamp_output_to_bytes(
@@ -328,6 +329,7 @@ pub(crate) fn prepare_request_batch(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
+    extra_read_only_dirs: &[PathBuf],
 ) -> Result<PreparedBatch, ToolOutput> {
     let max_bytes = config.inline_max_bytes;
 
@@ -452,8 +454,13 @@ pub(crate) fn prepare_request_batch(
             verify_chars_upper,
         );
 
-    let (all_entries, errors) =
-        merge_and_validate_entries(request.edits, &norm_base, allow_outside_cwd);
+    let read_only_dirs = collect_read_only_dir_boundaries(&norm_base, extra_read_only_dirs);
+    let (all_entries, errors) = merge_and_validate_entries(
+        request.edits,
+        &norm_base,
+        allow_outside_cwd,
+        &read_only_dirs,
+    );
     if !errors.is_empty() {
         return Err(format_validation_errors_with_example(&errors, max_bytes));
     }
@@ -467,6 +474,9 @@ pub(crate) fn prepare_request_batch(
         verify: request.verify,
         verify_timeout_sec,
         max_verify_chars,
+        norm_base,
+        canon_base,
+        read_only_dirs,
         all_entries,
     })
 }
@@ -488,5 +498,5 @@ pub(crate) fn prepare_batch_entries_with_outside_cwd(
     allow_outside_cwd: bool,
 ) -> Result<PreparedBatch, ToolOutput> {
     let request = parse_apply_edits_from_json(args, config.inline_max_bytes)?;
-    prepare_request_batch(request, base_cwd, config, allow_outside_cwd)
+    prepare_request_batch(request, base_cwd, config, allow_outside_cwd, &[])
 }
