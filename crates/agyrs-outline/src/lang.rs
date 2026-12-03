@@ -145,33 +145,9 @@ pub(crate) fn extract_outline_symbols(path: &Path, raw_lines: &[&str]) -> Vec<Ou
         return Vec::new();
     };
     let lines = normalize_lines(raw_lines);
-    let total_lines = lines.len();
-
-    match lang {
-        FileLang::TypeScript
-        | FileLang::Tsx
-        | FileLang::JavaScript
-        | FileLang::Rust
-        | FileLang::Python
-        | FileLang::Go
-        | FileLang::C
-        | FileLang::Cpp
-        | FileLang::Java
-        | FileLang::CSharp
-        | FileLang::Php
-        | FileLang::Ruby => {
-            let source = lines.join("\n");
-            ts::extract::extract_code_symbols(lang, &source, total_lines)
-        }
-        FileLang::Html
-        | FileLang::Css
-        | FileLang::Json
-        | FileLang::Toml
-        | FileLang::Yaml
-        | FileLang::Bash => {
-            let source = lines.join("\n");
-            ts::markup_config::extract_markup_config_symbols(lang, &source, total_lines)
-        }
-        _ => dispatch_lightweight_symbols(lang, &lines),
+    if ts::extract::is_ts_lang(lang) {
+        let source = lines.join("\n");
+        return dispatch_ts_symbols(lang, &source, lines.len()).unwrap_or_default();
     }
+    dispatch_lightweight_symbols(lang, &lines)
 }

@@ -243,46 +243,23 @@ impl SymbolFilter {
     }
 
     fn rank(&self, ancestors: &[&str], sym: &OutlineSymbol) -> MatchRank {
+        fn matches_any_field(sym: &OutlineSymbol, mut pred: impl FnMut(&str) -> bool) -> MatchRank {
+            let combined = format!("{} {}", sym.kind, sym.name);
+            if pred(&sym.name) || pred(&combined) || sym.detail.as_deref().is_some_and(pred) {
+                MatchRank::ExactBoth
+            } else {
+                MatchRank::None
+            }
+        }
         match self {
-            Self::Regex(re) => {
-                let combined = format!("{} {}", sym.kind, sym.name);
-                if re.is_match(&sym.name)
-                    || re.is_match(&combined)
-                    || sym.detail.as_deref().is_some_and(|d| re.is_match(d))
-                {
-                    MatchRank::ExactBoth
-                } else {
-                    MatchRank::None
-                }
-            }
+            Self::Regex(re) => matches_any_field(sym, |s| re.is_match(s)),
             Self::Substring(needle) => {
-                let combined = format!("{} {}", sym.kind, sym.name);
-                if sym.name.to_lowercase().contains(needle)
-                    || combined.to_lowercase().contains(needle)
-                    || sym
-                        .detail
-                        .as_deref()
-                        .is_some_and(|d| d.to_lowercase().contains(needle))
-                {
-                    MatchRank::ExactBoth
-                } else {
-                    MatchRank::None
-                }
+                matches_any_field(sym, |s| s.to_lowercase().contains(needle))
             }
-            Self::AnySubstring(needles) => {
-                let name_lower = sym.name.to_lowercase();
-                let combined_lower = format!("{} {}", sym.kind, sym.name).to_lowercase();
-                let detail_lower = sym.detail.as_deref().map(str::to_lowercase);
-                if needles.iter().any(|needle| {
-                    name_lower.contains(needle)
-                        || combined_lower.contains(needle)
-                        || detail_lower.as_deref().is_some_and(|d| d.contains(needle))
-                }) {
-                    MatchRank::ExactBoth
-                } else {
-                    MatchRank::None
-                }
-            }
+            Self::AnySubstring(needles) => matches_any_field(sym, |s| {
+                let lower = s.to_lowercase();
+                needles.iter().any(|needle| lower.contains(needle))
+            }),
             Self::ExactList(specs) => {
                 if specs.iter().any(|spec| match spec {
                     ExactSymbolSpec::Name(exact) => exact_leaf_name_matches(&sym.name, exact),

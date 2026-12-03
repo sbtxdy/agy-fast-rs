@@ -1,8 +1,9 @@
 //! Snippet windowing, annotated match lines, and section rendering for `batch_search`.
 
 use super::summary::{
-    format_base_header, format_incomplete_scan_banner, format_per_file_cap_note, format_skip_notes,
-    format_summary_mode, resolve_base_display, summarize_omitted_dirs_for_base,
+    SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_incomplete_scan_banner,
+    format_per_file_cap_note, format_skip_notes, format_summary_mode, resolve_base_display,
+    summarize_omitted_dirs_for_base,
 };
 use crate::parse::types::{
     ContentSectionData, EnclosingRole, ExecutedQuerySection, OutputMode, SearchLine, SearchQuery,
@@ -195,7 +196,7 @@ pub fn build_truncated_notice(p: &TruncatedNoticeParams<'_>) -> String {
     };
     let per_file_cap_suffix = format_per_file_cap_note(p.per_file_cap_files);
     let budget_suffix = if p.budget_exceeded {
-        "; scan budget reached — narrow 'path' or 'glob'"
+        SCAN_BUDGET_REACHED_CLAUSE
     } else {
         ""
     };
@@ -416,7 +417,7 @@ pub fn format_text_or_regex_section(
         format!("\n{skip_notes_text}")
     };
     let budget_note = if res.budget_exceeded {
-        "; scan budget reached — narrow 'path' or 'glob'"
+        SCAN_BUDGET_REACHED_CLAUSE
     } else {
         ""
     };

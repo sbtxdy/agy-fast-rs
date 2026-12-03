@@ -60,26 +60,16 @@ pub fn compile_matcher(query: &SearchQuery) -> Result<CompiledMatcher, String> {
                 word_scan_regex: Some(word_scan_regex),
             })
         }
-        SearchQueryType::Text => {
+        SearchQueryType::Text | SearchQueryType::Regex => {
+            let is_text = query.query_type == SearchQueryType::Text;
+            let label = if is_text { "pattern" } else { "regex" };
             let matcher = RegexMatcherBuilder::new()
-                .fixed_strings(true)
+                .fixed_strings(is_text)
                 .case_insensitive(!query.case_sensitive)
                 .multi_line(true)
                 .crlf(true)
                 .build(&query.pattern)
-                .map_err(|e| format!("Invalid pattern '{}': {e}", query.pattern))?;
-            Ok(CompiledMatcher::SingleLine {
-                matcher,
-                word_scan_regex: None,
-            })
-        }
-        SearchQueryType::Regex => {
-            let matcher = RegexMatcherBuilder::new()
-                .case_insensitive(!query.case_sensitive)
-                .multi_line(true)
-                .crlf(true)
-                .build(&query.pattern)
-                .map_err(|e| format!("Invalid regex '{}': {e}", query.pattern))?;
+                .map_err(|e| format!("Invalid {label} '{}': {e}", query.pattern))?;
             Ok(CompiledMatcher::SingleLine {
                 matcher,
                 word_scan_regex: None,
@@ -177,26 +167,21 @@ impl Sink for LineCollectSink<'_> {
         let line_number = mat.line_number().unwrap_or(0) as usize;
         let clean = strip_line_ending(mat.bytes());
         let text = String::from_utf8_lossy(clean).into_owned();
-        let (match_start, match_end) = if let Some(ws_re) = self.word_scan_regex {
-            match find_word_boundary_span_in_line(&text, ws_re) {
-                Some((s, e)) => (Some(s), Some(e)),
-                None => (None, None),
-            }
+        let match_span = if let Some(ws_re) = self.word_scan_regex {
+            find_word_boundary_span_in_line(&text, ws_re)
         } else {
-            match self.matcher.find(text.as_bytes()).ok().flatten() {
-                Some(m) => (Some(m.start()), Some(m.end())),
-                None => (None, None),
-            }
+            self.matcher
+                .find(text.as_bytes())
+                .ok()
+                .flatten()
+                .map(|m| (m.start(), m.end()))
         };
-        self.lines.push(SearchLine {
+        self.lines.push(SearchLine::matched(
             line_number,
             text,
-            is_match: true,
-            match_start,
-            match_end,
-            extra_match_spans: Vec::new(),
-            annotation: None,
-        });
+            match_span,
+            Vec::new(),
+        ));
         self.match_count += 1;
         Ok(true)
     }
@@ -212,15 +197,7 @@ impl Sink for LineCollectSink<'_> {
         let line_number = ctx.line_number().unwrap_or(0) as usize;
         let clean = strip_line_ending(ctx.bytes());
         let text = String::from_utf8_lossy(clean).into_owned();
-        self.lines.push(SearchLine {
-            line_number,
-            text,
-            is_match: false,
-            match_start: None,
-            match_end: None,
-            extra_match_spans: Vec::new(),
-            annotation: None,
-        });
+        self.lines.push(SearchLine::context(line_number, text));
         Ok(true)
     }
 }
@@ -287,6 +264,37 @@ pub struct MultilineScanParams {
     pub context_lines: usize,
 }
 
+enum MultilineStep {
+    Break,
+    Skip,
+    Match(usize, usize),
+}
+
+fn classify_multiline_match(
+    content: &str,
+    m: regex::Match<'_>,
+    previous_end: &mut Option<usize>,
+    enforce_word_boundary: bool,
+) -> MultilineStep {
+    let start = m.start();
+    if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
+        return MultilineStep::Break;
+    }
+    let bytes = content.as_bytes();
+    if m.is_empty()
+        && (*previous_end == Some(start)
+            || (start > 0 && bytes[start - 1] == b'\r' && bytes.get(start) == Some(&b'\n')))
+    {
+        return MultilineStep::Skip;
+    }
+    let raw_end = m.end();
+    if enforce_word_boundary && !has_word_boundary(content, start, raw_end) {
+        return MultilineStep::Skip;
+    }
+    *previous_end = Some(raw_end);
+    MultilineStep::Match(start, raw_end)
+}
+
 pub fn scan_multiline_content(
     content: &str,
     regex: &Regex,
@@ -298,23 +306,20 @@ pub fn scan_multiline_content(
     if !params.collect_lines && params.output_mode.is_summary_like() {
         let mut count = 0usize;
         for m in regex.find_iter(content) {
-            let start = m.start();
-            if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
-                break;
-            }
-            if m.is_empty()
-                && (previous_end == Some(start)
-                    || (start > 0 && bytes[start - 1] == b'\r' && bytes.get(start) == Some(&b'\n')))
-            {
-                continue;
-            }
-            if params.enforce_word_boundary && !has_word_boundary(content, start, m.end()) {
-                continue;
-            }
-            previous_end = Some(m.end());
-            count += 1;
-            if params.output_mode == OutputMode::FilesWithMatches {
-                break;
+            match classify_multiline_match(
+                content,
+                m,
+                &mut previous_end,
+                params.enforce_word_boundary,
+            ) {
+                MultilineStep::Break => break,
+                MultilineStep::Skip => continue,
+                MultilineStep::Match(_, _) => {
+                    count += 1;
+                    if params.output_mode == OutputMode::FilesWithMatches {
+                        break;
+                    }
+                }
             }
         }
         return (Vec::new(), count, false);
@@ -327,21 +332,16 @@ pub fn scan_multiline_content(
     let mut file_truncated = false;
 
     for m in regex.find_iter(content) {
-        let start = m.start();
-        if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
-            break;
-        }
-        if m.is_empty()
-            && (previous_end == Some(start)
-                || (start > 0 && bytes[start - 1] == b'\r' && bytes.get(start) == Some(&b'\n')))
-        {
-            continue;
-        }
-        let raw_end = m.end();
-        if params.enforce_word_boundary && !has_word_boundary(content, start, raw_end) {
-            continue;
-        }
-        previous_end = Some(raw_end);
+        let (start, raw_end) = match classify_multiline_match(
+            content,
+            m,
+            &mut previous_end,
+            params.enforce_word_boundary,
+        ) {
+            MultilineStep::Break => break,
+            MultilineStep::Skip => continue,
+            MultilineStep::Match(s, e) => (s, e),
+        };
 
         let end = start + raw_end.saturating_sub(start).saturating_sub(1);
         while let Some(nb) = next_break
@@ -423,27 +423,18 @@ pub fn scan_multiline_content(
                     };
                     line_map.insert(
                         ln,
-                        SearchLine {
-                            line_number: ln,
-                            text: line_str.to_string(),
-                            is_match: true,
-                            match_start: Some(first_start),
-                            match_end: Some(first_end),
+                        SearchLine::matched(
+                            ln,
+                            line_str.to_string(),
+                            Some((first_start, first_end)),
                             extra_match_spans,
-                            annotation: None,
-                        },
+                        ),
                     );
                 }
             } else {
-                line_map.entry(ln).or_insert_with(|| SearchLine {
-                    line_number: ln,
-                    text: line_str.to_string(),
-                    is_match: false,
-                    match_start: None,
-                    match_end: None,
-                    extra_match_spans: Vec::new(),
-                    annotation: None,
-                });
+                line_map
+                    .entry(ln)
+                    .or_insert_with(|| SearchLine::context(ln, line_str.to_string()));
             }
         }
     }

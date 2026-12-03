@@ -1,6 +1,6 @@
 //! Top-level symbol sampling, exported-first selection, and omission footers for `quick_outline`.
 
-use super::budget_pack::FormattedOutlineItem;
+use super::budget_pack::{FormattedOutlineItem, join_item_lines};
 use super::filter::FlatSymbol;
 use std::collections::{BTreeMap, HashSet};
 
@@ -39,6 +39,22 @@ enum StartLineHintMode {
     NarrowOnly { required: bool },
 }
 
+impl StartLineHintMode {
+    fn resolve(
+        symbols: &[FlatSymbol],
+        shown_indices: impl IntoIterator<Item = usize>,
+        current_start_line: Option<usize>,
+        next_start: usize,
+        required: bool,
+    ) -> Self {
+        if can_advance_start_line(symbols, shown_indices, current_start_line, next_start) {
+            Self::StartLine { required }
+        } else {
+            Self::NarrowOnly { required }
+        }
+    }
+}
+
 fn footer_has_actionable_hint(footer: &str) -> bool {
     footer.contains("startLine=") || footer.contains("filter")
 }
@@ -51,45 +67,38 @@ fn pick_nested_omission_footer(
     avail_bytes: usize,
     hint_mode: StartLineHintMode,
 ) -> Option<String> {
-    match hint_mode {
-        StartLineHintMode::StartLine { required } => {
-            let with_hint = [
+    let (required, candidates) = match hint_mode {
+        StartLineHintMode::StartLine { required } => (
+            required,
+            [
                 format!(
                     "\n... (+{omitted_nested} nested symbols omitted in L{min_start}-L{max_end}; pass startLine={min_start})"
                 ),
                 format!(
                     "\n... (+{omitted_nested} nested, L{min_start}-L{max_end}; startLine={min_start})"
                 ),
-            ];
-            if let Some(found) = with_hint
-                .into_iter()
-                .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
-            {
-                return Some(found);
-            }
-            if required {
-                return None;
-            }
-        }
-        StartLineHintMode::NarrowOnly { required } => {
-            let narrow_hint = [
+            ],
+        ),
+        StartLineHintMode::NarrowOnly { required } => (
+            required,
+            [
                 format!(
                     "\n... (+{omitted_nested} nested symbols omitted in L{min_start}-L{max_end}; narrow with 'filter' or 'endLine')"
                 ),
                 format!(
                     "\n... (+{omitted_nested} nested, L{min_start}-L{max_end}; use filter/endLine)"
                 ),
-            ];
-            if let Some(found) = narrow_hint
-                .into_iter()
-                .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
-            {
-                return Some(found);
-            }
-            if required {
-                return None;
-            }
-        }
+            ],
+        ),
+    };
+    if let Some(found) = candidates
+        .into_iter()
+        .find(|cand| fits_budget(cand, avail_chars, avail_bytes))
+    {
+        return Some(found);
+    }
+    if required {
+        return None;
     }
     [
         format!("\n... (+{omitted_nested} nested symbols omitted)"),
@@ -237,13 +246,10 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
     }
     let n = nested_order.len();
     if n == 0 {
-        let body = ctx
-            .top_indices
-            .iter()
-            .map(|&idx| ctx.items[idx].line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Some(format!("{header}\n{body}"));
+        return Some(format!(
+            "{header}\n{}",
+            join_item_lines(ctx.items, ctx.top_indices)
+        ));
     }
 
     // Track suffix bounds per depth tier so `startLine` always advances past shown items at the
@@ -262,16 +268,13 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
     }
 
     let mut selected: HashSet<usize> = ctx.top_indices.iter().copied().collect();
-    let init_mode = if can_advance_start_line(
+    let init_mode = StartLineHintMode::resolve(
         ctx.symbols,
         selected.iter().copied(),
         ctx.current_start_line,
         suffix_min_start[0],
-    ) {
-        StartLineHintMode::StartLine { required: false }
-    } else {
-        StartLineHintMode::NarrowOnly { required: false }
-    };
+        false,
+    );
     let mut chosen_footer = pick_nested_omission_footer(
         n,
         suffix_min_start[0],
@@ -299,20 +302,13 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
             break;
         }
         let next_start = suffix_min_start[pos + 1];
-        let hint_mode = if can_advance_start_line(
+        let hint_mode = StartLineHintMode::resolve(
             ctx.symbols,
             selected.iter().copied().chain(std::iter::once(idx)),
             ctx.current_start_line,
             next_start,
-        ) {
-            StartLineHintMode::StartLine {
-                required: keep_hint,
-            }
-        } else {
-            StartLineHintMode::NarrowOnly {
-                required: keep_hint,
-            }
-        };
+            keep_hint,
+        );
         if let Some(footer) = pick_nested_omission_footer(
             next_omitted,
             next_start,
@@ -335,11 +331,7 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
 
     let mut ordered: Vec<usize> = selected.into_iter().collect();
     ordered.sort_unstable();
-    let body = ordered
-        .iter()
-        .map(|&idx| ctx.items[idx].line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let body = join_item_lines(ctx.items, &ordered);
     Some(format!("{header}\n{body}{chosen_footer}"))
 }
 
@@ -488,20 +480,13 @@ fn pack_top_prefix_pass(
             break;
         }
         let next_start = suffix_min_start[k + 1];
-        let hint_mode = if can_advance_start_line(
+        let hint_mode = StartLineHintMode::resolve(
             ctx.symbols,
             ctx.top_indices[..=k].iter().copied(),
             ctx.current_start_line,
             next_start,
-        ) {
-            StartLineHintMode::StartLine {
-                required: require_hint,
-            }
-        } else {
-            StartLineHintMode::NarrowOnly {
-                required: require_hint,
-            }
-        };
+            require_hint,
+        );
         if let Some(f) = pick_top_level_omission_footer_inner(
             next_omitted,
             next_start,

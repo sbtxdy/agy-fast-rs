@@ -28,6 +28,21 @@ impl GlobRule {
                 .as_ref()
                 .is_some_and(|m| m.is_match(rel_posix))
     }
+
+    fn matches_any(&self, candidates: [Option<&str>; 2], is_dir: bool) -> bool {
+        candidates.into_iter().flatten().any(|cand| {
+            let base = cand.rsplit('/').next().unwrap_or(cand);
+            self.matches(cand, base, is_dir)
+        })
+    }
+}
+
+fn subtree_pattern(body: &str, rooted: bool) -> String {
+    if rooted {
+        format!("{body}/**")
+    } else {
+        format!("**/{body}/**")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,26 +66,17 @@ impl ParsedGlobFilter {
     ) -> bool {
         let candidates = [Some(rel_to_root), display_rel];
         if !self.positives.is_empty()
-            && !self.positives.iter().any(|r| {
-                candidates.into_iter().flatten().any(|cand| {
-                    let base = cand.rsplit('/').next().unwrap_or(cand);
-                    r.matches(cand, base, is_dir)
-                })
-            })
+            && !self
+                .positives
+                .iter()
+                .any(|r| r.matches_any(candidates, is_dir))
         {
             return false;
         }
-        if !self.negatives.is_empty()
-            && self.negatives.iter().any(|r| {
-                candidates.into_iter().flatten().any(|cand| {
-                    let base = cand.rsplit('/').next().unwrap_or(cand);
-                    r.matches(cand, base, is_dir)
-                })
-            })
-        {
-            return false;
-        }
-        true
+        !self
+            .negatives
+            .iter()
+            .any(|r| r.matches_any(candidates, is_dir))
     }
 
     pub fn has_negatives(&self) -> bool {
@@ -91,12 +97,7 @@ impl ParsedGlobFilter {
             let matches_dir_subtree = rule.dir_subtree_matcher.is_some()
                 || rule.pattern == "**"
                 || rule.pattern.ends_with("/**");
-            if matches_dir_subtree
-                && candidates.into_iter().flatten().any(|cand| {
-                    let base = cand.rsplit('/').next().unwrap_or(cand);
-                    rule.matches(cand, base, true)
-                })
-            {
+            if matches_dir_subtree && rule.matches_any(candidates, true) {
                 return true;
             }
             files_only
@@ -332,21 +333,21 @@ pub fn parse_glob_filter_for_kind(
         }
 
         let dir_only = stripped.ends_with('/');
+        let clean_body = if dir_only {
+            stripped.trim_end_matches('/')
+        } else {
+            stripped
+        };
+        if clean_body.is_empty() {
+            return Err(format!(
+                "Invalid glob pattern '{raw}': empty path in '{item}'"
+            ));
+        }
+        let rooted = anchored || clean_body.contains('/');
         let rule = if dir_only && !negated {
-            let dir_body = stripped.trim_end_matches('/');
-            if dir_body.is_empty() {
-                return Err(format!(
-                    "Invalid glob pattern '{raw}': empty path in '{item}'"
-                ));
-            }
-            let rooted = anchored || dir_body.contains('/');
             match kind {
                 GlobKind::File => {
-                    let pattern = if rooted {
-                        format!("{dir_body}/**")
-                    } else {
-                        format!("**/{dir_body}/**")
-                    };
+                    let pattern = subtree_pattern(clean_body, rooted);
                     let matcher = compile_glob_matcher(&pattern, raw, case_sensitive)?;
                     GlobRule {
                         pattern,
@@ -357,28 +358,15 @@ pub fn parse_glob_filter_for_kind(
                         dir_prune_matcher: None,
                     }
                 }
-                GlobKind::Directory => {
-                    let pattern = dir_body.to_string();
+                GlobKind::Directory | GlobKind::All => {
+                    let pattern = clean_body.to_string();
                     let matcher = compile_glob_matcher(&pattern, raw, case_sensitive)?;
-                    GlobRule {
-                        pattern,
-                        matcher,
-                        match_basename: !rooted,
-                        dir_only: true,
-                        dir_subtree_matcher: None,
-                        dir_prune_matcher: None,
-                    }
-                }
-                GlobKind::All => {
-                    let pattern = dir_body.to_string();
-                    let sub_pat = if rooted {
-                        format!("{dir_body}/**")
+                    let dir_subtree_matcher = if kind == GlobKind::All {
+                        let sub_pat = subtree_pattern(clean_body, rooted);
+                        Some(compile_glob_matcher(&sub_pat, raw, case_sensitive)?)
                     } else {
-                        format!("**/{dir_body}/**")
+                        None
                     };
-                    let matcher = compile_glob_matcher(&pattern, raw, case_sensitive)?;
-                    let dir_subtree_matcher =
-                        Some(compile_glob_matcher(&sub_pat, raw, case_sensitive)?);
                     GlobRule {
                         pattern,
                         matcher,
@@ -390,24 +378,9 @@ pub fn parse_glob_filter_for_kind(
                 }
             }
         } else {
-            let pattern = if dir_only {
-                let dir_body = stripped.trim_end_matches('/');
-                if dir_body.is_empty() {
-                    return Err(format!(
-                        "Invalid glob pattern '{raw}': empty path in '{item}'"
-                    ));
-                }
-                dir_body.to_string()
-            } else {
-                stripped.to_string()
-            };
-            let match_basename = !anchored && !pattern.contains('/');
+            let pattern = clean_body.to_string();
             let dir_subtree_matcher = if negated && !pattern.ends_with("/**") && pattern != "**" {
-                let sub_pat = if anchored || pattern.contains('/') {
-                    format!("{pattern}/**")
-                } else {
-                    format!("**/{pattern}/**")
-                };
+                let sub_pat = subtree_pattern(&pattern, rooted);
                 Some(compile_glob_matcher(&sub_pat, raw, case_sensitive)?)
             } else {
                 None
@@ -415,11 +388,9 @@ pub fn parse_glob_filter_for_kind(
             let dir_prune_matcher = if negated && let Some(dir_prefix) = pattern.strip_suffix("/**")
             {
                 let dir_prefix = dir_prefix.trim_end_matches('/');
-                if dir_prefix.is_empty() {
-                    None
-                } else {
-                    Some(compile_glob_matcher(dir_prefix, raw, case_sensitive)?)
-                }
+                (!dir_prefix.is_empty())
+                    .then(|| compile_glob_matcher(dir_prefix, raw, case_sensitive))
+                    .transpose()?
             } else {
                 None
             };
@@ -427,7 +398,7 @@ pub fn parse_glob_filter_for_kind(
             GlobRule {
                 pattern,
                 matcher,
-                match_basename,
+                match_basename: !rooted,
                 dir_only,
                 dir_subtree_matcher,
                 dir_prune_matcher,

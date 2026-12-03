@@ -291,11 +291,11 @@ impl EnclosingTag {
     }
 
     pub fn format_bracket(&self) -> String {
-        let range = |s: usize, e: usize| {
+        let format_tagged = |prefix: &str, kind: &str, name: &str, s: usize, e: usize| {
             if e > s {
-                format!(" L{s}-L{e}")
+                format!("[{prefix} {kind} {name} L{s}-L{e}]")
             } else {
-                String::new()
+                format!("[{prefix} {kind} {name}]")
             }
         };
         match self {
@@ -304,13 +304,13 @@ impl EnclosingTag {
                 name,
                 start_line,
                 end_line,
-            } => format!("[def {kind} {name}{}]", range(*start_line, *end_line)),
+            } => format_tagged("def", kind, name, *start_line, *end_line),
             Self::RefIn {
                 kind,
                 name,
                 start_line,
                 end_line,
-            } => format!("[ref in {kind} {name}{}]", range(*start_line, *end_line)),
+            } => format_tagged("ref in", kind, name, *start_line, *end_line),
             Self::TopRef => "[ref]".to_string(),
         }
     }
@@ -336,6 +336,37 @@ pub struct SearchLine {
     /// Additional match spans on this line (populated by multiline scans with >1 match on a line).
     pub extra_match_spans: Vec<(usize, usize)>,
     pub annotation: Option<EnclosingTag>,
+}
+
+impl SearchLine {
+    pub(crate) fn context(line_number: usize, text: String) -> Self {
+        Self {
+            line_number,
+            text,
+            is_match: false,
+            match_start: None,
+            match_end: None,
+            extra_match_spans: Vec::new(),
+            annotation: None,
+        }
+    }
+
+    pub(crate) fn matched(
+        line_number: usize,
+        text: String,
+        match_span: Option<(usize, usize)>,
+        extra_match_spans: Vec<(usize, usize)>,
+    ) -> Self {
+        Self {
+            line_number,
+            text,
+            is_match: true,
+            match_start: match_span.map(|(s, _)| s),
+            match_end: match_span.map(|(_, e)| e),
+            extra_match_spans,
+            annotation: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -503,6 +534,36 @@ impl ExecutedQuerySection {
 pub struct TextCost {
     pub chars: usize,
     pub bytes: usize,
+}
+
+impl TextCost {
+    pub fn line(text: &str) -> Self {
+        Self {
+            chars: 1 + text.chars().count(),
+            bytes: 1 + text.len(),
+        }
+    }
+
+    pub fn fits(self, char_budget: usize, byte_budget: usize) -> bool {
+        self.chars <= char_budget && self.bytes <= byte_budget
+    }
+}
+
+impl std::ops::Add for TextCost {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            chars: self.chars + rhs.chars,
+            bytes: self.bytes + rhs.bytes,
+        }
+    }
+}
+
+impl std::ops::AddAssign for TextCost {
+    fn add_assign(&mut self, rhs: Self) {
+        self.chars += rhs.chars;
+        self.bytes += rhs.bytes;
+    }
 }
 
 pub fn measure_cost(text: &str) -> TextCost {

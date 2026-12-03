@@ -1,6 +1,6 @@
 //! Batch search orchestration across hot indexed repos, fused cold walks, and single queries.
 
-use crate::ast::ast_filter::{AstCaches, annotate_enclosing_postpass};
+use crate::ast::ast_filter::AstCaches;
 use crate::parse::types::{ExecutedQuerySection, QueryBudget};
 use crate::parse::{
     BatchSearchRequest, EXAMPLE_BATCH_SEARCH, GlobKind, MAX_QUERIES_PER_CALL, SearchQuery,
@@ -8,8 +8,9 @@ use crate::parse::{
     parse_single_query, validate_and_normalize_query,
 };
 use crate::render::batch_budget::format_batch_search_output;
-use crate::render::format::format_text_or_regex_section;
-use crate::scan::engine::{TextSearchParams, run_text_or_regex_search};
+use crate::scan::engine::{
+    TextSearchParams, finalize_text_or_regex_section, run_text_or_regex_search,
+};
 use crate::scan::fused::{
     BatchWalkCache, FusedGroupKey, FusedQueryItem, SharedWalkKey, run_fused_text_group,
 };
@@ -62,6 +63,52 @@ fn resolve_search_path(raw: &str, base_cwd: &Path) -> Result<PathBuf, String> {
     }
 }
 
+fn format_metadata_error(
+    query_path: Option<&str>,
+    base_cwd: &Path,
+    kind: std::io::ErrorKind,
+    detail: impl std::fmt::Display,
+) -> String {
+    let display_target = query_path
+        .map(str::to_string)
+        .unwrap_or_else(|| base_cwd.display().to_string());
+    if kind == std::io::ErrorKind::NotFound {
+        format!("Path does not exist: {display_target}")
+    } else {
+        format!("Cannot access path {display_target}: {detail}")
+    }
+}
+
+fn push_fused_or_deferred(
+    cand: IndexedCandidate,
+    fused_groups: &mut HashMap<FusedGroupKey, Vec<FusedQueryItem>>,
+    deferred_non_fused: &mut Vec<IndexedCandidate>,
+) {
+    let (idx, header, query, search_root, target_meta) = cand;
+    if matches!(
+        query.query_type,
+        SearchQueryType::Text | SearchQueryType::Regex
+    ) && target_meta.is_dir()
+    {
+        let key = FusedGroupKey {
+            search_root,
+            explicit_path: query.path.is_some(),
+            include_ignored: query.include_ignored,
+            max_depth: query.max_depth,
+            sort_by: query.sort_by,
+            encoding: query.encoding,
+        };
+        fused_groups.entry(key).or_default().push(FusedQueryItem {
+            slot_idx: idx,
+            header,
+            query,
+            target_meta,
+        });
+    } else {
+        deferred_non_fused.push((idx, header, query, search_root, target_meta));
+    }
+}
+
 async fn execute_parsed_query(
     header: String,
     query: SearchQuery,
@@ -82,15 +129,7 @@ async fn execute_parsed_query(
     let target_meta = match tokio::fs::metadata(&search_root).await {
         Ok(meta) => meta,
         Err(err) => {
-            let display_target = query
-                .path
-                .clone()
-                .unwrap_or_else(|| base_cwd.display().to_string());
-            let message = if err.kind() == std::io::ErrorKind::NotFound {
-                format!("Path does not exist: {display_target}")
-            } else {
-                format!("Cannot access path {display_target}: {err}")
-            };
+            let message = format_metadata_error(query.path.as_deref(), &base_cwd, err.kind(), err);
             return ExecutedQuerySection::err(header, &message);
         }
     };
@@ -160,7 +199,7 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
         SearchQueryType::Text | SearchQueryType::Regex => {
             let err_header = header.clone();
             match tokio::task::spawn_blocking(move || {
-                let (mut res, mut ast_stats) = run_text_or_regex_search(&TextSearchParams {
+                let (res, ast_stats) = run_text_or_regex_search(&TextSearchParams {
                     query: &query,
                     search_root: &search_root,
                     base_cwd: &base_cwd,
@@ -169,24 +208,13 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                     ast_analyzer: ast_analyzer.as_ref(),
                     ast_caches: &ast_caches,
                 })?;
-                if !query.has_ast_filters() {
-                    ast_stats = annotate_enclosing_postpass(
-                        &query,
-                        &mut res,
-                        ast_analyzer.as_ref(),
-                        &ast_caches,
-                    );
-                }
-                let suffix = ast_stats.format_header_suffix();
-                let section_header = if suffix.is_empty() {
-                    header
-                } else {
-                    format!("{header}{suffix}")
-                };
-                Ok::<ExecutedQuerySection, String>(format_text_or_regex_section(
+                Ok::<ExecutedQuerySection, String>(finalize_text_or_regex_section(
                     &query,
-                    section_header,
+                    header,
                     res,
+                    ast_stats,
+                    ast_analyzer.as_ref(),
+                    &ast_caches,
                 ))
             })
             .await
@@ -240,35 +268,16 @@ fn execute_indexed_batch(
         |(idx, header, query, search_root, target_meta): IndexedCandidate| -> IndexedOutcome {
             let root_key = engine.resolve_tracked_root(&search_root);
             let pre_repo = repo_plan.get(&root_key).map(|(r, _)| r);
-            match query.query_type {
+            let done = match query.query_type {
                 SearchQueryType::Glob => {
-                    match try_run_indexed_glob(
-                        &query,
-                        &search_root,
-                        base_cwd,
-                        budget,
-                        engine,
-                        pre_repo,
-                    ) {
-                        Some(Ok(out)) => IndexedOutcome::Done(
-                            idx,
-                            Box::new(ExecutedQuerySection::ok(header, &out)),
-                        ),
-                        Some(Err(msg)) => IndexedOutcome::Done(
-                            idx,
-                            Box::new(ExecutedQuerySection::err(header, &msg)),
-                        ),
-                        None => IndexedOutcome::Fallback(Box::new((
-                            idx,
-                            header,
-                            query,
-                            search_root,
-                            target_meta,
-                        ))),
-                    }
+                    try_run_indexed_glob(&query, &search_root, base_cwd, budget, engine, pre_repo)
+                        .map(|res| match res {
+                            Ok(out) => ExecutedQuerySection::ok(header.clone(), &out),
+                            Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
+                        })
                 }
                 SearchQueryType::Text | SearchQueryType::Regex => {
-                    let res_opt = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+                    try_run_indexed_text_or_regex(&IndexedTextSearchParams {
                         query: &query,
                         search_root: &search_root,
                         base_cwd,
@@ -277,42 +286,24 @@ fn execute_indexed_batch(
                         ast_caches,
                         engine,
                         pre_synced_repo: pre_repo,
-                    });
-                    match res_opt {
-                        Some(Ok((mut res, mut ast_stats))) => {
-                            if !query.has_ast_filters() {
-                                ast_stats = annotate_enclosing_postpass(
-                                    &query,
-                                    &mut res,
-                                    ast_analyzer,
-                                    ast_caches,
-                                );
-                            }
-                            let suffix = ast_stats.format_header_suffix();
-                            let section_header = if suffix.is_empty() {
-                                header
-                            } else {
-                                format!("{header}{suffix}")
-                            };
-                            IndexedOutcome::Done(
-                                idx,
-                                Box::new(format_text_or_regex_section(&query, section_header, res)),
-                            )
-                        }
-                        Some(Err(msg)) => IndexedOutcome::Done(
-                            idx,
-                            Box::new(ExecutedQuerySection::err(header, &msg)),
+                    })
+                    .map(|res| match res {
+                        Ok((search_res, ast_stats)) => finalize_text_or_regex_section(
+                            &query,
+                            header.clone(),
+                            search_res,
+                            ast_stats,
+                            ast_analyzer,
+                            ast_caches,
                         ),
-                        None => IndexedOutcome::Fallback(Box::new((
-                            idx,
-                            header,
-                            query,
-                            search_root,
-                            target_meta,
-                        ))),
-                    }
+                        Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
+                    })
                 }
-                SearchQueryType::Git => IndexedOutcome::Fallback(Box::new((
+                SearchQueryType::Git => None,
+            };
+            match done {
+                Some(sec) => IndexedOutcome::Done(idx, Box::new(sec)),
+                None => IndexedOutcome::Fallback(Box::new((
                     idx,
                     header,
                     query,
@@ -423,15 +414,12 @@ async fn run_prepared_queries(
                 let target_meta = match meta_res {
                     Ok(meta) => meta,
                     Err(kind) => {
-                        let display_target = query
-                            .path
-                            .clone()
-                            .unwrap_or_else(|| validated_cwd.display().to_string());
-                        let message = if kind == std::io::ErrorKind::NotFound {
-                            format!("Path does not exist: {display_target}")
-                        } else {
-                            format!("Cannot access path {display_target}: {kind}")
-                        };
+                        let message = format_metadata_error(
+                            query.path.as_deref(),
+                            &validated_cwd,
+                            kind,
+                            kind,
+                        );
                         executed[idx] = Some(ExecutedQuerySection::err(header, &message));
                         continue;
                     }
@@ -449,29 +437,11 @@ async fn run_prepared_queries(
                         SearchQueryType::Git => false,
                     };
 
+                let cand = (idx, header, query, search_root, target_meta);
                 if maybe_indexed {
-                    indexed_candidates.push((idx, header, query, search_root, target_meta));
-                } else if matches!(
-                    query.query_type,
-                    SearchQueryType::Text | SearchQueryType::Regex
-                ) && target_meta.is_dir()
-                {
-                    let key = FusedGroupKey {
-                        search_root,
-                        explicit_path: query.path.is_some(),
-                        include_ignored: query.include_ignored,
-                        max_depth: query.max_depth,
-                        sort_by: query.sort_by,
-                        encoding: query.encoding,
-                    };
-                    fused_groups.entry(key).or_default().push(FusedQueryItem {
-                        slot_idx: idx,
-                        header,
-                        query,
-                        target_meta,
-                    });
+                    indexed_candidates.push(cand);
                 } else {
-                    deferred_non_fused.push((idx, header, query, search_root, target_meta));
+                    push_fused_or_deferred(cand, &mut fused_groups, &mut deferred_non_fused);
                 }
             }
         }
@@ -499,31 +469,28 @@ async fn run_prepared_queries(
         for (idx, section) in done_list {
             executed[idx] = Some(section);
         }
-        for (idx, header, query, search_root, target_meta) in fallbacks {
-            if matches!(
-                query.query_type,
-                SearchQueryType::Text | SearchQueryType::Regex
-            ) && target_meta.is_dir()
-            {
-                let key = FusedGroupKey {
-                    search_root,
-                    explicit_path: query.path.is_some(),
-                    include_ignored: query.include_ignored,
-                    max_depth: query.max_depth,
-                    sort_by: query.sort_by,
-                    encoding: query.encoding,
-                };
-                fused_groups.entry(key).or_default().push(FusedQueryItem {
-                    slot_idx: idx,
-                    header,
-                    query,
-                    target_meta,
-                });
-            } else {
-                deferred_non_fused.push((idx, header, query, search_root, target_meta));
-            }
+        for cand in fallbacks {
+            push_fused_or_deferred(cand, &mut fused_groups, &mut deferred_non_fused);
         }
     }
+
+    let spawn_single = |cand: IndexedCandidate| {
+        let (idx, header, query, search_root, target_meta) = cand;
+        (
+            idx,
+            tokio::spawn(execute_resolved_query(ResolvedQueryParams {
+                header,
+                query,
+                search_root,
+                target_meta,
+                base_cwd: validated_cwd.clone(),
+                budget,
+                ast_analyzer: Arc::clone(&ast_analyzer),
+                ast_caches: ast_caches.clone(),
+                walk_cache: walk_cache.clone(),
+            })),
+        )
+    };
 
     let mut fused_tasks: Vec<tokio::task::JoinHandle<Vec<(usize, ExecutedQuerySection)>>> =
         Vec::new();
@@ -554,38 +521,18 @@ async fn run_prepared_queries(
                 )
             }));
         } else if let Some(item) = group_items.pop() {
-            single_tasks.push((
+            single_tasks.push(spawn_single((
                 item.slot_idx,
-                tokio::spawn(execute_resolved_query(ResolvedQueryParams {
-                    header: item.header,
-                    query: item.query,
-                    search_root: group_key.search_root,
-                    target_meta: item.target_meta,
-                    base_cwd: validated_cwd.clone(),
-                    budget,
-                    ast_analyzer: Arc::clone(&ast_analyzer),
-                    ast_caches: ast_caches.clone(),
-                    walk_cache: walk_cache.clone(),
-                })),
-            ));
+                item.header,
+                item.query,
+                group_key.search_root,
+                item.target_meta,
+            )));
         }
     }
 
-    for (idx, header, query, search_root, target_meta) in deferred_non_fused {
-        single_tasks.push((
-            idx,
-            tokio::spawn(execute_resolved_query(ResolvedQueryParams {
-                header,
-                query,
-                search_root,
-                target_meta,
-                base_cwd: validated_cwd.clone(),
-                budget,
-                ast_analyzer: Arc::clone(&ast_analyzer),
-                ast_caches: ast_caches.clone(),
-                walk_cache: walk_cache.clone(),
-            })),
-        ));
+    for cand in deferred_non_fused {
+        single_tasks.push(spawn_single(cand));
     }
 
     for task in fused_tasks {

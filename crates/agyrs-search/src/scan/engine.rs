@@ -10,14 +10,16 @@ use super::matcher::{
     compile_matcher, scan_multiline_content, trim_lines_to_matches,
 };
 use crate::ast::ast_filter::{
-    AstBatchFilter, AstCaches, AstPostprocessStats, count_defs_and_refs,
-    count_defs_and_refs_in_lines,
+    AstBatchFilter, AstCaches, AstPostprocessStats, annotate_enclosing_postpass,
+    count_defs_and_refs, count_defs_and_refs_in_lines,
 };
 use crate::decode::{DecodeSkip, decode_bytes_for_search};
 use crate::parse::types::{
-    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, FileMatches, OutputMode, QueryBudget,
-    SINGLE_FILE_SEARCH_MAX_BYTES, SearchLine, SearchQuery, SkipTracker, TextSearchResult,
+    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, FileMatches, OutputMode,
+    QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES, SearchLine, SearchQuery, SkipTracker,
+    TextSearchResult,
 };
+use crate::render::format::format_text_or_regex_section;
 use agyrs_core::AstAnalyzer;
 use grep_matcher::Matcher;
 use grep_searcher::Searcher;
@@ -26,7 +28,6 @@ use std::cell::RefCell;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const SCAN_BATCH_SIZE: usize = 64;
@@ -101,6 +102,100 @@ pub(crate) struct ScanContext<'a> {
     pub(crate) ast_caches: &'a AstCaches,
     pub(crate) ast_filter: Option<&'a AstBatchFilter<'a>>,
     pub(crate) budget: &'a QueryBudget,
+}
+
+impl<'a> ScanContext<'a> {
+    pub(crate) fn for_query(
+        query: &'a SearchQuery,
+        compiled: &'a CompiledMatcher,
+        is_file_target: bool,
+        ast_analyzer: &'a dyn AstAnalyzer,
+        ast_caches: &'a AstCaches,
+        ast_filter: Option<&'a AstBatchFilter<'a>>,
+        budget: &'a QueryBudget,
+    ) -> (Self, usize) {
+        let has_ast_filters = query.has_ast_filters();
+        let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
+        let collect_lines =
+            query.output_mode == OutputMode::Content || has_ast_filters || needs_count_enclosing;
+        let max_file_bytes = if is_file_target {
+            SINGLE_FILE_SEARCH_MAX_BYTES
+        } else {
+            DIR_SEARCH_MAX_FILE_BYTES
+        };
+        let post_per_file_cap = if is_file_target {
+            query.max_results
+        } else {
+            query.max_results.min(DIR_PER_FILE_CAP)
+        };
+        let per_file_cap = if has_ast_filters || needs_count_enclosing {
+            usize::MAX
+        } else {
+            post_per_file_cap
+        };
+        let raw_multiline_limit = if query.output_mode == OutputMode::Content && !has_ast_filters {
+            query.max_results
+        } else {
+            usize::MAX
+        };
+        (
+            Self {
+                query,
+                compiled,
+                max_file_bytes,
+                per_file_cap,
+                raw_multiline_limit,
+                collect_lines,
+                keep_summary_lines: needs_count_enclosing,
+                probe_files_only: false,
+                ast_analyzer,
+                ast_caches,
+                ast_filter,
+                budget,
+            },
+            post_per_file_cap,
+        )
+    }
+
+    pub(crate) fn for_probe<'b>(&self, budget: &'b QueryBudget) -> ScanContext<'b>
+    where
+        'a: 'b,
+    {
+        ScanContext {
+            query: self.query,
+            compiled: self.compiled,
+            max_file_bytes: self.max_file_bytes,
+            per_file_cap: 1,
+            raw_multiline_limit: 1,
+            collect_lines: false,
+            keep_summary_lines: false,
+            probe_files_only: true,
+            ast_analyzer: self.ast_analyzer,
+            ast_caches: self.ast_caches,
+            ast_filter: None,
+            budget,
+        }
+    }
+}
+
+pub(crate) fn finalize_text_or_regex_section(
+    query: &SearchQuery,
+    header: String,
+    mut res: TextSearchResult,
+    mut ast_stats: AstPostprocessStats,
+    ast_analyzer: &dyn AstAnalyzer,
+    ast_caches: &AstCaches,
+) -> ExecutedQuerySection {
+    if !query.has_ast_filters() {
+        ast_stats = annotate_enclosing_postpass(query, &mut res, ast_analyzer, ast_caches);
+    }
+    let suffix = ast_stats.format_header_suffix();
+    let section_header = if suffix.is_empty() {
+        header
+    } else {
+        format!("{header}{suffix}")
+    };
+    format_text_or_regex_section(query, section_header, res)
 }
 
 fn classify_raw_io_error(rel: &str, err: &std::io::Error) -> RawReadResult {
@@ -242,11 +337,8 @@ pub(crate) fn scan_decoded_content(
         && (ctx.ast_filter.is_some() || ctx.query.enclosing)
         && ctx.ast_analyzer.is_supported_path(&target.abs)
     {
-        ctx.ast_caches.seed_source(
-            &target.abs,
-            ctx.query.encoding,
-            Arc::new(content.to_string()),
-        );
+        ctx.ast_caches
+            .seed_source(&target.abs, ctx.query.encoding, content);
     }
 
     let (mut filtered_noise, mut filtered_defs, mut filtered_refs) = (0, 0, 0);
@@ -311,32 +403,20 @@ fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutco
 fn probe_omitted_content_files(
     remaining: &[TargetFile],
     base_ctx: &ScanContext<'_>,
-    omitted_names: &mut Vec<String>,
-    skips: &mut SkipTracker,
-) -> bool {
+    acc: &mut QueryAccumulator<'_>,
+) {
     let probe_deadline = (Instant::now() + Duration::from_millis(CONTENT_OMITTED_PROBE_TIMEOUT_MS))
         .min(base_ctx.budget.deadline);
     let mut probe_budget = *base_ctx.budget;
     probe_budget.deadline = probe_deadline;
-    let probe_ctx = ScanContext {
-        query: base_ctx.query,
-        compiled: base_ctx.compiled,
-        max_file_bytes: base_ctx.max_file_bytes,
-        per_file_cap: 1,
-        raw_multiline_limit: 1,
-        collect_lines: false,
-        keep_summary_lines: false,
-        probe_files_only: true,
-        ast_analyzer: base_ctx.ast_analyzer,
-        ast_caches: base_ctx.ast_caches,
-        ast_filter: None,
-        budget: &probe_budget,
-    };
+    let probe_ctx = base_ctx.for_probe(&probe_budget);
     let probe_limit = remaining.len().min(CONTENT_OMITTED_PROBE_MAX_FILES);
-    let mut incomplete = probe_limit < remaining.len();
+    if probe_limit < remaining.len() {
+        acc.probe_incomplete = true;
+    }
     for probe_chunk in remaining[..probe_limit].chunks(SCAN_BATCH_SIZE) {
         if Instant::now() >= probe_deadline {
-            incomplete = true;
+            acc.probe_incomplete = true;
             break;
         }
         let outcomes: Vec<FileScanOutcome> = probe_chunk
@@ -344,17 +424,9 @@ fn probe_omitted_content_files(
             .map(|target| scan_single_file(target, &probe_ctx))
             .collect();
         for outcome in outcomes {
-            match outcome {
-                FileScanOutcome::Matched(m) if m.count > 0 => omitted_names.push(m.rel_file),
-                FileScanOutcome::Oversized(rel) => skips.record_oversized(rel),
-                FileScanOutcome::EncodingSkip(rel) => skips.record_encoding_skip(rel),
-                FileScanOutcome::Unreadable(s) => skips.record_unreadable(s),
-                FileScanOutcome::TimedOut => incomplete = true,
-                FileScanOutcome::NoMatch | FileScanOutcome::Matched(_) => {}
-            }
+            acc.fold_probe_outcome(outcome);
         }
     }
-    incomplete
 }
 
 pub struct TextSearchParams<'a> {
@@ -411,51 +483,21 @@ pub fn run_text_or_regex_search(
     let mut skips = SkipTracker::new(query.encoding_label.as_deref());
     skips.merge_unreadable(discovery.skipped_errors, &discovery.skipped_samples);
 
-    let has_ast_filters = query.has_ast_filters();
-    let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
-    let collect_lines =
-        query.output_mode == OutputMode::Content || has_ast_filters || needs_count_enclosing;
-
-    let max_file_bytes = if is_file_target {
-        SINGLE_FILE_SEARCH_MAX_BYTES
-    } else {
-        DIR_SEARCH_MAX_FILE_BYTES
-    };
-    let post_per_file_cap = if is_file_target {
-        query.max_results
-    } else {
-        query.max_results.min(DIR_PER_FILE_CAP)
-    };
-    let per_file_cap = if has_ast_filters || needs_count_enclosing {
-        usize::MAX
-    } else {
-        post_per_file_cap
-    };
-    let raw_multiline_limit = if query.output_mode == OutputMode::Content && !has_ast_filters {
-        query.max_results
-    } else {
-        usize::MAX
-    };
-
-    let ast_filter =
-        has_ast_filters.then(|| AstBatchFilter::new(query, params.ast_analyzer, params.ast_caches));
+    let ast_filter = query
+        .has_ast_filters()
+        .then(|| AstBatchFilter::new(query, params.ast_analyzer, params.ast_caches));
     let run_enclosing = ast_filter
         .as_ref()
         .is_some_and(AstBatchFilter::run_enclosing);
-    let scan_ctx = ScanContext {
+    let (scan_ctx, post_per_file_cap) = ScanContext::for_query(
         query,
-        compiled: &compiled,
-        max_file_bytes,
-        per_file_cap,
-        raw_multiline_limit,
-        collect_lines,
-        keep_summary_lines: needs_count_enclosing,
-        probe_files_only: false,
-        ast_analyzer: params.ast_analyzer,
-        ast_caches: params.ast_caches,
-        ast_filter: ast_filter.as_ref(),
+        &compiled,
+        is_file_target,
+        params.ast_analyzer,
+        params.ast_caches,
+        ast_filter.as_ref(),
         budget,
-    };
+    );
 
     let mut acc = QueryAccumulator::new(
         query,
@@ -495,16 +537,12 @@ pub fn run_text_or_regex_search(
             .target_files
             .get(acc.next_unscanned_offset..)
             .unwrap_or(&[]);
-        if !remaining.is_empty()
-            && (acc.has_ast_filters
-                || probe_omitted_content_files(
-                    remaining,
-                    &scan_ctx,
-                    &mut acc.omitted_names,
-                    &mut acc.skips,
-                ))
-        {
-            acc.probe_incomplete = true;
+        if !remaining.is_empty() {
+            if acc.has_ast_filters {
+                acc.probe_incomplete = true;
+            } else {
+                probe_omitted_content_files(remaining, &scan_ctx, &mut acc);
+            }
         }
     }
 
@@ -576,6 +614,12 @@ impl<'a> QueryAccumulator<'a> {
         }
     }
 
+    fn add_filtered_stats(&mut self, m: &MatchedFileOutcome) {
+        self.ast_stats.filtered_noise += m.filtered_noise;
+        self.ast_stats.filtered_defs += m.filtered_defs;
+        self.ast_stats.filtered_refs += m.filtered_refs;
+    }
+
     /// Folds one `FileScanOutcome`. Returns `true` when the caller should break out of the current chunk early (on timeout).
     pub(crate) fn fold_outcome(
         &mut self,
@@ -607,9 +651,7 @@ impl<'a> QueryAccumulator<'a> {
                 if self.has_ast_filters {
                     self.saw_raw_match = true;
                     if m.count == 0 {
-                        self.ast_stats.filtered_noise += m.filtered_noise;
-                        self.ast_stats.filtered_defs += m.filtered_defs;
-                        self.ast_stats.filtered_refs += m.filtered_refs;
+                        self.add_filtered_stats(&m);
                         return false;
                     }
                 }
@@ -624,9 +666,7 @@ impl<'a> QueryAccumulator<'a> {
                         return false;
                     }
                     if self.has_ast_filters {
-                        self.ast_stats.filtered_noise += m.filtered_noise;
-                        self.ast_stats.filtered_defs += m.filtered_defs;
-                        self.ast_stats.filtered_refs += m.filtered_refs;
+                        self.add_filtered_stats(&m);
                         self.ast_stats.total_defs += m.kept_defs;
                         self.ast_stats.total_refs += m.kept_refs;
                     }
@@ -650,9 +690,7 @@ impl<'a> QueryAccumulator<'a> {
                     return false;
                 }
                 if self.has_ast_filters {
-                    self.ast_stats.filtered_noise += m.filtered_noise;
-                    self.ast_stats.filtered_defs += m.filtered_defs;
-                    self.ast_stats.filtered_refs += m.filtered_refs;
+                    self.add_filtered_stats(&m);
                 }
 
                 let remaining = self.query.max_results - self.total_matches;

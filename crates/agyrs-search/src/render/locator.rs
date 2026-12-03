@@ -13,27 +13,30 @@ pub fn format_file_locator(file: &str, match_lines: &[usize], max_lines: usize) 
     if match_lines.is_empty() {
         return file.to_string();
     }
-    if match_lines.len() <= max_lines {
-        let nums: Vec<String> = match_lines.iter().map(usize::to_string).collect();
-        return format!("{file}:{}", nums.join(","));
-    }
     let head: Vec<String> = match_lines
         .iter()
         .take(max_lines)
         .map(usize::to_string)
         .collect();
-    let more = match_lines.len() - max_lines;
-    format!("{file}:{},+{more}", head.join(","))
+    if match_lines.len() <= max_lines {
+        format!("{file}:{}", head.join(","))
+    } else {
+        format!(
+            "{file}:{},+{}",
+            head.join(","),
+            match_lines.len() - max_lines
+        )
+    }
 }
 
-fn full_more_files_footer(leftover: usize) -> String {
+fn more_files_footer(leftover: usize, with_hint: bool) -> String {
     let noun = if leftover == 1 { "file" } else { "files" };
-    format!("\n... [+{leftover} more {noun}; use outputMode: \"files_with_matches\"]")
-}
-
-fn compact_more_files_footer(leftover: usize) -> String {
-    let noun = if leftover == 1 { "file" } else { "files" };
-    format!("\n... [+{leftover} more {noun}]")
+    let hint = if with_hint {
+        "; use outputMode: \"files_with_matches\""
+    } else {
+        ""
+    };
+    format!("\n... [+{leftover} more {noun}{hint}]")
 }
 
 pub fn fits_budget(text: &str, char_budget: usize, byte_budget: usize) -> bool {
@@ -51,8 +54,7 @@ pub fn format_demoted_locators(
     }
 
     let mut lines: Vec<String> = Vec::new();
-    let mut used_chars = 0usize;
-    let mut used_bytes = 0usize;
+    let mut used = TextCost::default();
 
     for (idx, item) in unshown.iter().enumerate() {
         let loc_line = format!(
@@ -62,16 +64,13 @@ pub fn format_demoted_locators(
         let loc_cost = measure_cost(&loc_line);
         let leftover = unshown.len() - (idx + 1);
         let reserve_cost = if leftover > 0 {
-            measure_cost(&full_more_files_footer(leftover))
+            measure_cost(&more_files_footer(leftover, true))
         } else {
             TextCost::default()
         };
-        if used_chars + loc_cost.chars + reserve_cost.chars <= rem_chars
-            && used_bytes + loc_cost.bytes + reserve_cost.bytes <= rem_bytes
-        {
+        if (used + loc_cost + reserve_cost).fits(rem_chars, rem_bytes) {
             lines.push(loc_line);
-            used_chars += loc_cost.chars;
-            used_bytes += loc_cost.bytes;
+            used += loc_cost;
         } else {
             break;
         }
@@ -82,14 +81,9 @@ pub fn format_demoted_locators(
         return lines.concat();
     }
 
-    for footer in [
-        full_more_files_footer(leftover),
-        compact_more_files_footer(leftover),
-    ] {
-        let footer_cost = measure_cost(&footer);
-        if used_chars + footer_cost.chars <= rem_chars
-            && used_bytes + footer_cost.bytes <= rem_bytes
-        {
+    for with_hint in [true, false] {
+        let footer = more_files_footer(leftover, with_hint);
+        if (used + measure_cost(&footer)).fits(rem_chars, rem_bytes) {
             return format!("{}{footer}", lines.concat());
         }
     }

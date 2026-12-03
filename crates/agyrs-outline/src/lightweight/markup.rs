@@ -1,7 +1,9 @@
 //! Lightweight scanners for Markdown/MDX and Vue/Svelte SFC.
 
 use crate::sfc::{attr_has_word, detect_sfc_script_lang, scan_sfc_top_tags};
-use crate::ts::extract::{clean_name, extract_ts_js_from_str, make_symbol, shift_symbol_lines};
+use crate::ts::extract::{
+    clean_name, extract_ts_js_from_str, leaf_symbol, make_symbol, shift_symbol_lines,
+};
 use crate::ts::markup_config::extract_css_from_str;
 use agyrs_core::OutlineSymbol;
 
@@ -90,12 +92,13 @@ fn is_thematic_break(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn parse_fence_line(line: &str) -> Option<(u8, usize, &str)> {
+fn strip_up_to_3_spaces(line: &str) -> Option<&str> {
     let spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if spaces > 3 {
-        return None;
-    }
-    let rest = &line[spaces..];
+    (spaces <= 3).then(|| &line[spaces..])
+}
+
+fn parse_fence_line(line: &str) -> Option<(u8, usize, &str)> {
+    let rest = strip_up_to_3_spaces(line)?;
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -108,11 +111,7 @@ fn parse_fence_line(line: &str) -> Option<(u8, usize, &str)> {
 }
 
 fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
-    let spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if spaces > 3 {
-        return None;
-    }
-    let rest = &line[spaces..];
+    let rest = strip_up_to_3_spaces(line)?;
     let hashes = rest.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
         return None;
@@ -136,11 +135,7 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
 }
 
 fn parse_setext_underline(line: &str) -> Option<usize> {
-    let spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if spaces > 3 {
-        return None;
-    }
-    let trimmed = line[spaces..].trim_end();
+    let trimmed = strip_up_to_3_spaces(line)?.trim_end();
     if trimmed.len() < 3 {
         return None;
     }
@@ -150,6 +145,16 @@ fn parse_setext_underline(line: &str) -> Option<usize> {
         Some(2)
     } else {
         None
+    }
+}
+
+fn pop_heading_into(stack: &mut Vec<(usize, OutlineSymbol)>, roots: &mut Vec<OutlineSymbol>) {
+    if let Some((_, finished)) = stack.pop() {
+        if let Some((_, parent)) = stack.last_mut() {
+            parent.children.push(finished);
+        } else {
+            roots.push(finished);
+        }
     }
 }
 
@@ -210,35 +215,23 @@ pub(crate) fn extract_markdown_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
                 break;
             }
         }
-        let sym = make_symbol(
+        let sym = leaf_symbol(
             format!("h{level}"),
             name.clone(),
             (*start_line, end_line.max(*start_line)),
             true,
-            None,
-            Vec::new(),
         );
         while stack
             .last()
             .is_some_and(|(top_level, _)| *top_level >= *level)
         {
-            if let Some((_, finished)) = stack.pop() {
-                if let Some((_, parent)) = stack.last_mut() {
-                    parent.children.push(finished);
-                } else {
-                    roots.push(finished);
-                }
-            }
+            pop_heading_into(&mut stack, &mut roots);
         }
         stack.push((*level, sym));
     }
 
-    while let Some((_, finished)) = stack.pop() {
-        if let Some((_, parent)) = stack.last_mut() {
-            parent.children.push(finished);
-        } else {
-            roots.push(finished);
-        }
+    while !stack.is_empty() {
+        pop_heading_into(&mut stack, &mut roots);
     }
 
     roots

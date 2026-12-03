@@ -30,23 +30,20 @@ fn example_err(msg: &str) -> String {
 }
 
 pub fn parse_batch_queries(raw_input: Option<&Value>) -> Result<Vec<Map<String, Value>>, String> {
+    let corrupted_root = |value: Value| {
+        corrupted_queries_err(&[CorruptedItem {
+            label: "queries".to_string(),
+            value,
+            expected: "an array of query objects".to_string(),
+        }])
+    };
     let raw_queries = match parse_maybe_json_array(raw_input) {
         Ok(arr) => arr,
-        Err(ArrayParseError::CorruptedLiteral { value, .. }) => {
-            return Err(corrupted_queries_err(&[CorruptedItem {
-                label: "queries".to_string(),
-                value,
-                expected: "an array of query objects".to_string(),
-            }]));
-        }
+        Err(ArrayParseError::CorruptedLiteral { value, .. }) => return Err(corrupted_root(value)),
         Err(ArrayParseError::WrongType { .. })
             if matches!(raw_input, Some(Value::Bool(_) | Value::Null)) =>
         {
-            return Err(corrupted_queries_err(&[CorruptedItem {
-                label: "queries".to_string(),
-                value: raw_input.cloned().unwrap_or(Value::Null),
-                expected: "an array of query objects".to_string(),
-            }]));
+            return Err(corrupted_root(raw_input.cloned().unwrap_or(Value::Null)));
         }
         Err(_) => {
             return Err(example_err(
@@ -228,22 +225,16 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
 
     let max_depth = match raw.get("maxDepth") {
         None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => {
-            let depth = n
+        Some(other) => Some(
+            other
                 .as_u64()
                 .and_then(|u| usize::try_from(u).ok())
                 .ok_or_else(|| {
                     example_err(&format!(
                         "maxDepth must be an integer between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH}"
                     ))
-                })?;
-            Some(depth)
-        }
-        Some(_) => {
-            return Err(example_err(&format!(
-                "maxDepth must be an integer between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH}"
-            )));
-        }
+                })?,
+        ),
     };
 
     let default_case_sensitive = query_type != SearchQueryType::Glob;

@@ -44,6 +44,10 @@ fn ts_lang_slot(lang: FileLang) -> Option<usize> {
     }
 }
 
+pub(crate) fn is_ts_lang(lang: FileLang) -> bool {
+    ts_lang_slot(lang).is_some()
+}
+
 pub(crate) const MAX_CONTAINER_DEPTH: usize = 8;
 
 pub(crate) struct TsCtx<'a> {
@@ -63,15 +67,25 @@ impl<'a> TsCtx<'a> {
         node.utf8_text(self.src).unwrap_or("")
     }
 
-    pub(crate) fn field_text(&self, node: Node<'_>, field: &str) -> Option<String> {
-        let child = node.child_by_field_name(field)?;
-        let cleaned = clean_name(self.text(child), 80);
+    pub(crate) fn clean_text(&self, node: Node<'_>) -> Option<String> {
+        let cleaned = clean_name(self.text(node), 80);
         (!cleaned.is_empty()).then_some(cleaned)
+    }
+
+    pub(crate) fn field_text(&self, node: Node<'_>, field: &str) -> Option<String> {
+        self.clean_text(node.child_by_field_name(field)?)
     }
 
     pub(crate) fn span(&self, node: Node<'_>) -> (usize, usize) {
         node_line_span(node, self.total_lines)
     }
+}
+
+fn new_parser_for_lang(lang: FileLang) -> Option<Parser> {
+    let ts_lang = tree_sitter_language(lang)?;
+    let mut parser = Parser::new();
+    parser.set_language(&ts_lang).ok()?;
+    Some(parser)
 }
 
 /// Parses `source` using a thread-local `Parser` already configured for `lang`.
@@ -81,17 +95,11 @@ pub(crate) fn parse_tree_for_lang(lang: FileLang, source: &str) -> Option<Tree> 
         if let Ok(mut pool) = cell.try_borrow_mut() {
             let slot = &mut pool[slot_idx];
             if slot.is_none() {
-                let ts_lang = tree_sitter_language(lang)?;
-                let mut parser = Parser::new();
-                parser.set_language(&ts_lang).ok()?;
-                *slot = Some(parser);
+                *slot = Some(new_parser_for_lang(lang)?);
             }
             return slot.as_mut()?.parse(source, None);
         }
-        let ts_lang = tree_sitter_language(lang)?;
-        let mut parser = Parser::new();
-        parser.set_language(&ts_lang).ok()?;
-        parser.parse(source, None)
+        new_parser_for_lang(lang)?.parse(source, None)
     })
 }
 
@@ -205,6 +213,15 @@ pub(crate) fn make_symbol(
     }
 }
 
+pub(crate) fn leaf_symbol(
+    kind: impl Into<String>,
+    name: impl Into<String>,
+    span: (usize, usize),
+    exported: bool,
+) -> OutlineSymbol {
+    make_symbol(kind, name, span, exported, None, Vec::new())
+}
+
 pub(crate) fn shift_symbol_lines(symbols: &mut [OutlineSymbol], line_offset: usize) {
     if line_offset == 0 {
         return;
@@ -264,11 +281,7 @@ pub(crate) fn extract_ts_js_from_str(
         FileLang::JavaScript => FileLang::JavaScript,
         _ => FileLang::TypeScript,
     };
-    let Some(tree) = parse_tree_for_lang(ts_lang, source) else {
-        return Vec::new();
-    };
-    let ctx = TsCtx::new(source, total_lines);
-    js::extract_ts_js_from_root(tree.root_node(), &ctx)
+    extract_code_symbols(ts_lang, source, total_lines)
 }
 
 // ---------- Rust ----------
@@ -575,24 +588,16 @@ fn try_emit_python_module_var(stmt: Node<'_>, ctx: &TsCtx<'_>, out: &mut Vec<Out
     else {
         return;
     };
-    let name = clean_name(ctx.text(left), 80);
-    if name.is_empty() {
+    let Some(name) = ctx.clean_text(left) else {
         return;
-    }
+    };
     let is_all_caps = is_python_all_caps_const(&name);
     if !is_all_caps && assign.child_by_field_name("type").is_none() {
         return;
     }
     let kind = if is_all_caps { "const" } else { "var" };
     let exported = !name.starts_with('_');
-    out.push(make_symbol(
-        kind,
-        name,
-        ctx.span(assign),
-        exported,
-        None,
-        Vec::new(),
-    ));
+    out.push(leaf_symbol(kind, name, ctx.span(assign), exported));
 }
 
 fn summarize_python_decorators(decorated: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
@@ -673,14 +678,7 @@ fn extract_go_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
             "function_declaration" => {
                 if let Some(name) = ctx.field_text(node, "name") {
                     let exp = go_is_exported(&name);
-                    out.push(make_symbol(
-                        "function",
-                        name,
-                        ctx.span(node),
-                        exp,
-                        None,
-                        Vec::new(),
-                    ));
+                    out.push(leaf_symbol("function", name, ctx.span(node), exp));
                 }
             }
             "method_declaration" => {
@@ -690,14 +688,7 @@ fn extract_go_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
                         Some(recv) => format!("{recv} {method_name}"),
                         None => method_name,
                     };
-                    out.push(make_symbol(
-                        "method",
-                        display,
-                        ctx.span(node),
-                        exp,
-                        None,
-                        Vec::new(),
-                    ));
+                    out.push(leaf_symbol("method", display, ctx.span(node), exp));
                 }
             }
             "type_declaration" => {
@@ -716,7 +707,7 @@ fn extract_go_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
                         _ => "type",
                     };
                     let exp = go_is_exported(&name);
-                    let mut sym = make_symbol(kind, name, ctx.span(spec), exp, None, Vec::new());
+                    let mut sym = leaf_symbol(kind, name, ctx.span(spec), exp);
                     if let Some(tn) = type_node {
                         sym.fields = extract_go_type_fields(tn, ctx);
                     }
@@ -756,10 +747,11 @@ fn emit_go_value_spec(kind: &str, spec: Node<'_>, ctx: &TsCtx<'_>, out: &mut Vec
         if name_node.kind() != "identifier" {
             continue;
         }
-        let name = clean_name(ctx.text(name_node), 80);
-        if !name.is_empty() && name != "_" {
+        if let Some(name) = ctx.clean_text(name_node)
+            && name != "_"
+        {
             let exp = go_is_exported(&name);
-            out.push(make_symbol(kind, name, span, exp, None, Vec::new()));
+            out.push(leaf_symbol(kind, name, span, exp));
         }
     }
 }

@@ -8,6 +8,9 @@ use crate::parse::types::{
 use agyrs_core::paths::{extract_common_base_dir, parent_posix};
 use std::collections::HashMap;
 
+pub(crate) const SCAN_BUDGET_REACHED_CLAUSE: &str =
+    "; scan budget reached — narrow 'path' or 'glob'";
+
 pub struct ResolvedBaseDisplay<'a> {
     pub base_label: Option<String>,
     pub stripped_sub: Option<String>,
@@ -75,6 +78,18 @@ fn dir_segments(path: &str) -> Vec<&str> {
     dir.split('/').filter(|s| !s.is_empty()).collect()
 }
 
+fn format_top_counts<K: Ord + std::fmt::Display>(
+    entries: impl IntoIterator<Item = (K, usize)>,
+    limit: usize,
+) -> Vec<String> {
+    let mut list: Vec<(K, usize)> = entries.into_iter().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    list.into_iter()
+        .take(limit)
+        .map(|(label, cnt)| format!("{label} ({cnt})"))
+        .collect()
+}
+
 fn bucket_dirs_adaptive(paths: &[&str], root_label: &str, max_dirs: usize) -> Vec<String> {
     if paths.is_empty() || max_dirs == 0 {
         return Vec::new();
@@ -100,13 +115,7 @@ fn bucket_dirs_adaptive(paths: &[&str], root_label: &str, max_dirs: usize) -> Ve
         depth += 1;
     }
 
-    let mut entries: Vec<(String, usize)> = dir_counts.into_iter().collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    entries
-        .into_iter()
-        .take(max_dirs)
-        .map(|(dir, cnt)| format!("{dir} ({cnt})"))
-        .collect()
+    format_top_counts(dir_counts, max_dirs)
 }
 
 pub fn summarize_omitted_dirs_for_base(
@@ -219,48 +228,38 @@ fn format_skip_samples(samples: &[String], include_samples: bool) -> String {
 }
 
 pub fn format_skip_notes(info: &SkipNotesInfo, include_samples: bool) -> String {
+    fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+        if n == 1 { one } else { many }
+    }
     let mut lines = Vec::new();
     if info.skipped_errors > 0 {
-        let noun = if info.skipped_errors == 1 {
-            "path"
-        } else {
-            "paths"
-        };
+        let n = info.skipped_errors;
+        let noun = plural(n, "path", "paths");
         let sample_part = format_skip_samples(&info.skipped_samples, include_samples);
         lines.push(format!(
-            "[note: skipped {} unreadable {noun}{sample_part}]",
-            info.skipped_errors
+            "[note: skipped {n} unreadable {noun}{sample_part}]"
         ));
     }
     if info.encoding_skipped > 0 {
-        let noun = if info.encoding_skipped == 1 {
-            "file"
-        } else {
-            "files"
-        };
+        let n = info.encoding_skipped;
+        let noun = plural(n, "file", "files");
         let sample_part = format_skip_samples(&info.encoding_skipped_samples, include_samples);
         if let Some(enc) = info.encoding_skipped_for.as_deref() {
             lines.push(format!(
-                "[note: skipped {} undecodable {noun} for encoding \"{enc}\"{sample_part}]",
-                info.encoding_skipped
+                "[note: skipped {n} undecodable {noun} for encoding \"{enc}\"{sample_part}]"
             ));
         } else {
             lines.push(format!(
-                "[note: skipped {} non-UTF-8 {noun} (pass encoding: \"gb18030\" to search){sample_part}]",
-                info.encoding_skipped
+                "[note: skipped {n} non-UTF-8 {noun} (pass encoding: \"gb18030\" to search){sample_part}]"
             ));
         }
     }
     if info.oversized_skipped > 0 {
-        let noun = if info.oversized_skipped == 1 {
-            "file"
-        } else {
-            "files"
-        };
+        let n = info.oversized_skipped;
+        let noun = plural(n, "file", "files");
         let sample_part = format_skip_samples(&info.oversized_samples, include_samples);
         lines.push(format!(
-            "[note: skipped {} oversized {noun} (>2 MiB){sample_part} — search directly with path: \"<file>\" (50 MiB cap)]",
-            info.oversized_skipped
+            "[note: skipped {n} oversized {noun} (>2 MiB){sample_part} — search directly with path: \"<file>\" (50 MiB cap)]"
         ));
     }
     lines.join("\n")
@@ -281,10 +280,11 @@ pub fn resolve_skip_note_suffix(
             continue;
         }
         let suffix = format!("\n{text}");
-        let cost = measure_cost(&suffix);
-        if header_cost.chars + cost.chars + margin <= char_budget
-            && header_cost.bytes + cost.bytes + margin <= byte_budget
-        {
+        let margin_cost = TextCost {
+            chars: margin,
+            bytes: margin,
+        };
+        if (header_cost + measure_cost(&suffix) + margin_cost).fits(char_budget, byte_budget) {
             return suffix;
         }
     }
@@ -336,20 +336,8 @@ pub fn format_summary_mode(query: &SearchQuery, res: &TextSearchResult) -> Strin
     }
 
     let total_matches = summed_matches.max(res.total_matches);
-    let mut dir_entries: Vec<(String, usize)> = dir_counts.into_iter().collect();
-    dir_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let top_dirs: Vec<String> = dir_entries
-        .into_iter()
-        .take(8)
-        .map(|(dir, cnt)| format!("{dir} ({cnt})"))
-        .collect();
-
-    file_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let top_files: Vec<String> = file_counts
-        .into_iter()
-        .take(5)
-        .map(|(file, cnt)| format!("{file} ({cnt})"))
-        .collect();
+    let top_dirs = format_top_counts(dir_counts, 8);
+    let top_files = format_top_counts(file_counts, 5);
 
     let trunc_tag = if res.truncated { " (truncated)" } else { "" };
     let budget_tag = if res.budget_exceeded {

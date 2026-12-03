@@ -52,10 +52,6 @@ impl AstFileEntry {
         }
     }
 
-    pub(crate) fn seed_source(&self, source: Arc<String>) {
-        let _ = self.source.set(Some(Arc::from(source.as_str())));
-    }
-
     pub(crate) fn seed_source_arc(&self, source: Arc<str>) {
         let _ = self.source.set(Some(source));
     }
@@ -95,21 +91,25 @@ impl AstFileEntry {
             .as_deref()
     }
 
-    pub(crate) fn prefetch_noise_and_symbols(
+    fn load_artifacts(
         &self,
         abs_path: &Path,
         encoding: RequestedEncoding,
         analyzer: &dyn AstAnalyzer,
+        want_noise: bool,
+        want_symbols: bool,
     ) {
-        if self.noise.get().is_some() && self.symbols.get().is_some() {
+        if (!want_noise || self.noise.get().is_some())
+            && (!want_symbols || self.symbols.get().is_some())
+        {
             return;
         }
         let _guard = self
             .init_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let need_noise = self.noise.get().is_none();
-        let need_symbols = self.symbols.get().is_none();
+        let mut need_noise = want_noise && self.noise.get().is_none();
+        let mut need_symbols = want_symbols && self.symbols.get().is_none();
         if !need_noise && !need_symbols {
             return;
         }
@@ -122,6 +122,7 @@ impl AstFileEntry {
             }
             return;
         };
+
         if self.use_persistent_ast_cache(encoding)
             && let Some(engine) = self.workspace_engine
             && let Some(fp) = self.resolve_fingerprint(abs_path)
@@ -138,43 +139,55 @@ impl AstFileEntry {
                     imports: false,
                 },
             );
-            if need_noise {
-                let by_line = cached
-                    .noise_spans
-                    .as_deref()
-                    .map(|s| noise_spans_to_by_line(s))
-                    .unwrap_or_default();
-                let _ = self.noise.set(Arc::new(by_line));
+            if need_noise && let Some(spans) = cached.noise_spans.as_deref() {
+                let _ = self.noise.set(Arc::new(noise_spans_to_by_line(spans)));
+                need_noise = false;
             }
-            if need_symbols {
-                let indexed = cached
+            if need_symbols && let Some(syms) = cached.symbols.as_deref() {
+                let _ = self
                     .symbols
-                    .as_deref()
-                    .map(|s| flatten_outline_symbols(s))
-                    .unwrap_or_default();
-                let _ = self.symbols.set(Some(Arc::new(indexed)));
+                    .set(Some(Arc::new(flatten_outline_symbols(syms))));
+                need_symbols = false;
             }
-            return;
         }
 
-        let bundle = analyzer.analyze_bundle(
-            abs_path,
-            src,
-            AstBundleRequest {
-                symbols: need_symbols,
-                noise_spans: need_noise,
-                imports: false,
-            },
-        );
-        if need_noise {
-            let _ = self
-                .noise
-                .set(Arc::new(noise_spans_to_by_line(&bundle.noise_spans)));
+        match (need_noise, need_symbols) {
+            (true, true) => {
+                let bundle = analyzer.analyze_bundle(
+                    abs_path,
+                    src,
+                    AstBundleRequest {
+                        symbols: true,
+                        noise_spans: true,
+                        imports: false,
+                    },
+                );
+                let _ = self
+                    .noise
+                    .set(Arc::new(noise_spans_to_by_line(&bundle.noise_spans)));
+                let _ = self
+                    .symbols
+                    .set(Some(Arc::new(flatten_outline_symbols(&bundle.symbols))));
+            }
+            (true, false) => {
+                let spans = analyzer.extract_noise_spans(abs_path, src);
+                let _ = self.noise.set(Arc::new(noise_spans_to_by_line(&spans)));
+            }
+            (false, true) => {
+                let indexed = extract_indexed_symbols_from_source(abs_path, src, analyzer);
+                let _ = self.symbols.set(Some(Arc::new(indexed)));
+            }
+            (false, false) => {}
         }
-        if need_symbols {
-            let indexed = flatten_outline_symbols(&bundle.symbols);
-            let _ = self.symbols.set(Some(Arc::new(indexed)));
-        }
+    }
+
+    pub(crate) fn prefetch_noise_and_symbols(
+        &self,
+        abs_path: &Path,
+        encoding: RequestedEncoding,
+        analyzer: &dyn AstAnalyzer,
+    ) {
+        self.load_artifacts(abs_path, encoding, analyzer, true, true);
     }
 
     pub(crate) fn noise_spans(
@@ -183,40 +196,11 @@ impl AstFileEntry {
         encoding: RequestedEncoding,
         analyzer: &dyn AstAnalyzer,
     ) -> Arc<NoiseByLine> {
-        if let Some(existing) = self.noise.get() {
-            return Arc::clone(existing);
-        }
-        let _guard = self
-            .init_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(self.noise.get_or_init(|| {
-            if let Some(src) = self.source(abs_path, encoding, analyzer) {
-                if self.use_persistent_ast_cache(encoding)
-                    && let Some(engine) = self.workspace_engine
-                    && let Some(fp) = self.resolve_fingerprint(abs_path)
-                {
-                    let norm = normalize_crlf_cow(src);
-                    let cached = engine.ast_cache().get_or_compute_bundle(
-                        abs_path,
-                        fp,
-                        &norm,
-                        analyzer,
-                        AstBundleRequest {
-                            symbols: false,
-                            noise_spans: true,
-                            imports: false,
-                        },
-                    );
-                    if let Some(spans) = cached.noise_spans.as_deref() {
-                        return Arc::new(noise_spans_to_by_line(spans));
-                    }
-                }
-                let spans = analyzer.extract_noise_spans(abs_path, src);
-                return Arc::new(noise_spans_to_by_line(&spans));
-            }
-            Arc::new(HashMap::new())
-        }))
+        self.load_artifacts(abs_path, encoding, analyzer, true, false);
+        self.noise
+            .get()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(HashMap::new()))
     }
 
     pub(crate) fn symbols(
@@ -225,41 +209,8 @@ impl AstFileEntry {
         encoding: RequestedEncoding,
         analyzer: &dyn AstAnalyzer,
     ) -> Option<Arc<Vec<IndexedOutlineSymbol>>> {
-        if let Some(existing) = self.symbols.get() {
-            return existing.clone();
-        }
-        let _guard = self
-            .init_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.symbols
-            .get_or_init(|| {
-                let src = self.source(abs_path, encoding, analyzer)?;
-                if self.use_persistent_ast_cache(encoding)
-                    && let Some(engine) = self.workspace_engine
-                    && let Some(fp) = self.resolve_fingerprint(abs_path)
-                {
-                    let norm = normalize_crlf_cow(src);
-                    let cached = engine.ast_cache().get_or_compute_bundle(
-                        abs_path,
-                        fp,
-                        &norm,
-                        analyzer,
-                        AstBundleRequest {
-                            symbols: true,
-                            noise_spans: false,
-                            imports: false,
-                        },
-                    );
-                    if let Some(syms) = cached.symbols.as_deref() {
-                        return Some(Arc::new(flatten_outline_symbols(syms)));
-                    }
-                }
-                Some(Arc::new(extract_indexed_symbols_from_source(
-                    abs_path, src, analyzer,
-                )))
-            })
-            .clone()
+        self.load_artifacts(abs_path, encoding, analyzer, false, true);
+        self.symbols.get().cloned().flatten()
     }
 }
 
@@ -284,13 +235,8 @@ impl AstCaches {
         }
     }
 
-    pub(crate) fn seed_source(
-        &self,
-        abs_path: &Path,
-        encoding: RequestedEncoding,
-        source: Arc<String>,
-    ) {
-        self.entry(abs_path, encoding).seed_source(source);
+    pub(crate) fn seed_source(&self, abs_path: &Path, encoding: RequestedEncoding, source: &str) {
+        self.seed_source_arc(abs_path, encoding, Arc::from(source));
     }
 
     pub(crate) fn seed_source_arc(

@@ -131,6 +131,14 @@ pub(super) struct FormattedOutlineItem {
     pub bytes: usize,
 }
 
+pub(super) fn join_item_lines(items: &[FormattedOutlineItem], indices: &[usize]) -> String {
+    indices
+        .iter()
+        .map(|&idx| items[idx].line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(crate) fn format_cap_label(max_bytes: usize) -> String {
     let tenths = ((max_bytes as f64 / 1000.0) * 10.0).round() as usize;
     if tenths.is_multiple_of(10) {
@@ -236,12 +244,7 @@ fn try_pack_all_top_for_items(
 
     if nested_total_count == 0 {
         if top_chars <= char_budget && top_bytes <= byte_budget {
-            let body = top_indices
-                .iter()
-                .map(|&idx| items[idx].line.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Some(format!("{header}\n{body}"));
+            return Some(format!("{header}\n{}", join_item_lines(items, top_indices)));
         }
         return None;
     }
@@ -288,31 +291,26 @@ fn pack_outline_to_budget(
         bytes: byte_budget,
         current_start_line,
     };
+    let try_pack = |hdr: &str, items: &[FormattedOutlineItem]| {
+        try_pack_all_top_for_items(
+            hdr,
+            symbols,
+            items,
+            top_depth,
+            top_indices,
+            &by_depth,
+            budget,
+        )
+    };
     let primary_items = build_formatted_items(symbols, sigs.formatted);
-    if let Some(packed) = try_pack_all_top_for_items(
-        header,
-        symbols,
-        &primary_items,
-        top_depth,
-        top_indices,
-        &by_depth,
-        budget,
-    ) {
+    if let Some(packed) = try_pack(header, &primary_items) {
         return packed;
     }
 
     let mut fallback_items = primary_items;
     if let Some(no_fields) = sigs.no_fields {
         let no_fields_formatted = build_formatted_items(symbols, Some(no_fields));
-        if let Some(packed) = try_pack_all_top_for_items(
-            header,
-            symbols,
-            &no_fields_formatted,
-            top_depth,
-            top_indices,
-            &by_depth,
-            budget,
-        ) {
+        if let Some(packed) = try_pack(header, &no_fields_formatted) {
             return packed;
         }
         fallback_items = no_fields_formatted;
@@ -320,28 +318,12 @@ fn pack_outline_to_budget(
 
     if let Some(compact) = sigs.compact {
         let compact_formatted = build_formatted_items(symbols, Some(compact));
-        if let Some(packed) = try_pack_all_top_for_items(
-            header,
-            symbols,
-            &compact_formatted,
-            top_depth,
-            top_indices,
-            &by_depth,
-            budget,
-        ) {
+        if let Some(packed) = try_pack(header, &compact_formatted) {
             return packed;
         }
         if let Some(hybrid) = build_hybrid_signature_items(symbols, compact) {
             let hybrid_formatted = build_formatted_items(symbols, Some(&hybrid));
-            if let Some(packed) = try_pack_all_top_for_items(
-                header,
-                symbols,
-                &hybrid_formatted,
-                top_depth,
-                top_indices,
-                &by_depth,
-                budget,
-            ) {
+            if let Some(packed) = try_pack(header, &hybrid_formatted) {
                 return packed;
             }
             fallback_items = hybrid_formatted;
@@ -359,15 +341,7 @@ fn pack_outline_to_budget(
         {
             effective_header = &bare_header_owned;
         }
-        if let Some(packed) = try_pack_all_top_for_items(
-            effective_header,
-            symbols,
-            &bare_items,
-            top_depth,
-            top_indices,
-            &by_depth,
-            budget,
-        ) {
+        if let Some(packed) = try_pack(effective_header, &bare_items) {
             return packed;
         }
         fallback_items = bare_items;
@@ -389,11 +363,7 @@ fn pack_outline_to_budget(
 
     // Branch B0: Prioritize exported top-level APIs over private helpers.
     if !is_filtered && let Some((picked, footer)) = try_pack_exported_priority_sample(&ctx) {
-        let body = picked
-            .iter()
-            .map(|&idx| fallback_items[idx].line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let body = join_item_lines(&fallback_items, &picked);
         return format!("{effective_header}\n{body}{footer}");
     }
 
@@ -401,11 +371,7 @@ fn pack_outline_to_budget(
     let (suffix_min_start, suffix_max_end) = build_top_suffix_line_bounds(symbols, top_indices);
     let (picked_count, footer) = try_pack_top_prefix(&ctx, &suffix_min_start, &suffix_max_end);
     if picked_count > 0 {
-        let body = top_indices[..picked_count]
-            .iter()
-            .map(|&idx| fallback_items[idx].line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let body = join_item_lines(&fallback_items, &top_indices[..picked_count]);
         return format!("{effective_header}\n{body}{footer}");
     }
 
@@ -423,6 +389,18 @@ fn pack_outline_to_budget(
         return format!("{effective_header}{fallback_footer}");
     }
     effective_header.to_string()
+}
+
+fn render_hybrid_or_compact(
+    header: &str,
+    symbols: &[FlatSymbol],
+    lazy: &LazySignatureSource,
+) -> String {
+    let compact = lazy.compact(symbols);
+    match build_hybrid_signature_items(symbols, compact) {
+        Some(hyb) => format!("{header}\n{}", hyb.join("\n")),
+        None => format!("{header}\n{}", compact.join("\n")),
+    }
 }
 
 fn try_assemble_degraded_signatures(
@@ -465,13 +443,7 @@ fn try_assemble_degraded_signatures(
                     lazy_sigs: Some(lazy),
                     ..
                 },
-            ) => {
-                let compact = lazy.compact(symbols);
-                match build_hybrid_signature_items(symbols, compact) {
-                    Some(hyb) => format!("{header}\n{}", hyb.join("\n")),
-                    None => format!("{header}\n{}", compact.join("\n")),
-                }
-            }
+            ) => render_hybrid_or_compact(header, symbols, lazy),
             _ => entry.full_text().to_string(),
         };
         rendered.push(text);
@@ -488,11 +460,7 @@ fn effective_section_weight(entry: &RenderedSection) -> (usize, usize) {
         ..
     } = entry
     {
-        let compact = lazy.compact(symbols);
-        let text = match build_hybrid_signature_items(symbols, compact) {
-            Some(hyb) => format!("{header}\n{}", hyb.join("\n")),
-            None => format!("{header}\n{}", compact.join("\n")),
-        };
+        let text = render_hybrid_or_compact(header, symbols, lazy);
         return (text.chars().count(), text.len());
     }
     let full = entry.full_text();
@@ -543,6 +511,11 @@ pub(crate) fn assemble_budgeted_sections(
         }
         None => (false, 0, 0),
     };
+    let tip_suffix = active_tip.as_deref().filter(|_| apply_tip);
+    let with_tip = |body: String| match tip_suffix {
+        Some(tip) => format!("{body}{tip}"),
+        None => body,
+    };
     let body_max_chars = max_chars.saturating_sub(if apply_tip { tip_chars } else { 0 });
     let body_max_bytes = max_bytes.saturating_sub(if apply_tip { tip_bytes } else { 0 });
 
@@ -568,10 +541,7 @@ pub(crate) fn assemble_budgeted_sections(
             SignatureDegradeTier::NoFields,
         )
     {
-        return match (apply_tip, active_tip) {
-            (true, Some(tip)) => format!("{body}{tip}"),
-            _ => body,
-        };
+        return with_tip(body);
     }
 
     let has_compact_sigs = section_entries.iter().any(|s| {
@@ -592,10 +562,7 @@ pub(crate) fn assemble_budgeted_sections(
                 body_max_bytes,
                 tier,
             ) {
-                return match (apply_tip, active_tip) {
-                    (true, Some(tip)) => format!("{body}{tip}"),
-                    _ => body,
-                };
+                return with_tip(body);
             }
         }
     }
@@ -665,8 +632,5 @@ pub(crate) fn assemble_budgeted_sections(
         separator,
         TruncateMode::Head,
     );
-    match (apply_tip, active_tip) {
-        (true, Some(tip)) => format!("{body}{tip}"),
-        _ => body,
-    }
+    with_tip(body)
 }

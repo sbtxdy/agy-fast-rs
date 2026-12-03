@@ -6,7 +6,7 @@ use tree_sitter::Node;
 use agyrs_core::lang::FileLang;
 
 use super::extract::{
-    TsCtx, clean_name, extract_ts_js_from_str, make_symbol, parse_tree_for_lang,
+    TsCtx, clean_name, extract_ts_js_from_str, leaf_symbol, make_symbol, parse_tree_for_lang,
     shift_symbol_lines, strip_quotes,
 };
 
@@ -39,11 +39,7 @@ pub(crate) fn extract_markup_config_symbols(
 }
 
 pub(crate) fn extract_css_from_str(source: &str, total_lines: usize) -> Vec<OutlineSymbol> {
-    let Some(tree) = parse_tree_for_lang(FileLang::Css, source) else {
-        return Vec::new();
-    };
-    let ctx = TsCtx::new(source, total_lines);
-    extract_css_from_root(tree.root_node(), &ctx)
+    extract_markup_config_symbols(FileLang::Css, source, total_lines)
 }
 
 // ---------- HTML ----------
@@ -296,7 +292,7 @@ fn collect_css_nodes(
                 if let Some(sel) = find_named_child(node, "selectors") {
                     let name = clean_name(ctx.text(sel), 60);
                     if !name.is_empty() {
-                        out.push(make_symbol("rule", name, span, true, None, Vec::new()));
+                        out.push(leaf_symbol("rule", name, span, true));
                     }
                 }
             }
@@ -305,14 +301,7 @@ fn collect_css_nodes(
                     .map(|n| clean_name(ctx.text(n), 60))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| css_header_before_brace(node, ctx, "@keyframes"));
-                out.push(make_symbol(
-                    "@keyframes",
-                    name,
-                    span,
-                    true,
-                    None,
-                    Vec::new(),
-                ));
+                out.push(leaf_symbol("@keyframes", name, span, true));
             }
             "media_statement" | "supports_statement" | "scope_statement" | "at_rule" => {
                 let kw = match node.kind() {
@@ -416,14 +405,7 @@ fn extract_toml_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol>
                         if ch.kind() == "pair"
                             && let Some(k) = extract_toml_key(ch, ctx)
                         {
-                            children.push(make_symbol(
-                                "key",
-                                k,
-                                ctx.span(ch),
-                                true,
-                                None,
-                                Vec::new(),
-                            ));
+                            children.push(leaf_symbol("key", k, ctx.span(ch), true));
                         }
                     }
                     out.push(make_symbol(
@@ -438,14 +420,7 @@ fn extract_toml_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol>
             }
             "pair" => {
                 if let Some(name) = extract_toml_key(node, ctx) {
-                    out.push(make_symbol(
-                        "key",
-                        name,
-                        ctx.span(node),
-                        true,
-                        None,
-                        Vec::new(),
-                    ));
+                    out.push(leaf_symbol("key", name, ctx.span(node), true));
                 }
             }
             _ => {}
@@ -556,14 +531,7 @@ fn collect_yaml_node(node: Node<'_>, ctx: &TsCtx<'_>, depth: usize, out: &mut Ve
                         {
                             let name = clean_name(strip_quotes(ctx.text(key_node)), 80);
                             if !name.is_empty() {
-                                out.push(make_symbol(
-                                    "key",
-                                    name,
-                                    ctx.span(item),
-                                    true,
-                                    None,
-                                    Vec::new(),
-                                ));
+                                out.push(leaf_symbol("key", name, ctx.span(item), true));
                             }
                         }
                     }
@@ -583,14 +551,7 @@ fn extract_bash_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol>
         if node.kind() == "function_definition"
             && let Some(name) = ctx.field_text(node, "name")
         {
-            out.push(make_symbol(
-                "function",
-                name,
-                ctx.span(node),
-                true,
-                None,
-                Vec::new(),
-            ));
+            out.push(leaf_symbol("function", name, ctx.span(node), true));
         }
     }
     out
