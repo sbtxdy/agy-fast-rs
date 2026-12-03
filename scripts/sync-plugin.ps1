@@ -602,7 +602,7 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
-        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "4096"
+        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "9216"
     }
     foreach ($entry in (@($base) + $sourceEntries)) {
         if ($null -ne (Get-ConfigField $entry env)) {

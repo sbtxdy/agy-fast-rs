@@ -421,13 +421,13 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
     // Compact JSON UTF-8 byte ceilings (bounded headroom over verified baselines including 4-hint
-    // MCP ToolAnnotations and flat single-hunk shorthand fields on apply_edits) to catch accidental schema bloat.
+    // MCP ToolAnnotations, flat single-hunk shorthand fields, and concise per-field descriptions).
     let expected_ceilings: &[(&str, usize)] = &[
-        ("batch_search", 1_680),
-        ("apply_edits", 2_350),
-        ("quick_outline", 1_200),
-        ("diff_impact", 760),
-        ("dep_graph", 840),
+        ("batch_search", 3_600),
+        ("apply_edits", 4_400),
+        ("quick_outline", 2_400),
+        ("diff_impact", 1_600),
+        ("dep_graph", 1_600),
     ];
 
     let mut eager_total = 0usize;
@@ -452,12 +452,12 @@ fn mcp_schema_byte_budgets_stay_bounded() {
     }
 
     assert!(
-        eager_total <= 4_100,
-        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 4100B)"
+        eager_total <= 8_000,
+        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 8000B)"
     );
     assert!(
-        lazy_total <= 2_800,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 2800B)"
+        lazy_total <= 5_600,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 5600B)"
     );
 }
 

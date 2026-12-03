@@ -6,9 +6,9 @@ use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
 use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
 use crate::output::{
     OutputChannel, probe_silence, read_retained_tail_text, read_window,
-    screen_page_bytes_for_channels,
+    screen_page_bytes_for_budget,
 };
-use crate::shared::limits::{COMPACT_SCREEN_BYTES, FAILURE_TAIL_BYTES};
+use crate::shared::limits::FAILURE_TAIL_BYTES;
 use crate::shared::settings::{configured_preview_bytes, is_strip_ansi_default};
 use crate::shared::win_path::{collapse_windows_segments, split_windows_root};
 use chrono::SecondsFormat;
@@ -471,8 +471,12 @@ pub(crate) fn attach_silence_report(map: &mut Map<String, Value>, handle: &Proce
     }
 }
 
-/// Estimate safe raw-byte page size for follow-up `log_read` calls within the 4 KiB screen budget.
-pub fn suggested_log_page_bytes(target: &ReadTarget, streams: &[&str]) -> usize {
+/// Estimate safe raw-byte page size for follow-up `log_read` calls within `screen_budget`.
+pub fn suggested_log_page_bytes(
+    target: &ReadTarget,
+    streams: &[&str],
+    screen_budget: usize,
+) -> usize {
     let opts = PayloadRenderOptions {
         include_command: false,
         summary: true,
@@ -485,7 +489,7 @@ pub fn suggested_log_page_bytes(target: &ReadTarget, streams: &[&str]) -> usize 
         ReadTarget::Log(_) | ReadTarget::Missing => true,
     };
     let Some((stdout, stderr)) = target.channels() else {
-        return COMPACT_SCREEN_BYTES;
+        return screen_budget;
     };
 
     let mut ch_refs = Vec::with_capacity(streams.len());
@@ -507,7 +511,7 @@ pub fn suggested_log_page_bytes(target: &ReadTarget, streams: &[&str]) -> usize 
         meta.insert(next_key.to_string(), json!(end));
     }
     let metadata_bytes = serde_json::to_string(&Value::Object(meta)).map_or(0, |s| s.len());
-    screen_page_bytes_for_channels(&ch_refs, settled, metadata_bytes)
+    screen_page_bytes_for_budget(&ch_refs, settled, metadata_bytes, screen_budget)
 }
 
 /// Normalize a working directory path for `job_list.cwd` matching.

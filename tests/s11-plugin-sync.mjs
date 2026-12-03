@@ -692,6 +692,7 @@ export async function s11PluginPackagingAndSync({
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
         assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
         assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
+        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
 
         // Verify unified dual-fingerprint manifest, sync-plugin -Verify, and tamper detection.
         const unifiedManifestPath = path.join(unifiedDir, ".install-manifest.json");

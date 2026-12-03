@@ -535,9 +535,15 @@ pub(crate) fn assemble_handoff_result(
             }
         }
     } else {
-        let handoff_budget = if options.tail_bytes.is_none() && compact_screen_budget.is_some() {
-            suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), budget_streams)
-                .min(preview_budget)
+        let handoff_budget = if options.tail_bytes.is_none()
+            && let Some(screen_budget) = compact_screen_budget
+        {
+            suggested_log_page_bytes(
+                &ReadTarget::Job(Arc::clone(job)),
+                budget_streams,
+                screen_budget,
+            )
+            .min(preview_budget)
         } else {
             options.tail_bytes.unwrap_or(preview_budget)
         };
@@ -567,8 +573,9 @@ pub(crate) fn assemble_handoff_result(
             silence_diag = Some(diag);
         }
         if reachable_exits.log_read {
-            let page_bytes = compact_screen_budget
-                .map(|_| suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), streams));
+            let page_bytes = compact_screen_budget.map(|screen_budget| {
+                suggested_log_page_bytes(&ReadTarget::Job(Arc::clone(job)), streams, screen_budget)
+            });
             outcome.read_hint = Some(build_read_hint(&ReadHintArgs {
                 handle: ReadHintHandle::JobId(job.job_id.clone()),
                 include_stdout: false,

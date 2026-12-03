@@ -203,7 +203,7 @@ fn refit_item_to_budget(
                 hint_streams,
                 head_offsets,
                 (None, None),
-                ctx.fit_read_hints,
+                ctx.fit_screen_budget,
                 ctx.strip_ansi,
                 ctx.compact_preference,
             );

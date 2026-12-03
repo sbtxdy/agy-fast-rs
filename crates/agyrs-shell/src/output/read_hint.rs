@@ -6,8 +6,13 @@ use crate::shared::limits::COMPACT_SCREEN_BYTES;
 use crate::shared::settings::is_compact_default_enabled;
 use serde_json::{Map, Value, json};
 
-/// Maximum payload bytes reserved for stream text within one 4 KiB compact screen.
-const BODY_BUDGET_CAP_BYTES: usize = 3072;
+/// Maximum payload bytes reserved for stream text within one compact screen.
+/// Keeps at least 1 KiB headroom for metadata/read_hint while preserving exact 3,072 B at 4 KiB.
+fn body_budget_cap(screen_budget: usize) -> usize {
+    screen_budget
+        .saturating_sub(1_024)
+        .max(screen_budget.saturating_mul(3) / 4)
+}
 const SAMPLE_SCAN_BYTES: usize = 4096;
 /// Safety margin (`108 / 100` = +8%) applied on top of measured JSON escape expansion.
 const ESCAPE_SAFETY_NUM: u128 = 108;
@@ -96,16 +101,18 @@ fn channel_expansion_ratio(ch: &OutputChannel) -> (u128, u128) {
     (escaped * ESCAPE_SAFETY_NUM, base * ESCAPE_SAFETY_DEN)
 }
 
-/// Estimate a practical per-stream page size for a 4 KiB compact screen using at most a 4 KiB
-/// sample from each channel (measured JSON escape expansion + safety margin for settled valid
-/// UTF-8 streams, conservative 2x for unsettled or non-UTF-8 streams).
-pub fn screen_page_bytes_for_channels(
+/// Estimate a practical per-stream page size for a compact screen of `screen_budget` bytes
+/// using at most a 4 KiB sample from each channel (measured JSON escape expansion + safety
+/// margin for settled valid UTF-8 streams, conservative 2x for unsettled or non-UTF-8 streams).
+pub fn screen_page_bytes_for_budget(
     channels: &[&OutputChannel],
     settled: bool,
     metadata_bytes: usize,
+    screen_budget: usize,
 ) -> usize {
     let streams = channels.len().max(1);
-    let body_bytes = BODY_BUDGET_CAP_BYTES.min(COMPACT_SCREEN_BYTES.saturating_sub(metadata_bytes));
+    let body_bytes =
+        body_budget_cap(screen_budget).min(screen_budget.saturating_sub(metadata_bytes));
     let per_stream_cap = (body_bytes / streams).max(1);
     let per_stream_for_ratio = |num: u128, den: u128| -> usize {
         let est = ((body_bytes as u128) * den) / (num * streams as u128);
@@ -126,6 +133,15 @@ pub fn screen_page_bytes_for_channels(
         }
     }
     per_stream_for_ratio(max_num, max_den)
+}
+
+/// Estimate a practical per-stream page size for a 4 KiB compact screen (`COMPACT_SCREEN_BYTES`).
+pub fn screen_page_bytes_for_channels(
+    channels: &[&OutputChannel],
+    settled: bool,
+    metadata_bytes: usize,
+) -> usize {
+    screen_page_bytes_for_budget(channels, settled, metadata_bytes, COMPACT_SCREEN_BYTES)
 }
 
 /// Build an executable `log_read {...}` hint string prioritizing `clipped_line_start`
@@ -434,5 +450,43 @@ mod tests {
             true,
         );
         assert!(serde_json::to_string(&decoded_mixed).unwrap().len() + 512 <= COMPACT_SCREEN_BYTES);
+    }
+
+    #[test]
+    fn estimates_page_bytes_dynamically_for_9kib_compact_screen_budget() {
+        use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+
+        let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+        assert_eq!(body_budget_cap(COMPACT_SCREEN_BYTES), 3_072);
+        assert_eq!(body_budget_cap(budget), 8_192);
+
+        let plain = OutputChannel::new(StreamEncoding::Auto, true);
+        plain.push(&vec![b'a'; 16 * 1024]);
+        plain.finish();
+        assert_eq!(
+            screen_page_bytes_for_budget(&[&plain], true, 512, budget),
+            8_192
+        );
+        assert_eq!(
+            screen_page_bytes_for_budget(&[&plain, &plain], true, 512, budget),
+            4_096
+        );
+        assert_eq!(
+            screen_page_bytes_for_budget(&[&plain], false, 512, budget),
+            4_096
+        );
+
+        let multiline = OutputChannel::new(StreamEncoding::Auto, true);
+        let line = "2026-12-03 INFO build target=agyrs status=ok elapsed=18ms\n";
+        multiline.push(line.repeat(400).as_bytes());
+        multiline.finish();
+        let page = screen_page_bytes_for_budget(&[&multiline], true, 512, budget);
+        assert!(
+            (6_500..=8_192).contains(&page),
+            "9 KiB plain log page should scale beyond 4 KiB cap, got {page}"
+        );
+        let raw_bytes = multiline.memory_head_range(0, page);
+        let raw = std::str::from_utf8(&raw_bytes).unwrap();
+        assert!(serde_json::to_string(raw).unwrap().len() + 512 <= budget);
     }
 }

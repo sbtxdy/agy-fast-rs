@@ -1000,3 +1000,60 @@ async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
     );
     reg.kill_all_jobs().await;
 }
+
+#[tokio::test]
+async fn default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint() {
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+
+    let reg = test_registry();
+    let stdout = OutputChannel::new(StreamEncoding::Auto, true);
+    let line = "2026-12-03 INFO compiling crate agyrs-shell step=ok\n";
+    stdout.push(line.repeat(500).as_bytes());
+    stdout.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-9kib-snap".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    let out = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            compact: Some(true),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(budget),
+    )
+    .await
+    .unwrap();
+
+    let wire_strict = compact_wire_len(&out, false);
+    let wire_omitted = compact_wire_len(&out, true);
+    assert!(
+        wire_strict <= budget && wire_omitted <= budget,
+        "25 KiB default log_read must fit <= {budget} B (strict={wire_strict}, omitted={wire_omitted})"
+    );
+    assert!(
+        wire_strict > COMPACT_SCREEN_BYTES,
+        "9 KiB snapshot should use the expanded budget beyond 4 KiB (got {wire_strict} B)"
+    );
+    let hint = out["read_hint"].as_str().expect("read_hint present");
+    let json_part = hint.strip_prefix("log_read ").expect("log_read prefix");
+    let parsed: Value = serde_json::from_str(json_part).expect("valid read_hint json");
+    let suggested = parsed["options"]["tail_bytes"].as_u64().unwrap() as usize;
+    assert!(
+        suggested > 4_096 && suggested <= 8_192,
+        "9 KiB read_hint tail_bytes should scale beyond 4 KiB, got {suggested}"
+    );
+}

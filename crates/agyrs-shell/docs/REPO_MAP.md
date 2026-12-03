@@ -28,14 +28,14 @@
 | 文件 | 职责 |
 | :--- | :--- |
 | `src/shared/mod.rs` | `PACKAGE_NAME` / `PACKAGE_VERSION`、编译期构建溯源（`BUILD_GIT_SHA` / `BUILD_GIT_DIRTY` / `BUILD_PROFILE` / `BUILD_TARGET` / `build_info_json`）与内嵌 `WSL_PROBE_PY` / `WSL_COMMAND_PY` 导出根 |
-| `src/shared/limits.rs` | 全部执行/作业/输出/首屏/协议硬限制常量（`FOREGROUND_MS=45000`、`OUTPUT_CAP_BYTES=65536`、`CHANNEL_MEMORY_CAP_BYTES=524288`、`COMPACT_SCREEN_BYTES=4096`、`MAX_RESOURCE_LOG_BYTES=1048576`、`MAX_TAIL_LINES=1000`、`MAX_CONTEXT_LINES=20`、`SPAWN_PATH_CHECK_MS=300`、`ROOTS_CACHE_TTL_MS=3000`、`ROOTS_LIST_CHANGED_CACHE_TTL_MS=60000`、`MAX_MATCHES_CAP=1000`、`MAX_ABORT_TEXT_ITEMS=16` 等） |
+| `src/shared/limits.rs` | 全部执行/作业/输出/首屏/协议硬限制常量（`FOREGROUND_MS=45000`、`OUTPUT_CAP_BYTES=65536`、`CHANNEL_MEMORY_CAP_BYTES=524288`、`COMPACT_SCREEN_BYTES=4096`、`DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES=9216`、`MAX_COMPACT_SCREEN_BYTES=9800`、`MAX_RESOURCE_LOG_BYTES=1048576`、`MAX_TAIL_LINES=1000`、`MAX_CONTEXT_LINES=20`、`SPAWN_PATH_CHECK_MS=300`、`ROOTS_CACHE_TTL_MS=3000`、`ROOTS_LIST_CHANGED_CACHE_TTL_MS=60000`、`MAX_MATCHES_CAP=1000`、`MAX_ABORT_TEXT_ITEMS=16` 等） |
 | `src/shared/schemas.rs` | 11 工具严格内联 JSON Schema 唯一真源（无 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`、`additionalProperties: false`），供 Tier 6 MCP (`tools/list`) 与 CLI (`schema`) 无耦合复用 |
 | `src/shared/settings.rs` | `AGYRS_BASH` 与 13 个 `AGYRS_SHELL_*` 兼容设置目录（含 7 个布尔开关，统一解析器 `parse_bool_str`：`1|true` vs `0|false`） |
 | `src/shared/error_code.rs` | 全部 38 个公开机器可读 `ErrorCode`（`SCREAMING_SNAKE_CASE`） |
 | `src/shared/credentials.rs` | 凭据环境变量名识别与豁免白名单（`TOKEN_EXPIRES_IN`、`TOKEN_TYPE`、`AWS_DEFAULT_OUTPUT` 等） |
 | `src/shared/tools.rs` | 11 个工具名 SSOT、`EAGER_TOOLS`（`exec`/`exec_batch`/`log_read`）、中立 `INSTRUCTIONS` 与按暴露子集路由的 `instructions_for` / `ReachableExits`、`ToolFilter`（`--tools`/`--eager-tools` 解析）、工具注解与内嵌 `SKILL.md` 剥离辅助 |
 | `src/shared/preview.rs` | UTF-16 码元与 JSON 转义 UTF-8 字节安全裁剪辅助（`clip_utf16` / `clip_json_utf8_bytes` / `json_content_len`） |
-| `src/shared/present.rs` | 统一 JSON 呈现管线 SSOT：紧凑字段裁剪（`compact_object`）、健康 `doctor` 投影（`compact_doctor_json`）、`previewOverlap` 去重、未选空流游标省略、结果/批次/诊断键稳定排序与单次序列化（`present_value` / `present_to_json_string` / `order_outcome_object`）及精确 4 KiB 首屏线长测量（`compact_wire_len` / `exceeds_screen_budget`） |
+| `src/shared/present.rs` | 统一 JSON 呈现管线 SSOT：紧凑字段裁剪（`compact_object`）、健康 `doctor` 投影（`compact_doctor_json`）、`previewOverlap` 去重、未选空流游标省略、结果/批次/诊断键稳定排序与单次序列化（`present_value` / `present_to_json_string` / `order_outcome_object`）及精确紧凑首屏线长测量（`compact_wire_len` / `exceeds_screen_budget`） |
 | `src/shared/win_path.rs` | 纯词法 Windows / UNC / MSYS2 / WSL 路径分类与拆根折叠 SSOT（`is_network_path`、`is_bare_drive`、`has_drive_prefix`、`has_drive_root_prefix`、`is_root_relative`、`parse_msys_drive_path`、`is_msys_drive_path`、`is_self_contained_windows_cwd`、`is_direct_wsl_cwd`、`split_windows_root`、`collapse_windows_segments`）及 Windows 瞬态文件共享锁退避重试（`is_transient_sharing_error`、`retry_sharing`） |
 
 ### Tier 1 — `../agyrs-win32/src/win32/`（唯一允许 `#![allow(unsafe_code)]` 边界，严格门面）
@@ -87,7 +87,7 @@
 | `src/output/log_lines.rs` | 完整行扫描、RE2 正则行过滤、`context_lines` 去重、`tail_lines` 与 `clipped_line_start` 行首直跳 |
 | `src/output/log_lines_fast.rs` | `log_lines` 块级 SIMD 正则预筛、超长行步进证明与零分配复用前驱上下文环 |
 | `src/output/silence.rs` | 静默时长与 4 秒交互提示统一只读探针（`probe_silence` / `SilenceDiagnosis`，含 Windows `choice` `[Y,N]?`，不终止进程） |
-| `src/output/read_hint.rs` | 4 KiB 紧凑首屏 `log_read` 续读提示生成，以及基于 4 KiB 采样实测 UTF-8 / UTF-16LE 的 JSON 转义膨胀率 + 8% 安全余量估算安全页大小（未落定流、单字节未对齐 UTF-16LE 或非 UTF-8 流回退保守 2 倍估算） |
+| `src/output/read_hint.rs` | 紧凑首屏 `log_read` 续读提示生成，以及基于 4 KiB 采样实测 UTF-8 / UTF-16LE 的 JSON 转义膨胀率 + 8% 安全余量按屏宽动态估算安全页大小（未落定流、单字节未对齐 UTF-16LE 或非 UTF-8 流回退保守 2 倍估算） |
 
 #### `src/audit/`（脱敏、轮转存储与查询）
 
@@ -135,10 +135,10 @@
 | `src/jobs/text_wait/scanner.rs` | 流式字面量引擎 `LiteralStreamState`（有界滑窗 + 200 ms `LINE_GRACE_MS` 行尾宽限）与完整行 RE2 正则引擎 `RegexLineState`（共享 `PageCfg` 与 `RawReader`，支持 UTF-16LE/UTF-8/GB18030 解码、ANSI 惰性回看与 `MAX_REGEX_LINE` 超长行跳过） |
 | `src/jobs/port_wait.rs` | 双栈（`127.0.0.1` + `::1`）回环端口就绪等待（先经内核表 `probe_loopback_port_owners` 确认归属再 `connect_timeout` 复核、表不可用回退双栈直连、外部占用退避与并发 `abort_on_text`） |
 | `src/jobs/service.rs` | 共享作业/日志服务类型（`StreamSelection` / `ReadySpec` / `ReadOptions` / `ReadTarget`）、快照载荷渲染与目录键规范化 |
-| `src/jobs/read.rs` | `log_read` / `job_wait` 参数校验（`prepare_read`）、读取/等待主流程（`read_job` / `read_prepared_job`）、错误句柄类型提示与 4 KiB 首屏预算 `read_hint` 生成 |
+| `src/jobs/read.rs` | `log_read` / `job_wait` 参数校验（`prepare_read`）、读取/等待主流程（`read_job` / `read_prepared_job`）、错误句柄类型提示与紧凑首屏预算 `read_hint` 生成 |
 | `src/jobs/read_pages.rs` | `log_read` / `job_wait` 选页渲染（正则/`tail_lines` 行选择与窗口分页） |
 | `src/jobs/wait.rs` | 就绪条件校验（`validate_readiness`）、文本/端口等待编排、字节游标增量等待与运行中心跳 |
-| `src/jobs/list.rs` | `job_list` 状态/审计/目录过滤、序列游标分页、256 UTF-16 字段预览与 4 KiB 首屏预算适配 |
+| `src/jobs/list.rs` | `job_list` 状态/审计/目录过滤、序列游标分页、256 UTF-16 字段预览与紧凑首屏预算适配 |
 | `src/jobs/kill.rs` | 单个/批量 `job_kill` 进程树终止、优雅退出等待、残留后代清理、可选句柄丢弃与有序失败摘要 |
 
 #### `src/diag/`（宿主、WSL、端口与文件锁诊断）
@@ -165,10 +165,10 @@
 | `src/session/semaphore.rs` | 基于 Tokio 公平 `Semaphore` 的 FIFO 前台并发闸门（`MAX_CONCURRENCY=4`）、独立期限与队列取消 |
 | `src/session/admission/mod.rs` | 启动前准入编排（运行时探测、WSL 优先借 `probe_wsl_cwd_via_session_guard` 暖通道校验目录、借 `effective_process_path` 统一探测 `WindowsApps` 与真实 Python、子进程环境构造、原生开关告警）、取消包装、会话审计委托（`spawn_session_audit` 经 `audit::spawn_audit_append` 统一刷盘屏障）与准入拒绝响应构建 |
 | `src/session/admission/workspace.rs` | 协议无关 `WorkspaceProvider` trait、`StaticWorkspaceProvider` 与 Windows / MSYS2 / WSL 工作目录预检解析（含新鲜校验本地默认根 `freshly_verified`/`cwd_verified` 标记传递） |
-| `src/session/foreground_result/mod.rs` | 前台完成与移交（保持 `timed_out: false`）结果组装、预览/行过滤渲染、静默提示、失败/崩溃副作用边界与活跃后台作业孤立长 `sleep` 提示，以及委托 `screen_fit` 完成 4 KiB 首屏拟合与延迟留档 |
-| `src/session/foreground_result/screen_fit.rs` | 4 KiB 紧凑首屏头尾预览二分拟合（`fit_outcome_to_compact_screen`）、共享头尾流渲染、延迟留档（`DeferredScreenLog`）与防重放/EOF 偏移计算（`effective_head_end_offset`、`deferred_head_offset`） |
-| `src/session/batch.rs` | `exec_batch` 并行引擎（1–8 项前置校验、共享前台期限、`fail_fast`、`omit_passing_output` 未截断干净成功项仅留 `log_id` 省 `read_hint`、4 KiB 摘要与超屏留档） |
-| `src/session/batch_fit.rs` | `exec_batch` 4 KiB 紧凑首屏拟合（延迟留档、单项头尾重拟合、成功项收口与失败项尾段预算裁剪） |
+| `src/session/foreground_result/mod.rs` | 前台完成与移交（保持 `timed_out: false`）结果组装、预览/行过滤渲染、静默提示、失败/崩溃副作用边界与活跃后台作业孤立长 `sleep` 提示，以及委托 `screen_fit` 完成紧凑首屏拟合与延迟留档 |
+| `src/session/foreground_result/screen_fit.rs` | 紧凑首屏头尾预览二分拟合（`fit_outcome_to_compact_screen`）、共享头尾流渲染、延迟留档（`DeferredScreenLog`）与防重放/EOF 偏移计算（`effective_head_end_offset`、`deferred_head_offset`） |
+| `src/session/batch.rs` | `exec_batch` 并行引擎（1–8 项前置校验、共享前台期限、`fail_fast`、`omit_passing_output` 未截断干净成功项仅留 `log_id` 省 `read_hint`、紧凑摘要与超屏留档） |
+| `src/session/batch_fit.rs` | `exec_batch` 紧凑首屏拟合（延迟留档、单项头尾重拟合、成功项收口与失败项尾段预算裁剪） |
 | `src/session/validate.rs` | `ExecuteRequest` / `JobStartReady` 类型定义与 `exec`/`job_start`/`exec_batch`/一次性 CLI 共享的前置参数校验与正则预编译 |
 | `src/session/background.rs` | `job_start` 后台作业启动与可选 `ready.text`/`ready.port` 启动就绪观察 |
 | `src/session/foreground_queue.rs` | 前台 FIFO 并发名额获取、出队后 Windows 工作目录复核（未排队且已新鲜校验的本地默认根跳过重复 `check_windows_cwd`）与启动前预算/容量检查 |
@@ -194,7 +194,7 @@
 | `src/mcp/resources.rs` | MCP `resources/list`、`resources/templates/list` 与 `resources/read` 处理器（暴露带 SHA-256 的内嵌 `skill://agyrs-shell/SKILL.md` 及有界 `agyrs-shell://logs/{id}` 会话日志流） |
 | `src/mcp/schemas/mod.rs` | 11 工具内联 JSON Schema 具名重导出（复用 Tier 0 `shared::schemas`）与参数解析门面 |
 | `src/mcp/schemas/parse.rs` | 11 工具的严格参数结构体与校验解析（平铺 `#[serde(deny_unknown_fields)]`，直接反序列化 `jobs::ReadOptions` / `ReadySpec`） |
-| `src/mcp/responses.rs` | MCP `CallToolResult` / `structuredContent` 封装、4 KiB 紧凑模式判定、`pid_summary` 注入、`-32602` 及诊断超时错误响应（全部呈现规则委托 `shared::present`） |
+| `src/mcp/responses.rs` | MCP `CallToolResult` / `structuredContent` 封装、动态紧凑首屏模式判定、`pid_summary` 注入、`-32602` 及诊断超时错误响应（全部呈现规则委托 `shared::present`） |
 | `src/mcp/server.rs` | `McpSession` 组合、`ToolFilter` 路由门禁、11 工具分发、`agyrs-shell-guide` Prompt、诊断目录解析与协调关闭 |
 | `src/mcp/stdio.rs` | 生产 Stdio MCP 服务器启动入口（支持 `ToolFilter`）、信号处理与有界优雅退出 |
 
@@ -244,12 +244,12 @@
 5. **CLI 入口（按需，Tier 6）**：子命令与参数在 `src/cli/mod.rs`，本地执行与 `--json` 输出在 `src/cli/doctor_cmd.rs`。
 6. **定向回归**：`cargo test diag::`、`cargo test mcp::`、`cargo test cli::` + `cargo test --test architecture --test contract_snapshot`。
 
-### (c) 调整 MCP 响应呈现与 4 KiB 首屏压缩规则
+### (c) 调整 MCP 响应呈现与动态紧凑首屏压缩规则
 
-1. **统一呈现与预算 SSOT（Tier 0）**：常量在 `src/shared/limits.rs`（`COMPACT_SCREEN_BYTES`）；所有紧凑省略、健康 `doctor` 投影、`previewOverlap` 去重、未选空流游标裁剪、结果/批次/诊断键序及精确线长测量均集中在 `src/shared/present.rs`（UTF-16/JSON 转义裁剪辅助在 `src/shared/preview.rs`）。
+1. **统一呈现与预算 SSOT（Tier 0）**：常量在 `src/shared/limits.rs`（`COMPACT_SCREEN_BYTES`、`DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES`、`MAX_COMPACT_SCREEN_BYTES`）；所有紧凑省略、健康 `doctor` 投影、`previewOverlap` 去重、未选空流游标裁剪、结果/批次/诊断键序及精确线长测量均集中在 `src/shared/present.rs`（UTF-16/JSON 转义裁剪辅助在 `src/shared/preview.rs`）。
 2. **续读页大小与头尾重叠（Tier 2）**：`read_hint` 生成与转义膨胀估算在 `src/output/read_hint.rs`；前台头尾预览与 `preview_overlap` 计算在 `src/output/window_read/preview.rs`。
 3. **各域载荷结构与超屏留档/裁剪（Tier 4–5）**：
-   - 作业/日志：`src/jobs/outcomes.rs`、`src/jobs/read.rs`（超屏 `read_hint`）、`src/jobs/list.rs`（4 KiB 列表分页与超屏最小作业摘要回退）；
-   - 会话执行：`src/session/outcomes.rs`、`src/session/foreground_result/mod.rs`、`src/session/foreground_result/screen_fit.rs`（单条 4 KiB 首屏二分拟合与 `DeferredScreenLog` 留档）、`src/session/batch.rs` 与 `src/session/batch_fit.rs`（批次超屏留档、4 KiB 紧凑收口与 `omit_passing_output` 摘要）。
+   - 作业/日志：`src/jobs/outcomes.rs`、`src/jobs/read.rs`（超屏 `read_hint`）、`src/jobs/list.rs`（紧凑首屏列表分页与超屏最小作业摘要回退）；
+   - 会话执行：`src/session/outcomes.rs`、`src/session/foreground_result/mod.rs`、`src/session/foreground_result/screen_fit.rs`（单条紧凑首屏二分拟合与 `DeferredScreenLog` 留档）、`src/session/batch.rs` 与 `src/session/batch_fit.rs`（批次超屏留档、紧凑收口与 `omit_passing_output` 摘要）。
 4. **MCP 信封与顶层字段提升（Tier 6）**：`src/mcp/responses.rs`（`compact_text_budget`、`tool_ok_json`、`tool_ok_json_with_pid_summary`、`tool_read_ok_json`、`tool_error_json`）与调用点 `src/mcp/server.rs`。
 5. **定向回归**：`cargo test shared::present`、`cargo test output::read_hint`、`cargo test jobs::`、`cargo test session::`、`cargo test mcp::responses` + `cargo test --test architecture`。

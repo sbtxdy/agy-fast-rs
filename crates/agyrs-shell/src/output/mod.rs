@@ -27,7 +27,8 @@ pub use line_scan::{
 };
 pub use log_lines::{LineSelectParams, compile_log_pattern, select_log_lines};
 pub use read_hint::{
-    ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_channels,
+    ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget,
+    screen_page_bytes_for_channels,
 };
 pub use silence::{SilenceDiagnosis, probe_silence};
 pub use spill::{

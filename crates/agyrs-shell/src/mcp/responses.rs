@@ -5,24 +5,35 @@
 
 use crate::diag::PidSummary;
 use crate::jobs::StreamSelection;
-use crate::shared::limits::COMPACT_SCREEN_BYTES;
+use crate::shared::limits::MAX_COMPACT_SCREEN_BYTES;
 use crate::shared::present::{PresentOptions, present_to_json_string, present_value};
 use crate::shared::settings::{
     configured_preview_bytes, is_structured_content_enabled, use_compact,
 };
 use serde_json::{Map, Value, json};
 
-/// Returns `Some(4096)` when the active connection is in 4 KiB compact text-only mode
-/// (compact enabled, `structuredContent` disabled, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES == 4096`).
-pub fn compact_text_budget(compact: Option<bool>) -> Option<usize> {
-    if use_compact(compact)
-        && !is_structured_content_enabled()
-        && configured_preview_bytes() == COMPACT_SCREEN_BYTES
-    {
-        Some(COMPACT_SCREEN_BYTES)
+pub(crate) fn resolve_compact_text_budget(
+    compact_enabled: bool,
+    structured_enabled: bool,
+    preview_bytes: usize,
+) -> Option<usize> {
+    if compact_enabled && !structured_enabled && preview_bytes <= MAX_COMPACT_SCREEN_BYTES {
+        Some(preview_bytes)
     } else {
         None
     }
+}
+
+/// Returns `Some(budget)` when compact text-only screen fitting is active: compact enabled,
+/// `structuredContent` disabled, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` configured within
+/// `MIN_PREVIEW_BYTES..=MAX_COMPACT_SCREEN_BYTES` (1,024..=9,800 B). Leaving it unset stays at
+/// `DEFAULT_PREVIEW_BYTES` (16 KiB) and returns `None`.
+pub fn compact_text_budget(compact: Option<bool>) -> Option<usize> {
+    resolve_compact_text_budget(
+        use_compact(compact),
+        is_structured_content_enabled(),
+        configured_preview_bytes(),
+    )
 }
 
 fn stream_name(sel: Option<StreamSelection>) -> Option<&'static str> {
@@ -225,5 +236,38 @@ mod tests {
         assert!(!obj.contains_key("stderr_bytes"));
         assert!(!obj.contains_key("stderr_readable_bytes"));
         assert!(!obj.contains_key("next_offset"));
+    }
+
+    #[test]
+    fn resolves_dynamic_compact_text_budget_up_to_cap_and_disables_default_16k() {
+        use crate::shared::limits::{
+            COMPACT_SCREEN_BYTES, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES, DEFAULT_PREVIEW_BYTES,
+            MAX_COMPACT_SCREEN_BYTES,
+        };
+
+        assert_eq!(
+            resolve_compact_text_budget(true, false, COMPACT_SCREEN_BYTES),
+            Some(4_096)
+        );
+        assert_eq!(
+            resolve_compact_text_budget(true, false, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
+            Some(9_216)
+        );
+        assert_eq!(
+            resolve_compact_text_budget(true, false, MAX_COMPACT_SCREEN_BYTES),
+            Some(9_800)
+        );
+        assert_eq!(
+            resolve_compact_text_budget(true, false, DEFAULT_PREVIEW_BYTES),
+            None
+        );
+        assert_eq!(
+            resolve_compact_text_budget(false, false, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
+            None
+        );
+        assert_eq!(
+            resolve_compact_text_budget(true, true, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
+            None
+        );
     }
 }

@@ -250,9 +250,24 @@ pub async fn read_prepared_job(
 
     let mut body = match &prepared.target {
         ReadTarget::Missing => ReadBody::missing(missing_handle_payload(req, registry)),
-        ReadTarget::Log(_) => read_target_body(req, &prepared.target, &prepared, cancel).await,
+        ReadTarget::Log(_) => {
+            read_target_body(
+                req,
+                &prepared.target,
+                &prepared,
+                cancel,
+                compact_screen_budget,
+            )
+            .await
+        }
         ReadTarget::Job(job) => {
-            let fut = read_target_body(req, &prepared.target, &prepared, cancel);
+            let fut = read_target_body(
+                req,
+                &prepared.target,
+                &prepared,
+                cancel,
+                compact_screen_budget,
+            );
             with_heartbeat(fut, &job.handle, phase, heartbeat).await
         }
     };
@@ -324,6 +339,7 @@ async fn read_target_body(
     target: &ReadTarget,
     prepared: &PreparedRead,
     cancel: CancellationToken,
+    compact_screen_budget: Option<usize>,
 ) -> ReadBody {
     let readiness = req.ready.is_some();
     let include_output = req.include_output.unwrap_or(!readiness);
@@ -388,11 +404,8 @@ async fn read_target_body(
                 .is_some_and(|r| matches!(r, "exited" | "aborted_on_text" | "aborted_on_error"));
             observation = obs;
             if is_early_failure && req.include_output.is_none() {
-                let diag_tail = req
-                    .options
-                    .tail_bytes
-                    .unwrap_or(COMPACT_SCREEN_BYTES)
-                    .min(COMPACT_SCREEN_BYTES);
+                let diag_cap = compact_screen_budget.unwrap_or(COMPACT_SCREEN_BYTES);
+                let diag_tail = req.options.tail_bytes.unwrap_or(diag_cap).min(diag_cap);
                 render_opts.summary = false;
                 render_opts.tail_bytes = Some(diag_tail);
                 render_opts.offset_bytes = None;
@@ -494,8 +507,8 @@ fn attach_job_read_hint(
         if clipped.stderr.is_some() {
             clipped_streams.push("stderr");
         }
-        let page_bytes = compact_screen_budget.map(|_| {
-            let suggested = suggested_log_page_bytes(target, &clipped_streams);
+        let page_bytes = compact_screen_budget.map(|screen_budget| {
+            let suggested = suggested_log_page_bytes(target, &clipped_streams, screen_budget);
             cached_page_bytes = Some((clipped_streams.clone(), suggested));
             suggested
         });
@@ -543,7 +556,7 @@ fn attach_job_read_hint(
 
     let page_bytes = match cached_page_bytes {
         Some((ref cached_streams, cached)) if *cached_streams == streams => cached,
-        _ => suggested_log_page_bytes(target, &streams),
+        _ => suggested_log_page_bytes(target, &streams, screen_budget),
     };
     let raw_page = req.ready.is_none()
         && !req.wait_for_output

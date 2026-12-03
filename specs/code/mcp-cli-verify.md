@@ -9,8 +9,9 @@
 ## 2. 可量化达标标准（Success Metrics）
 
 - **MCP Schema 字节预算（由 `contract_tests` 硬校验，含 4-hint `ToolAnnotations`）**：
-  - Eager 工具：`batch_search <= 1680 B`、`apply_edits <= 2350 B`（扁平 `verify` + `verifyCwd` + 扁平单 hunk 简写字段，全工具禁 `oneOf`/`anyOf`/`$ref`）（Eager 总计 `<= 4100 B`）。
-  - Lazy 工具：`quick_outline <= 1200 B`（含精确 `symbols[]`）、`diff_impact <= 760 B`、`dep_graph <= 840 B`（Lazy 总计 `<= 2800 B`）。
+  - Eager 工具：`batch_search <= 3600 B`、`apply_edits <= 4400 B`（扁平 `verify` + `verifyCwd` + 扁平单 hunk 简写字段 + 精准逐字段说明，全工具禁 `oneOf`/`anyOf`/`$ref`）（Eager 总计 `<= 8000 B`）。
+  - Lazy 工具：`quick_outline <= 2400 B`（含精确 `symbols[]`）、`diff_impact <= 1600 B`、`dep_graph <= 1600 B`（Lazy 总计 `<= 5600 B`）。
+  - Windows 统一入口（`agyrs-app`）：默认 Eager 3 工具 `<= 11,500 B`，默认全量 12 工具 `<= 28,000 B`。
 - **启动速度与无挂死退出**：`--version`、`--build-info`、`--help` 与参数用法错误完全不初始化 Tokio；`--build-info` 输出含 `name`/`version`/`git_sha`/`git_dirty`/`profile`/`target` 的编译期来源 JSON（保持 `--version` 纯 semver 契约）；CLI 与 `session-start` 刷新输出后立即退出；`session-start` 严格 `<= 2,800 B` UTF-8（`MAX_SNAPSHOT_BYTES`）且 Git 超时默认 `800 ms`（`DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS`）。
 - **校验日志捕获与原样保留**：`agyrs-verify` 捕获上限 `8 MiB`（`VERIFY_MAX_CAPTURE_BYTES`），缺省注入 `CI=1 NO_COLOR=1`；短通过日志（`<= 20` 行且 `<= 2,000` 字符）原样保留（`PassVerbatim`）。
 
@@ -24,7 +25,7 @@
 
 - Windows 统一入口由 `agyrs-app` 构建。跨平台独立代码程序由 `agyrs-mcp` 构建为 `agyrs-code`。Windows 的 `--version`、`schema` 与控制台中断助手直接返回，`session-start` 使用单线程运行时。统一 stdio 与 IPC 共享一套代码处理函数、工具权限和工作区。受限工具面遇带校验的编辑时在写入前终止；IPC 认证后禁用的编辑返回明确拒绝，CLI 保留终态。
   - 默认工作区索引、活动作业、两类历史记录与独立内联校验的双流缓冲容量合计为 372 MiB 加 32 KiB。各项口径见[终端协议规格](../shell/mcp-and-cli.md)。
-  - 挂钩测试：`agyrs-app::options::tests::preserves_subcommand_arguments_that_resemble_host_switches`、`agyrs-app::registry::tests::combined_default_index_and_output_buffers_stay_bounded`、`agyrs-app::registry::tests::unified_catalog_preserves_full_schemas_and_filters_aliases`、`agyrs-shell::mcp::protocol::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
+  - 挂钩测试：`agyrs-app::options::tests::preserves_subcommand_arguments_that_resemble_host_switches`、`agyrs-app::registry::tests::combined_default_index_and_output_buffers_stay_bounded`、`agyrs-app::registry::tests::unified_catalog_preserves_full_schemas_and_filters_aliases`、`agyrs-app::registry::tests::unified_default_schema_byte_budgets_stay_bounded`、`agyrs-shell::mcp::protocol::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
 
 ### 双壳 MCP 与 CLI（`agyrs-mcp`）
 - **四处防漂移契约、ToolAnnotations 与 `--read-only`**：`TOOL_SPECS`（`crates/agyrs-mcp/src/tools.rs`）、CLI 解析（`crates/agyrs-mcp/src/cli/*.rs`）、CLI 帮助（`crates/agyrs-mcp/src/cli/help.rs`）与 `crates/agyrs-mcp/src/contract_tests.rs` 在工具名、参数名、领域上限常量、`apply_edits` 键白名单与 Schema 字节预算上严格一致；5 个工具均输出完整 4-hint MCP `ToolAnnotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；在代码 profile 下，`--read-only` 基于 `read_only` 过滤仅注册 4 个只读工具（排除 `apply_edits`），与 `--tools` 交集为空时报退出码 `2`。
