@@ -12,7 +12,7 @@ A native Rust **dual-engine (MCP + CLI)** AI coding workbench built in one Cargo
 - **Code Engine (`agyrs` — Windows / macOS / Linux)**: Persistent in-memory workspace trigram/AST indexing, multi-language symbol outlines, atomic multi-file CAS edits, AST diff impact, static dependency graphs, noise-compacted verification, and instant `SessionStart` snapshots.
 - **Windows Shell & Diagnostics Engine (`agyrs-shell` — Windows)**: Native execution across Git Bash (MSYS2), PowerShell 7, Python, and WSL 2 with FIFO queuing, batch gates, foreground-to-background handoff, spill-backed paging with dynamic compact screen fit, credential-redacting audit logs, and in-process `port_listeners` / `file_locks` diagnostics.
 
-> **Origin**: The code engine originated as a Rust rewrite of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (Node.js, MIT License) and merged with the native Windows shell & diagnostics engine in v1.0.0. Exact limits, budgets, and invariants live in [`specs/`](specs/) and `agyrs schema`.
+> **Origin**: The code engine originated as a Rust rewrite of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (Node.js, MIT License), merged with the native Windows shell & diagnostics engine in v1.0.0, and unified into a single Windows binary/MCP host in v2.0.0. Exact limits, budgets, and invariants live in [`specs/`](specs/) and `agyrs schema`.
 
 ## Highlights
 

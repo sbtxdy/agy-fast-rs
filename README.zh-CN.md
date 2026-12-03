@@ -12,7 +12,7 @@
 - **代码引擎（`agyrs` — Windows / macOS / Linux）**：常驻内存实时三元组与 AST 索引、多语言符号大纲、多文件原子 CAS 事务编辑、`diff_impact` 调用影响面、`dep_graph` 静态依赖图、`verify` 噪声压缩校验与毫秒级 `SessionStart` 快照。
 - **Windows 终端与诊断引擎（`agyrs-shell` — Windows）**：统一驱动 Git Bash（MSYS2）、PowerShell 7、Python 与 WSL 2，提供 FIFO 并发排队、批量命令门禁、前台超时/取消无损转后台、转存分页与动态紧凑首屏拟合、自动凭据脱敏审计，以及进程内 `port_listeners` / `file_locks` 诊断。
 
-> **项目起源**：代码引擎最初基于 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）用 Rust 重构演进，自 v1.0.0 起与原生 Windows 终端及诊断引擎合并。具体上限、预算与契约以 [`specs/`](specs/) 和 `agyrs schema` 为唯一真源。
+> **项目起源**：代码引擎最初基于 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）用 Rust 重构演进，自 v1.0.0 起与原生 Windows 终端及诊断引擎合并，并于 v2.0.0 在 Windows 端融合为单一二进制与统一 MCP 服务。具体上限、预算与契约以 [`specs/`](specs/) 和 `agyrs schema` 为唯一真源。
 
 ## 核心亮点
 

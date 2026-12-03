@@ -1,7 +1,7 @@
 {
   "name": "agyrs",
   "displayName": "agyrs",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "High-performance Rust dual-engine (MCP + CLI) AI coding workbench: cross-platform workspace code accelerator (trigram/AST search, 18 Tree-sitter + 12 lightweight outlines, atomic CAS edits, AST diff impact, static dep graph, noise-compacted verify, instant snapshots) plus native Windows shell & diagnostics (Git Bash, PowerShell 7, Python, WSL 2, batch jobs, port listeners & file locks).",
   "logo": "assets/logo.svg",
   "author": {
