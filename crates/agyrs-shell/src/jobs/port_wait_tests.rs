@@ -76,6 +76,7 @@ async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
         &ReadyPortSpec {
             port,
             abort_on_text: Vec::new(),
+            abort_on_error: false,
             abort_stream: StreamSelection::Both,
             case_insensitive: false,
         },
@@ -145,6 +146,7 @@ async fn detects_owned_tcp_listener_inside_command_job() {
         &ReadyPortSpec {
             port,
             abort_on_text: vec!["Exception".to_string()],
+            abort_on_error: false,
             abort_stream: StreamSelection::Both,
             case_insensitive: true,
         },
@@ -202,6 +204,7 @@ async fn port_wait_aborts_immediately_on_abort_on_text() {
         &ReadyPortSpec {
             port: unused_port,
             abort_on_text: vec!["EADDRINUSE".to_string()],
+            abort_on_error: false,
             abort_stream: StreamSelection::Stderr,
             case_insensitive: false,
         },
@@ -271,6 +274,7 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
         &ReadyPortSpec {
             port: v6_only_port,
             abort_on_text: vec!["Exception".to_string()],
+            abort_on_error: false,
             abort_stream: StreamSelection::Both,
             case_insensitive: true,
         },
@@ -335,6 +339,7 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
             &ReadyPortSpec {
                 port: shared_port,
                 abort_on_text: vec!["Exception".to_string()],
+                abort_on_error: false,
                 abort_stream: StreamSelection::Both,
                 case_insensitive: true,
             },
@@ -402,6 +407,7 @@ async fn exited_branch_drains_large_buffered_output_to_catch_trailing_abort_on_t
     let spec = ReadyPortSpec {
         port: unused_port,
         abort_on_text: vec!["FATAL_EXIT_ABORT".to_string()],
+        abort_on_error: false,
         abort_stream: StreamSelection::Both,
         case_insensitive: false,
     };
@@ -478,6 +484,7 @@ async fn first_done_abort_timeout_race_preserves_search_resume_and_allows_resume
     let spec = ReadyPortSpec {
         port: unused_port,
         abort_on_text: vec!["FATAL_AFTER_RESUME".to_string()],
+        abort_on_error: false,
         abort_stream: StreamSelection::Both,
         case_insensitive: false,
     };

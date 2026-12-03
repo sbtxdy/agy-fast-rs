@@ -130,7 +130,8 @@
 | `src/jobs/registry/record.rs` | `JobRecord` / `RetainedLogRecord` / `JobMode` / `JobStatus` / `JobStateSnapshot` 定义与状态访问器 |
 | `src/jobs/registry/lifecycle.rs` | 后台作业生命周期观察、超时/非零崩溃副作用边界提示、完成顺序与转存配额淘汰、退出后托管后代标记与按需探测（淘汰时保留 `evicted_controls` 控制句柄并惰性回收已确认清空项）及异步结束/停机失败审计写入 |
 | `src/jobs/registry/resources.rs` | 面向 MCP `resources` 的会话作业与留档日志只读枚举（`ResourceLogHandle`）与受 `MAX_RESOURCE_LOG_BYTES`（1 MiB）保护的字符边界安全分片读取（`ResourceLogReadResult`） |
-| `src/jobs/text_wait/mod.rs` | 事件驱动文本就绪等待（`WaitOptions`、`ready.text` / `abort_on_text` 单循环流仲裁与无损 `search_resume`） |
+| `src/jobs/text_wait/mod.rs` | 事件驱动文本就绪等待（`WaitOptions`、`ready.text` / `abort_on_text` / `abort_on_error` 单循环流仲裁与无损 `search_resume`） |
+| `src/jobs/text_wait/error_abort.rs` | 内建 `ready.abort_on_error` 常见编译/测试/Panic 首错行 RE2 匹配器与 `AbortEngine` 双引擎早退扫描 |
 | `src/jobs/text_wait/scanner.rs` | 流式字面量引擎 `LiteralStreamState`（有界滑窗 + 200 ms `LINE_GRACE_MS` 行尾宽限）与完整行 RE2 正则引擎 `RegexLineState`（共享 `PageCfg` 与 `RawReader`，支持 UTF-16LE/UTF-8/GB18030 解码、ANSI 惰性回看与 `MAX_REGEX_LINE` 超长行跳过） |
 | `src/jobs/port_wait.rs` | 双栈（`127.0.0.1` + `::1`）回环端口就绪等待（先经内核表 `probe_loopback_port_owners` 确认归属再 `connect_timeout` 复核、表不可用回退双栈直连、外部占用退避与并发 `abort_on_text`） |
 | `src/jobs/service.rs` | 共享作业/日志服务类型（`StreamSelection` / `ReadySpec` / `ReadOptions` / `ReadTarget`）、快照载荷渲染与目录键规范化 |
@@ -173,6 +174,7 @@
 | `src/session/foreground_queue.rs` | 前台 FIFO 并发名额获取、出队后 Windows 工作目录复核（未排队且已新鲜校验的本地默认根跳过重复 `check_windows_cwd`）与启动前预算/容量检查 |
 | `src/session/foreground.rs` | 前台执行流水线（`exec`/`exec_batch` 单项/一次性 CLI）与原子句柄追踪器 `TrackedHandles`（同步关闭竞态与残留后代追踪）：进程启动、前台预算等待与完成/移交结算 |
 | `src/session/inline_verify.rs` | 独立验证通道、绝对截止时间、共享进程树和日志捕获 |
+| `src/session/verify_compact.rs` | 零反向依赖的构建/测试压噪钩子接口（`BuildOutputCompactor`）与 `options.verify_compact` 前台压缩拟合 |
 | `src/session/service.rs` | `ExecutionService` 顶层编排（`ServerJob` 绑定、单条/批次/一次性执行入口与会话 `close()` / `Drop` 确定性回收 WSL 守卫） |
 
 ### Tier 6 — `src/mcp/`、`src/cli/`（同层互斥，禁止互依赖，各自严格门面）

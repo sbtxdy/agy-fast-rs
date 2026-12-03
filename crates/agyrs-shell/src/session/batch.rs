@@ -94,6 +94,7 @@ fn merge_exec_options(
         case_insensitive: o.case_insensitive.or(b.case_insensitive),
         strip_ansi: o.strip_ansi.or(b.strip_ansi),
         merge_stderr: o.merge_stderr.or(b.merge_stderr),
+        verify_compact: o.verify_compact.or(b.verify_compact),
     }
 }
 
@@ -208,7 +209,14 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut diagnostic = None;
-    for field in ["hint", "stderr_tail", "stderr", "stdout_tail", "stdout"] {
+    for field in [
+        "hint",
+        "verify_summary",
+        "stderr_tail",
+        "stderr",
+        "stdout_tail",
+        "stdout",
+    ] {
         let Some(raw) = result.get(field).and_then(Value::as_str) else {
             continue;
         };

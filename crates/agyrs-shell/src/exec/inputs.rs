@@ -34,6 +34,8 @@ pub struct ExecOptions {
     pub strip_ansi: Option<bool>,
     #[serde(default)]
     pub merge_stderr: Option<bool>,
+    #[serde(default)]
+    pub verify_compact: Option<bool>,
 }
 
 /// Validate numeric bounds shared by `ExecOptions` and `ReadOptions`.
@@ -98,6 +100,16 @@ impl ExecOptions {
     /// Validate numeric bounds and encoding compatibility without compiling `filter_regex`.
     pub fn validate_without_filter(&self) -> Result<EffectiveEncodings, String> {
         self.validate_bounds_only()?;
+        if self.verify_compact == Some(true)
+            && (self.filter_regex.is_some()
+                || self.tail_lines.is_some()
+                || self.tail_bytes.is_some())
+        {
+            return Err(
+                "options.verify_compact cannot be combined with filter_regex, tail_lines, or tail_bytes."
+                    .to_string(),
+            );
+        }
         resolve_effective_encodings(self)
     }
 

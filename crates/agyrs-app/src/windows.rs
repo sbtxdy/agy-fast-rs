@@ -100,6 +100,7 @@ pub fn run(args: Vec<String>) -> ! {
         options
             .configure_workspace()
             .unwrap_or_else(|err| usage(err));
+        cleanup_stale_old_binaries();
         let runtime = build_mcp_runtime();
         let result = runtime.block_on(session::serve(registry, options.workspace, options.ipc));
         if let Err(err) = result {
@@ -192,5 +193,83 @@ fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     match outcome {
         CliAction::Exit(code) => std::process::exit(code),
         CliAction::ServeMcp { .. } => usage("Use agyrs mcp to start the tool server."),
+    }
+}
+
+/// Best-effort cleanup of unlocked `agyrs*.exe.old.*` hot-swap leftovers alongside `current_exe`.
+fn cleanup_stale_old_binaries() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let is_agyrs_exe = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("agyrs.exe"));
+    if !is_agyrs_exe {
+        return;
+    }
+    if let Some(bin_dir) = exe.parent() {
+        cleanup_stale_old_binaries_in_dir(bin_dir);
+    }
+}
+
+fn cleanup_stale_old_binaries_in_dir(bin_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        if lower.starts_with("agyrs.exe.old.") || lower.starts_with("agyrs-shell.exe.old.") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_stale_old_binaries_in_dir;
+
+    #[test]
+    fn startup_cleanup_removes_only_unlocked_old_agyrs_binaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "agyrs-old-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_code = dir.join("agyrs.exe.old.20261203111219063-8172");
+        let old_shell = dir.join("agyrs-shell.exe.old.20261203111219101-8172");
+        let keep_exe = dir.join("agyrs.exe");
+        let keep_other = dir.join("notes.old.txt");
+        std::fs::write(&old_code, b"old1").unwrap();
+        std::fs::write(&old_shell, b"old2").unwrap();
+        std::fs::write(&keep_exe, b"live").unwrap();
+        std::fs::write(&keep_other, b"keep").unwrap();
+
+        cleanup_stale_old_binaries_in_dir(&dir);
+
+        assert!(
+            !old_code.exists(),
+            "unlocked agyrs.exe.old.* must be removed"
+        );
+        assert!(
+            !old_shell.exists(),
+            "unlocked agyrs-shell.exe.old.* must be removed"
+        );
+        assert!(keep_exe.exists(), "live agyrs.exe must remain untouched");
+        assert!(keep_other.exists(), "unrelated files must remain untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

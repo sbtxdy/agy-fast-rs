@@ -43,6 +43,7 @@ const OUTCOME_PRIORITY_KEYS: &[&str] = &[
 
 const OUTCOME_TRAILING_KEYS: &[&str] = &[
     "match",
+    "verify_summary",
     "stderr",
     "warnings",
     "command",

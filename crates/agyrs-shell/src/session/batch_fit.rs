@@ -10,11 +10,17 @@ use crate::session::foreground_result::{
 };
 use crate::session::outcomes::{BatchOutcome, BatchSuccessLogRow, ExecOutcome};
 use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
-use crate::shared::preview::{clip_json_utf8_bytes_tail, json_content_len};
+use crate::shared::preview::{clip_json_utf8_bytes, clip_json_utf8_bytes_tail, json_content_len};
 use serde_json::{Map, Value, json};
 
 const MIN_SINGLE_REFIT_ITEM_BUDGET: usize = 1_024;
-const INLINE_STREAM_KEYS: [&str; 4] = ["stdout", "stdout_tail", "stderr", "stderr_tail"];
+const INLINE_STREAM_KEYS: [&str; 5] = [
+    "stdout",
+    "stdout_tail",
+    "stderr",
+    "stderr_tail",
+    "verify_summary",
+];
 
 /// Fit a completed `exec_batch` outcome within `budget` (4 KiB compact screen) while retaining
 /// `log_id` handles, preserving `failure_summary`/`success_log_summary`, and keeping failing
@@ -79,7 +85,8 @@ fn retain_deferred_batch_logs(
             && item.get("log_id").and_then(Value::as_str).is_some()
             && item.get("read_hint").is_none()
             && item.get("stdout").is_none()
-            && item.get("stderr").is_none();
+            && item.get("stderr").is_none()
+            && item.get("verify_summary").is_none();
         if !keep_omitted_passing_compact {
             retainer.retain_into(registry, item);
         }
@@ -401,7 +408,7 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
             }
             obj.remove("previewOverlap");
             if let Some(text) = obj.get(*key).and_then(Value::as_str) {
-                let (clipped, did_clip) = clip_json_utf8_bytes_tail(text, slot_cap);
+                let (clipped, did_clip) = clip_batch_slot_text(key, text, slot_cap);
                 if did_clip {
                     obj.insert((*key).to_string(), json!(clipped));
                     obj.insert("truncated".to_string(), json!(true));
@@ -431,7 +438,7 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
             if new_cap <= 8 {
                 obj.remove(key);
             } else if let Some(text) = obj.get(key).and_then(Value::as_str) {
-                let (clipped, _) = clip_json_utf8_bytes_tail(text, new_cap);
+                let (clipped, _) = clip_batch_slot_text(key, text, new_cap);
                 obj.insert(key.to_string(), json!(clipped));
             }
             obj.insert("truncated".to_string(), json!(true));
@@ -472,8 +479,22 @@ fn clear_inline_streams(item: &mut Value) {
     }
 }
 
+fn clip_batch_slot_text(key: &str, text: &str, cap: usize) -> (String, bool) {
+    if key == "verify_summary" {
+        clip_json_utf8_bytes(text, cap)
+    } else {
+        clip_json_utf8_bytes_tail(text, cap)
+    }
+}
+
 fn collect_primary_text_slots(results: &[Value]) -> Vec<(usize, &'static str, usize)> {
-    const PRIORITY: [&str; 4] = ["stderr_tail", "stderr", "stdout_tail", "stdout"];
+    const PRIORITY: [&str; 5] = [
+        "verify_summary",
+        "stderr_tail",
+        "stderr",
+        "stdout_tail",
+        "stdout",
+    ];
     let mut slots = Vec::new();
     for (idx, item) in results.iter().enumerate() {
         for key in PRIORITY {

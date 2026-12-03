@@ -203,6 +203,7 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
         case_insensitive: args.case_insensitive.then_some(true),
         strip_ansi: args.no_strip_ansi.then_some(false),
         merge_stderr: args.merge_stderr.then_some(true),
+        verify_compact: None,
     };
 
     let req = ExecuteRequest {

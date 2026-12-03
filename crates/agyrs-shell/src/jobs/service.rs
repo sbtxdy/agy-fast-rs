@@ -81,6 +81,8 @@ pub struct ReadySpec {
     pub stream: Option<StreamSelection>,
     #[serde(default)]
     pub abort_on_text: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub abort_on_error: bool,
 }
 
 /// Output paging, line selection, and ANSI options for `log_read` / `job_wait`.

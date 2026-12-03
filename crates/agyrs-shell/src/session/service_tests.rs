@@ -23,6 +23,7 @@ fn test_service(cwd: PathBuf) -> Arc<ExecutionService> {
         stderr_tap: None,
         one_shot: false,
         reachable_exits: None,
+        output_compactor: None,
     })
 }
 
@@ -1258,6 +1259,205 @@ async fn real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within
         );
     }
 
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
+    use crate::exec::ExecOptions;
+    use crate::jobs::{ReadJobRequest, StreamSelection, read_job};
+    use crate::session::{BuildOutputCompactor, CompactCommandInput};
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    struct TestCompactor;
+    impl BuildOutputCompactor for TestCompactor {
+        fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
+            let line = input
+                .stderr
+                .lines()
+                .find(|l| l.contains("ERROR_ROOT"))
+                .unwrap_or("OK");
+            Some(format!("COMPACT(code={:?}): {line}", input.exit_code))
+        }
+    }
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-verify-compact-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Injected compactor produces `verify_summary`, clears redundant stdout/stderr, and keeps `log_id`.
+    let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    }));
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs,
+        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        output_compactor: Some(Arc::new(TestCompactor)),
+        ..ExecutionServiceConfig::default()
+    });
+
+    let res = svc
+        .execute(
+            ExecuteRequest {
+                command: "echo NOISE_STDOUT; echo 'ERROR_ROOT: bad symbol' >&2; exit 2".to_string(),
+                options: ExecOptions {
+                    verify_compact: Some(true),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+    let (compact, wire) = present_to_json_string(res, PresentOptions::new(true, false, None));
+    assert!(wire.len() <= COMPACT_SCREEN_BYTES, "wire={}", wire.len());
+    assert_eq!(compact["exit_code"], 2);
+    assert_eq!(
+        compact["verify_summary"].as_str(),
+        Some("COMPACT(code=Some(2)): ERROR_ROOT: bad symbol")
+    );
+    assert!(
+        compact.get("stdout").is_none(),
+        "compact verify output should drop raw stdout: {compact}"
+    );
+    let log_id = compact["log_id"]
+        .as_str()
+        .expect("verify_compact must retain full raw log_id");
+    let raw = read_job(
+        &ReadJobRequest {
+            log_id: Some(log_id.to_string()),
+            stream: Some(StreamSelection::Stdout),
+            ..ReadJobRequest::default()
+        },
+        svc.jobs(),
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    assert!(
+        raw["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("NOISE_STDOUT"),
+        "retained log must keep original stdout: {raw}"
+    );
+
+    // 2. Without an injected compactor, standalone agyrs-shell falls back cleanly with a warning.
+    let plain = test_service(dir.clone());
+    let fallback = plain
+        .execute(
+            ExecuteRequest {
+                command: "echo PLAIN_FALLBACK".to_string(),
+                options: ExecOptions {
+                    verify_compact: Some(true),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert!(fallback.get("verify_summary").is_none());
+    assert!(
+        fallback["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PLAIN_FALLBACK")
+    );
+    assert!(fallback["warnings"].as_array().is_some_and(|w| {
+        w.iter()
+            .any(|v| v.as_str().unwrap_or("").contains("verify_compact"))
+    }));
+
+    // 3. Combining verify_compact with filter_regex is rejected upfront.
+    let conflict = svc
+        .execute(
+            ExecuteRequest {
+                command: "echo hi".to_string(),
+                options: ExecOptions {
+                    verify_compact: Some(true),
+                    filter_regex: Some("hi".to_string()),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await;
+    assert!(conflict.is_err());
+
+    // 4. Multi-item exec_batch with verify_compact must still fit <= COMPACT_SCREEN_BYTES.
+    struct VerboseCompactor;
+    impl crate::session::BuildOutputCompactor for VerboseCompactor {
+        fn compact(&self, input: &crate::session::CompactCommandInput<'_>) -> Option<String> {
+            let line = format!("ERR_HEAD: {} ", input.stdout.trim());
+            let repeated = line.repeat(80);
+            let cap = input.max_bytes.min(repeated.len());
+            Some(repeated[..cap].to_string())
+        }
+    }
+    let batch_svc = ExecutionService::with_config(ExecutionServiceConfig {
+        output_compactor: Some(Arc::new(VerboseCompactor)),
+        ..ExecutionServiceConfig::default()
+    });
+    let batch_out = batch_svc
+        .execute_batch(
+            crate::session::BatchRequest {
+                cwd: Some(dir.display().to_string()),
+                commands: (0..4)
+                    .map(|idx| crate::session::BatchCommandItem {
+                        name: Some(format!("step-{idx}")),
+                        command: format!("echo FAIL_ITEM_{idx} && exit 1"),
+                        ..crate::session::BatchCommandItem::default()
+                    })
+                    .collect(),
+                options: Some(ExecOptions {
+                    verify_compact: Some(true),
+                    ..ExecOptions::default()
+                }),
+                compact: Some(true),
+                ..crate::session::BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let (_, batch_wire) =
+        present_to_json_string(batch_out.clone(), PresentOptions::new(true, false, None));
+    assert!(
+        batch_wire.len() <= COMPACT_SCREEN_BYTES,
+        "exec_batch with verify_compact must fit <= 4096 B, got {}",
+        batch_wire.len()
+    );
+    assert!(
+        batch_out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["log_id"].as_str().is_some()),
+        "each failed verify_compact batch item must retain log_id: {batch_out}"
+    );
+    batch_svc.close().await;
+
+    plain.close().await;
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

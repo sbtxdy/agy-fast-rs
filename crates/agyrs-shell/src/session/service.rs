@@ -26,6 +26,7 @@ use crate::session::foreground::{ForegroundRunOpts, TrackedHandles};
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoSemaphore;
+use crate::session::verify_compact::BuildOutputCompactor;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
     EXIT_DRAIN_MS, INLINE_VERIFY_CONCURRENCY, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES,
@@ -158,6 +159,7 @@ pub struct ExecutionServiceConfig {
     pub stderr_tap: Option<RawByteTap>,
     pub one_shot: bool,
     pub reachable_exits: Option<ReachableExits>,
+    pub output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
 }
 
 impl Default for ExecutionServiceConfig {
@@ -174,6 +176,7 @@ impl Default for ExecutionServiceConfig {
             stderr_tap: None,
             one_shot: false,
             reachable_exits: None,
+            output_compactor: None,
         }
     }
 }
@@ -193,6 +196,7 @@ pub struct ExecutionService {
     pub(super) stderr_tap: Option<RawByteTap>,
     one_shot_default: bool,
     reachable_exits: ReachableExits,
+    pub(super) output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
     pub(super) tracked_handles: TrackedHandles,
 }
 
@@ -237,6 +241,7 @@ impl ExecutionService {
             stderr_tap: cfg.stderr_tap,
             one_shot_default: cfg.one_shot,
             reachable_exits,
+            output_compactor: cfg.output_compactor,
             tracked_handles: TrackedHandles::new(),
         })
     }

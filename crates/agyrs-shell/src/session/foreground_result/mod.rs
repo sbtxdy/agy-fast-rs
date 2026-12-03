@@ -23,6 +23,7 @@ use crate::session::admission::{AdmittedLaunch, elapsed_ms_since};
 use crate::session::foreground::ForegroundRunOpts;
 use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
 use crate::session::validate::ExecuteRequest;
+use crate::session::verify_compact::{BuildOutputCompactor, apply_verify_compact};
 use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
 use screen_fit::{
@@ -46,6 +47,7 @@ pub(crate) struct CompletedResultContext<'a> {
     pub registry: &'a JobRegistry,
     pub shutdown_cancelled: bool,
     pub allow_screen_retention: bool,
+    pub compactor: Option<&'a dyn BuildOutputCompactor>,
 }
 
 impl<'a> CompletedResultContext<'a> {
@@ -239,6 +241,7 @@ pub(crate) fn assemble_completed_result(
     let mut head_next_offsets: (Option<u64>, Option<u64>) = (None, None);
     let mut clipped_starts: (Option<u64>, Option<u64>) = (None, None);
     let mut overlap = PreviewOverlap::default();
+    let mut used_verify_compact = false;
 
     if !one_shot && ctx.omit_passing_output() && !failed {
         let head_budget = preview_budget.clamp(1, OUTPUT_CAP_BYTES) as u64;
@@ -253,6 +256,14 @@ pub(crate) fn assemble_completed_result(
                 spill_errors.set(stream, err);
             }
         }
+    } else if options.verify_compact == Some(true)
+        && apply_verify_compact(handle, snapshot, ctx, &mut outcome)
+    {
+        used_verify_compact = true;
+        unread_streams = captured_streams(handle);
+        any_truncated |= unread_streams
+            .iter()
+            .any(|&s| stream_channel(handle, s).total_bytes() > 0);
     } else if line_selection {
         for &stream in streams {
             let ch = stream_channel(handle, stream);
@@ -357,7 +368,10 @@ pub(crate) fn assemble_completed_result(
             clipped_starts = (None, None);
         }
 
-        let use_head_offsets = !line_selection && !omit_passing && options.tail_bytes.is_none();
+        let use_head_offsets = !line_selection
+            && !omit_passing
+            && !used_verify_compact
+            && options.tail_bytes.is_none();
 
         if !unread_streams.is_empty() {
             let offsets = if use_head_offsets {
@@ -410,6 +424,12 @@ pub(crate) fn assemble_completed_result(
                     (Some(0), Some(0)),
                     clipped_starts,
                 );
+                if used_verify_compact {
+                    crate::session::verify_compact::shrink_verify_summary_to_budget(
+                        &mut outcome,
+                        budget,
+                    );
+                }
             }
         }
 
@@ -748,6 +768,7 @@ mod tests {
                 registry: &registry,
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
+                compactor: None,
             },
         );
         assert!(no_bg.payload.get("hint").is_none_or(Value::is_null));
@@ -780,6 +801,7 @@ mod tests {
                 registry: &registry,
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
+                compactor: None,
             },
         );
         assert!(
@@ -813,6 +835,7 @@ mod tests {
                 registry: &registry,
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
+                compactor: None,
             },
         );
         let crash_hint = crash_res.payload["hint"].as_str().unwrap();
@@ -839,6 +862,7 @@ mod tests {
                 registry: &registry,
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
+                compactor: None,
             },
         );
         assert!(

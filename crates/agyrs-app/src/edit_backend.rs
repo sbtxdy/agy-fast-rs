@@ -3,7 +3,10 @@
 
 use agyrs_edits::{LockOwner, VerifyLogHandle, VerifyRequest, VerifyResult};
 use agyrs_mcp::edit_services::{EditServices, EditSessionBackend};
-use agyrs_shell::session::{ExecutionService, InlineVerifyRequest, PendingRetainedLog};
+use agyrs_shell::session::{
+    BuildOutputCompactor, CompactCommandInput, ExecutionService, InlineVerifyRequest,
+    PendingRetainedLog,
+};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -21,6 +24,28 @@ impl VerifyLogHandle for PendingShellLog {
 
 struct WindowsEditBackend {
     execution: Arc<ExecutionService>,
+}
+
+struct AgyrsVerifyCompactor;
+
+impl BuildOutputCompactor for AgyrsVerifyCompactor {
+    fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
+        let mut prepared = agyrs_verify::prepare_compact_command_output(
+            input.stdout,
+            input.stderr,
+            input.exit_code,
+            input.timed_out,
+            None,
+        );
+        prepared.attach_source_context(input.cwd);
+        let rendered =
+            agyrs_verify::render_prepared_to_bytes(&prepared, input.max_bytes, input.max_bytes);
+        (!rendered.is_empty()).then_some(rendered)
+    }
+}
+
+pub fn windows_output_compactor() -> Arc<dyn BuildOutputCompactor> {
+    Arc::new(AgyrsVerifyCompactor)
 }
 
 pub fn windows_edit_services(
@@ -72,8 +97,9 @@ impl EditSessionBackend for WindowsEditBackend {
                 .pending_log
                 .map(|pending| Box::new(PendingShellLog(pending)) as Box<dyn VerifyLogHandle>);
             VerifyResult {
-                executed: agyrs_verify::prepare_executed_verify(
+                executed: agyrs_verify::prepare_executed_verify_in_dir(
                     req.command,
+                    Some(req.cwd),
                     output,
                     started.elapsed().as_millis(),
                     req.max_bytes,
@@ -157,5 +183,44 @@ mod tests {
             assert!(result.pending_log.is_none());
         }
         service.close().await;
+    }
+
+    #[test]
+    fn windows_verify_compactor_renders_compact_summary_and_source_context() {
+        let dir = std::env::temp_dir().join(format!("agyrs-app-compactor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() {\n    let ok = 1;\n    missing_fn();\n}\n",
+        )
+        .expect("write main.rs");
+
+        let compactor = super::windows_output_compactor();
+        let mut noisy = String::new();
+        for i in 0..80 {
+            noisy.push_str(&format!("   Compiling dep-{i} v0.1.0\n"));
+        }
+        noisy.push_str("error[E0425]: cannot find function `missing_fn`\n --> src/main.rs:3:5\n");
+
+        let summary = compactor
+            .compact(&super::CompactCommandInput {
+                stdout: "",
+                stderr: &noisy,
+                exit_code: Some(101),
+                timed_out: false,
+                cwd: &dir,
+                max_bytes: 2_400,
+            })
+            .expect("compacted summary");
+        assert!(summary.contains("missing_fn"), "{summary}");
+        assert!(
+            summary.contains("Source context (src/main.rs:3):"),
+            "{summary}"
+        );
+        assert!(summary.contains("> 3 |     missing_fn();"), "{summary}");
+        assert!(!summary.contains("Compiling dep-50"), "{summary}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
