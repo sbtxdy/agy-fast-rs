@@ -326,41 +326,105 @@ pub fn normalize_crlf_cow(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Unified owned-buffer decoder used by `decode_text_vec`, `decode_text_vec_with_gb_fallback`,
+/// and workspace index loading. Returns `(decoded, used_non_utf8_auto_fallback)`.
+pub(crate) fn decode_text_vec_core(
+    buf: Vec<u8>,
+    file_path: &str,
+    requested: RequestedEncoding,
+    auto_gb_fallback: bool,
+    fatal_non_utf8: bool,
+) -> Result<(DecodedText, bool), TextEncodingError> {
+    if !matches!(requested, RequestedEncoding::Auto | RequestedEncoding::Utf8)
+        || detect_utf16_bom(&buf).is_some()
+    {
+        return decode_text_buffer(&buf, file_path, requested, fatal_non_utf8).map(|d| (d, false));
+    }
+
+    if is_likely_binary(&buf) {
+        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+    }
+
+    let utf8_bom = has_utf8_bom(&buf);
+    if utf8_bom && let Ok(s) = std::str::from_utf8(&buf[3..]) {
+        return Ok((
+            DecodedText {
+                encoding: DetectedEncoding::Utf8,
+                has_bom: true,
+                raw_content: s.to_string(),
+            },
+            false,
+        ));
+    }
+
+    let non_utf8_buf = if !utf8_bom {
+        match String::from_utf8(buf) {
+            Ok(raw_content) => {
+                return Ok((
+                    DecodedText {
+                        encoding: DetectedEncoding::Utf8,
+                        has_bom: false,
+                        raw_content,
+                    },
+                    false,
+                ));
+            }
+            Err(err) => err.into_bytes(),
+        }
+    } else {
+        buf
+    };
+
+    if auto_gb_fallback && requested == RequestedEncoding::Auto {
+        match decode_text_buffer(&non_utf8_buf, file_path, RequestedEncoding::Gb18030, true) {
+            Ok(decoded) => return Ok((decoded, true)),
+            Err(TextEncodingError::BinaryFile(p)) => return Err(TextEncodingError::BinaryFile(p)),
+            Err(_) if fatal_non_utf8 => {
+                return Err(TextEncodingError::Encoding(format!(
+                    "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
+                )));
+            }
+            Err(_) => {
+                let slice = if utf8_bom {
+                    &non_utf8_buf[3..]
+                } else {
+                    &non_utf8_buf
+                };
+                return Ok((
+                    DecodedText {
+                        encoding: DetectedEncoding::Utf8,
+                        has_bom: false,
+                        raw_content: String::from_utf8_lossy(slice).into_owned(),
+                    },
+                    true,
+                ));
+            }
+        }
+    }
+
+    if fatal_non_utf8 {
+        return Err(TextEncodingError::Encoding(format!(
+            "File is not valid UTF-8 (pass encoding: \"gb18030\" or convert to UTF-8): {file_path}"
+        )));
+    }
+    let raw_content = String::from_utf8_lossy(&non_utf8_buf).into_owned();
+    Ok((
+        DecodedText {
+            encoding: DetectedEncoding::Utf8,
+            has_bom: false,
+            raw_content,
+        },
+        false,
+    ))
+}
+
 pub fn decode_text_vec(
     buf: Vec<u8>,
     file_path: &str,
     requested: RequestedEncoding,
     fatal_non_utf8: bool,
 ) -> Result<DecodedText, TextEncodingError> {
-    if matches!(requested, RequestedEncoding::Auto | RequestedEncoding::Utf8)
-        && detect_utf16_bom(&buf).is_none()
-        && !has_utf8_bom(&buf)
-    {
-        if is_likely_binary(&buf) {
-            return Err(TextEncodingError::BinaryFile(file_path.to_string()));
-        }
-        return match String::from_utf8(buf) {
-            Ok(raw_content) => Ok(DecodedText {
-                encoding: DetectedEncoding::Utf8,
-                has_bom: false,
-                raw_content,
-            }),
-            Err(err) => {
-                if fatal_non_utf8 {
-                    return Err(TextEncodingError::Encoding(format!(
-                        "File is not valid UTF-8 (pass encoding: \"gb18030\" or convert to UTF-8): {file_path}"
-                    )));
-                }
-                let raw_content = String::from_utf8_lossy(err.as_bytes()).into_owned();
-                Ok(DecodedText {
-                    encoding: DetectedEncoding::Utf8,
-                    has_bom: false,
-                    raw_content,
-                })
-            }
-        };
-    }
-    decode_text_buffer(&buf, file_path, requested, fatal_non_utf8)
+    decode_text_vec_core(buf, file_path, requested, false, fatal_non_utf8).map(|(d, _)| d)
 }
 
 /// Decodes raw bytes with `Auto` GB18030 fallback matching `agyrs-search` and `workspace/sync`:
@@ -373,72 +437,7 @@ pub fn decode_text_vec_with_gb_fallback(
     requested: RequestedEncoding,
     fatal_non_utf8: bool,
 ) -> Result<DecodedText, TextEncodingError> {
-    if requested != RequestedEncoding::Auto {
-        return decode_text_vec(buf, file_path, requested, fatal_non_utf8);
-    }
-
-    if detect_utf16_bom(&buf).is_some() {
-        return decode_text_buffer(&buf, file_path, RequestedEncoding::Auto, fatal_non_utf8);
-    }
-
-    if is_likely_binary(&buf) {
-        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
-    }
-
-    if has_utf8_bom(&buf) {
-        if let Ok(s) = std::str::from_utf8(&buf[3..]) {
-            return Ok(DecodedText {
-                encoding: DetectedEncoding::Utf8,
-                has_bom: true,
-                raw_content: s.to_string(),
-            });
-        }
-        return match decode_text_buffer(&buf, file_path, RequestedEncoding::Gb18030, true) {
-            Ok(decoded) => Ok(decoded),
-            Err(TextEncodingError::BinaryFile(p)) => Err(TextEncodingError::BinaryFile(p)),
-            Err(_) => {
-                if fatal_non_utf8 {
-                    Err(TextEncodingError::Encoding(format!(
-                        "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
-                    )))
-                } else {
-                    Ok(DecodedText {
-                        encoding: DetectedEncoding::Utf8,
-                        has_bom: false,
-                        raw_content: String::from_utf8_lossy(&buf[3..]).into_owned(),
-                    })
-                }
-            }
-        };
-    }
-
-    match String::from_utf8(buf) {
-        Ok(raw_content) => Ok(DecodedText {
-            encoding: DetectedEncoding::Utf8,
-            has_bom: false,
-            raw_content,
-        }),
-        Err(err) => {
-            let raw = err.into_bytes();
-            match decode_text_buffer(&raw, file_path, RequestedEncoding::Gb18030, true) {
-                Ok(decoded) => Ok(decoded),
-                Err(TextEncodingError::BinaryFile(p)) => Err(TextEncodingError::BinaryFile(p)),
-                Err(_) => {
-                    if fatal_non_utf8 {
-                        Err(TextEncodingError::Encoding(format!(
-                            "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
-                        )))
-                    } else {
-                        Ok(DecodedText {
-                            encoding: DetectedEncoding::Utf8,
-                            has_bom: false,
-                            raw_content: String::from_utf8_lossy(&raw).into_owned(),
-                        })
-                    }
-                }
-            }
-        }
-    }
+    decode_text_vec_core(buf, file_path, requested, true, fatal_non_utf8).map(|(d, _)| d)
 }
 
 pub fn read_text_file(
@@ -453,13 +452,13 @@ pub fn read_text_file(
     decode_text_vec(buf, &path.display().to_string(), requested, fatal_non_utf8)
 }
 
-enum BoundedBytesRead {
+pub(crate) enum BoundedBytesRead {
     Ok(Vec<u8>),
     TooLarge(u64),
     NotRegularFile,
 }
 
-fn read_file_bytes_bounded(
+pub(crate) fn read_file_bytes_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> Result<BoundedBytesRead, TextEncodingError> {
@@ -504,6 +503,29 @@ fn read_file_bytes_bounded(
     Ok(BoundedBytesRead::Ok(buf))
 }
 
+fn read_text_file_bounded_inner(
+    path: &Path,
+    max_bytes: u64,
+    requested: RequestedEncoding,
+    auto_gb_fallback: bool,
+    fatal_non_utf8: bool,
+) -> Result<BoundedTextRead, TextEncodingError> {
+    match read_file_bytes_bounded(path, max_bytes)? {
+        BoundedBytesRead::Ok(buf) => {
+            let (decoded, _) = decode_text_vec_core(
+                buf,
+                &path.display().to_string(),
+                requested,
+                auto_gb_fallback,
+                fatal_non_utf8,
+            )?;
+            Ok(BoundedTextRead::Ok(decoded))
+        }
+        BoundedBytesRead::TooLarge(len) => Ok(BoundedTextRead::TooLarge(len)),
+        BoundedBytesRead::NotRegularFile => Ok(BoundedTextRead::NotRegularFile),
+    }
+}
+
 /// Opens `path` once, checks regular-file type and byte limit on the open handle,
 /// and decodes without a separate `stat` round-trip.
 pub fn read_text_file_bounded(
@@ -512,15 +534,7 @@ pub fn read_text_file_bounded(
     requested: RequestedEncoding,
     fatal_non_utf8: bool,
 ) -> Result<BoundedTextRead, TextEncodingError> {
-    match read_file_bytes_bounded(path, max_bytes)? {
-        BoundedBytesRead::Ok(buf) => {
-            let decoded =
-                decode_text_vec(buf, &path.display().to_string(), requested, fatal_non_utf8)?;
-            Ok(BoundedTextRead::Ok(decoded))
-        }
-        BoundedBytesRead::TooLarge(len) => Ok(BoundedTextRead::TooLarge(len)),
-        BoundedBytesRead::NotRegularFile => Ok(BoundedTextRead::NotRegularFile),
-    }
+    read_text_file_bounded_inner(path, max_bytes, requested, false, fatal_non_utf8)
 }
 
 /// Opens `path` once, checks regular-file type and byte limit on the open handle, and decodes
@@ -531,19 +545,7 @@ pub fn read_text_file_bounded_auto_gb(
     requested: RequestedEncoding,
     fatal_non_utf8: bool,
 ) -> Result<BoundedTextRead, TextEncodingError> {
-    match read_file_bytes_bounded(path, max_bytes)? {
-        BoundedBytesRead::Ok(buf) => {
-            let decoded = decode_text_vec_with_gb_fallback(
-                buf,
-                &path.display().to_string(),
-                requested,
-                fatal_non_utf8,
-            )?;
-            Ok(BoundedTextRead::Ok(decoded))
-        }
-        BoundedBytesRead::TooLarge(len) => Ok(BoundedTextRead::TooLarge(len)),
-        BoundedBytesRead::NotRegularFile => Ok(BoundedTextRead::NotRegularFile),
-    }
+    read_text_file_bounded_inner(path, max_bytes, requested, true, fatal_non_utf8)
 }
 
 pub fn detect_eol_info(raw_content: &str) -> EolInfo {

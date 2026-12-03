@@ -5,15 +5,15 @@
 //! repos, or repos exceeding the 256 MiB engine cap) returns `None` and transparently falls
 //! back to the Phase 2 parallel disk scanner with zero behavioral change.
 
-use super::discover::{TargetFile, map_walked_display_path};
+use super::discover::{TargetFile, map_walked_display_path, matches_text_file};
 use super::engine::{
-    FileScanOutcome, QueryAccumulator, SCAN_BATCH_SIZE, ScanContext, scan_decoded_content,
-    with_pooled_searcher,
+    CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
+    QueryAccumulator, SCAN_BATCH_SIZE, ScanContext, scan_decoded_content, with_pooled_searcher,
 };
 use super::glob::{GlobFinalizeParams, finalize_glob_walk_output};
 use super::glob_filter::{
     ParsedGlobFilter, build_glob_path_mismatch_hint, parse_glob_filter, parse_glob_filter_for_kind,
-    resolve_unignored_dirs, should_skip_lockfile,
+    resolve_unignored_dirs,
 };
 use super::matcher::{FileTypeMatcher, compile_matcher};
 use super::walk::{WalkResult, explicit_path_penetrates_ignored};
@@ -35,9 +35,6 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-const INDEXED_PROBE_MAX_FILES: usize = 2_000;
-const INDEXED_PROBE_TIMEOUT_MS: u64 = 400;
 
 /// Computes the repo-relative POSIX prefix of `search_root` inside `repo_root` (`""` if identical).
 /// Returns `None` if `search_root` lies outside `repo_root` or traverses any hidden (`.foo`) or
@@ -81,6 +78,36 @@ fn can_use_repo_index(
         return None;
     }
     eligible_repo_sub_prefix(repo_root, search_root)
+}
+
+fn resolve_indexed_repo(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    filters: &[Option<&ParsedGlobFilter>],
+    engine: &WorkspaceEngine,
+    pre_synced_repo: Option<&Arc<RepoHandle>>,
+    want_content: bool,
+) -> Option<(Arc<RepoHandle>, String)> {
+    let tracked_root = match pre_synced_repo {
+        Some(r) => r.root().to_path_buf(),
+        None => engine.resolve_tracked_root(search_root),
+    };
+    let sub_prefix = can_use_repo_index(query, search_root, base_cwd, &tracked_root, filters)?;
+    let repo = match pre_synced_repo {
+        Some(r) => Arc::clone(r),
+        None => {
+            let r = engine.get_or_create_repo(search_root);
+            r.sync_if_needed(want_content);
+            r
+        }
+    };
+    let sub_prefix = if repo.root() == tracked_root.as_path() {
+        sub_prefix
+    } else {
+        eligible_repo_sub_prefix(repo.root(), search_root)?
+    };
+    Some((repo, sub_prefix))
 }
 
 /// Checks whether a non-empty `sub_prefix` is tracked in `state.dirs` (sorted by `cmp_dfs_posix`).
@@ -146,32 +173,15 @@ pub(crate) fn try_run_indexed_glob(
             Err(e) => return Some(Err(e)),
         };
 
-    let tracked_root = match pre_synced_repo {
-        Some(r) => r.root().to_path_buf(),
-        None => engine.resolve_tracked_root(search_root),
-    };
-    let sub_prefix = can_use_repo_index(
+    let (repo, sub_prefix) = resolve_indexed_repo(
         query,
         search_root,
         base_cwd,
-        &tracked_root,
         &[Some(&pattern_filter), extra_glob_filter.as_ref()],
+        engine,
+        pre_synced_repo,
+        false,
     )?;
-
-    let repo = match pre_synced_repo {
-        Some(r) => Arc::clone(r),
-        None => {
-            let r = engine.get_or_create_repo(search_root);
-            r.sync_if_needed(false);
-            r
-        }
-    };
-
-    let sub_prefix = if repo.root() == tracked_root.as_path() {
-        sub_prefix
-    } else {
-        eligible_repo_sub_prefix(repo.root(), search_root)?
-    };
     let state = repo.read_state();
     if !state.initialized
         || state.has_symlinks
@@ -216,32 +226,28 @@ pub(crate) fn try_run_indexed_glob(
             (Some(_), None) => false,
             (None, None) => break,
         };
-        if take_dir {
+        let (raw_rel, is_dir) = if take_dir {
             let d = &state.dirs[di];
             di += 1;
-            let Some(rel_sub) = strip_sub_prefix(&d.rel_posix, &sub_prefix) else {
-                continue;
-            };
-            if matches_entry(rel_sub, true) {
-                if matched.len() >= scan_limit {
-                    truncated = true;
-                    break;
-                }
-                matched.push(format!("{rel_sub}/"));
-            }
+            (d.rel_posix.as_str(), true)
         } else {
             let f = &state.files[fi];
             fi += 1;
-            let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
-                continue;
-            };
-            if matches_entry(rel_sub, false) {
-                if matched.len() >= scan_limit {
-                    truncated = true;
-                    break;
-                }
-                matched.push(rel_sub.to_string());
+            (f.rel_posix.as_str(), false)
+        };
+        let Some(rel_sub) = strip_sub_prefix(raw_rel, &sub_prefix) else {
+            continue;
+        };
+        if matches_entry(rel_sub, is_dir) {
+            if matched.len() >= scan_limit {
+                truncated = true;
+                break;
             }
+            matched.push(if is_dir {
+                format!("{rel_sub}/")
+            } else {
+                rel_sub.to_string()
+            });
         }
     }
 
@@ -320,37 +326,19 @@ pub(crate) fn try_run_indexed_text_or_regex(
         Err(e) => return Some(Err(e)),
     };
 
-    let tracked_root = match pre_synced_repo {
-        Some(r) => r.root().to_path_buf(),
-        None => engine.resolve_tracked_root(search_root),
-    };
-    let sub_prefix = can_use_repo_index(
-        query,
-        search_root,
-        base_cwd,
-        &tracked_root,
-        &[glob_filter.as_ref()],
-    )?;
-
     let compiled = match compile_matcher(query) {
         Ok(c) => c,
         Err(e) => return Some(Err(e)),
     };
-
-    let repo = match pre_synced_repo {
-        Some(r) => Arc::clone(r),
-        None => {
-            let r = engine.get_or_create_repo(search_root);
-            r.sync_if_needed(true);
-            r
-        }
-    };
-
-    let sub_prefix = if repo.root() == tracked_root.as_path() {
-        sub_prefix
-    } else {
-        eligible_repo_sub_prefix(repo.root(), search_root)?
-    };
+    let (repo, sub_prefix) = resolve_indexed_repo(
+        query,
+        search_root,
+        base_cwd,
+        &[glob_filter.as_ref()],
+        engine,
+        pre_synced_repo,
+        true,
+    )?;
     let state = repo.read_state();
     if !state.initialized
         || state.has_symlinks
@@ -368,19 +356,15 @@ pub(crate) fn try_run_indexed_text_or_regex(
     let rel_prefix_non_empty = rel_prefix.as_deref().filter(|p| !p.is_empty());
 
     let matches_path_filters = |rel_sub: &str| -> bool {
-        if should_skip_lockfile(query, rel_sub) {
-            return false;
-        }
-        if !within_max_depth(rel_sub, query.max_depth) {
-            return false;
-        }
-        if !type_matcher.matches(rel_sub) {
-            return false;
-        }
-        let display_rel = rel_prefix_non_empty.map(|prefix| format!("{prefix}/{rel_sub}"));
-        glob_filter
-            .as_ref()
-            .is_none_or(|gf| gf.matches_paths(rel_sub, display_rel.as_deref(), false))
+        within_max_depth(rel_sub, query.max_depth)
+            && matches_text_file(
+                query,
+                &type_matcher,
+                glob_filter.as_ref(),
+                rel_prefix_non_empty,
+                rel_sub,
+                false,
+            )
     };
 
     // Prune candidate file indices using the sound 3-byte trigram inverted index.
@@ -578,82 +562,56 @@ pub(crate) fn try_run_indexed_text_or_regex(
     // When AST filters are active, align chunk boundaries with the full-repo `SCAN_BATCH_SIZE`
     // bucket (`repo_idx / 64`) so `maxResults` truncation & omitted-file counts match `engine.rs`
     // byte-for-byte without parsing hundreds of extra files past the match cap.
-    if has_ast_filters && query.sort_by != SortBy::Mtime {
-        let mut cursor = 0usize;
-        while cursor < targets.len() {
-            if acc.truncated {
-                acc.next_unscanned_offset = cursor;
-                break;
-            }
-            if budget.is_expired() {
-                acc.next_unscanned_offset = cursor;
-                acc.scan_timed_out = true;
-                acc.truncated = true;
-                break;
-            }
-            let bucket = targets[cursor].repo_idx / SCAN_BATCH_SIZE;
-            let mut end = cursor + 1;
-            while end < targets.len() && targets[end].repo_idx / SCAN_BATCH_SIZE == bucket {
-                end += 1;
-            }
-            let chunk = &targets[cursor..end];
-            let outcomes: Vec<FileScanOutcome> = if chunk.len() >= 4 {
-                chunk.par_iter().map(|c| scan_one(c, &ctx)).collect()
-            } else {
-                chunk.iter().map(|c| scan_one(c, &ctx)).collect()
-            };
-            for outcome in outcomes {
-                if acc.fold_outcome(outcome, end) {
-                    break;
-                }
-            }
-            cursor = end;
+    let bucketed_ast = has_ast_filters && query.sort_by != SortBy::Mtime;
+    let mut cursor = 0usize;
+    while cursor < targets.len() {
+        if acc.truncated {
+            acc.next_unscanned_offset = cursor;
+            break;
         }
-    } else {
-        let use_parallel = targets.len() >= 16;
-        let mut chunk_start = 0usize;
-        let chunk_size = if use_parallel {
-            SCAN_BATCH_SIZE
+        if budget.is_expired() {
+            acc.next_unscanned_offset = cursor;
+            acc.scan_timed_out = true;
+            acc.truncated = true;
+            break;
+        }
+        let end = if bucketed_ast {
+            let bucket = targets[cursor].repo_idx / SCAN_BATCH_SIZE;
+            let mut e = cursor + 1;
+            while e < targets.len() && targets[e].repo_idx / SCAN_BATCH_SIZE == bucket {
+                e += 1;
+            }
+            e
+        } else if targets.len() >= 16 {
+            (cursor + SCAN_BATCH_SIZE).min(targets.len())
         } else {
-            targets.len().max(1)
+            targets.len()
         };
-
-        while chunk_start < targets.len() {
-            if acc.truncated {
-                acc.next_unscanned_offset = chunk_start;
+        let chunk = &targets[cursor..end];
+        let use_par = if bucketed_ast {
+            chunk.len() >= 4
+        } else {
+            targets.len() >= 16
+        };
+        let outcomes: Vec<FileScanOutcome> = if use_par {
+            chunk.par_iter().map(|c| scan_one(c, &ctx)).collect()
+        } else {
+            chunk.iter().map(|c| scan_one(c, &ctx)).collect()
+        };
+        let mut broke_on_timeout = false;
+        for outcome in outcomes {
+            if acc.fold_outcome(outcome, end) {
+                broke_on_timeout = true;
                 break;
             }
-            if budget.is_expired() {
-                acc.next_unscanned_offset = chunk_start;
-                acc.scan_timed_out = true;
-                acc.truncated = true;
-                break;
-            }
-            let chunk_end = (chunk_start + chunk_size).min(targets.len());
-            let chunk = &targets[chunk_start..chunk_end];
-
-            let outcomes: Vec<FileScanOutcome> = if use_parallel {
-                chunk.par_iter().map(|c| scan_one(c, &ctx)).collect()
-            } else {
-                chunk.iter().map(|c| scan_one(c, &ctx)).collect()
-            };
-
-            let mut broke_on_timeout = false;
-            for outcome in outcomes {
-                if acc.fold_outcome(outcome, chunk_end) {
-                    broke_on_timeout = true;
-                    break;
-                }
-            }
-            chunk_start = chunk_end;
-
-            if broke_on_timeout {
-                break;
-            }
+        }
+        cursor = end;
+        if broke_on_timeout {
+            break;
         }
     }
 
-    // Match `engine.rs:483-499` exactly: skip omitted-file probe when `has_ast_filters` is active
+    // Match `engine.rs` exactly: skip omitted-file probe when `has_ast_filters` is active
     // (avoiding Tree-sitter parsing on omitted files), otherwise probe remaining candidates in RAM.
     if !acc.summary_like && acc.truncated && !acc.scan_timed_out {
         let remaining = targets.get(acc.next_unscanned_offset..).unwrap_or(&[]);
@@ -661,22 +619,16 @@ pub(crate) fn try_run_indexed_text_or_regex(
             if acc.has_ast_filters {
                 acc.probe_incomplete = true;
             } else {
-                let probe_end = remaining.len().min(INDEXED_PROBE_MAX_FILES);
+                let probe_end = remaining.len().min(CONTENT_OMITTED_PROBE_MAX_FILES);
                 if probe_end < remaining.len() {
                     acc.probe_incomplete = true;
                 }
                 let probe_deadline = budget
                     .deadline
-                    .min(Instant::now() + Duration::from_millis(INDEXED_PROBE_TIMEOUT_MS));
+                    .min(Instant::now() + Duration::from_millis(CONTENT_OMITTED_PROBE_TIMEOUT_MS));
                 let mut probe_budget = *budget;
                 probe_budget.deadline = probe_deadline;
-                let probe_ctx = ScanContext {
-                    probe_files_only: true,
-                    collect_lines: false,
-                    keep_summary_lines: false,
-                    budget: &probe_budget,
-                    ..ctx
-                };
+                let probe_ctx = ctx.for_probe(&probe_budget);
                 let probe_slice = &remaining[..probe_end];
                 let probe_outcomes: Vec<FileScanOutcome> = if probe_slice.len() >= 16 {
                     probe_slice

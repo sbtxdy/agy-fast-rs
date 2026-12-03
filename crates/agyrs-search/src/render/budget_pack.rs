@@ -9,8 +9,8 @@ use super::locator::{
     format_file_locator,
 };
 use super::summary::{
-    format_incomplete_scan_banner, resolve_base_display, resolve_skip_note_suffix,
-    summarize_omitted_dirs_for_base,
+    SCAN_BUDGET_REACHED_CLAUSE, format_incomplete_scan_banner, resolve_base_display,
+    resolve_skip_note_suffix, summarize_omitted_dirs_for_base,
 };
 use crate::parse::types::{ContentSectionData, SearchLine, TextCost, measure_cost};
 
@@ -29,6 +29,13 @@ struct BudgetedFileState<'a> {
     shown_matches: usize,
 }
 
+impl BudgetedFileState<'_> {
+    fn first_match_cost(&self) -> TextCost {
+        let marker = measure_cost(&file_omission_marker(self.match_entries.len() - 1));
+        self.header_cost + self.match_entries[0].cost + marker
+    }
+}
+
 struct BudgetPack<'a> {
     states: Vec<BudgetedFileState<'a>>,
     actual_total_matches: usize,
@@ -41,8 +48,7 @@ struct BudgetPack<'a> {
     char_budget: usize,
     byte_budget: usize,
     max_line_chars: usize,
-    used_chars: usize,
-    used_bytes: usize,
+    used: TextCost,
     shown_matches: usize,
     shown_files: usize,
 }
@@ -70,28 +76,19 @@ impl<'a> BudgetPack<'a> {
 
     fn cover_files_phase(&mut self, header_cost: TextCost) -> bool {
         let total_files = self.states.len();
-        let mut all_chars = header_cost.chars;
-        let mut all_bytes = header_cost.bytes;
-        for st in &self.states {
-            let first = &st.match_entries[0];
-            let marker = measure_cost(&file_omission_marker(st.match_entries.len() - 1));
-            all_chars += st.header_cost.chars + first.cost.chars + marker.chars;
-            all_bytes += st.header_cost.bytes + first.cost.bytes + marker.bytes;
-        }
+        let all_cost = self
+            .states
+            .iter()
+            .fold(header_cost, |acc, st| acc + st.first_match_cost());
         let all_notice = self.notice_cost(
             total_files,
             total_files,
             total_files == self.actual_total_matches,
         );
-        if all_chars + all_notice.chars <= self.char_budget
-            && all_bytes + all_notice.bytes <= self.byte_budget
-        {
+        if (all_cost + all_notice).fits(self.char_budget, self.byte_budget) {
             for st in &mut self.states {
-                let first = &st.match_entries[0];
-                let marker = measure_cost(&file_omission_marker(st.match_entries.len() - 1));
                 st.shown_matches = 1;
-                self.used_chars += st.header_cost.chars + first.cost.chars + marker.chars;
-                self.used_bytes += st.header_cost.bytes + first.cost.bytes + marker.bytes;
+                self.used += st.first_match_cost();
                 self.shown_matches += 1;
                 self.shown_files += 1;
             }
@@ -116,64 +113,42 @@ impl<'a> BudgetPack<'a> {
         let body_bytes = self
             .byte_budget
             .saturating_sub(header_cost.bytes + worst_notice.bytes);
-        let target_omitted_chars = if total_files > 1 {
-            min_omitted.chars.max((body_chars / 4).min(220))
+        let target_omitted = if total_files > 1 {
+            TextCost {
+                chars: min_omitted.chars.max((body_chars / 4).min(220)),
+                bytes: min_omitted.bytes.max((body_bytes / 4).min(220)),
+            }
         } else {
-            0
-        };
-        let target_omitted_bytes = if total_files > 1 {
-            min_omitted.bytes.max((body_bytes / 4).min(220))
-        } else {
-            0
+            TextCost::default()
         };
 
         for idx in 0..total_files {
-            if self.try_add_first_match(
-                idx,
-                worst_notice,
-                target_omitted_chars,
-                target_omitted_bytes,
-            ) {
+            if self.try_add_first_match(idx, worst_notice, target_omitted) {
                 continue;
             }
             if self.shown_files == 0 {
-                if self.try_add_first_match(idx, worst_notice, min_omitted.chars, min_omitted.bytes)
-                {
+                if self.try_add_first_match(idx, worst_notice, min_omitted) {
                     break;
                 }
                 let st = &mut self.states[idx];
                 let marker = measure_cost(&file_omission_marker(st.match_entries.len() - 1));
-                let avail_chars = self.char_budget.saturating_sub(
-                    self.used_chars
-                        + st.header_cost.chars
-                        + marker.chars
-                        + worst_notice.chars
-                        + min_omitted.chars
-                        + 1,
-                );
-                let avail_bytes = self.byte_budget.saturating_sub(
-                    self.used_bytes
-                        + st.header_cost.bytes
-                        + marker.bytes
-                        + worst_notice.bytes
-                        + min_omitted.bytes
-                        + 1,
-                );
+                let fixed = self.used
+                    + st.header_cost
+                    + marker
+                    + worst_notice
+                    + min_omitted
+                    + TextCost { chars: 1, bytes: 1 };
                 if let Some(shrunk) = fit_shrunk_match_line(
                     st.first_match_line,
-                    avail_chars,
-                    avail_bytes,
+                    self.char_budget.saturating_sub(fixed.chars),
+                    self.byte_budget.saturating_sub(fixed.bytes),
                     self.max_line_chars,
                 ) {
-                    let shrunk_cost = TextCost {
-                        chars: 1 + shrunk.chars().count(),
-                        bytes: 1 + shrunk.len(),
-                    };
+                    let shrunk_cost = TextCost::line(&shrunk);
                     st.match_entries[0].formatted = shrunk;
                     st.match_entries[0].cost = shrunk_cost;
                     st.shown_matches = 1;
-                    self.used_chars += st.header_cost.chars + shrunk_cost.chars + marker.chars;
-                    self.used_bytes += st.header_cost.bytes + shrunk_cost.bytes + marker.bytes;
+                    self.used += st.header_cost + shrunk_cost + marker;
                     self.shown_matches += 1;
                     self.shown_files += 1;
                 }
@@ -187,20 +162,12 @@ impl<'a> BudgetPack<'a> {
         &mut self,
         idx: usize,
         worst_notice: TextCost,
-        reserve_chars: usize,
-        reserve_bytes: usize,
+        reserve: TextCost,
     ) -> bool {
-        let st = &mut self.states[idx];
-        let first = &st.match_entries[0];
-        let marker = measure_cost(&file_omission_marker(st.match_entries.len() - 1));
-        let add_chars = st.header_cost.chars + first.cost.chars + marker.chars;
-        let add_bytes = st.header_cost.bytes + first.cost.bytes + marker.bytes;
-        if self.used_chars + add_chars + worst_notice.chars + reserve_chars <= self.char_budget
-            && self.used_bytes + add_bytes + worst_notice.bytes + reserve_bytes <= self.byte_budget
-        {
-            st.shown_matches = 1;
-            self.used_chars += add_chars;
-            self.used_bytes += add_bytes;
+        let add = self.states[idx].first_match_cost();
+        if (self.used + add + worst_notice + reserve).fits(self.char_budget, self.byte_budget) {
+            self.states[idx].shown_matches = 1;
+            self.used += add;
             self.shown_matches += 1;
             self.shown_files += 1;
             true
@@ -230,22 +197,21 @@ impl<'a> BudgetPack<'a> {
                 let next_marker = measure_cost(&file_omission_marker(
                     st.match_entries.len() - (st.shown_matches + 1),
                 ));
-                let next_used_chars = (self.used_chars + entry_cost.chars + next_marker.chars)
-                    .saturating_sub(prev_marker.chars);
-                let next_used_bytes = (self.used_bytes + entry_cost.bytes + next_marker.bytes)
-                    .saturating_sub(prev_marker.bytes);
+                let next_used = TextCost {
+                    chars: (self.used.chars + entry_cost.chars + next_marker.chars)
+                        .saturating_sub(prev_marker.chars),
+                    bytes: (self.used.bytes + entry_cost.bytes + next_marker.bytes)
+                        .saturating_sub(prev_marker.bytes),
+                };
                 let next_shown = self.shown_matches + 1;
                 let next_notice = self.notice_cost(
                     next_shown,
                     self.shown_files,
                     next_shown == self.actual_total_matches,
                 );
-                if next_used_chars + next_notice.chars <= self.char_budget
-                    && next_used_bytes + next_notice.bytes <= self.byte_budget
-                {
+                if (next_used + next_notice).fits(self.char_budget, self.byte_budget) {
                     self.states[f].shown_matches += 1;
-                    self.used_chars = next_used_chars;
-                    self.used_bytes = next_used_bytes;
+                    self.used = next_used;
                     self.shown_matches = next_shown;
                     progressed = true;
                 } else {
@@ -297,10 +263,7 @@ pub fn format_budgeted_content_section(
                 continue;
             }
             let formatted = format_annotated_line(l, data.max_line_chars);
-            let cost = TextCost {
-                chars: 1 + formatted.chars().count(),
-                bytes: 1 + formatted.len(),
-            };
+            let cost = TextCost::line(&formatted);
             if first_match_line.is_none() {
                 first_match_line = Some(l);
             }
@@ -314,10 +277,7 @@ pub fn format_budgeted_content_section(
             states.push(BudgetedFileState {
                 file: display_file,
                 raw_file: fm.file.as_str(),
-                header_cost: TextCost {
-                    chars: 1 + display_file.chars().count(),
-                    bytes: 1 + display_file.len(),
-                },
+                header_cost: TextCost::line(display_file),
                 match_entries,
                 first_match_line: first_line,
                 shown_matches: 0,
@@ -368,8 +328,7 @@ pub fn format_budgeted_content_section(
         char_budget: inner_char_budget,
         byte_budget: inner_byte_budget,
         max_line_chars: data.max_line_chars,
-        used_chars: header_cost.chars,
-        used_bytes: header_cost.bytes,
+        used: header_cost,
         shown_matches: 0,
         shown_files: 0,
     };
@@ -451,7 +410,7 @@ pub fn format_budgeted_content_section(
             })
         } else if res.truncated {
             let budget_part = if res.budget_exceeded {
-                "; scan budget reached — narrow 'path' or 'glob'"
+                SCAN_BUDGET_REACHED_CLAUSE
             } else {
                 ""
             };
@@ -488,10 +447,7 @@ pub fn format_budgeted_content_section(
                 continue;
             }
             let cand = build_trunc_with_clause(&clause);
-            let cost = measure_cost(&cand);
-            if body_cost.chars + cost.chars <= inner_char_budget
-                && body_cost.bytes + cost.bytes <= inner_byte_budget
-            {
+            if (body_cost + measure_cost(&cand)).fits(inner_char_budget, inner_byte_budget) {
                 chosen = Some(cand);
                 break;
             }

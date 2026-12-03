@@ -27,9 +27,25 @@ use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
+const VALIDATION_FAILED_HEADING: &str = "Validation failed (0 files modified) [effects: none]:";
+
 pub(crate) fn example_error_result(message: &str, max_bytes: usize) -> ToolOutput {
     clamp_output_to_bytes(
         ToolOutput::err(with_validation_example(message, EXAMPLE_APPLY_EDITS)),
+        max_bytes,
+    )
+}
+
+fn validation_example_err(detail: &str, max_bytes: usize) -> ToolOutput {
+    example_error_result(
+        &format!("{VALIDATION_FAILED_HEADING}\n- {detail}"),
+        max_bytes,
+    )
+}
+
+fn validation_plain_err(detail: &str, max_bytes: usize) -> ToolOutput {
+    clamp_output_to_bytes(
+        ToolOutput::err(format!("{VALIDATION_FAILED_HEADING}\n- {detail}")),
         max_bytes,
     )
 }
@@ -52,15 +68,12 @@ pub(crate) fn parse_bool_field(
 fn format_validation_errors_with_example(errors: &[String], max_bytes: usize) -> ToolOutput {
     let example_suffix = format!("\nExample: {EXAMPLE_APPLY_EDITS}");
     let body_budget = max_bytes.saturating_sub(example_suffix.len());
-    let formatted = format_error_bullets_within_bytes(
-        "Validation failed (0 files modified) [effects: none]:",
-        errors,
-        body_budget,
-    );
+    let formatted =
+        format_error_bullets_within_bytes(VALIDATION_FAILED_HEADING, errors, body_budget);
     example_error_result(&formatted, max_bytes)
 }
 
-fn parse_positive_u64(val: &Value, field: &str) -> Result<u64, String> {
+pub(crate) fn parse_positive_u64(val: &Value, field: &str) -> Result<u64, String> {
     if let Value::Number(n) = val {
         if let Some(u) = n.as_u64()
             && u >= 1
@@ -153,13 +166,7 @@ fn validate_top_level_options(
         },
     };
     if !errors.is_empty() {
-        return Err(example_error_result(
-            &format!(
-                "Validation failed (0 files modified) [effects: none]:\n- {}",
-                errors.join("\n- ")
-            ),
-            max_bytes,
-        ));
+        return Err(validation_example_err(&errors.join("\n- "), max_bytes));
     }
     Ok(TopLevelOptions {
         dry_run,
@@ -172,19 +179,23 @@ fn validate_top_level_options(
     })
 }
 
-fn parse_top_verify_cwd(
-    obj: &Map<String, Value>,
+fn parse_opt_non_empty_cwd(
+    map: &Map<String, Value>,
+    key: &str,
+    label: &str,
     max_bytes: usize,
 ) -> Result<Option<String>, ToolOutput> {
-    match obj.get("verifyCwd") {
+    match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-        Some(Value::String(_)) => Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- 'verifyCwd' must be a non-empty string (omit or pass null to use workspace cwd).",
+        Some(Value::String(_)) => Err(validation_example_err(
+            &format!(
+                "'{label}' must be a non-empty string (omit or pass null to use workspace cwd)."
+            ),
             max_bytes,
         )),
-        Some(_) => Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- 'verifyCwd' must be a non-empty string.",
+        Some(_) => Err(validation_example_err(
+            &format!("'{label}' must be a non-empty string."),
             max_bytes,
         )),
     }
@@ -194,12 +205,12 @@ fn parse_verify_spec_json(
     obj: &Map<String, Value>,
     max_bytes: usize,
 ) -> Result<Option<VerifySpec>, ToolOutput> {
-    let top_verify_cwd = parse_top_verify_cwd(obj, max_bytes)?;
+    let top_verify_cwd = parse_opt_non_empty_cwd(obj, "verifyCwd", "verifyCwd", max_bytes)?;
     let parsed = match obj.get("verify") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.trim().is_empty() => {
-            return Err(example_error_result(
-                "Validation failed (0 files modified) [effects: none]:\n- 'verify' must be a non-empty command string (omit or pass null to skip).",
+            return Err(validation_example_err(
+                "'verify' must be a non-empty command string (omit or pass null to skip).",
                 max_bytes,
             ));
         }
@@ -216,41 +227,19 @@ fn parse_verify_spec_json(
             let cmd = match map.get("command") {
                 Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
                 _ => {
-                    return Err(example_error_result(
-                        "Validation failed (0 files modified) [effects: none]:\n- 'verify.command' must be a non-empty string.",
+                    return Err(validation_example_err(
+                        "'verify.command' must be a non-empty string.",
                         max_bytes,
                     ));
                 }
             };
-            let cwd = match map.get("cwd") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-                Some(Value::String(_)) => {
-                    return Err(example_error_result(
-                        "Validation failed (0 files modified) [effects: none]:\n- 'verify.cwd' must be a non-empty string (omit or pass null to use workspace cwd).",
-                        max_bytes,
-                    ));
-                }
-                Some(_) => {
-                    return Err(example_error_result(
-                        "Validation failed (0 files modified) [effects: none]:\n- 'verify.cwd' must be a non-empty string.",
-                        max_bytes,
-                    ));
-                }
-            };
+            let cwd = parse_opt_non_empty_cwd(map, "cwd", "verify.cwd", max_bytes)?;
             let timeout_sec = match map.get("timeoutSec") {
                 None | Some(Value::Null) => None,
-                Some(v) => match parse_positive_u64(v, "verify.timeoutSec") {
-                    Ok(secs) => Some(secs),
-                    Err(err) => {
-                        return Err(example_error_result(
-                            &format!(
-                                "Validation failed (0 files modified) [effects: none]:\n- {err}"
-                            ),
-                            max_bytes,
-                        ));
-                    }
-                },
+                Some(v) => Some(
+                    parse_positive_u64(v, "verify.timeoutSec")
+                        .map_err(|err| validation_example_err(&err, max_bytes))?,
+                ),
             };
             Some(VerifySpec {
                 command: cmd,
@@ -259,23 +248,23 @@ fn parse_verify_spec_json(
             })
         }
         Some(_) => {
-            return Err(example_error_result(
-                "Validation failed (0 files modified) [effects: none]:\n- 'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
+            return Err(validation_example_err(
+                "'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
                 max_bytes,
             ));
         }
     };
 
     match (parsed, top_verify_cwd) {
-        (None, Some(_)) => Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- 'verifyCwd' requires 'verify'.",
+        (None, Some(_)) => Err(validation_example_err(
+            "'verifyCwd' requires 'verify'.",
             max_bytes,
         )),
         (Some(mut spec), Some(top_cwd)) => {
             if let Some(ref nested_cwd) = spec.cwd {
                 if nested_cwd != &top_cwd {
-                    return Err(example_error_result(
-                        "Validation failed (0 files modified) [effects: none]:\n- Conflicting 'verifyCwd' and 'verify.cwd' values (omit legacy 'verify.cwd' or pass matching paths).",
+                    return Err(validation_example_err(
+                        "Conflicting 'verifyCwd' and 'verify.cwd' values (omit legacy 'verify.cwd' or pass matching paths).",
                         max_bytes,
                     ));
                 }
@@ -406,43 +395,35 @@ pub(crate) fn prepare_request_batch(
 
     if let Some(ref v) = request.verify {
         if v.command.trim().is_empty() {
-            return Err(example_error_result(
-                "Validation failed (0 files modified) [effects: none]:\n- 'verify.command' must be a non-empty string.",
+            return Err(validation_example_err(
+                "'verify.command' must be a non-empty string.",
                 max_bytes,
             ));
         }
         if let Some(ref raw_cwd) = v.cwd
             && raw_cwd.trim().is_empty()
         {
-            return Err(example_error_result(
-                "Validation failed (0 files modified) [effects: none]:\n- 'verify.cwd' must be a non-empty string (omit or pass null to use workspace cwd).",
+            return Err(validation_example_err(
+                "'verify.cwd' must be a non-empty string (omit or pass null to use workspace cwd).",
                 max_bytes,
             ));
         }
         if !request.dry_run
             && let Some(ref raw_cwd) = v.cwd
         {
-            let resolved = match resolve_checked_path(raw_cwd, &norm_base) {
-                Ok(p) => p,
-                Err(err) => {
-                    let scoped = err.replacen("Error: path ", "Error: 'verify.cwd' ", 1);
-                    return Err(clamp_output_to_bytes(
-                        ToolOutput::err(format!(
-                            "Validation failed (0 files modified) [effects: none]:\n- {scoped}"
-                        )),
-                        max_bytes,
-                    ));
-                }
-            };
+            let resolved = resolve_checked_path(raw_cwd, &norm_base).map_err(|err| {
+                let scoped = err.replacen("Error: path ", "Error: 'verify.cwd' ", 1);
+                validation_plain_err(&scoped, max_bytes)
+            })?;
             if !allow_outside_cwd {
                 if is_windows_unc_path(&resolved.to_string_lossy())
                     && !is_path_within_dir(&resolved, &norm_base)
                 {
                     let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-                    return Err(clamp_output_to_bytes(
-                        ToolOutput::err(format!(
-                            "Validation failed (0 files modified) [effects: none]:\n- Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}). Pass a directory inside 'cwd', or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-                        )),
+                    return Err(validation_plain_err(
+                        &format!(
+                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}). Pass a directory inside 'cwd', or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+                        ),
                         max_bytes,
                     ));
                 }
@@ -457,42 +438,34 @@ pub(crate) fn prepare_request_batch(
                         ""
                     };
                     let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-                    return Err(clamp_output_to_bytes(
-                        ToolOutput::err(format!(
-                            "Validation failed (0 files modified) [effects: none]:\n- Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}){via_symlink}. Pass a directory inside 'cwd', or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-                        )),
+                    return Err(validation_plain_err(
+                        &format!(
+                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}){via_symlink}. Pass a directory inside 'cwd', or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+                        ),
                         max_bytes,
                     ));
                 }
             }
             if let Err(err) = validate_existing_dir(&resolved, "verify.cwd") {
-                return Err(clamp_output_to_bytes(
-                    ToolOutput::err(format!(
-                        "Validation failed (0 files modified) [effects: none]:\n- {err}"
-                    )),
-                    max_bytes,
-                ));
+                return Err(validation_plain_err(&err, max_bytes));
             }
         }
     }
 
-    if request.verify_timeout_sec == Some(0) {
-        return Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- Invalid 'verifyTimeoutSec': 0 (must be an integer >= 1)",
-            max_bytes,
-        ));
-    }
-    if request.verify.as_ref().and_then(|v| v.timeout_sec) == Some(0) {
-        return Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- Invalid 'verify.timeoutSec': 0 (must be an integer >= 1)",
-            max_bytes,
-        ));
-    }
-    if request.max_verify_chars == Some(0) {
-        return Err(example_error_result(
-            "Validation failed (0 files modified) [effects: none]:\n- Invalid 'maxVerifyChars': 0 (must be an integer >= 1)",
-            max_bytes,
-        ));
+    for (zero_hit, field) in [
+        (request.verify_timeout_sec == Some(0), "verifyTimeoutSec"),
+        (
+            request.verify.as_ref().and_then(|v| v.timeout_sec) == Some(0),
+            "verify.timeoutSec",
+        ),
+        (request.max_verify_chars == Some(0), "maxVerifyChars"),
+    ] {
+        if zero_hit {
+            return Err(validation_example_err(
+                &format!("Invalid '{field}': 0 (must be an integer >= 1)"),
+                max_bytes,
+            ));
+        }
     }
 
     let call_budget = config.call_timeout_secs.max(1);

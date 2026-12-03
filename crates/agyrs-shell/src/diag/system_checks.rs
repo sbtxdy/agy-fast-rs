@@ -7,7 +7,7 @@ use crate::env::system_tool;
 use crate::output::{StreamEncoding, decode_bytes};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::preview::clip_utf16;
-use crate::shared::win_path::{collapse_windows_segments, split_windows_root};
+use crate::shared::win_path::collapse_windows_path;
 use crate::win32::{CREATE_NO_WINDOW, enumerate_tcp_listeners, query_file_locks};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -18,8 +18,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-const PORT_COMMAND_LINE_MAX_CHARS: usize = 256;
-const FILE_LOCK_COMMAND_LINE_MAX_CHARS: usize = 256;
+const DIAG_COMMAND_LINE_MAX_CHARS: usize = 256;
 const NETSH_TIMEOUT: Duration = Duration::from_millis(4_000);
 const MAX_PID_SUMMARY: usize = 16;
 
@@ -94,9 +93,7 @@ fn normalize_windows_file_path(raw: &str) -> PathBuf {
     if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
         return PathBuf::from(raw);
     }
-    let slashed = raw.replace('/', "\\");
-    let (root, tail, rooted) = split_windows_root(&slashed);
-    let collapsed = collapse_windows_segments(tail, rooted);
+    let (root, collapsed) = collapse_windows_path(raw);
     PathBuf::from(format!("{root}{collapsed}"))
 }
 
@@ -322,7 +319,7 @@ async fn query_tcp_listeners(
             port: row.port,
             process_name: (!row.name.is_empty()).then_some(row.name),
             executable: (!row.image_path.is_empty()).then_some(row.image_path),
-            command_line: sanitize_command_line(&row.command_line, PORT_COMMAND_LINE_MAX_CHARS),
+            command_line: sanitize_command_line(&row.command_line, DIAG_COMMAND_LINE_MAX_CHARS),
         })
         .collect();
     Ok(Ok(listeners))
@@ -561,7 +558,7 @@ pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> File
                     process_name: (!o.name.is_empty()).then_some(o.name),
                     command_line: sanitize_command_line(
                         &o.command_line,
-                        FILE_LOCK_COMMAND_LINE_MAX_CHARS,
+                        DIAG_COMMAND_LINE_MAX_CHARS,
                     ),
                 })
                 .collect();

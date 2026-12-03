@@ -2,7 +2,6 @@
 //! `roots/list` resolver, rate-limited progress heartbeats, and `agyrs-shell-guide` prompt.
 
 mod progress;
-mod protocol;
 mod resources;
 mod responses;
 mod schemas;
@@ -11,13 +10,13 @@ mod stdio;
 mod workspace;
 mod workspace_roots;
 
-pub use progress::{McpHeartbeat, NotificationSink};
-pub use protocol::{
+pub use agyrs_core::mcp_proto::{
     ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
-    JSONRPC_RESOURCE_NOT_FOUND, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION, McpHandler,
+    JSONRPC_RESOURCE_NOT_FOUND, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION, McpHandler, NotificationSink,
     PROTOCOL_VERSION_2026, PeerDriver, PeerHandle, RequestContext, RequestIdKey, RpcClientError,
     RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
 };
+pub use progress::McpHeartbeat;
 pub use responses::{compact_text_budget, tool_error_json, tool_invalid_params, tool_ok_json};
 pub use schemas::{tool_definition_by_name, tool_definitions, tool_definitions_for};
 pub use server::{McpSession, McpSessionConfig};

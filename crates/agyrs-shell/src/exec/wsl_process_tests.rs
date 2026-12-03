@@ -45,8 +45,7 @@ impl WslScopeControl {
 
 #[cfg(windows)]
 fn system_exe(name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(root).join("System32").join(name)
+    crate::env::system_tool(&[name])
 }
 
 #[cfg(windows)]

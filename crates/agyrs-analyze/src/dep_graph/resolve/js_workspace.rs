@@ -1,8 +1,8 @@
 //! JS/TS monorepo workspace discovery (`package.json` `workspaces` and `pnpm-workspace.yaml`)
 //! and bare/subpath workspace package import resolution.
 
-use super::{ImportResolver, MAX_CONFIG_BYTES, WildcardPattern, push_unique_str};
-use crate::workspace_io::read_bounded_text;
+use super::{ImportResolver, MAX_CONFIG_BYTES, WildcardPattern};
+use crate::workspace_io::{push_unique_str, read_bounded_text};
 use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, join_posix, normalize_rel_posix};
 use agyrs_core::toml::strip_toml_comment;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
@@ -138,16 +138,13 @@ fn expand_workspace_patterns(root: &Path, raw_patterns: &[String]) -> BTreeSet<S
     let mut excludes = Vec::new();
     for raw in raw_patterns {
         let trimmed = raw.trim();
-        if let Some(neg) = trimmed.strip_prefix('!') {
-            let norm = normalize_glob_pattern(neg);
-            if !norm.is_empty() {
-                excludes.push(norm);
-            }
-        } else {
-            let norm = normalize_glob_pattern(trimmed);
-            if !norm.is_empty() {
-                includes.push(norm);
-            }
+        let (target, pat) = match trimmed.strip_prefix('!') {
+            Some(neg) => (&mut excludes, neg),
+            None => (&mut includes, trimmed),
+        };
+        let norm = normalize_glob_pattern(pat);
+        if !norm.is_empty() {
+            target.push(norm);
         }
     }
     let exclude_set = compile_exclude_set(&excludes);
@@ -285,19 +282,19 @@ fn collect_export_targets(val: &Value, depth: usize, out: &mut Vec<String>) {
 
 fn parse_package_exports(exports_val: &Value) -> Vec<JsExportRule> {
     let mut rules = Vec::new();
-    let push_root_rule = |rules: &mut Vec<JsExportRule>, val: &Value| {
+    let mut push_rule = |key: &str, val: &Value| {
         let mut targets = Vec::new();
         collect_export_targets(val, 0, &mut targets);
         if !targets.is_empty() {
             rules.push(JsExportRule {
-                pattern: WildcardPattern::from_pattern(""),
+                pattern: WildcardPattern::from_pattern(key),
                 targets,
             });
         }
     };
 
     match exports_val {
-        Value::String(_) | Value::Array(_) => push_root_rule(&mut rules, exports_val),
+        Value::String(_) | Value::Array(_) => push_rule("", exports_val),
         Value::Object(map) if map.keys().any(|k| k == "." || k.starts_with("./")) => {
             for (raw_key, sub_val) in map {
                 let key = if raw_key == "." {
@@ -307,26 +304,17 @@ fn parse_package_exports(exports_val: &Value) -> Vec<JsExportRule> {
                 } else {
                     continue;
                 };
-                let mut targets = Vec::new();
-                collect_export_targets(sub_val, 0, &mut targets);
-                if !targets.is_empty() {
-                    rules.push(JsExportRule {
-                        pattern: WildcardPattern::from_pattern(key),
-                        targets,
-                    });
-                }
+                push_rule(key, sub_val);
             }
         }
-        Value::Object(_) => push_root_rule(&mut rules, exports_val),
+        Value::Object(_) => push_rule("", exports_val),
         _ => {}
     }
 
     rules.sort_by(|a, b| {
         a.pattern
-            .has_wildcard
-            .cmp(&b.pattern.has_wildcard)
-            .then_with(|| b.pattern.prefix.len().cmp(&a.pattern.prefix.len()))
-            .then_with(|| a.pattern.prefix.cmp(&b.pattern.prefix))
+            .prefix_specificity_key()
+            .cmp(&b.pattern.prefix_specificity_key())
             .then_with(|| a.pattern.suffix.cmp(&b.pattern.suffix))
     });
     rules

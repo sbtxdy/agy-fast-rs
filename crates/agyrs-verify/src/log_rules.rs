@@ -1,7 +1,7 @@
 //! Terminal output normalization, failure-line classification, and green build/pass folding.
 
-use agyrs_core::budget::slice_safe_chars;
-use regex::Regex;
+use agyrs_core::budget::{slice_safe_chars, slice_utf8_bytes_tail};
+use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
 const MIN_FOLD_RUN_LINES: usize = 4;
@@ -16,14 +16,16 @@ pub enum FailureLineSignal {
 
 pub use agyrs_core::budget::strip_ansi;
 
-pub fn normalize_terminal_output(raw: &str) -> String {
-    static LINE_ERASE_RE: OnceLock<Regex> = OnceLock::new();
-    static LEADING_CLEAR_RE: OnceLock<Regex> = OnceLock::new();
-    let line_erase_re =
-        LINE_ERASE_RE.get_or_init(|| Regex::new(r"\x1b\[(?:2K|0?K)").expect("valid regex"));
-    let leading_clear_re =
-        LEADING_CLEAR_RE.get_or_init(|| Regex::new(r"^(?:\x1b\[0?K)+").expect("valid regex"));
+macro_rules! static_re {
+    ($pat:expr) => {{
+        static RE: OnceLock<Regex> = OnceLock::new();
+        RE.get_or_init(|| Regex::new($pat).expect("valid regex"))
+    }};
+}
 
+pub fn normalize_terminal_output(raw: &str) -> String {
+    let line_erase_re = static_re!(r"\x1b\[(?:2K|0?K)");
+    let leading_clear_re = static_re!(r"^(?:\x1b\[0?K)+");
     let norm = raw.replace("\r\n", "\n");
     let mut normalized_lines = Vec::new();
 
@@ -33,10 +35,9 @@ pub fn normalize_terminal_output(raw: &str) -> String {
             continue;
         }
         let had_line_erase = line_erase_re.is_match(raw_line);
-        let working = match raw_line.rfind("\x1b[2K") {
-            Some(pos) => &raw_line[pos + 4..],
-            None => raw_line,
-        };
+        let working = raw_line
+            .rfind("\x1b[2K")
+            .map_or(raw_line, |pos| &raw_line[pos + 4..]);
         if !working.contains('\r') && !had_line_erase {
             normalized_lines.push(strip_ansi(working));
             continue;
@@ -45,8 +46,7 @@ pub fn normalize_terminal_output(raw: &str) -> String {
         let mut current_frame = String::new();
         for (idx, raw_seg) in working.split('\r').enumerate() {
             if idx > 0 && leading_clear_re.is_match(raw_seg) {
-                let cleaned = leading_clear_re.replace(raw_seg, "");
-                current_frame = strip_ansi(&cleaned);
+                current_frame = strip_ansi(&leading_clear_re.replace(raw_seg, ""));
                 continue;
             }
             let clean_seg = strip_ansi(raw_seg);
@@ -63,161 +63,119 @@ pub fn normalize_terminal_output(raw: &str) -> String {
     normalized_lines.join("\n").trim_end().to_string()
 }
 
+fn strip_matches<'a>(
+    re: &Regex,
+    text: &'a str,
+    pred: impl Fn(usize, usize, &str) -> bool,
+) -> std::borrow::Cow<'a, str> {
+    re.replace_all(text, |caps: &Captures<'_>| match caps.get(0) {
+        Some(m) if pred(m.start(), m.end(), m.as_str()) => " ",
+        Some(m) => &text[m.start()..m.end()],
+        None => "",
+    })
+}
+
 fn strip_benign_zero_counts(line: &str) -> String {
-    static ZERO_ENTITY_RE: OnceLock<Regex> = OnceLock::new();
-    static LEADING_RE: OnceLock<Regex> = OnceLock::new();
-    static TRAILING_RE: OnceLock<Regex> = OnceLock::new();
-
-    let zero_entity_re = ZERO_ENTITY_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:worker|task|step|job|shard|rank|stage|attempt|node|process|test|check|thread|agent|container|pod|case|suite|phase|index|slot|cpu|gpu|core|port|channel|client|server|host|peer)(?:\s+#?|-)\s*$")
-            .expect("valid regex")
-    });
-    let leading_re = LEADING_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:0|no)\s+(?:errors?|warnings?|fail(?:ed|ures?|ing)?)(?:\(s\))?")
-            .expect("valid regex")
-    });
-    let trailing_re = TRAILING_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:errors|error\(s\)|warnings|warning\(s\)|failures|failure\(s\)|failed|failing)\s*(?:(?::|=)\s*0|\(\s*0\s*\))")
-            .expect("valid regex")
-    });
-
-    let mut after_leading = String::with_capacity(line.len());
-    let mut last = 0usize;
-    for m in leading_re.find_iter(line) {
-        let next_ok = line[m.end()..]
-            .chars()
-            .next()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | '.' | ')' | ']' | '|'));
-        let prefix_start = line[..m.start()]
-            .char_indices()
-            .rev()
-            .nth(23)
-            .map_or(0, |(idx, _)| idx);
-        let is_entity = zero_entity_re.is_match(&line[prefix_start..m.start()]);
-        after_leading.push_str(&line[last..m.start()]);
-        if next_ok && !is_entity {
-            after_leading.push(' ');
-        } else {
-            after_leading.push_str(m.as_str());
-        }
-        last = m.end();
-    }
-    after_leading.push_str(&line[last..]);
-
-    let mut out = String::with_capacity(after_leading.len());
-    let mut last2 = 0usize;
-    for m in trailing_re.find_iter(&after_leading) {
-        let rest = &after_leading[m.end()..];
-        let valid_boundary = m.as_str().ends_with(')') || {
-            let trimmed_rest = rest.trim_start();
-            trimmed_rest.is_empty()
-                || trimmed_rest.starts_with([',', ';', ')', ']', '|'])
-                || (trimmed_rest.starts_with('.')
-                    && !trimmed_rest[1..].starts_with(|c: char| c.is_ascii_digit()))
+    let zero_entity_re = static_re!(
+        r"(?i)\b(?:worker|task|step|job|shard|rank|stage|attempt|node|process|test|check|thread|agent|container|pod|case|suite|phase|index|slot|cpu|gpu|core|port|channel|client|server|host|peer)(?:\s+#?|-)\s*$"
+    );
+    let after_leading =
+        strip_matches(
+            static_re!(r"(?i)\b(?:0|no)\s+(?:errors?|warnings?|fail(?:ed|ures?|ing)?)(?:\(s\))?"),
+            line,
+            |start, end, _| {
+                line[end..].chars().next().is_none_or(|c| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '.' | ')' | ']' | '|')
+                }) && !zero_entity_re.is_match(slice_utf8_bytes_tail(&line[..start], 32))
+            },
+        );
+    let s = after_leading.as_ref();
+    strip_matches(
+        static_re!(
+            r"(?i)\b(?:errors|error\(s\)|warnings|warning\(s\)|failures|failure\(s\)|failed|failing)\s*(?:(?::|=)\s*0|\(\s*0\s*\))"
+        ),
+        s,
+        |_, end, matched| {
+            let rest = s[end..].trim_start();
+            matched.ends_with(')')
+                || rest.is_empty()
+                || rest.starts_with([',', ';', ')', ']', '|'])
+                || (rest.starts_with('.') && !rest[1..].starts_with(|c: char| c.is_ascii_digit()))
                 || [
                     "skipped", "warning", "error", "failure", "total", "ignored", "pending",
                 ]
                 .iter()
                 .any(|kw| {
-                    trimmed_rest.len() >= kw.len()
-                        && trimmed_rest[..kw.len()].eq_ignore_ascii_case(kw)
+                    rest.as_bytes()
+                        .get(..kw.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(kw.as_bytes()))
                 })
-        };
-        out.push_str(&after_leading[last2..m.start()]);
-        if valid_boundary {
-            out.push(' ');
-        } else {
-            out.push_str(m.as_str());
-        }
-        last2 = m.end();
-    }
-    out.push_str(&after_leading[last2..]);
-    out
+        },
+    )
+    .into_owned()
 }
 
 fn is_root_cause_header_line(line: &str) -> bool {
-    static ROOT_CI_RE: OnceLock<Regex> = OnceLock::new();
-    static ROOT_CS_RE: OnceLock<Regex> = OnceLock::new();
-    let root_ci = ROOT_CI_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error|^thread '[^']*' panicked at)")
-            .expect("valid regex")
-    });
-    if root_ci.is_match(line) {
-        return true;
-    }
-    let root_cs = ROOT_CS_RE.get_or_init(|| {
-        Regex::new(r"^(?:={3,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={3,}$|E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b))")
-            .expect("valid regex")
-    });
-    root_cs.is_match(line.trim())
+    static_re!(
+        r"(?i)(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error|^thread '[^']*' panicked at)"
+    )
+    .is_match(line)
+        || static_re!(
+            r"^(?:={3,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={3,}$|E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b))"
+        )
+        .is_match(line.trim())
 }
 
 fn is_error_line_cleaned(raw_line: &str, cleaned: &str) -> bool {
-    static ERROR_RE: OnceLock<Regex> = OnceLock::new();
-    static FILE_LINE_RE: OnceLock<Regex> = OnceLock::new();
-    let error_re = ERROR_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic(?:ked)?|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)")
-            .expect("valid regex")
-    });
-    let file_line_re = FILE_LINE_RE.get_or_init(|| {
-        Regex::new(r#"(?:-->\s+\S+:\d+:\d+|File\s+"[^"]+",\s+line\s+\d+|(?:^|[\s(\[])(?:file:///)?(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?::|\s|\)|\]|$)|(?:[\(\[])(?:file:///)?(?:[A-Za-z]:[\\/])[^\r\n()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?:[\)\]])|(?:^|\s)(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:ts|tsx|js|jsx|cs)\(\d+,\d+\):)"#)
-            .expect("valid regex")
-    });
-    if error_re.is_match(cleaned) {
-        return true;
-    }
-    let trimmed = raw_line.trim();
-    if let Some(rest) = trimmed.strip_prefix("● ")
-        && !rest.is_empty()
-        && rest != "Console"
-        && !rest.starts_with("(SSG)")
-        && !rest.starts_with("(Static)")
-        && !rest.starts_with("(Dynamic)")
-        && !rest.starts_with("(ISR)")
+    if static_re!(
+        r"(?i)(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic(?:ked)?|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)"
+    )
+    .is_match(cleaned)
     {
         return true;
     }
-    file_line_re.is_match(raw_line)
+    if raw_line.trim().strip_prefix("● ").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest != "Console"
+            && !["(SSG)", "(Static)", "(Dynamic)", "(ISR)"]
+                .iter()
+                .any(|p| rest.starts_with(p))
+    }) {
+        return true;
+    }
+    static_re!(
+        r#"(?:-->\s+\S+:\d+:\d+|File\s+"[^"]+",\s+line\s+\d+|(?:^|[\s(\[])(?:file:///)?(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?::|\s|\)|\]|$)|(?:[\(\[])(?:file:///)?(?:[A-Za-z]:[\\/])[^\r\n()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?:[\)\]])|(?:^|\s)(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:ts|tsx|js|jsx|cs)\(\d+,\d+\):)"#
+    )
+    .is_match(raw_line)
 }
 
 fn is_error_line(line: &str) -> bool {
-    let cleaned = strip_benign_zero_counts(line);
-    is_error_line_cleaned(line, &cleaned)
+    is_error_line_cleaned(line, &strip_benign_zero_counts(line))
 }
 
 fn has_fold_danger_token(line: &str) -> bool {
-    static DANGER_EXTRA_RE: OnceLock<Regex> = OnceLock::new();
-    let danger_re = DANGER_EXTRA_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:\b(?:warns?|warnings?|exceptions|tracebacks|panics|fatals|assertions|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)\b|\bexit\s+(?:status|code)\s+[1-9]\d*\b|[✖✕✘✗×]\s+|错误|失败|异常|警告)")
-            .expect("valid regex")
-    });
     let cleaned = strip_benign_zero_counts(line);
-    is_error_line_cleaned(line, &cleaned) || danger_re.is_match(&cleaned)
+    is_error_line_cleaned(line, &cleaned)
+        || static_re!(
+            r"(?i)(?:\b(?:warns?|warnings?|exceptions|tracebacks|panics|fatals|assertions|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)\b|\bexit\s+(?:status|code)\s+[1-9]\d*\b|[✖✕✘✗×]\s+|错误|失败|异常|警告)"
+        )
+        .is_match(&cleaned)
 }
 
 pub fn is_failure_noise_line(line: &str) -> bool {
-    static ALWAYS_NOISE_RE: OnceLock<Regex> = OnceLock::new();
-    static JSON_INFO_RE: OnceLock<Regex> = OnceLock::new();
-    static JSON_ERR_RE: OnceLock<Regex> = OnceLock::new();
-    let always = ALWAYS_NOISE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:\[ERROR\]\s*(?:To see the full stack trace|Re-run Maven using the -X|For more information about the errors|\[Help \d+\]|->\s*\[Help \d+\])|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings)")
-            .expect("valid regex")
-    });
-    if always.is_match(line) {
+    if static_re!(
+        r"(?i)^(?:\[ERROR\]\s*(?:To see the full stack trace|Re-run Maven using the -X|For more information about the errors|\[Help \d+\]|->\s*\[Help \d+\])|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings)"
+    )
+    .is_match(line)
+    {
         return true;
     }
-    let json_info = JSON_INFO_RE.get_or_init(|| {
-        Regex::new(r#"(?i)^\s*\{(?:"level"\s*:\s*(?:10|20|30)\b|[^}]*"level"\s*:\s*"(?:trace|debug|info)")"#)
-            .expect("valid regex")
-    });
-    if json_info.is_match(line) {
-        let json_err = JSON_ERR_RE.get_or_init(|| {
-            Regex::new(r#"(?i)"statusCode"\s*:\s*5\d\d|\b(?:error|exception|failed|fatal)\b"#)
-                .expect("valid regex")
-        });
-        return !json_err.is_match(&strip_benign_zero_counts(line));
-    }
-    false
+    static_re!(
+        r#"(?i)^\s*\{(?:"level"\s*:\s*(?:10|20|30)\b|[^}]*"level"\s*:\s*"(?:trace|debug|info)")"#
+    )
+    .is_match(line)
+        && !static_re!(r#"(?i)"statusCode"\s*:\s*5\d\d|\b(?:error|exception|failed|fatal)\b"#)
+            .is_match(&strip_benign_zero_counts(line))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -230,12 +188,10 @@ pub struct CargoTestResult {
 }
 
 pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
-    static CARGO_TEST_RESULT_RE: OnceLock<Regex> = OnceLock::new();
-    let re = CARGO_TEST_RESULT_RE.get_or_init(|| {
-        Regex::new(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed(?:;\s+(\d+)\s+ignored)?(?:;\s+(\d+)\s+measured)?(?:;\s+(\d+)\s+filtered out)?")
-            .expect("valid regex")
-    });
-    let caps = re.captures(line.trim())?;
+    let caps = static_re!(
+        r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed(?:;\s+(\d+)\s+ignored)?(?:;\s+(\d+)\s+measured)?(?:;\s+(\d+)\s+filtered out)?"
+    )
+    .captures(line.trim())?;
     let parse_u64 = |idx: usize| caps.get(idx)?.as_str().parse::<u64>().ok();
     Some(CargoTestResult {
         passed: parse_u64(1)?,
@@ -246,86 +202,79 @@ pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
     })
 }
 
-fn is_checkmark_pass_item(trimmed: &str) -> bool {
-    let Some(rest) = trimmed
+fn is_test_pass_item_line(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed
         .strip_prefix("✓ ")
         .or_else(|| trimmed.strip_prefix("✔ "))
-    else {
-        return false;
-    };
-    let r = rest.trim_start();
-    let lower = r.to_ascii_lowercase();
-    !r.is_empty()
-        && !lower.starts_with("built ")
-        && !lower.starts_with("done ")
-        && !lower.contains("modules transformed")
+    {
+        let r = rest.trim_start();
+        let lower = r.to_ascii_lowercase();
+        if !r.is_empty()
+            && !lower.starts_with("built ")
+            && !lower.starts_with("done ")
+            && !lower.contains("modules transformed")
+        {
+            return true;
+        }
+    }
+    static_re!(
+        r"^(?:---\s+PASS:\s+\S|ok\s+\d+\s+-\s+\S|test\s+\S+\s+\.\.\.\s+ok\b|PASS\s+\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|vue|svelte)\b|PASS[ \t]+\[[ \t]{0,8}\d+(?:\.\d+)?(?:ms|s|m)\][ \t]+\S|(?:[A-Za-z]:[\\/])?[^\s:]+\.py::[^\s\[\]]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\])?[ \t]+PASSED(?:[ \t]+\[[ \t]*\d+%\])?$|(?:[A-Za-z]:[\\/])?[^\s:]+\.py[ \t]+\.+(?:[ \t]+\[[ \t]*\d+%\])?$|[A-Za-z_]\w*[ \t]+\([A-Za-z_][\w.<>]*\)[ \t]+\.\.\.[ \t]+ok$)"
+    )
+    .is_match(trimmed)
 }
 
-fn is_test_pass_item_line(trimmed: &str) -> bool {
-    static TEST_PASS_ITEM_RE: OnceLock<Regex> = OnceLock::new();
-    TEST_PASS_ITEM_RE
-        .get_or_init(|| {
-            Regex::new(r"^(?:---\s+PASS:\s+\S|ok\s+\d+\s+-\s+\S|test\s+\S+\s+\.\.\.\s+ok\b|PASS\s+\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|vue|svelte)\b|PASS[ \t]+\[[ \t]{0,8}\d+(?:\.\d+)?(?:ms|s|m)\][ \t]+\S|(?:[A-Za-z]:[\\/])?[^\s:]+\.py::[^\s\[\]]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\])?[ \t]+PASSED(?:[ \t]+\[[ \t]*\d+%\])?$|(?:[A-Za-z]:[\\/])?[^\s:]+\.py[ \t]+\.+(?:[ \t]+\[[ \t]*\d+%\])?$|[A-Za-z_]\w*[ \t]+\([A-Za-z_][\w.<>]*\)[ \t]+\.\.\.[ \t]+ok$)")
-                .expect("valid regex")
-        })
-        .is_match(trimmed)
+/// Progress lines shared between non-summary filtering and green build-phase folding.
+fn is_shared_build_progress_line(trimmed: &str) -> bool {
+    static_re!(
+        r"^(?:(?:Compiling|Checking|Downloading|Downloaded|Updating|Fresh|Locking|Packaging|Documenting)\s+\S|(?i:running\s+\d+\s+tests?$)|===\s+(?:RUN|PAUSE|CONT)\s+\S)"
+    )
+    .is_match(trimmed)
 }
 
 fn is_non_summary_progress_or_item_line(trimmed: &str) -> bool {
-    static PROGRESS_RE: OnceLock<Regex> = OnceLock::new();
-    let is_progress = PROGRESS_RE
-        .get_or_init(|| {
-            Regex::new(r"^(?:(?i:doc-tests)(?:\s|$)|Running\s+\S|(?i:running\s+\d+\s+tests?$)|(?:Compiling|Checking|Downloading|Downloaded|Updating|Fresh|Locking|Packaging|Documenting)\s+\S|test\s+\S+\s+\.\.\.\s+ignored\b|===\s+(?:RUN|PAUSE|CONT)\s+\S)")
-                .expect("valid regex")
-        })
-        .is_match(trimmed);
-    is_progress || is_test_pass_item_line(trimmed) || is_checkmark_pass_item(trimmed)
-}
-
-pub fn is_summary_line(line: &str) -> bool {
-    static SUMMARY_RE: OnceLock<Regex> = OnceLock::new();
-    let trimmed = line.trim();
-    if trimmed.is_empty() || is_non_summary_progress_or_item_line(trimmed) {
-        return false;
-    }
-    if let Some((_, inner)) = strip_monorepo_prefix(trimmed)
-        && !inner.is_empty()
-        && is_non_summary_progress_or_item_line(inner)
-    {
-        return false;
-    }
-    SUMMARY_RE
-        .get_or_init(|| {
-            Regex::new(r"(?i)(?:\b(?:passed|passing|tests?|specs?|suites?|ok|warnings?|errors?|built in|compiled|done in|finished|build success(?:ful)?)\b|^(?:duration|time:?)\s+\d|^ℹ\s+(?:pass|fail|cancelled|skipped|todo|duration_ms)\s+\d)")
-                .expect("valid regex")
-        })
-        .is_match(trimmed)
-}
-
-fn strip_monorepo_prefix(trimmed: &str) -> Option<(&str, &str)> {
-    static MONO_RE: OnceLock<Regex> = OnceLock::new();
-    let re = MONO_RE.get_or_init(|| {
-        Regex::new(r"^(?:@[\w.-]+/)?[\w./-]+(?::[A-Za-z][\w.-]*|\s+[A-Za-z][\w.-]*):\s+")
-            .expect("valid regex")
-    });
-    let m = re.find(trimmed)?;
-    Some((m.as_str(), trimmed[m.end()..].trim()))
-}
-
-fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
-    static GO_PKG_OK_RE: OnceLock<Regex> = OnceLock::new();
-    if trimmed.is_empty() || trimmed.contains(['✖', '✕', '✘', '✗', '×']) {
-        return false;
-    }
-    is_checkmark_pass_item(trimmed)
+    is_shared_build_progress_line(trimmed)
         || is_test_pass_item_line(trimmed)
-        || GO_PKG_OK_RE
-            .get_or_init(|| Regex::new(r"^ok\t\S").expect("valid regex"))
+        || static_re!(r"^(?:(?i:doc-tests)(?:\s|$)|Running\s+\S|test\s+\S+\s+\.\.\.\s+ignored\b)")
             .is_match(trimmed)
 }
 
+fn strip_monorepo_prefix(trimmed: &str) -> Option<(&str, &str)> {
+    let m = static_re!(r"^(?:@[\w.-]+/)?[\w./-]+(?::[A-Za-z][\w.-]*|\s+[A-Za-z][\w.-]*):\s+")
+        .find(trimmed)?;
+    let inner = trimmed[m.end()..].trim();
+    (!inner.is_empty()).then_some((m.as_str(), inner))
+}
+
+fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && !trimmed.contains(['✖', '✕', '✘', '✗', '×'])
+        && (is_test_pass_item_line(trimmed) || static_re!(r"^ok\t\S").is_match(trimmed))
+}
+
+fn is_green_phase_line(trimmed: &str) -> bool {
+    is_shared_build_progress_line(trimmed)
+        || static_re!(
+            r"^(?:Finished\s+\S|Running\s+(?:unittests|tests/|benches/)\S*|Doc-tests\s+\S|test result:\s+ok\.|go:\s+downloading\s+\S|PASS\s+\S|[✓✔]\s+\S|(?i:(?:vite|rollup|esbuild|webpack|rspack|parcel|tsup|rolldown)\s+v?\d)|(?i:(?:transforming|rendering chunks|bundling|minifying))|>\s+(?:@[\w.-]+/)?[\w.-]+@|(?i:\[INFO\]\s*(?:Building|Compiling|Downloading|Downloaded|Tests run:\s*\d+,\s*Failures:\s*0,\s*Errors:\s*0|BUILD SUCCESS)))"
+        )
+        .is_match(trimmed)
+}
+
+pub fn is_summary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || is_non_summary_progress_or_item_line(trimmed)
+        || strip_monorepo_prefix(trimmed)
+            .is_some_and(|(_, inner)| is_non_summary_progress_or_item_line(inner))
+    {
+        return false;
+    }
+    static_re!(
+        r"(?i)(?:\b(?:passed|passing|tests?|specs?|suites?|ok|warnings?|errors?|built in|compiled|done in|finished|build success(?:ful)?)\b|^(?:duration|time:?)\s+\d|^ℹ\s+(?:pass|fail|cancelled|skipped|todo|duration_ms)\s+\d)"
+    )
+    .is_match(trimmed)
+}
+
 fn is_green_build_or_pass_line(line: &str) -> bool {
-    static GREEN_RE: OnceLock<Regex> = OnceLock::new();
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return false;
@@ -333,54 +282,38 @@ fn is_green_build_or_pass_line(line: &str) -> bool {
     if is_unambiguous_test_pass_line(trimmed) {
         return true;
     }
-    let mono = strip_monorepo_prefix(trimmed);
-    if let Some((_, inner)) = mono
-        && !inner.is_empty()
-        && is_unambiguous_test_pass_line(inner)
-    {
+    let mono_inner = strip_monorepo_prefix(trimmed).map(|(_, inner)| inner);
+    if mono_inner.is_some_and(is_unambiguous_test_pass_line) {
         return true;
     }
     if is_root_cause_header_line(trimmed) || has_fold_danger_token(trimmed) {
         return false;
     }
-    let re = GREEN_RE.get_or_init(|| {
-        Regex::new(r"^(?:(?:Compiling|Checking|Downloading|Downloaded|Updating|Fresh|Locking|Packaging|Documenting|Finished)\s+\S|Running\s+(?:unittests|tests/|benches/)\S*|Doc-tests\s+\S|test result:\s+ok\.|go:\s+downloading\s+\S|PASS\s+\S|===\s+(?:RUN|PAUSE|CONT)\s+\S|test\s+\S+\s+\.\.\.\s+ok\b|[✓✔]\s+\S|(?i:running\s+\d+\s+tests?$)|(?i:(?:vite|rollup|esbuild|webpack|rspack|parcel|tsup|rolldown)\s+v?\d)|(?i:(?:transforming|rendering chunks|bundling|minifying))|>\s+(?:@[\w.-]+/)?[\w.-]+@|(?i:\[INFO\]\s*(?:Building|Compiling|Downloading|Downloaded|Tests run:\s*\d+,\s*Failures:\s*0,\s*Errors:\s*0|BUILD SUCCESS)))")
-            .expect("valid regex")
-    });
-    if re.is_match(trimmed) {
-        return true;
-    }
-    if let Some((_, inner)) = mono {
-        if inner.is_empty() || is_root_cause_header_line(inner) {
-            return false;
-        }
-        return inner == "Done" || re.is_match(inner);
-    }
-    false
+    is_green_phase_line(trimmed)
+        || mono_inner.is_some_and(|inner| {
+            !is_root_cause_header_line(inner) && (inner == "Done" || is_green_phase_line(inner))
+        })
 }
 
 pub fn classify_failure_line(line: &str) -> FailureLineSignal {
     let trimmed = line.trim();
-    let mono = strip_monorepo_prefix(trimmed);
-    let mono_inner = mono.map_or("", |(_, inner)| inner);
-    if is_unambiguous_test_pass_line(trimmed)
-        || (!mono_inner.is_empty() && is_unambiguous_test_pass_line(mono_inner))
-    {
+    if is_unambiguous_test_pass_line(trimmed) {
         return FailureLineSignal::None;
     }
-    let mono_colon_only =
-        mono.is_some_and(|(pref, _)| !pref.trim_end().contains(char::is_whitespace));
-    if is_root_cause_header_line(line)
-        || (mono_colon_only && !mono_inner.is_empty() && is_root_cause_header_line(mono_inner))
-    {
-        return FailureLineSignal::RootCause;
+    let mono = strip_monorepo_prefix(trimmed);
+    if mono.is_some_and(|(_, inner)| is_unambiguous_test_pass_line(inner)) {
+        return FailureLineSignal::None;
     }
-    if is_error_line(line)
-        || (mono_colon_only && !mono_inner.is_empty() && is_error_line(mono_inner))
-    {
-        return FailureLineSignal::Error;
+    let colon_inner = mono
+        .filter(|(pref, _)| !pref.trim_end().contains(char::is_whitespace))
+        .map(|(_, inner)| inner);
+    if is_root_cause_header_line(line) || colon_inner.is_some_and(is_root_cause_header_line) {
+        FailureLineSignal::RootCause
+    } else if is_error_line(line) || colon_inner.is_some_and(is_error_line) {
+        FailureLineSignal::Error
+    } else {
+        FailureLineSignal::None
     }
-    FailureLineSignal::None
 }
 
 fn format_last_collapsed_preview(line: &str) -> String {
@@ -413,32 +346,27 @@ pub fn fold_green_build_phase_lines(lines: &[String]) -> Vec<String> {
             if is_green_build_or_pass_line(&lines[i]) {
                 last_green = i;
                 green_count += 1;
-                i += 1;
-            } else if lines[i].trim().is_empty() {
-                i += 1;
-            } else {
+            } else if !lines[i].trim().is_empty() {
                 break;
             }
+            i += 1;
         }
+        let run = &lines[start..=last_green];
         if green_count >= MIN_FOLD_RUN_LINES {
-            let run_len = last_green - start + 1;
             let placeholder = format!(
-                "... (collapsed {run_len} build/pass lines; last: {})",
+                "... (collapsed {} build/pass lines; last: {})",
+                run.len(),
                 format_last_collapsed_preview(&lines[last_green])
             );
-            let orig_chars: usize = lines[start..=last_green]
-                .iter()
-                .map(|l| l.chars().count())
-                .sum::<usize>()
-                + (run_len - 1);
+            let orig_chars: usize =
+                run.iter().map(|l| l.chars().count()).sum::<usize>() + (run.len() - 1);
             if placeholder.chars().count() < orig_chars {
                 out.push(placeholder);
-            } else {
-                out.extend_from_slice(&lines[start..=last_green]);
+                i = last_green + 1;
+                continue;
             }
-        } else {
-            out.extend_from_slice(&lines[start..=last_green]);
         }
+        out.extend_from_slice(run);
         i = last_green + 1;
     }
     out.extend_from_slice(&lines[foldable_end..]);

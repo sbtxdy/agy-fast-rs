@@ -5,8 +5,8 @@ use agyrs_core::budget::slice_safe_chars;
 use tree_sitter::Node;
 
 use super::extract::{
-    MAX_CONTAINER_DEPTH, TsCtx, clean_name, format_compact_tag, make_symbol, strip_quotes,
-    summarize_tag_list,
+    MAX_CONTAINER_DEPTH, TsCtx, clean_name, format_compact_tag, leaf_symbol, make_symbol,
+    strip_quotes, summarize_tag_list,
 };
 use super::fields::{extract_ts_enum_variants, extract_ts_object_fields};
 use super::js_exports::{
@@ -286,22 +286,14 @@ fn collect_ts_js_statement<'tree>(
                 };
                 let item_span = if single { span } else { ctx.span(decl) };
                 if name_node.kind() == "identifier" {
-                    let name = clean_name(ctx.text(name_node), 80);
-                    if name.is_empty() {
+                    let Some(name) = ctx.clean_text(name_node) else {
                         continue;
-                    }
+                    };
                     let is_exported =
                         stmt_ctx.exported || stmt_ctx.scope.deferred_exports.contains(&name);
                     let val = decl.child_by_field_name("value").map(unwrap_js_parens);
                     if val.is_some_and(is_js_fn_expr) {
-                        out.push(make_symbol(
-                            "function",
-                            name,
-                            item_span,
-                            is_exported,
-                            None,
-                            Vec::new(),
-                        ));
+                        out.push(leaf_symbol("function", name, item_span, is_exported));
                     } else if let Some(cls) = val
                         && is_js_class_expr(cls)
                     {
@@ -315,14 +307,7 @@ fn collect_ts_js_statement<'tree>(
                             ctx,
                         ));
                     } else if is_exported {
-                        out.push(make_symbol(
-                            default_kind,
-                            name,
-                            item_span,
-                            true,
-                            None,
-                            Vec::new(),
-                        ));
+                        out.push(leaf_symbol(default_kind, name, item_span, true));
                     }
                 } else if matches!(name_node.kind(), "object_pattern" | "array_pattern") {
                     let mut names = Vec::new();
@@ -331,14 +316,7 @@ fn collect_ts_js_statement<'tree>(
                         let is_exported =
                             stmt_ctx.exported || stmt_ctx.scope.deferred_exports.contains(&name);
                         if is_exported {
-                            out.push(make_symbol(
-                                default_kind,
-                                name,
-                                item_span,
-                                true,
-                                None,
-                                Vec::new(),
-                            ));
+                            out.push(leaf_symbol(default_kind, name, item_span, true));
                         }
                     }
                 }
@@ -358,7 +336,7 @@ fn collect_ts_js_statement<'tree>(
 
 const MAX_REEXPORT_NAME_CHARS: usize = 80;
 
-fn has_direct_anon_token(node: Node<'_>, token: &str) -> bool {
+pub(super) fn has_direct_anon_token(node: Node<'_>, token: &str) -> bool {
     let mut c = node.walk();
     node.children(&mut c)
         .any(|ch| !ch.is_named() && ch.kind() == token)
@@ -447,32 +425,23 @@ fn emit_ts_js_reexport(
             }
         }
         format_reexport_clause(is_type_only, &items, &src_display)
-    } else if let Some(ns_node) = namespace_node {
-        let raw_ns = clean_name(ctx.text(ns_node), 48);
-        let head = if raw_ns.starts_with('*') {
-            raw_ns
-        } else if raw_ns.starts_with("as ") {
-            format!("* {raw_ns}")
-        } else if raw_ns.is_empty() {
-            "*".to_string()
-        } else {
-            format!("* as {raw_ns}")
-        };
-        clean_name(
-            &format!("{type_prefix}{head} from {src_display}"),
-            MAX_REEXPORT_NAME_CHARS,
-        )
-    } else if has_direct_anon_token(node, "*") {
-        let head = match direct_alias_ident {
-            Some(id) => {
-                let alias = clean_name(ctx.text(id), 40);
-                if alias.is_empty() {
-                    "*".to_string()
-                } else {
-                    format!("* as {alias}")
-                }
+    } else if namespace_node.is_some() || has_direct_anon_token(node, "*") {
+        let head = if let Some(ns_node) = namespace_node {
+            let raw_ns = clean_name(ctx.text(ns_node), 48);
+            if raw_ns.starts_with('*') {
+                raw_ns
+            } else if raw_ns.starts_with("as ") {
+                format!("* {raw_ns}")
+            } else if raw_ns.is_empty() {
+                "*".to_string()
+            } else {
+                format!("* as {raw_ns}")
             }
-            None => "*".to_string(),
+        } else {
+            direct_alias_ident
+                .map(|id| clean_name(ctx.text(id), 40))
+                .filter(|alias| !alias.is_empty())
+                .map_or_else(|| "*".to_string(), |alias| format!("* as {alias}"))
         };
         clean_name(
             &format!("{type_prefix}{head} from {src_display}"),
@@ -490,7 +459,7 @@ fn emit_ts_js_reexport(
     };
 
     if !name.is_empty() {
-        out.push(make_symbol("reexport", name, span, true, None, Vec::new()));
+        out.push(leaf_symbol("reexport", name, span, true));
     }
 }
 
@@ -511,7 +480,7 @@ pub(super) fn collect_ts_default_value<'tree>(
             let name = ctx
                 .field_text(val, "name")
                 .unwrap_or_else(|| "default".to_string());
-            out.push(make_symbol("function", name, span, true, None, Vec::new()));
+            out.push(leaf_symbol("function", name, span, true));
         }
         "class" | "class_declaration" | "abstract_class_declaration" => {
             let name = ctx
@@ -527,16 +496,7 @@ pub(super) fn collect_ts_default_value<'tree>(
                 ctx,
             ));
         }
-        _ => {
-            out.push(make_symbol(
-                "default",
-                "default",
-                span,
-                true,
-                None,
-                Vec::new(),
-            ));
-        }
+        _ => out.push(leaf_symbol("default", "default", span, true)),
     }
 }
 
@@ -557,8 +517,7 @@ pub(super) fn is_js_class_expr(node: Node<'_>) -> bool {
 pub(super) fn collect_js_pattern_idents(node: Node<'_>, ctx: &TsCtx<'_>, out: &mut Vec<String>) {
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => {
-            let name = clean_name(ctx.text(node), 80);
-            if !name.is_empty() {
+            if let Some(name) = ctx.clean_text(node) {
                 out.push(name);
             }
         }

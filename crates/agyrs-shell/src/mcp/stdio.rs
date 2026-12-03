@@ -1,9 +1,9 @@
 //! Production stdio MCP server entry point with signal handling and bounded graceful shutdown.
 
-use crate::mcp::protocol::create_peer;
 use crate::mcp::server::{McpSession, McpSessionConfig};
 use crate::shared::PACKAGE_NAME;
 use crate::shared::tools::ToolFilter;
+use agyrs_core::mcp_proto::create_peer;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -10,7 +10,7 @@ use agyrs_core::paths::{
     strip_windows_verbatim, to_posix_path,
 };
 use ignore::gitignore::GitignoreBuilder;
-use ignore::{WalkBuilder, WalkState};
+use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -136,6 +136,46 @@ fn resolve_walk_canon_path(
     path.strip_prefix(search_root)
         .map(|rel| canon_root.join(rel))
         .unwrap_or_else(|_| path.to_path_buf())
+}
+
+enum WalkEntry {
+    Dir(String),
+    File(String),
+}
+
+fn classify_walk_entry(entry: &DirEntry, search_root: &Path, kind: GlobKind) -> Option<WalkEntry> {
+    if entry.depth() == 0 {
+        return None;
+    }
+    let ft = entry.file_type()?;
+    if ft.is_dir() {
+        if kind == GlobKind::File {
+            return None;
+        }
+        let rel = entry.path().strip_prefix(search_root).ok()?;
+        let clean = to_posix_path(&rel.to_string_lossy())
+            .trim_end_matches('/')
+            .to_string();
+        return (!clean.is_empty()).then_some(WalkEntry::Dir(clean));
+    }
+    if kind == GlobKind::Directory || !ft.is_file() {
+        return None;
+    }
+    if is_agy_transient_file(&entry.file_name().to_string_lossy()) {
+        return None;
+    }
+    let rel = entry.path().strip_prefix(search_root).ok()?;
+    let rel_posix = to_posix_path(&rel.to_string_lossy());
+    (!rel_posix.is_empty()).then_some(WalkEntry::File(rel_posix))
+}
+
+fn record_walk_error(result: &mut WalkResult, seen_errors: &mut HashSet<String>, label: String) {
+    if seen_errors.insert(label.clone()) {
+        result.skipped_errors += 1;
+        if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
+            result.skipped_samples.push(label);
+        }
+    }
 }
 
 pub fn walk_files<F>(opts: &WalkOptions<'_>, file_filter: F) -> WalkResult
@@ -330,20 +370,10 @@ where
                 break;
             }
             match entry_res {
-                Ok(entry) => {
-                    if entry.depth() == 0 {
-                        continue;
-                    }
-                    if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                        if opts.kind == GlobKind::File {
-                            continue;
-                        }
-                        let Ok(rel) = entry.path().strip_prefix(opts.search_root) else {
-                            continue;
-                        };
-                        let rel_posix = to_posix_path(&rel.to_string_lossy());
-                        let clean_rel = rel_posix.trim_end_matches('/');
-                        if clean_rel.is_empty() || !file_filter(clean_rel, true) {
+                Ok(entry) => match classify_walk_entry(&entry, opts.search_root, opts.kind) {
+                    None => continue,
+                    Some(WalkEntry::Dir(clean_rel)) => {
+                        if !file_filter(&clean_rel, true) {
                             continue;
                         }
                         if result.files.len() >= opts.max_files {
@@ -351,62 +381,35 @@ where
                             break;
                         }
                         result.files.push(format!("{clean_rel}/"));
-                        continue;
                     }
-                    if opts.kind == GlobKind::Directory
-                        || !entry.file_type().is_some_and(|ft| ft.is_file())
-                    {
-                        continue;
-                    }
-                    let file_name = entry.file_name().to_string_lossy();
-                    if is_agy_transient_file(&file_name) {
-                        continue;
-                    }
-                    let Ok(rel) = entry.path().strip_prefix(opts.search_root) else {
-                        continue;
-                    };
-                    let rel_posix = to_posix_path(&rel.to_string_lossy());
-                    if rel_posix.is_empty() {
-                        continue;
-                    }
-
-                    let canon_file = if entry.path_is_symlink() {
-                        match std::fs::canonicalize(entry.path()) {
-                            Ok(p) => strip_windows_verbatim(p),
-                            Err(_) => continue,
+                    Some(WalkEntry::File(rel_posix)) => {
+                        let canon_file = if entry.path_is_symlink() {
+                            match std::fs::canonicalize(entry.path()) {
+                                Ok(p) => strip_windows_verbatim(p),
+                                Err(_) => continue,
+                            }
+                        } else {
+                            resolve_walk_canon_path(
+                                entry.path(),
+                                opts.search_root,
+                                &canon_root,
+                                &has_symlink_dirs,
+                                &symlink_dirs,
+                            )
+                        };
+                        if !seen_canon_files.insert(canon_file) || !file_filter(&rel_posix, false) {
+                            continue;
                         }
-                    } else {
-                        resolve_walk_canon_path(
-                            entry.path(),
-                            opts.search_root,
-                            &canon_root,
-                            &has_symlink_dirs,
-                            &symlink_dirs,
-                        )
-                    };
-                    if !seen_canon_files.insert(canon_file) {
-                        continue;
+                        if result.files.len() >= opts.max_files {
+                            result.truncated = true;
+                            break;
+                        }
+                        result.files.push(rel_posix);
                     }
-
-                    if !file_filter(&rel_posix, false) {
-                        continue;
-                    }
-                    if result.files.len() >= opts.max_files {
-                        result.truncated = true;
-                        break;
-                    }
-                    result.files.push(rel_posix);
-                }
+                },
                 Err(err) => {
-                    if matches!(err, ignore::Error::Loop { .. }) {
-                        continue;
-                    }
-                    let label = err.to_string();
-                    if seen_errors.insert(label.clone()) {
-                        result.skipped_errors += 1;
-                        if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
-                            result.skipped_samples.push(label);
-                        }
+                    if !matches!(err, ignore::Error::Loop { .. }) {
+                        record_walk_error(&mut result, &mut seen_errors, err.to_string());
                     }
                 }
             }
@@ -473,20 +476,10 @@ where
                     return WalkState::Quit;
                 }
                 match entry_res {
-                    Ok(entry) => {
-                        if entry.depth() == 0 {
-                            return WalkState::Continue;
-                        }
-                        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                            if kind == GlobKind::File {
-                                return WalkState::Continue;
-                            }
-                            let Ok(rel) = entry.path().strip_prefix(search_root_ref) else {
-                                return WalkState::Continue;
-                            };
-                            let rel_posix = to_posix_path(&rel.to_string_lossy());
-                            let clean_rel = rel_posix.trim_end_matches('/');
-                            if clean_rel.is_empty() || !filter_ref(clean_rel, true) {
+                    Ok(entry) => match classify_walk_entry(&entry, search_root_ref, kind) {
+                        None => return WalkState::Continue,
+                        Some(WalkEntry::Dir(clean_rel)) => {
+                            if !filter_ref(&clean_rel, true) {
                                 return WalkState::Continue;
                             }
                             if matched.fetch_add(1, Ordering::Relaxed) >= worker_cap {
@@ -494,44 +487,29 @@ where
                                 return WalkState::Quit;
                             }
                             state.items.push((format!("{clean_rel}/"), None));
-                            return WalkState::Continue;
                         }
-                        if kind == GlobKind::Directory
-                            || !entry.file_type().is_some_and(|ft| ft.is_file())
-                        {
-                            return WalkState::Continue;
-                        }
-                        let file_name = entry.file_name().to_string_lossy();
-                        if is_agy_transient_file(&file_name) {
-                            return WalkState::Continue;
-                        }
-                        let Ok(rel) = entry.path().strip_prefix(search_root_ref) else {
-                            return WalkState::Continue;
-                        };
-                        let rel_posix = to_posix_path(&rel.to_string_lossy());
-                        if rel_posix.is_empty() {
-                            return WalkState::Continue;
-                        }
-                        let sym_canon = if entry.path_is_symlink() {
-                            match std::fs::canonicalize(entry.path()) {
-                                Ok(p) => {
-                                    seen_sym.store(true, Ordering::Relaxed);
-                                    Some(strip_windows_verbatim(p))
+                        Some(WalkEntry::File(rel_posix)) => {
+                            let sym_canon = if entry.path_is_symlink() {
+                                match std::fs::canonicalize(entry.path()) {
+                                    Ok(p) => {
+                                        seen_sym.store(true, Ordering::Relaxed);
+                                        Some(strip_windows_verbatim(p))
+                                    }
+                                    Err(_) => return WalkState::Continue,
                                 }
-                                Err(_) => return WalkState::Continue,
+                            } else {
+                                None
+                            };
+                            if !filter_ref(&rel_posix, false) {
+                                return WalkState::Continue;
                             }
-                        } else {
-                            None
-                        };
-                        if !filter_ref(&rel_posix, false) {
-                            return WalkState::Continue;
+                            if matched.fetch_add(1, Ordering::Relaxed) >= worker_cap {
+                                trunc.store(true, Ordering::Relaxed);
+                                return WalkState::Quit;
+                            }
+                            state.items.push((rel_posix, sym_canon));
                         }
-                        if matched.fetch_add(1, Ordering::Relaxed) >= worker_cap {
-                            trunc.store(true, Ordering::Relaxed);
-                            return WalkState::Quit;
-                        }
-                        state.items.push((rel_posix, sym_canon));
-                    }
+                    },
                     Err(err) => {
                         if !matches!(err, ignore::Error::Loop { .. }) {
                             state.errors.push(err.to_string());
@@ -553,12 +531,7 @@ where
             for (items, errs) in guard.drain(..) {
                 all_items.extend(items);
                 for label in errs {
-                    if seen_errors.insert(label.clone()) {
-                        result.skipped_errors += 1;
-                        if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
-                            result.skipped_samples.push(label);
-                        }
-                    }
+                    record_walk_error(&mut result, &mut seen_errors, label);
                 }
             }
         }

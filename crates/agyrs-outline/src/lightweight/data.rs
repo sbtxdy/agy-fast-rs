@@ -5,7 +5,7 @@ use agyrs_core::budget::slice_safe_chars;
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::ts::extract::{clean_name, make_symbol};
+use crate::ts::extract::{clean_name, leaf_symbol};
 
 // ---------- SQL ----------
 
@@ -153,14 +153,7 @@ pub(crate) fn extract_sql_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
             }
             let kind = caps[1].to_ascii_lowercase();
             let name = clean_sql_name(&caps[2]);
-            symbols.push(make_symbol(
-                kind,
-                name,
-                (i + 1, i + 1),
-                true,
-                None,
-                Vec::new(),
-            ));
+            symbols.push(leaf_symbol(kind, name, (i + 1, i + 1), true));
             active_idx = Some(symbols.len() - 1);
         }
         if let Some(idx) = active_idx
@@ -280,13 +273,11 @@ pub(crate) fn extract_diff_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             pending_minus = None;
             has_git_header = true;
-            symbols.push(make_symbol(
+            symbols.push(leaf_symbol(
                 "file",
                 parse_diff_git_target(rest),
                 (line_no, line_no),
                 true,
-                None,
-                Vec::new(),
             ));
             current_file_idx = Some(symbols.len() - 1);
             continue;
@@ -329,14 +320,7 @@ pub(crate) fn extract_diff_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
                     Some((mi, _)) if mi + 1 == i => mi + 1,
                     _ => line_no,
                 };
-                symbols.push(make_symbol(
-                    "file",
-                    resolved,
-                    (start, line_no),
-                    true,
-                    None,
-                    Vec::new(),
-                ));
+                symbols.push(leaf_symbol("file", resolved, (start, line_no), true));
                 current_file_idx = Some(symbols.len() - 1);
                 has_git_header = false;
             }
@@ -355,7 +339,7 @@ pub(crate) fn extract_diff_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
                 .unwrap_or(1);
             let range_end = line[2..].find("@@").map_or(line.len(), |p| p + 4);
             let name = format_hunk_name(&line[..range_end], &caps[5]);
-            let sym = make_symbol("hunk", name, (line_no, line_no), true, None, Vec::new());
+            let sym = leaf_symbol("hunk", name, (line_no, line_no), true);
             let hunk_idx = if let Some(fi) = current_file_idx {
                 symbols[fi].end_line = symbols[fi].end_line.max(line_no);
                 symbols[fi].children.push(sym);
@@ -489,13 +473,11 @@ pub(crate) fn extract_delimited_symbols(
         shown.join(", ")
     };
 
-    vec![make_symbol(
+    vec![leaf_symbol(
         kind,
         format!("columns ({}): {preview} [{row_count} rows]", cols.len()),
         (1, lines.len()),
         true,
-        None,
-        Vec::new(),
     )]
 }
 
@@ -569,14 +551,7 @@ pub(crate) fn extract_makefile_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
             }
             break;
         }
-        symbols.push(make_symbol(
-            "target",
-            target,
-            (i + 1, last_end + 1),
-            true,
-            None,
-            Vec::new(),
-        ));
+        symbols.push(leaf_symbol("target", target, (i + 1, last_end + 1), true));
         i = last_end + 1;
     }
     symbols
@@ -605,14 +580,7 @@ pub(crate) fn extract_dockerfile_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
                 Some(stage) => format!("{image} AS {}", stage.as_str()),
                 None => image.to_string(),
             };
-            stages.push(make_symbol(
-                "stage",
-                name,
-                (i + 1, lines.len()),
-                true,
-                None,
-                Vec::new(),
-            ));
+            stages.push(leaf_symbol("stage", name, (i + 1, lines.len()), true));
         }
     }
 

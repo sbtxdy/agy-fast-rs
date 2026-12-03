@@ -5,10 +5,10 @@ use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, MIN_INLINE_MAX_BYTES, resolve_inline_max_bytes};
 use agyrs_core::paths::{resolve_checked_path, resolve_path, validate_existing_dir};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::fmt::Display;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tokio::io::AsyncReadExt;
 
@@ -67,6 +67,12 @@ pub(crate) struct CommonCliFlags {
     pub json_file: Option<String>,
     pub json_stdin: bool,
     pub no_ipc: bool,
+}
+
+impl Default for CommonCliFlags {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CommonCliFlags {
@@ -131,9 +137,10 @@ impl CommonCliFlags {
                 Ok(true)
             }
             "--max-chars" if allow_max_chars => {
-                let raw = take_value(args, idx, inline_val, "--max-chars")?;
-                self.max_chars = Some(parse_int_flag(
-                    &raw,
+                self.max_chars = Some(take_int_flag(
+                    args,
+                    idx,
+                    inline_val,
                     "--max-chars",
                     1,
                     CLI_MAX_BYTES_CEILING,
@@ -141,9 +148,10 @@ impl CommonCliFlags {
                 Ok(true)
             }
             "--max-bytes" => {
-                let raw = take_value(args, idx, inline_val, "--max-bytes")?;
-                self.max_bytes = parse_int_flag(
-                    &raw,
+                self.max_bytes = take_int_flag(
+                    args,
+                    idx,
+                    inline_val,
                     "--max-bytes",
                     MIN_INLINE_MAX_BYTES,
                     CLI_MAX_BYTES_CEILING,
@@ -152,8 +160,7 @@ impl CommonCliFlags {
                 Ok(true)
             }
             "--timeout" if allow_timeout => {
-                let raw = take_value(args, idx, inline_val, "--timeout")?;
-                self.timeout_secs = parse_int_flag(&raw, "--timeout", 1, 600)?;
+                self.timeout_secs = take_int_flag(args, idx, inline_val, "--timeout", 1, 600)?;
                 Ok(true)
             }
             "--json-file" => {
@@ -232,7 +239,7 @@ impl CommonCliFlags {
     }
 }
 
-fn extract_json_positive_usize(val: Option<&Value>) -> Option<usize> {
+pub(crate) fn extract_json_positive_usize(val: Option<&Value>) -> Option<usize> {
     let Value::Number(n) = val? else {
         return None;
     };
@@ -385,6 +392,72 @@ pub(crate) fn parse_enum_flag<T: FromStr>(
             "Error: invalid {label} '{raw}' (supported: {supported})."
         ))
     })
+}
+
+pub(crate) fn take_int_flag<T>(
+    args: &[String],
+    idx: &mut usize,
+    inline_val: Option<&str>,
+    flag_name: &str,
+    min: T,
+    max: T,
+) -> Result<T, CliOutcome>
+where
+    T: FromStr + Ord + Display,
+{
+    let raw = take_value(args, idx, inline_val, flag_name)?;
+    parse_int_flag(&raw, flag_name, min, max)
+}
+
+pub(crate) fn take_enum_flag<T: FromStr>(
+    args: &[String],
+    idx: &mut usize,
+    inline_val: Option<&str>,
+    flag_name: &str,
+    label: &str,
+    supported: &str,
+) -> Result<T, CliOutcome> {
+    let raw = take_value(args, idx, inline_val, flag_name)?;
+    parse_enum_flag(&raw, label, supported)
+}
+
+pub(crate) fn insert_opt<T: serde::Serialize>(
+    map: &mut Map<String, Value>,
+    key: &str,
+    val: Option<T>,
+) {
+    if let Some(v) = val {
+        map.insert(key.to_string(), json!(v));
+    }
+}
+
+pub(crate) fn insert_if_true(map: &mut Map<String, Value>, key: &str, flag: bool) {
+    if flag {
+        map.insert(key.to_string(), json!(true));
+    }
+}
+
+pub(crate) async fn try_forward_cli_ipc(
+    tool: &str,
+    payload: &mut Map<String, Value>,
+    base_cwd: &Path,
+    cfg: &ToolRuntimeConfig,
+    no_ipc: bool,
+) -> Option<CliOutcome> {
+    payload.insert(
+        "cwd".to_string(),
+        Value::String(base_cwd.to_string_lossy().into_owned()),
+    );
+    crate::ipc::try_forward_tool(
+        tool,
+        payload,
+        base_cwd,
+        cfg.inline_max_bytes,
+        cfg.call_timeout_secs,
+        no_ipc,
+    )
+    .await
+    .map(CliOutcome::from_tool_output)
 }
 
 pub(crate) fn parse_encoding_flag(raw: &str) -> Result<(RequestedEncoding, String), CliOutcome> {

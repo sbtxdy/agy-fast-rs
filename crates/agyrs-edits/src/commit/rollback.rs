@@ -188,31 +188,15 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
 }
 
 pub(crate) fn clean_backup_files_collect_warnings(backups: &[PathBuf]) -> Vec<String> {
-    let format_warn = |bak: &Path, err: io::Error| {
-        format!(
-            "leftover backup {}: {}",
-            bak.display(),
-            format_io_error(&err)
-        )
+    let remove_or_warn = |bak: &PathBuf| {
+        remove_file_ignore_not_found(bak)
+            .err()
+            .map(|e| format!("leftover backup {}: {}", bak.display(), format_io_error(&e)))
     };
     if backups.len() >= 2 {
-        backups
-            .par_iter()
-            .filter_map(|bak| {
-                remove_file_ignore_not_found(bak)
-                    .err()
-                    .map(|e| format_warn(bak, e))
-            })
-            .collect()
+        backups.par_iter().filter_map(remove_or_warn).collect()
     } else {
-        backups
-            .iter()
-            .filter_map(|bak| {
-                remove_file_ignore_not_found(bak)
-                    .err()
-                    .map(|e| format_warn(bak, e))
-            })
-            .collect()
+        backups.iter().filter_map(remove_or_warn).collect()
     }
 }
 

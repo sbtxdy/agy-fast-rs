@@ -623,9 +623,9 @@ fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
             }
         } else if crate_name == "agyrs-shell" {
             for dep in &internal_deps {
-                if dep != "agyrs-win32" {
+                if !matches!(dep.as_str(), "agyrs-win32" | "agyrs-core") {
                     violations.push(format!(
-                        "agyrs-shell/Cargo.toml must not depend on `{dep}` (only `agyrs-win32` is permitted)"
+                        "agyrs-shell/Cargo.toml must not depend on `{dep}` (only `agyrs-win32` and `agyrs-core` are permitted)"
                     ));
                 }
             }

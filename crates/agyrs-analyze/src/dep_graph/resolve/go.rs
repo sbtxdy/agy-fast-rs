@@ -1,7 +1,7 @@
 //! Go package import resolution and multi-module `go.mod` discovery.
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, clean_specifier};
-use crate::workspace_io::read_bounded_text;
+use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -75,11 +75,7 @@ pub(super) fn load_go_modules(root: &Path, known_files: &HashSet<String>) -> Vec
 
     let mut entries = Vec::new();
     for mod_dir in ordered_dirs.into_iter().take(MAX_GO_MOD_FILES) {
-        let mod_path = if mod_dir.is_empty() {
-            root.join("go.mod")
-        } else {
-            root.join(&mod_dir).join("go.mod")
-        };
+        let mod_path = root.join(join_posix(&mod_dir, "go.mod"));
         if let Some(module_prefix) = parse_go_mod_file(&mod_path) {
             entries.push(GoModuleEntry {
                 mod_dir,
@@ -96,14 +92,6 @@ pub(super) fn load_go_modules(root: &Path, known_files: &HashSet<String>) -> Vec
             .then_with(|| a.mod_dir.cmp(&b.mod_dir))
     });
     entries
-}
-
-fn is_in_mod_dir(mod_dir: &str, source_rel: &str) -> bool {
-    mod_dir.is_empty()
-        || source_rel == mod_dir
-        || source_rel
-            .strip_prefix(mod_dir)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn match_go_module_dir(entry: &GoModuleEntry, spec: &str) -> Option<String> {
@@ -140,7 +128,7 @@ impl ImportResolver {
                 .iter()
                 .filter_map(|entry| {
                     let dir = match_go_module_dir(entry, &cleaned)?;
-                    let enclosing = is_in_mod_dir(&entry.mod_dir, source_rel);
+                    let enclosing = is_posix_path_in_dir(source_rel, &entry.mod_dir);
                     Some((
                         entry.module_prefix.len(),
                         enclosing,

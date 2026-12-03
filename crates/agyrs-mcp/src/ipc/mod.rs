@@ -16,7 +16,8 @@ pub use client::try_forward_tool;
 pub use server::start_ipc_server;
 
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
@@ -134,67 +135,33 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDiscoveryRecord {
     pub version: u32,
     pub pid: u32,
     pub endpoint: String,
     pub token: String,
+    #[serde(default)]
     pub roots: Vec<String>,
+    #[serde(default)]
     pub created_at_ms: u64,
 }
 
 impl SessionDiscoveryRecord {
     pub fn to_json_value(&self) -> Value {
-        json!({
-            "version": self.version,
-            "pid": self.pid,
-            "endpoint": self.endpoint,
-            "token": self.token,
-            "roots": self.roots,
-            "created_at_ms": self.created_at_ms,
-        })
+        serde_json::to_value(self).expect("SessionDiscoveryRecord serialization")
     }
 
     pub fn from_json_str(raw: &str) -> Option<Self> {
-        let val: Value = serde_json::from_str(raw).ok()?;
-        let obj = val.as_object()?;
-        let version = u32::try_from(obj.get("version")?.as_u64()?).ok()?;
-        if version != IPC_PROTOCOL_VERSION {
+        let mut rec: Self = serde_json::from_str(raw).ok()?;
+        if rec.version != IPC_PROTOCOL_VERSION
+            || rec.endpoint.trim().is_empty()
+            || rec.token.len() < 16
+        {
             return None;
         }
-        let pid = u32::try_from(obj.get("pid")?.as_u64()?).ok()?;
-        let endpoint = obj
-            .get("endpoint")?
-            .as_str()
-            .filter(|s| !s.trim().is_empty())?
-            .to_string();
-        let token = obj
-            .get("token")?
-            .as_str()
-            .filter(|s| s.len() >= 16)
-            .map(str::to_string)?;
-        let roots = obj
-            .get("roots")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let created_at_ms = obj
-            .get("created_at_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        Some(Self {
-            version,
-            pid,
-            endpoint,
-            token,
-            roots,
-            created_at_ms,
-        })
+        rec.roots.retain(|s| !s.is_empty());
+        Some(rec)
     }
 }
 
@@ -430,6 +397,7 @@ pub(crate) async fn write_ndjson_value<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tokio::io::BufReader;
 
     #[test]

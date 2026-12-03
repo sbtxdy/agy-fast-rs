@@ -9,19 +9,17 @@ mod odb;
 pub(crate) mod signature;
 pub(crate) mod symbols;
 
-use crate::workspace_io::{validate_checked_cwd, validate_request_paths};
+use crate::workspace_io::{
+    compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd,
+    validate_request_paths,
+};
 use agyrs_core::args::{
-    HOST_TOP_LEVEL_EXTRA_KEYS, PathListOptions, collect_unknown_key_errors,
-    format_unknown_keys_error, parse_path_list, parse_strict_optional_bool,
-    parse_strict_optional_usize, with_validation_example,
+    PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
+    with_validation_example,
 };
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::budget::{enforce_char_and_byte_budget, slice_utf8_bytes};
 use agyrs_core::lang::is_lockfile_path;
-use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
-use agyrs_core::paths::{
-    canonicalize_best_effort, infer_common_existing_dir, is_full_abs_path, rel_posix_under,
-    resolve_checked_path,
-};
+use agyrs_core::paths::{infer_common_existing_dir, is_full_abs_path, rel_posix_under};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use callers::{collect_caller_targets, scan_callers};
@@ -29,7 +27,7 @@ use diff_parse::{FileDiffStatus, LineRange, ParsedFileDiff, parse_unified_diff};
 use format::{DiffImpactRenderInput, format_diff_impact_output, format_no_diff_output};
 use git::{
     BaseRefSpec, ContentSource, GIT_DIFF_TIMEOUT_MS, MAX_DIFF_OUTPUT_BYTES,
-    build_diff_pathspec_args, format_git_failure, git_has_head, git_merge_base,
+    build_diff_pathspec_args, format_git_failure, git_has_head, git_merge_base, git_ok,
     list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git, validate_git_base_ref,
 };
 use odb::{BlobFetchRequest, batch_load_git_blobs, batch_load_worktree_files};
@@ -38,7 +36,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use symbols::{FileImpactSummary, FileVersionPair, analyze_file_symbols};
 
 pub const EXAMPLE_DIFF_IMPACT: &str =
@@ -58,13 +56,8 @@ async fn resolve_target_repo_root(
     deadline: Instant,
 ) -> Result<PathBuf, String> {
     let all_abs = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
-    let abs_targets: Vec<PathBuf> = if all_abs {
-        let mut targets = Vec::with_capacity(raw_paths.len());
-        for raw in raw_paths {
-            let resolved = resolve_checked_path(raw, validated_cwd)?;
-            targets.push(canonicalize_best_effort(&resolved));
-        }
-        targets
+    let abs_targets = if all_abs {
+        resolve_canonical_paths(raw_paths, validated_cwd)?
     } else {
         Vec::new()
     };
@@ -203,14 +196,7 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         "maxCallersPerSymbol",
         "maxChars",
     ];
-    let unknown =
-        collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, HOST_TOP_LEVEL_EXTRA_KEYS, &[], "");
-    if !unknown.is_empty() {
-        return Err(ToolOutput::err(format_unknown_keys_error(
-            "diff_impact",
-            &unknown,
-        )));
-    }
+    reject_unknown_keys(obj, TOP_LEVEL_KEYS, "diff_impact")?;
 
     let staged = parse_strict_optional_bool(obj.get("staged"), "staged")
         .map_err(ToolOutput::err)?
@@ -286,34 +272,25 @@ pub async fn run_diff_impact_request(
         .max_callers_per_symbol
         .clamp(MIN_CALLERS_PER_SYMBOL, MAX_CALLERS_PER_SYMBOL);
 
-    let max_bytes = config.inline_max_bytes.max(1);
-    let (min_chars, default_chars) =
-        compute_default_max_chars(max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
-    let max_chars = request
-        .max_chars
-        .map(|v| v.clamp(min_chars, max_bytes))
-        .unwrap_or(default_chars);
+    let (budget, deadline) = compute_analyze_budget(&config, request.max_chars);
+    let (max_chars, max_bytes) = (budget.chars, budget.bytes);
 
     let validated_cwd = match validate_checked_cwd(base_cwd) {
         Ok(dir) => dir,
         Err(err) => return err,
     };
 
-    let budget_secs = config.call_timeout_secs.clamp(5, 300);
-    let deadline = Instant::now() + Duration::from_secs(budget_secs);
-
     let repo_root = match resolve_target_repo_root(&validated_cwd, &raw_paths, deadline).await {
         Ok(root) => root,
         Err(err) => return ToolOutput::err(err),
     };
 
+    let resolved_paths = match resolve_canonical_paths(&raw_paths, &validated_cwd) {
+        Ok(paths) => paths,
+        Err(err) => return ToolOutput::err(err),
+    };
     let mut repo_paths: Vec<String> = Vec::with_capacity(raw_paths.len());
-    for raw in &raw_paths {
-        let resolved = match resolve_checked_path(raw, &validated_cwd) {
-            Ok(p) => p,
-            Err(err) => return ToolOutput::err(err),
-        };
-        let abs = canonicalize_best_effort(&resolved);
+    for (raw, abs) in raw_paths.iter().zip(resolved_paths) {
         let Some(rel) = rel_posix_under(&repo_root, &abs) else {
             return ToolOutput::err(format!(
                 "Error: path '{raw}' is outside the git repository root ({}). Pass 'cwd' pointing to the target repository root.",
@@ -376,17 +353,20 @@ pub async fn run_diff_impact_request(
         None
     };
 
-    let mut diff_args = vec![
-        "diff".to_string(),
-        "--no-ext-diff".to_string(),
-        "--no-textconv".to_string(),
-        "--unified=0".to_string(),
-        "--no-color".to_string(),
-        "--find-renames".to_string(),
-        "--full-index".to_string(),
-        "--src-prefix=a/".to_string(),
-        "--dst-prefix=b/".to_string(),
-    ];
+    let mut diff_args: Vec<String> = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=0",
+        "--no-color",
+        "--find-renames",
+        "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
 
     let (old_source, new_source, scope_label, check_untracked) = if staged {
         diff_args.push("--cached".to_string());
@@ -501,20 +481,12 @@ pub async fn run_diff_impact_request(
         }
     };
     let (diff_out, untracked_files) = tokio::join!(diff_fut, untracked_fut);
-    if diff_out.error.is_some() || diff_out.timed_out || diff_out.exit_code != Some(0) {
+    if !git_ok(&diff_out) {
         return ToolOutput::err(format_git_failure("git diff", &diff_out));
     }
 
     let diff_truncated = diff_out.stdout.len() > MAX_DIFF_OUTPUT_BYTES;
-    let diff_text = if diff_truncated {
-        let mut end = MAX_DIFF_OUTPUT_BYTES.min(diff_out.stdout.len());
-        while end > 0 && !diff_out.stdout.is_char_boundary(end) {
-            end -= 1;
-        }
-        &diff_out.stdout[..end]
-    } else {
-        diff_out.stdout.as_str()
-    };
+    let diff_text = slice_utf8_bytes(&diff_out.stdout, MAX_DIFF_OUTPUT_BYTES);
 
     let parsed_files = parse_unified_diff(diff_text);
 
@@ -604,14 +576,7 @@ pub async fn run_diff_impact_request(
         };
 
         let pair_idx = pairs.len();
-        pairs.push(FileVersionPair {
-            diff,
-            old_text: None,
-            new_text: None,
-            ast_supported: true,
-            is_untracked: false,
-            skipped_reason: None,
-        });
+        pairs.push(skipped_pair(diff, true, None));
         pair_fetch_slots.push((pair_idx, old_slot, new_slot));
     }
 
@@ -657,24 +622,18 @@ pub async fn run_diff_impact_request(
     };
 
     for (pair_idx, old_slot, new_slot) in pair_fetch_slots {
-        let mut skipped_reason: Option<String> = None;
-        let old_text = match take_slot(old_slot, &mut git_results, &mut wt_results) {
-            Ok(t) => t,
-            Err(reason) => {
-                skipped_reason = Some(reason);
-                None
-            }
-        };
+        let mut skipped_reason = None;
+        let old_text = take_slot(old_slot, &mut git_results, &mut wt_results).unwrap_or_else(|r| {
+            skipped_reason = Some(r);
+            None
+        });
         let new_text = if skipped_reason.is_some() {
             None
         } else {
-            match take_slot(new_slot, &mut git_results, &mut wt_results) {
-                Ok(t) => t,
-                Err(reason) => {
-                    skipped_reason = Some(reason);
-                    None
-                }
-            }
+            take_slot(new_slot, &mut git_results, &mut wt_results).unwrap_or_else(|r| {
+                skipped_reason = Some(r);
+                None
+            })
         };
         let pair = &mut pairs[pair_idx];
         pair.old_text = old_text;

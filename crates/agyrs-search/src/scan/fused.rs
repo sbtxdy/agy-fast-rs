@@ -2,26 +2,25 @@
 
 use super::discover::{
     DIR_DISCOVERY_MAX_FILES, TargetFile, build_walk_options, map_walked_display_path,
+    matches_text_file,
 };
 use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
     QueryAccumulator, RawReadResult, SCAN_BATCH_SIZE, ScanContext, TextSearchParams,
-    read_file_bytes_bounded, run_text_or_regex_search, scan_decoded_content, with_pooled_searcher,
+    finalize_text_or_regex_section, read_file_bytes_bounded, run_text_or_regex_search,
+    scan_decoded_content, with_pooled_searcher,
 };
 use super::glob_filter::{
     ParsedGlobFilter, build_glob_path_mismatch_hint, parse_glob_filter, resolve_unignored_dirs,
-    should_skip_lockfile,
 };
 use super::matcher::{CompiledMatcher, FileTypeMatcher, compile_matcher};
 use super::walk::{WalkOptions, WalkResult, walk_files};
-use crate::ast::ast_filter::{AstBatchFilter, AstCaches, annotate_enclosing_postpass};
+use crate::ast::ast_filter::{AstBatchFilter, AstCaches};
 use crate::decode::{DecodeSkip, decode_bytes_for_search};
 use crate::parse::types::{
-    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, GlobKind, OutputMode,
-    QueryBudget, SearchQuery, SkipTracker, SortBy, abs_posix_display, relative_prefix,
-    sort_by_mtime_desc,
+    DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, GlobKind, OutputMode, QueryBudget,
+    SearchQuery, SkipTracker, SortBy, abs_posix_display, relative_prefix, sort_by_mtime_desc,
 };
-use crate::render::format::format_text_or_regex_section;
 use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
 use rayon::prelude::*;
@@ -52,19 +51,12 @@ impl BatchWalkCache {
         Self::default()
     }
 
-    pub(crate) fn get_or_walk(
-        &self,
-        key: SharedWalkKey,
+    fn init_walk_cell(
+        cell: &OnceLock<WalkResult>,
+        key: &SharedWalkKey,
         max_files: usize,
         budget: &QueryBudget,
-    ) -> Arc<OnceLock<WalkResult>> {
-        let cell = {
-            let mut guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(guard.entry(key.clone()).or_default())
-        };
+    ) {
         let _ = cell.get_or_init(|| {
             let opts = WalkOptions {
                 search_root: &key.search_root,
@@ -81,6 +73,22 @@ impl BatchWalkCache {
             };
             walk_files(&opts, |_, _| true)
         });
+    }
+
+    pub(crate) fn get_or_walk(
+        &self,
+        key: SharedWalkKey,
+        max_files: usize,
+        budget: &QueryBudget,
+    ) -> Arc<OnceLock<WalkResult>> {
+        let cell = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(guard.entry(key.clone()).or_default())
+        };
+        Self::init_walk_cell(&cell, &key, max_files, budget);
         cell
     }
 
@@ -105,22 +113,7 @@ impl BatchWalkCache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.get(key).cloned()
         }?;
-        let _ = cell.get_or_init(|| {
-            let opts = WalkOptions {
-                search_root: &key.search_root,
-                base_cwd: &key.base_cwd,
-                explicit_path: key.explicit_path,
-                include_ignored: key.include_ignored,
-                include_hidden: key.include_hidden,
-                unignored_dirs: HashSet::new(),
-                exclude_filters: Vec::new(),
-                max_files: max_files.max(DIR_DISCOVERY_MAX_FILES),
-                max_depth: key.max_depth,
-                budget,
-                kind: key.kind,
-            };
-            walk_files(&opts, |_, _| true)
-        });
+        Self::init_walk_cell(&cell, key, max_files, budget);
         Some(cell)
     }
 }
@@ -152,6 +145,34 @@ struct PreparedFusedQuery {
     glob_filter: Option<ParsedGlobFilter>,
 }
 
+fn for_each_bit(mut mask: u32, mut f: impl FnMut(usize)) {
+    while mask != 0 {
+        let q = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        f(q);
+    }
+}
+
+fn push_for_masks(
+    out: &mut Vec<(usize, bool, FileScanOutcome)>,
+    active: u32,
+    probe: u32,
+    mut make: impl FnMut() -> FileScanOutcome,
+) {
+    for_each_bit(active, |q| out.push((q, false, make())));
+    for_each_bit(probe, |q| out.push((q, true, make())));
+}
+
+fn compile_fused_filters(
+    query: &SearchQuery,
+) -> Result<(CompiledMatcher, FileTypeMatcher, Option<ParsedGlobFilter>), String> {
+    Ok((
+        compile_matcher(query)?,
+        FileTypeMatcher::build(query.file_type.as_deref())?,
+        parse_glob_filter(query.glob.as_deref(), false)?,
+    ))
+}
+
 fn run_single_fallback(
     item: &PreparedFusedQuery,
     search_root: &Path,
@@ -169,19 +190,14 @@ fn run_single_fallback(
         ast_analyzer,
         ast_caches,
     }) {
-        Ok((mut res, mut ast_stats)) => {
-            if !item.query.has_ast_filters() {
-                ast_stats =
-                    annotate_enclosing_postpass(&item.query, &mut res, ast_analyzer, ast_caches);
-            }
-            let suffix = ast_stats.format_header_suffix();
-            let header = if suffix.is_empty() {
-                item.header.clone()
-            } else {
-                format!("{}{suffix}", item.header)
-            };
-            format_text_or_regex_section(&item.query, header, res)
-        }
+        Ok((res, ast_stats)) => finalize_text_or_regex_section(
+            &item.query,
+            item.header.clone(),
+            res,
+            ast_stats,
+            ast_analyzer,
+            ast_caches,
+        ),
         Err(msg) => ExecutedQuerySection::err(item.header.clone(), &msg),
     }
 }
@@ -200,22 +216,8 @@ pub(crate) fn run_fused_text_group(
     let mut standalone_items: Vec<PreparedFusedQuery> = Vec::new();
 
     for item in items {
-        let compiled = match compile_matcher(&item.query) {
-            Ok(c) => c,
-            Err(msg) => {
-                results.push((item.slot_idx, ExecutedQuerySection::err(item.header, &msg)));
-                continue;
-            }
-        };
-        let type_matcher = match FileTypeMatcher::build(item.query.file_type.as_deref()) {
-            Ok(m) => m,
-            Err(msg) => {
-                results.push((item.slot_idx, ExecutedQuerySection::err(item.header, &msg)));
-                continue;
-            }
-        };
-        let glob_filter = match parse_glob_filter(item.query.glob.as_deref(), false) {
-            Ok(g) => g,
+        let (compiled, type_matcher, glob_filter) = match compile_fused_filters(&item.query) {
+            Ok(parts) => parts,
             Err(msg) => {
                 results.push((item.slot_idx, ExecutedQuerySection::err(item.header, &msg)));
                 continue;
@@ -335,17 +337,15 @@ pub(crate) fn run_fused_text_group(
     for (raw_rel, target) in master_entries {
         let mut mask = 0u32;
         for (q_idx, item) in active_items.iter().enumerate() {
-            if should_skip_lockfile(&item.query, &raw_rel) {
+            if !matches_text_file(
+                &item.query,
+                &item.type_matcher,
+                item.glob_filter.as_ref(),
+                display_prefix,
+                &raw_rel,
+                false,
+            ) {
                 continue;
-            }
-            if !item.type_matcher.matches(&raw_rel) {
-                continue;
-            }
-            if let Some(ref gf) = item.glob_filter {
-                let display_rel = display_prefix.map(|prefix| format!("{prefix}/{raw_rel}"));
-                if !gf.matches_paths(&raw_rel, display_rel.as_deref(), false) {
-                    continue;
-                }
             }
             mask |= 1u32 << q_idx;
             per_query_totals[q_idx] += 1;
@@ -365,62 +365,24 @@ pub(crate) fn run_fused_text_group(
         })
         .collect();
 
-    let scan_ctxs: Vec<ScanContext<'_>> = active_items
+    let (scan_ctxs, post_caps): (Vec<ScanContext<'_>>, Vec<usize>) = active_items
         .iter()
         .enumerate()
         .map(|(q_idx, item)| {
-            let has_ast_filters = item.query.has_ast_filters();
-            let needs_count_enclosing =
-                item.query.output_mode == OutputMode::Count && item.query.enclosing;
-            let collect_lines = item.query.output_mode == OutputMode::Content
-                || has_ast_filters
-                || needs_count_enclosing;
-            let post_per_file_cap = item.query.max_results.min(DIR_PER_FILE_CAP);
-            let per_file_cap = if has_ast_filters || needs_count_enclosing {
-                usize::MAX
-            } else {
-                post_per_file_cap
-            };
-            let raw_multiline_limit =
-                if item.query.output_mode == OutputMode::Content && !has_ast_filters {
-                    item.query.max_results
-                } else {
-                    usize::MAX
-                };
-            ScanContext {
-                query: &item.query,
-                compiled: &item.compiled,
-                max_file_bytes: DIR_SEARCH_MAX_FILE_BYTES,
-                per_file_cap,
-                raw_multiline_limit,
-                collect_lines,
-                keep_summary_lines: needs_count_enclosing,
-                probe_files_only: false,
+            ScanContext::for_query(
+                &item.query,
+                &item.compiled,
+                false,
                 ast_analyzer,
                 ast_caches,
-                ast_filter: ast_filters[q_idx].as_ref(),
+                ast_filters[q_idx].as_ref(),
                 budget,
-            }
+            )
         })
-        .collect();
+        .unzip();
 
-    let probe_ctxs: Vec<ScanContext<'_>> = active_items
-        .iter()
-        .map(|item| ScanContext {
-            query: &item.query,
-            compiled: &item.compiled,
-            max_file_bytes: DIR_SEARCH_MAX_FILE_BYTES,
-            per_file_cap: 1,
-            raw_multiline_limit: 1,
-            collect_lines: false,
-            keep_summary_lines: false,
-            probe_files_only: true,
-            ast_analyzer,
-            ast_caches,
-            ast_filter: None,
-            budget,
-        })
-        .collect();
+    let probe_ctxs: Vec<ScanContext<'_>> =
+        scan_ctxs.iter().map(|ctx| ctx.for_probe(budget)).collect();
 
     let mut accumulators: Vec<QueryAccumulator<'_>> = active_items
         .iter()
@@ -428,12 +390,11 @@ pub(crate) fn run_fused_text_group(
         .map(|(q_idx, item)| {
             let mut skips = SkipTracker::new(item.query.encoding_label.as_deref());
             skips.merge_unreadable(walked.skipped_errors, &walked.skipped_samples);
-            let post_per_file_cap = item.query.max_results.min(DIR_PER_FILE_CAP);
             let run_enclosing = ast_filters[q_idx]
                 .as_ref()
                 .is_some_and(AstBatchFilter::run_enclosing);
             let mut acc =
-                QueryAccumulator::new(&item.query, false, post_per_file_cap, run_enclosing, skips);
+                QueryAccumulator::new(&item.query, false, post_caps[q_idx], run_enclosing, skips);
             acc.next_unscanned_offset = per_query_totals[q_idx];
             acc
         })
@@ -487,18 +448,9 @@ pub(crate) fn run_fused_text_group(
 
                 let mut out = Vec::with_capacity((want_active | want_probe).count_ones() as usize);
                 if budget.is_expired() {
-                    let mut m = want_active;
-                    while m != 0 {
-                        let q = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        out.push((q, false, FileScanOutcome::TimedOut));
-                    }
-                    let mut pm = want_probe;
-                    while pm != 0 {
-                        let q = pm.trailing_zeros() as usize;
-                        pm &= pm - 1;
-                        out.push((q, true, FileScanOutcome::TimedOut));
-                    }
+                    push_for_masks(&mut out, want_active, want_probe, || {
+                        FileScanOutcome::TimedOut
+                    });
                     return out;
                 }
 
@@ -510,33 +462,15 @@ pub(crate) fn run_fused_text_group(
                     RawReadResult::Bytes(b) => b,
                     RawReadResult::NoMatch => return out,
                     RawReadResult::Oversized(rel) => {
-                        let mut m = want_active;
-                        while m != 0 {
-                            let q = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            out.push((q, false, FileScanOutcome::Oversized(rel.clone())));
-                        }
-                        let mut pm = want_probe;
-                        while pm != 0 {
-                            let q = pm.trailing_zeros() as usize;
-                            pm &= pm - 1;
-                            out.push((q, true, FileScanOutcome::Oversized(rel.clone())));
-                        }
+                        push_for_masks(&mut out, want_active, want_probe, || {
+                            FileScanOutcome::Oversized(rel.clone())
+                        });
                         return out;
                     }
                     RawReadResult::Unreadable(s) => {
-                        let mut m = want_active;
-                        while m != 0 {
-                            let q = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            out.push((q, false, FileScanOutcome::Unreadable(s.clone())));
-                        }
-                        let mut pm = want_probe;
-                        while pm != 0 {
-                            let q = pm.trailing_zeros() as usize;
-                            pm &= pm - 1;
-                            out.push((q, true, FileScanOutcome::Unreadable(s.clone())));
-                        }
+                        push_for_masks(&mut out, want_active, want_probe, || {
+                            FileScanOutcome::Unreadable(s.clone())
+                        });
                         return out;
                     }
                 };
@@ -546,33 +480,15 @@ pub(crate) fn run_fused_text_group(
                         Ok(Some(text)) => text,
                         Ok(None) => return out,
                         Err(DecodeSkip::Encoding(s)) => {
-                            let mut m = want_active;
-                            while m != 0 {
-                                let q = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                out.push((q, false, FileScanOutcome::EncodingSkip(s.clone())));
-                            }
-                            let mut pm = want_probe;
-                            while pm != 0 {
-                                let q = pm.trailing_zeros() as usize;
-                                pm &= pm - 1;
-                                out.push((q, true, FileScanOutcome::EncodingSkip(s.clone())));
-                            }
+                            push_for_masks(&mut out, want_active, want_probe, || {
+                                FileScanOutcome::EncodingSkip(s.clone())
+                            });
                             return out;
                         }
                         Err(DecodeSkip::Unreadable(s)) => {
-                            let mut m = want_active;
-                            while m != 0 {
-                                let q = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                out.push((q, false, FileScanOutcome::Unreadable(s.clone())));
-                            }
-                            let mut pm = want_probe;
-                            while pm != 0 {
-                                let q = pm.trailing_zeros() as usize;
-                                pm &= pm - 1;
-                                out.push((q, true, FileScanOutcome::Unreadable(s.clone())));
-                            }
+                            push_for_masks(&mut out, want_active, want_probe, || {
+                                FileScanOutcome::Unreadable(s.clone())
+                            });
                             return out;
                         }
                     };
@@ -581,10 +497,7 @@ pub(crate) fn run_fused_text_group(
                     return out;
                 }
 
-                let mut m = want_active;
-                while m != 0 {
-                    let q = m.trailing_zeros() as usize;
-                    m &= m - 1;
+                for_each_bit(want_active, |q| {
                     let ctx = &scan_ctxs[q];
                     let outcome = with_pooled_searcher(
                         ctx.query.context_lines,
@@ -594,15 +507,12 @@ pub(crate) fn run_fused_text_group(
                     if !matches!(outcome, FileScanOutcome::NoMatch) {
                         out.push((q, false, outcome));
                     }
-                }
+                });
 
-                let mut pm = want_probe;
-                while pm != 0 {
-                    let q = pm.trailing_zeros() as usize;
-                    pm &= pm - 1;
+                for_each_bit(want_probe, |q| {
                     if cur_deadlines[q].is_some_and(|dl| Instant::now() >= dl) {
                         out.push((q, true, FileScanOutcome::TimedOut));
-                        continue;
+                        return;
                     }
                     let ctx = &probe_ctxs[q];
                     let outcome =
@@ -612,7 +522,7 @@ pub(crate) fn run_fused_text_group(
                     if !matches!(outcome, FileScanOutcome::NoMatch) {
                         out.push((q, true, outcome));
                     }
-                }
+                });
                 out
             })
             .collect();
@@ -620,17 +530,9 @@ pub(crate) fn run_fused_text_group(
         timed_out_in_chunk.fill(false);
 
         for ((_, file_mask), file_outcomes) in chunk.iter().zip(chunk_outcomes) {
-            let mut active_m = file_mask & cur_active;
-            while active_m != 0 {
-                let q = active_m.trailing_zeros() as usize;
-                active_m &= active_m - 1;
-                filtered_seen[q] += 1;
-            }
+            for_each_bit(file_mask & cur_active, |q| filtered_seen[q] += 1);
             let mut probe_allowed = 0u32;
-            let mut probe_m = file_mask & cur_probe;
-            while probe_m != 0 {
-                let q = probe_m.trailing_zeros() as usize;
-                probe_m &= probe_m - 1;
+            for_each_bit(file_mask & cur_probe, |q| {
                 let bit = 1u32 << q;
                 if (probe_mask & bit) != 0 {
                     if probe_remaining[q] == 0 {
@@ -641,7 +543,7 @@ pub(crate) fn run_fused_text_group(
                         probe_allowed |= bit;
                     }
                 }
-            }
+            });
 
             for (q, is_probe, outcome) in file_outcomes {
                 if is_probe {
@@ -702,8 +604,8 @@ pub(crate) fn run_fused_text_group(
         }
     }
 
-    drop(scan_ctxs);
     drop(probe_ctxs);
+    drop(scan_ctxs);
     drop(ast_filters);
 
     for (q_idx, (item, acc)) in active_items.iter().zip(accumulators).enumerate() {
@@ -722,26 +624,23 @@ pub(crate) fn run_fused_text_group(
         } else {
             None
         };
-        let (mut res, mut ast_stats) = acc.finish(
+        let (res, ast_stats) = acc.finish(
             per_query_totals[q_idx],
             walked.truncated,
             walked.timed_out || walked.dirs_truncated,
             external_base.clone(),
             empty_hint,
         );
-        if !item.query.has_ast_filters() {
-            ast_stats =
-                annotate_enclosing_postpass(&item.query, &mut res, ast_analyzer, ast_caches);
-        }
-        let suffix = ast_stats.format_header_suffix();
-        let section_header = if suffix.is_empty() {
-            item.header.clone()
-        } else {
-            format!("{}{suffix}", item.header)
-        };
         results.push((
             item.slot_idx,
-            format_text_or_regex_section(&item.query, section_header, res),
+            finalize_text_or_regex_section(
+                &item.query,
+                item.header.clone(),
+                res,
+                ast_stats,
+                ast_analyzer,
+                ast_caches,
+            ),
         ));
     }
 

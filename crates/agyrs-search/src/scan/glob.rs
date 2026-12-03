@@ -11,7 +11,8 @@ use crate::parse::types::{
     display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
 };
 use crate::render::summary::{
-    format_base_header, format_skip_notes, resolve_base_display, summarize_omitted_dirs_for_base,
+    SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_skip_notes, resolve_base_display,
+    summarize_omitted_dirs_for_base,
 };
 use std::path::{Path, PathBuf};
 
@@ -127,7 +128,7 @@ fn format_glob_walk_result(
         ""
     };
     let budget_note = if walked.timed_out || walked.dirs_truncated {
-        "; scan budget reached — narrow 'path' or 'glob'"
+        SCAN_BUDGET_REACHED_CLAUSE
     } else {
         ""
     };

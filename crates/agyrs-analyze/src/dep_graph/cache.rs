@@ -4,22 +4,23 @@
 //! file re-parses and re-resolves ONLY that file (<0.5 ms), while manifest/catalog changes
 //! rebuild `ImportResolver` and re-resolve from `FileAstCache` with zero Tree-sitter re-parsing.
 
-use super::format::format_dep_graph_output;
+use super::format::render_dep_graph;
 use super::graph::{
-    BuiltDependencyGraph, DepGraphView, collect_deps_within_depth, collect_relevant_nodes,
-    detect_graph_cycles,
+    BuiltDependencyGraph, DepGraphView, ResolvedFileEdges, resolve_imports_to_edges,
 };
-use super::resolve::{ImportResolver, ResolvedImport};
+use super::resolve::ImportResolver;
 use super::{
-    DepDirection, DepGraphOpts, MAX_FOCUS_FILES, MAX_SCAN_FILES, is_dep_graph_source_path,
+    DepDirection, DepGraphOpts, FocusResolveOutcome, MAX_SCAN_FILES, is_dep_graph_source_path,
+    resolve_focus_paths,
 };
-use crate::workspace_io::read_bounded_text;
+use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
+use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{FileFingerprint, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, ToolOutput};
 use parking_lot::Mutex;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,9 +30,7 @@ const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 struct CachedFileEntry {
     fingerprint: FileFingerprint,
-    locals: BTreeSet<String>,
-    cycle_locals: BTreeSet<String>,
-    externals: BTreeSet<String>,
+    edges: ResolvedFileEdges,
 }
 
 const MAX_RENDERED_GRAPH_CACHE: usize = 32;
@@ -76,7 +75,7 @@ impl DepGraphCacheState {
             self.forward_edges.remove(rel);
             self.cycle_forward_edges.remove(rel);
             self.external_edges.remove(rel);
-            for dst in &old.locals {
+            for dst in &old.edges.locals {
                 if let Some(rev) = self.reverse_edges.get_mut(dst) {
                     rev.remove(rel);
                     if rev.is_empty() {
@@ -89,24 +88,51 @@ impl DepGraphCacheState {
 
     fn insert_file_edges(&mut self, rel: String, entry: CachedFileEntry) {
         self.remove_file_edges(&rel);
-        for dst in &entry.locals {
+        for dst in &entry.edges.locals {
             self.reverse_edges
                 .entry(dst.clone())
                 .or_default()
                 .insert(rel.clone());
         }
-        if !entry.locals.is_empty() {
-            self.forward_edges.insert(rel.clone(), entry.locals.clone());
+        if !entry.edges.locals.is_empty() {
+            self.forward_edges
+                .insert(rel.clone(), entry.edges.locals.clone());
         }
-        if !entry.cycle_locals.is_empty() {
+        if !entry.edges.cycle_locals.is_empty() {
             self.cycle_forward_edges
-                .insert(rel.clone(), entry.cycle_locals.clone());
+                .insert(rel.clone(), entry.edges.cycle_locals.clone());
         }
-        if !entry.externals.is_empty() {
+        if !entry.edges.externals.is_empty() {
             self.external_edges
-                .insert(rel.clone(), entry.externals.clone());
+                .insert(rel.clone(), entry.edges.externals.clone());
         }
         self.files.insert(rel, entry);
+    }
+
+    fn is_stale_writeback(&self, catalog_gen: u64, manifest_gen: u64, content_gen: u64) -> bool {
+        self.catalog_generation != catalog_gen
+            || self.manifest_generation != manifest_gen
+            || self.synced_content_generation > content_gen
+            || self.rendered_generation > content_gen
+    }
+
+    fn store_rendered(
+        &mut self,
+        render_key: String,
+        output: String,
+        content_gen: u64,
+        catalog_gen: u64,
+        manifest_gen: u64,
+    ) {
+        if self.rendered_generation == content_gen
+            && self.catalog_generation == catalog_gen
+            && self.manifest_generation == manifest_gen
+        {
+            if self.rendered_cache.len() >= MAX_RENDERED_GRAPH_CACHE {
+                self.rendered_cache.clear();
+            }
+            self.rendered_cache.insert(render_key, output);
+        }
     }
 }
 
@@ -136,29 +162,16 @@ fn extract_one_cached(
     resolver: &ImportResolver,
     engine: &WorkspaceEngine,
 ) -> (String, CachedFileEntry) {
-    let mut locals = BTreeSet::new();
-    let mut cycle_locals = BTreeSet::new();
-    let mut externals = BTreeSet::new();
-
-    // Try fast AST cache hit before even touching disk if `ram_text` isn't loaded yet.
-    let imports_opt = if let Some(ref text) = task.ram_text {
-        let norm = normalize_crlf_cow(text);
-        engine
-            .ast_cache()
-            .get_or_compute_bundle(
-                &task.abs_path,
-                task.fingerprint,
-                &norm,
-                ast_analyzer,
-                AstBundleRequest {
-                    symbols: false,
-                    noise_spans: false,
-                    imports: true,
-                },
-            )
-            .imports
+    let raw_text: Option<Cow<'_, str>> = if let Some(ref text) = task.ram_text {
+        Some(Cow::Borrowed(text.as_ref()))
     } else if task.fingerprint.len <= MAX_SOURCE_FILE_BYTES {
-        read_bounded_text(&task.abs_path, MAX_SOURCE_FILE_BYTES).and_then(|raw| {
+        read_bounded_text(&task.abs_path, MAX_SOURCE_FILE_BYTES).map(Cow::Owned)
+    } else {
+        None
+    };
+
+    let edges = raw_text
+        .and_then(|raw| {
             let norm = normalize_crlf_cow(&raw);
             engine
                 .ast_cache()
@@ -175,39 +188,37 @@ fn extract_one_cached(
                 )
                 .imports
         })
-    } else {
-        None
-    };
-
-    if let Some(imports) = imports_opt {
-        for imp in imports.iter() {
-            let counts_for_cycle = imp.kind != "mod";
-            match resolver.resolve(&task.rel_path, imp) {
-                ResolvedImport::Local(targets) => {
-                    for t in targets {
-                        if counts_for_cycle {
-                            cycle_locals.insert(t.clone());
-                        }
-                        locals.insert(t);
-                    }
-                }
-                ResolvedImport::External(ext) if !ext.is_empty() => {
-                    externals.insert(ext);
-                }
-                ResolvedImport::External(_) => {}
-            }
-        }
-    }
+        .map(|imports| resolve_imports_to_edges(&task.rel_path, &imports, resolver, true))
+        .unwrap_or_default();
 
     (
         task.rel_path.clone(),
         CachedFileEntry {
             fingerprint: task.fingerprint,
-            locals,
-            cycle_locals,
-            externals,
+            edges,
         },
     )
+}
+
+fn extract_dirty_tasks(
+    dirty_tasks: &[ExtractTask],
+    ast_analyzer: &dyn AstAnalyzer,
+    resolver: &ImportResolver,
+    engine: &WorkspaceEngine,
+) -> Vec<(String, CachedFileEntry)> {
+    if dirty_tasks.is_empty() {
+        Vec::new()
+    } else if dirty_tasks.len() >= 4 {
+        dirty_tasks
+            .par_iter()
+            .map(|t| extract_one_cached(t, ast_analyzer, resolver, engine))
+            .collect()
+    } else {
+        dirty_tasks
+            .iter()
+            .map(|t| extract_one_cached(t, ast_analyzer, resolver, engine))
+            .collect()
+    }
 }
 
 /// Attempts to serve `dep_graph` via `WorkspaceEngine`'s incremental graph cache.
@@ -231,93 +242,28 @@ pub(super) fn try_execute_dep_graph_cached(
     }
 
     // Step 1: Resolve & validate focus paths strictly against disk + live catalog.
-    let mut focus_files: Vec<String> = Vec::new();
-    let mut focus_seen: HashSet<String> = HashSet::new();
-    let mut focus_truncated = false;
-
-    for raw in &opts.raw_paths {
-        let abs = match resolve_checked_path(raw, &opts.input_cwd) {
-            Ok(p) => p,
-            Err(err) => return Some(ToolOutput::err(err)),
-        };
-        let meta = match std::fs::metadata(&abs) {
-            Ok(m) => m,
-            Err(_) => {
-                return Some(ToolOutput::err(format!(
-                    "Error: path does not exist: {raw}"
-                )));
-            }
-        };
-        let canon = canonicalize_best_effort(&abs);
-        if meta.is_file() {
-            let Some(rel) = rel_posix_under(&opts.root, &canon) else {
-                return Some(ToolOutput::err(format!(
-                    "Error: path '{raw}' is outside workspace root ({}). Pass 'cwd' pointing to the target repository root.",
-                    opts.root.display()
-                )));
-            };
-            if rel.is_empty() || !is_dep_graph_source_path(&canon, ast_analyzer) {
-                continue;
-            }
-            // If an explicit focus file is hidden/gitignored (not in catalog), fall back to disk walk.
-            if !state.path_to_idx.contains_key(&rel) {
-                return None;
-            }
-            if focus_seen.insert(rel.clone()) {
-                if focus_files.len() >= MAX_FOCUS_FILES {
-                    focus_truncated = true;
-                } else {
-                    focus_files.push(rel);
-                }
-            }
-        } else if meta.is_dir() {
-            let Some(dir_rel) = rel_posix_under(&opts.root, &canon) else {
-                return Some(ToolOutput::err(format!(
-                    "Error: directory '{raw}' is outside workspace root ({}). Pass 'cwd' pointing to the target repository root.",
-                    opts.root.display()
-                )));
-            };
-            // Gather matching supported files under `dir_rel` from live catalog (sorted by rel_posix).
-            let mut dir_matches: Vec<&str> = state
+    let (focus_files, focus_truncated) = match resolve_focus_paths(
+        opts,
+        ast_analyzer,
+        &mut (),
+        |_, rel, _| state.path_to_idx.contains_key(rel),
+        |_, dir_rel, _| {
+            let matches = state
                 .files
                 .iter()
-                .filter_map(|f| {
-                    let under = if dir_rel.is_empty() {
-                        true
-                    } else {
-                        f.rel_posix
-                            .strip_prefix(&dir_rel)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                    };
-                    (under && is_dep_graph_source_path(&f.abs_path, ast_analyzer))
-                        .then_some(f.rel_posix.as_str())
+                .filter(|f| {
+                    is_posix_path_in_dir(&f.rel_posix, dir_rel)
+                        && is_dep_graph_source_path(&f.abs_path, ast_analyzer)
                 })
+                .map(|f| f.rel_posix.clone())
                 .collect();
-            dir_matches.sort_unstable();
-            if dir_matches.len() > MAX_FOCUS_FILES {
-                focus_truncated = true;
-            }
-            for rel in dir_matches {
-                if focus_seen.insert(rel.to_string()) {
-                    if focus_files.len() >= MAX_FOCUS_FILES {
-                        focus_truncated = true;
-                        break;
-                    }
-                    focus_files.push(rel.to_string());
-                }
-            }
-        } else {
-            return Some(ToolOutput::err(format!(
-                "Error: path is not a regular file or directory: {raw}"
-            )));
-        }
-    }
-
-    if focus_files.is_empty() {
-        return Some(ToolOutput::ok(
-            "No supported source files found under the provided path(s).",
-        ));
-    }
+            (matches, false)
+        },
+    ) {
+        FocusResolveOutcome::Ready { files, truncated } => (files, truncated),
+        FocusResolveOutcome::Done(out) => return Some(out),
+        FocusResolveOutcome::Fallback => return None,
+    };
 
     let focus_set: HashSet<String> = focus_files.iter().cloned().collect();
     let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
@@ -447,29 +393,13 @@ pub(super) fn try_execute_dep_graph_cached(
             }
 
             // Parallel extraction runs with ZERO locks held.
-            let fresh: Vec<(String, CachedFileEntry)> = if dirty_tasks.is_empty() {
-                Vec::new()
-            } else if dirty_tasks.len() >= 4 {
-                dirty_tasks
-                    .par_iter()
-                    .map(|t| extract_one_cached(t, ast_analyzer, resolver.as_ref(), engine))
-                    .collect()
-            } else {
-                dirty_tasks
-                    .iter()
-                    .map(|t| extract_one_cached(t, ast_analyzer, resolver.as_ref(), engine))
-                    .collect()
-            };
+            let fresh = extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), engine);
 
             scanned_files += batch_rels.len();
             let mut next_frontier = Vec::new();
             {
                 let mut cache = cache_ext.inner.lock();
-                if cache.catalog_generation != snap_catalog_gen
-                    || cache.manifest_generation != snap_manifest_gen
-                    || cache.synced_content_generation > snap_content_gen
-                    || cache.rendered_generation > snap_content_gen
-                {
+                if cache.is_stale_writeback(snap_catalog_gen, snap_manifest_gen, snap_content_gen) {
                     return None;
                 }
                 for (rel, entry) in fresh {
@@ -477,22 +407,22 @@ pub(super) fn try_execute_dep_graph_cached(
                 }
                 for rel in batch_rels {
                     if let Some(entry) = cache.files.get(&rel) {
-                        for dst in &entry.locals {
+                        for dst in &entry.edges.locals {
                             if !parsed.contains(dst) {
                                 next_frontier.push(dst.clone());
                             }
                         }
                         if opts.include_external
                             && focus_set.contains(&rel)
-                            && !entry.externals.is_empty()
+                            && !entry.edges.externals.is_empty()
                         {
-                            sub_external.insert(rel.clone(), entry.externals.clone());
+                            sub_external.insert(rel.clone(), entry.edges.externals.clone());
                         }
-                        if opts.detect_cycles && !entry.cycle_locals.is_empty() {
-                            sub_cycle_forward.insert(rel.clone(), entry.cycle_locals.clone());
+                        if opts.detect_cycles && !entry.edges.cycle_locals.is_empty() {
+                            sub_cycle_forward.insert(rel.clone(), entry.edges.cycle_locals.clone());
                         }
-                        if !entry.locals.is_empty() {
-                            sub_forward.insert(rel, entry.locals.clone());
+                        if !entry.edges.locals.is_empty() {
+                            sub_forward.insert(rel, entry.edges.locals.clone());
                         }
                     }
                 }
@@ -508,39 +438,22 @@ pub(super) fn try_execute_dep_graph_cached(
             scanned_files,
             scan_truncated,
         };
-        let view = built.as_view();
-        let cycles = if opts.detect_cycles {
-            let relevant_nodes = collect_relevant_nodes(&focus_files, opts.direction, view);
-            let deps_within_depth =
-                collect_deps_within_depth(&focus_files, opts.direction, opts.depth, view);
-            detect_graph_cycles(
-                view.cycle_forward_edges,
-                &focus_set,
-                &relevant_nodes,
-                &deps_within_depth,
-            )
-        } else {
-            Vec::new()
-        };
-        let output = format_dep_graph_output(
+        let output = render_dep_graph(
             opts,
             &focus_files,
+            &focus_set,
             focus_truncated,
             scan_truncated,
-            view,
-            &cycles,
+            built.as_view(),
         );
         if !scan_truncated {
-            let mut cache = cache_ext.inner.lock();
-            if cache.rendered_generation == snap_content_gen
-                && cache.catalog_generation == snap_catalog_gen
-                && cache.manifest_generation == snap_manifest_gen
-            {
-                if cache.rendered_cache.len() >= MAX_RENDERED_GRAPH_CACHE {
-                    cache.rendered_cache.clear();
-                }
-                cache.rendered_cache.insert(render_key, output.clone());
-            }
+            cache_ext.inner.lock().store_rendered(
+                render_key,
+                output.clone(),
+                snap_content_gen,
+                snap_catalog_gen,
+                snap_manifest_gen,
+            );
         }
         return Some(ToolOutput::ok(output));
     }
@@ -586,22 +499,9 @@ pub(super) fn try_execute_dep_graph_cached(
         if !dirty_tasks.is_empty() {
             // Release `cache` BEFORE `par_iter()` so concurrent requests cannot self-deadlock.
             drop(cache);
-            let fresh: Vec<(String, CachedFileEntry)> = if dirty_tasks.len() >= 4 {
-                dirty_tasks
-                    .par_iter()
-                    .map(|t| extract_one_cached(t, ast_analyzer, resolver.as_ref(), engine))
-                    .collect()
-            } else {
-                dirty_tasks
-                    .iter()
-                    .map(|t| extract_one_cached(t, ast_analyzer, resolver.as_ref(), engine))
-                    .collect()
-            };
+            let fresh = extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), engine);
             let mut reacquired = cache_ext.inner.lock();
-            if reacquired.catalog_generation != snap_catalog_gen
-                || reacquired.manifest_generation != snap_manifest_gen
-                || reacquired.synced_content_generation > snap_content_gen
-                || reacquired.rendered_generation > snap_content_gen
+            if reacquired.is_stale_writeback(snap_catalog_gen, snap_manifest_gen, snap_content_gen)
             {
                 return None;
             }
@@ -634,33 +534,22 @@ pub(super) fn try_execute_dep_graph_cached(
         scanned_files: cache.supported_count,
     };
 
-    let cycles = if opts.detect_cycles {
-        let relevant_nodes = collect_relevant_nodes(&focus_files, opts.direction, view);
-        let deps_within_depth =
-            collect_deps_within_depth(&focus_files, opts.direction, opts.depth, view);
-        detect_graph_cycles(
-            view.cycle_forward_edges,
-            &focus_set,
-            &relevant_nodes,
-            &deps_within_depth,
-        )
-    } else {
-        Vec::new()
-    };
-
-    let output = format_dep_graph_output(
+    let output = render_dep_graph(
         opts,
         &focus_files,
+        &focus_set,
         focus_truncated,
         scan_truncated,
         view,
-        &cycles,
     );
-    if !scan_truncated && cache.rendered_generation == snap_content_gen {
-        if cache.rendered_cache.len() >= MAX_RENDERED_GRAPH_CACHE {
-            cache.rendered_cache.clear();
-        }
-        cache.rendered_cache.insert(render_key, output.clone());
+    if !scan_truncated {
+        cache.store_rendered(
+            render_key,
+            output.clone(),
+            snap_content_gen,
+            snap_catalog_gen,
+            snap_manifest_gen,
+        );
     }
     Some(ToolOutput::ok(output))
 }

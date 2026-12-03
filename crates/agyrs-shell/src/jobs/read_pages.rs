@@ -9,7 +9,7 @@ use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint,
     select_log_lines,
 };
-use crate::shared::present::compact_wire_len;
+use crate::shared::present::{FIT_SEARCH_TOLERANCE, binary_search_budget, compact_wire_len};
 use crate::shared::settings::configured_preview_bytes;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -104,20 +104,18 @@ fn render_snapshot_candidate(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> (Va
     for (k, v) in ctx.observation {
         map.insert(k.clone(), v.clone());
     }
-    let include_stdout = ctx.streams.contains(&"stdout");
-    let include_stderr = ctx.streams.contains(&"stderr");
-    let hint = build_read_hint(&ReadHintArgs {
-        handle: ctx.handle.clone(),
-        include_stdout,
-        include_stderr,
-        stdout_offset: include_stdout.then_some(0),
-        stderr_offset: include_stderr.then_some(0),
-        stdout_clipped_line_start: include_stdout.then_some(stdout_clipped).flatten(),
-        stderr_clipped_line_start: include_stderr.then_some(stderr_clipped).flatten(),
-        page_bytes: Some(ctx.effective_page),
-        strip_ansi: opts.strip_ansi,
-        compact: ctx.req.compact,
-    });
+    let hint = build_read_hint(&ReadHintArgs::for_streams(
+        ctx.handle.clone(),
+        (
+            ctx.streams.contains(&"stdout"),
+            ctx.streams.contains(&"stderr"),
+        ),
+        (Some(0), Some(0)),
+        (stdout_clipped, stderr_clipped),
+        Some(ctx.effective_page),
+        opts.strip_ansi,
+        ctx.req.compact,
+    ));
     map.insert("read_hint".to_string(), json!(hint));
     let val = Value::Object(map);
     let strict_len = compact_wire_len(&val, false);
@@ -129,7 +127,6 @@ fn render_snapshot_candidate(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> (Va
 /// `log_read` / `job_wait` response in place so the rendered payload (including `read_hint`)
 /// fits within `ctx.screen_budget` (4 KiB).
 pub(crate) fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
-    const FIT_TOLERANCE: usize = 32;
     let max_readable = ctx
         .streams
         .iter()
@@ -178,28 +175,7 @@ pub(crate) fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &m
         (measured <= ctx.screen_budget).then_some(val)
     };
 
-    if hi.saturating_sub(lo) > FIT_TOLERANCE {
-        let probe = ctx.effective_page.clamp(lo + 1, hi);
-        if let Some(val) = try_tail(probe) {
-            best = val;
-            lo = probe;
-        } else {
-            hi = probe.saturating_sub(1);
-        }
-    }
-    while hi.saturating_sub(lo) > FIT_TOLERANCE {
-        let mid = lo + (hi - lo) / 2;
-        if let Some(val) = try_tail(mid) {
-            best = val;
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-    if hi > lo
-        && let Some(val) = try_tail(hi)
-    {
-        best = val;
-    }
-    *result = best;
+    let probe = (hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE)
+        .then(|| ctx.effective_page.clamp(lo + 1, hi));
+    *result = binary_search_budget(&mut lo, &mut hi, best, probe, try_tail);
 }

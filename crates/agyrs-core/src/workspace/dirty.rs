@@ -136,13 +136,13 @@ impl RepoHandle {
                                     false
                                 };
                                 if over_after_tri {
-                                    state.clear_content_for_partial();
+                                    state.clear_content(true);
                                 } else {
                                     state.content_bytes = next_content_bytes;
                                     state.files[idx].text = Some(text);
                                 }
                             } else {
-                                state.clear_content_for_partial();
+                                state.clear_content(true);
                             }
                         } else {
                             state.files[idx].text = None;

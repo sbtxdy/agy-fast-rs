@@ -1,77 +1,32 @@
 use super::*;
 use crate::exec::ProcessHandleArgs;
+use crate::jobs::service::test_support::{spawn_test_handle, system_exe};
 use crate::output::{ChannelConfig, StreamEncoding};
 use crate::win32::{SpawnSpec, spawn_process};
 use std::fs;
 
 #[cfg(windows)]
-fn system_exe(name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(root).join("System32").join(name)
-}
-
-#[cfg(windows)]
 fn spawn_cmd_handle(cmd_line: &str, spill_dir: Option<PathBuf>) -> Arc<ProcessHandle> {
-    let spec = SpawnSpec {
-        executable: system_exe("cmd.exe"),
-        args: vec!["/d".to_string(), "/c".to_string(), cmd_line.to_string()],
-        cwd: std::env::temp_dir(),
-        env: Vec::new(),
-        has_stdin: false,
-        merge_stderr: false,
-        use_job: true,
-    };
-    let spawned = spawn_process(&spec).expect("spawn cmd.exe should succeed");
-    ProcessHandle::from_spawned(ProcessHandleArgs {
-        spawned,
-        runtime: Runtime::Bash,
-        cwd: std::env::temp_dir(),
-        merge_stderr: false,
-        stdout_encoding: StreamEncoding::Auto,
-        stderr_encoding: StreamEncoding::Auto,
-        strip_ansi: true,
+    spawn_test_handle(
+        system_exe("cmd.exe"),
+        vec!["/d".to_string(), "/c".to_string(), cmd_line.to_string()],
+        false,
         spill_dir,
-        stdout_tap: None,
-        stderr_tap: None,
-        stdin_bytes: None,
-        temp_script: None,
-        wsl: None,
-    })
-    .unwrap()
+    )
 }
 
 #[cfg(windows)]
 fn spawn_ping_handle(seconds: u32) -> Arc<ProcessHandle> {
-    let spec = SpawnSpec {
-        executable: system_exe("ping.exe"),
-        args: vec![
+    spawn_test_handle(
+        system_exe("ping.exe"),
+        vec![
             "-n".to_string(),
             seconds.to_string(),
             "127.0.0.1".to_string(),
         ],
-        cwd: std::env::temp_dir(),
-        env: Vec::new(),
-        has_stdin: false,
-        merge_stderr: true,
-        use_job: true,
-    };
-    let spawned = spawn_process(&spec).expect("spawn ping.exe should succeed");
-    ProcessHandle::from_spawned(ProcessHandleArgs {
-        spawned,
-        runtime: Runtime::Bash,
-        cwd: std::env::temp_dir(),
-        merge_stderr: true,
-        stdout_encoding: StreamEncoding::Auto,
-        stderr_encoding: StreamEncoding::Auto,
-        strip_ansi: true,
-        spill_dir: None,
-        stdout_tap: None,
-        stderr_tap: None,
-        stdin_bytes: None,
-        temp_script: None,
-        wsl: None,
-    })
-    .unwrap()
+        true,
+        None,
+    )
 }
 
 fn test_limits(max_retained_jobs: usize, max_spill: u64) -> RegistryLimits {

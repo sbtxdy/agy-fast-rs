@@ -309,15 +309,7 @@ impl FileAstCache {
 }
 
 fn normalize_ast_cache_key(path: &Path) -> PathBuf {
-    let canon = crate::paths::canonicalize_best_effort(path);
-    #[cfg(windows)]
-    {
-        PathBuf::from(crate::paths::to_posix_path(&canon.to_string_lossy()).to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        canon
-    }
+    super::repo::platform_path_key(crate::paths::canonicalize_best_effort(path))
 }
 
 fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {

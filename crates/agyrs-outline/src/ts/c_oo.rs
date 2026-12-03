@@ -3,7 +3,7 @@
 use agyrs_core::OutlineSymbol;
 use tree_sitter::Node;
 
-use super::extract::{MAX_CONTAINER_DEPTH, TsCtx, clean_name, make_symbol};
+use super::extract::{MAX_CONTAINER_DEPTH, TsCtx, leaf_symbol, make_symbol};
 use super::fields::{extract_c_cpp_type_fields, extract_oo_type_fields};
 
 // ---------- C / C++ ----------
@@ -35,10 +35,7 @@ fn extract_c_declarator_name(node: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> 
         | "qualified_identifier"
         | "destructor_name"
         | "operator_name"
-        | "template_function" => {
-            let cleaned = clean_name(ctx.text(node), 80);
-            (!cleaned.is_empty()).then_some(cleaned)
-        }
+        | "template_function" => ctx.clean_text(node),
         _ => {
             if let Some(inner) = node
                 .child_by_field_name("declarator")
@@ -69,7 +66,7 @@ fn emit_c_callable(
         } else {
             !c_has_static_storage(node, ctx)
         };
-        let mut sym = make_symbol(kind, name, span, exported, None, Vec::new());
+        let mut sym = leaf_symbol(kind, name, span, exported);
         sym.decl_line = node.start_position().row + 1;
         out.push(sym);
     }
@@ -166,7 +163,7 @@ fn collect_c_cpp_node(
             if let Some(decl) = node.child_by_field_name("declarator")
                 && let Some(name) = extract_c_declarator_name(decl, ctx)
             {
-                let mut sym = make_symbol("type", name, span, current_public, None, Vec::new());
+                let mut sym = leaf_symbol("type", name, span, current_public);
                 sym.decl_line = node.start_position().row + 1;
                 if let Some(ty) = node.child_by_field_name("type")
                     && matches!(
@@ -181,7 +178,7 @@ fn collect_c_cpp_node(
         }
         "alias_declaration" => {
             if let Some(name) = ctx.field_text(node, "name") {
-                let mut sym = make_symbol("type", name, span, current_public, None, Vec::new());
+                let mut sym = leaf_symbol("type", name, span, current_public);
                 sym.decl_line = node.start_position().row + 1;
                 out.push(sym);
             }
@@ -210,7 +207,7 @@ fn collect_c_cpp_node(
         }
         "preproc_function_def" => {
             if let Some(name) = ctx.field_text(node, "name") {
-                out.push(make_symbol("macro", name, span, true, None, Vec::new()));
+                out.push(leaf_symbol("macro", name, span, true));
             }
         }
         _ => {}
@@ -453,14 +450,7 @@ fn collect_oo_nodes(
             }
             "delegate_declaration" => {
                 if let Some(name) = ctx.field_text(node, "name") {
-                    let mut sym = make_symbol(
-                        "delegate",
-                        name,
-                        span,
-                        dialect.is_public(node, ctx),
-                        None,
-                        Vec::new(),
-                    );
+                    let mut sym = leaf_symbol("delegate", name, span, dialect.is_public(node, ctx));
                     sym.decl_line = dialect.decl_line(node);
                     out.push(sym);
                 }
@@ -476,7 +466,7 @@ fn collect_oo_nodes(
                         "method"
                     };
                     let exported = dialect.member_exported(node, ctx, vis.in_interface, vis);
-                    let mut sym = make_symbol(kind, name, span, exported, None, Vec::new());
+                    let mut sym = leaf_symbol(kind, name, span, exported);
                     sym.decl_line = dialect.decl_line(node);
                     out.push(sym);
                 }
@@ -550,19 +540,12 @@ fn collect_php_nodes(
             }
             "function_definition" => {
                 if let Some(name) = ctx.field_text(node, "name") {
-                    out.push(make_symbol("function", name, span, true, None, Vec::new()));
+                    out.push(leaf_symbol("function", name, span, true));
                 }
             }
             "method_declaration" => {
                 if let Some(name) = ctx.field_text(node, "name") {
-                    out.push(make_symbol(
-                        "method",
-                        name,
-                        span,
-                        php_is_public(node, ctx),
-                        None,
-                        Vec::new(),
-                    ));
+                    out.push(leaf_symbol("method", name, span, php_is_public(node, ctx)));
                 }
             }
             _ => {}
@@ -609,14 +592,7 @@ fn collect_ruby_nodes(
                         if arg.kind() == "method"
                             && let Some(name) = ctx.field_text(arg, "name")
                         {
-                            out.push(make_symbol(
-                                "method",
-                                name,
-                                ctx.span(node),
-                                vis,
-                                None,
-                                Vec::new(),
-                            ));
+                            out.push(leaf_symbol("method", name, ctx.span(node), vis));
                         }
                     }
                 }
@@ -643,14 +619,7 @@ fn collect_ruby_nodes(
             "method" => {
                 if let Some(name) = ctx.field_text(node, "name") {
                     let kind = if in_scope { "method" } else { "function" };
-                    out.push(make_symbol(
-                        kind,
-                        name,
-                        span,
-                        current_public,
-                        None,
-                        Vec::new(),
-                    ));
+                    out.push(leaf_symbol(kind, name, span, current_public));
                 }
             }
             "singleton_method" => {
@@ -659,14 +628,7 @@ fn collect_ruby_nodes(
                         Some(obj) => format!("{obj}.{name}"),
                         None => name,
                     };
-                    out.push(make_symbol(
-                        "method",
-                        display,
-                        span,
-                        current_public,
-                        None,
-                        Vec::new(),
-                    ));
+                    out.push(leaf_symbol("method", display, span, current_public));
                 }
             }
             _ => {}

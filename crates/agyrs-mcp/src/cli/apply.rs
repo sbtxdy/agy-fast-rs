@@ -2,8 +2,9 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag,
-    resolve_cli_cwd, split_flag, take_value, unknown_option_error,
+    CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, extract_json_positive_usize,
+    resolve_cli_cwd, split_flag, take_enum_flag, take_int_flag, take_value, try_forward_cli_ipc,
+    unknown_option_error,
 };
 use crate::edit_services::EditServices;
 use agyrs_core::ToolRuntimeConfig;
@@ -12,26 +13,6 @@ use agyrs_edits::{ApplyEditsRequest, SyntaxCheckMode, VerifySpec, parse_apply_ed
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Instant;
-
-fn extract_json_positive_usize(val: Option<&Value>) -> Option<usize> {
-    let Value::Number(n) = val? else {
-        return None;
-    };
-    if let Some(u) = n.as_u64()
-        && u >= 1
-    {
-        return usize::try_from(u).ok();
-    }
-    if let Some(f) = n.as_f64()
-        && f.is_finite()
-        && f >= 1.0
-        && f.fract() == 0.0
-        && f <= usize::MAX as f64
-    {
-        return Some(f as usize);
-    }
-    None
-}
 
 struct PreparedApplyCli {
     request: ApplyEditsRequest,
@@ -77,9 +58,11 @@ async fn prepare_apply_cli(
             "--best-effort" => best_effort = true,
             "--show-diff" => show_diff = true,
             "--syntax-check" => {
-                let raw = take_value(args, &mut i, inline_val, "--syntax-check")?;
-                syntax_check = Some(parse_enum_flag(
-                    &raw,
+                syntax_check = Some(take_enum_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--syntax-check",
                     "--syntax-check",
                     "off, warn, strict",
                 )?);
@@ -97,18 +80,20 @@ async fn prepare_apply_cli(
                 verify_cwd = Some(raw);
             }
             "--verify-timeout" => {
-                let raw = take_value(args, &mut i, inline_val, "--verify-timeout")?;
-                verify_timeout = Some(parse_int_flag(
-                    &raw,
+                verify_timeout = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--verify-timeout",
                     1,
                     MCP_CALL_BUDGET_SEC,
                 )?);
             }
             "--max-verify-chars" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-verify-chars")?;
-                max_verify_chars = Some(parse_int_flag(
-                    &raw,
+                max_verify_chars = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--max-verify-chars",
                     MIN_VERIFY_MAX_CHARS,
                     CLI_MAX_BYTES_CEILING,
@@ -279,7 +264,7 @@ pub(super) async fn run_apply_cli_with_services(
     services: &EditServices,
 ) -> Result<CliOutcome, CliOutcome> {
     let entered_at = Instant::now();
-    let prepared = match prepare_apply_cli(
+    let mut prepared = match prepare_apply_cli(
         args,
         stdin_override,
         services.command_execution_allowed(),
@@ -294,17 +279,16 @@ pub(super) async fn run_apply_cli_with_services(
         std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
     if prepared.read_only_dirs.is_empty()
         && !has_env_ro_dirs
-        && let Some(out) = crate::ipc::try_forward_tool(
+        && let Some(out) = try_forward_cli_ipc(
             "apply_edits",
-            &prepared.ipc_payload,
+            &mut prepared.ipc_payload,
             &prepared.base_cwd,
-            prepared.runtime_cfg.inline_max_bytes,
-            prepared.runtime_cfg.call_timeout_secs,
+            &prepared.runtime_cfg,
             prepared.no_ipc,
         )
         .await
     {
-        return Ok(CliOutcome::from_tool_output(out));
+        return Ok(out);
     }
 
     let out = services

@@ -84,6 +84,25 @@ pub(crate) enum CappedReadError {
     Io(io::Error),
 }
 
+pub(crate) fn format_capped_read_error(
+    rel_path: &str,
+    path: &Path,
+    dir_detail: &str,
+    size_subject: &str,
+    err: CappedReadError,
+    conflicts: &LockConflicts,
+) -> String {
+    match err {
+        CappedReadError::IsDir => format!("{rel_path}: {dir_detail}"),
+        CappedReadError::TooLarge { actual, limit } => {
+            format!(
+                "{rel_path}: {size_subject} exceeds maximum size ({actual} bytes > {limit} bytes)"
+            )
+        }
+        CappedReadError::Io(e) => format!("{rel_path}: {}", conflicts.format(path, &e)),
+    }
+}
+
 fn is_transient_windows_sharing_error(err: &io::Error) -> bool {
     cfg!(windows)
         && (err.kind() == io::ErrorKind::PermissionDenied
@@ -362,23 +381,17 @@ pub(crate) fn read_overwrite_original(
             "{rel_path}: File exceeds maximum size ({size} bytes > {MAX_EDIT_FILE_BYTES} bytes)"
         ));
     }
-    let (buffer, meta) = match read_file_bytes_capped(write_target_path, MAX_EDIT_FILE_BYTES) {
-        Ok(pair) => pair,
-        Err(CappedReadError::IsDir) => {
-            return Err(format!("{rel_path}: target path is a directory"));
-        }
-        Err(CappedReadError::TooLarge { actual, limit }) => {
-            return Err(format!(
-                "{rel_path}: File exceeds maximum size ({actual} bytes > {limit} bytes)"
-            ));
-        }
-        Err(CappedReadError::Io(e)) => {
-            return Err(format!(
-                "{rel_path}: {}",
-                conflicts.format(write_target_path, &e)
-            ));
-        }
-    };
+    let (buffer, meta) =
+        read_file_bytes_capped(write_target_path, MAX_EDIT_FILE_BYTES).map_err(|err| {
+            format_capped_read_error(
+                rel_path,
+                write_target_path,
+                "target path is a directory",
+                "File",
+                err,
+                conflicts,
+            )
+        })?;
     if is_likely_binary_text_buffer(&buffer, None, Some(buffer.len())) {
         return Err(format!(
             "{rel_path}: Cannot overwrite binary file with text content"

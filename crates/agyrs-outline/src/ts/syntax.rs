@@ -147,6 +147,20 @@ fn is_complete_leading_item_kind(kind: &str) -> bool {
     )
 }
 
+fn make_issue(
+    pos: tree_sitter::Point,
+    kind: impl Into<String>,
+    source: &str,
+    line_index: &[LineByteSpan],
+) -> SyntaxIssue {
+    SyntaxIssue {
+        line: pos.row + 1,
+        column: pos.column + 1,
+        kind: kind.into(),
+        snippet: line_snippet(source, line_index, pos.row),
+    }
+}
+
 /// Refines a leaf-most `ERROR` node when Tree-sitter recovery wraps leading valid items or
 /// unclosed delimiters (e.g., an unclosed `{` causing a file-wide `ERROR` anchored at `1:1`).
 fn refine_error_node(
@@ -156,6 +170,7 @@ fn refine_error_node(
     line_index: &[LineByteSpan],
 ) -> SyntaxIssue {
     let default_pos = error_node.start_position();
+    let issue = |pos, kind: &str| make_issue(pos, kind, source, line_index);
     if default_pos.row < error_node.end_position().row && error_node.child_count() > 0 {
         let mut cursor = error_node.walk();
         let children: Vec<Node<'_>> = error_node.children(&mut cursor).collect();
@@ -190,24 +205,14 @@ fn refine_error_node(
                             && let Some(&(unclosed_ch, pos)) = delim_stack.last()
                         {
                             // Report the innermost unclosed delimiter above the matched outer one.
-                            return SyntaxIssue {
-                                line: pos.row + 1,
-                                column: pos.column + 1,
-                                kind: format!("unclosed {unclosed_ch}"),
-                                snippet: line_snippet(source, line_index, pos.row),
-                            };
+                            return issue(pos, &format!("unclosed {unclosed_ch}"));
                         }
                     }
                     _ => {}
                 }
             }
             if let Some(&(unclosed_ch, pos)) = delim_stack.last() {
-                return SyntaxIssue {
-                    line: pos.row + 1,
-                    column: pos.column + 1,
-                    kind: format!("unclosed {unclosed_ch}"),
-                    snippet: line_snippet(source, line_index, pos.row),
-                };
+                return issue(pos, &format!("unclosed {unclosed_ch}"));
             }
         }
 
@@ -228,22 +233,11 @@ fn refine_error_node(
             }
         }
         if idx > 0 {
-            let pos = children[idx].start_position();
-            return SyntaxIssue {
-                line: pos.row + 1,
-                column: pos.column + 1,
-                kind: "syntax_error".to_string(),
-                snippet: line_snippet(source, line_index, pos.row),
-            };
+            return issue(children[idx].start_position(), "syntax_error");
         }
     }
 
-    SyntaxIssue {
-        line: default_pos.row + 1,
-        column: default_pos.column + 1,
-        kind: "syntax_error".to_string(),
-        snippet: line_snippet(source, line_index, default_pos.row),
-    }
+    issue(default_pos, "syntax_error")
 }
 
 fn collect_syntax_issues(
@@ -270,18 +264,17 @@ fn collect_syntax_issues(
             };
         }
         if node.is_missing() {
-            let pos = node.start_position();
             let display_kind = match node.kind() {
                 "\n" | "\r\n" => "newline",
                 "" => "token",
                 other => other,
             };
-            issues.push(SyntaxIssue {
-                line: pos.row + 1,
-                column: pos.column + 1,
-                kind: format!("missing {display_kind}"),
-                snippet: line_snippet(source, line_index, pos.row),
-            });
+            issues.push(make_issue(
+                node.start_position(),
+                format!("missing {display_kind}"),
+                source,
+                line_index,
+            ));
             return if issues.len() >= max_issues {
                 WalkControl::Stop
             } else {

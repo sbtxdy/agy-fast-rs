@@ -210,6 +210,14 @@ pub fn split_windows_root(slashed: &str) -> (String, &str, bool) {
     (String::new(), slashed, false)
 }
 
+/// Replace `/` with `\`, split root, and collapse `.` / `..` segments into `(root, collapsed)`.
+pub fn collapse_windows_path(raw: &str) -> (String, String) {
+    let slashed = raw.replace('/', "\\");
+    let (root, tail, rooted) = split_windows_root(&slashed);
+    let collapsed = collapse_windows_segments(tail, rooted);
+    (root, collapsed)
+}
+
 pub fn is_transient_sharing_error(err: &std::io::Error) -> bool {
     // Windows ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33).
     err.kind() == std::io::ErrorKind::PermissionDenied

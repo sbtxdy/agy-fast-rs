@@ -481,18 +481,15 @@ fn attach_job_read_hint(
                      stdout_offset: Option<u64>,
                      stderr_offset: Option<u64>,
                      page_bytes: Option<usize>| {
-        let hint = build_read_hint(&ReadHintArgs {
-            handle: handle.clone(),
-            include_stdout,
-            include_stderr,
-            stdout_offset,
-            stderr_offset,
-            stdout_clipped_line_start: include_stdout.then_some(clipped.stdout).flatten(),
-            stderr_clipped_line_start: include_stderr.then_some(clipped.stderr).flatten(),
+        let hint = build_read_hint(&ReadHintArgs::for_streams(
+            handle.clone(),
+            (include_stdout, include_stderr),
+            (stdout_offset, stderr_offset),
+            (clipped.stdout, clipped.stderr),
             page_bytes,
             strip_ansi,
-            compact: req.compact,
-        });
+            req.compact,
+        ));
         if let Some(obj) = result.as_object_mut() {
             obj.insert("read_hint".to_string(), json!(hint));
         }

@@ -4,10 +4,10 @@ use agyrs_core::OutlineSymbol;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-use super::extract::{TsCtx, clean_name, make_symbol, strip_quotes};
+use super::extract::{TsCtx, clean_name, leaf_symbol, make_symbol, strip_quotes};
 use super::js::{
-    build_js_class, collect_js_pattern_idents, collect_ts_default_value, is_js_class_expr,
-    is_js_fn_expr,
+    build_js_class, collect_js_pattern_idents, collect_ts_default_value, has_direct_anon_token,
+    is_js_class_expr, is_js_fn_expr,
 };
 
 #[derive(Default)]
@@ -33,11 +33,10 @@ pub(crate) fn unwrap_js_parens(mut node: Node<'_>) -> Node<'_> {
 
 fn insert_ident(node: Node<'_>, ctx: &TsCtx<'_>, set: &mut HashSet<String>) {
     let inner = unwrap_js_parens(node);
-    if inner.kind() == "identifier" {
-        let name = clean_name(ctx.text(inner), 80);
-        if !name.is_empty() {
-            set.insert(name);
-        }
+    if inner.kind() == "identifier"
+        && let Some(name) = ctx.clean_text(inner)
+    {
+        set.insert(name);
     }
 }
 
@@ -45,9 +44,8 @@ fn cjs_member_access<'tree>(node: Node<'tree>, ctx: &TsCtx<'_>) -> Option<(Node<
     match node.kind() {
         "member_expression" => {
             let obj = node.child_by_field_name("object")?;
-            let prop = node.child_by_field_name("property")?;
-            let prop_name = clean_name(ctx.text(prop), 80);
-            (!prop_name.is_empty()).then_some((obj, prop_name))
+            let prop_name = ctx.field_text(node, "property")?;
+            Some((obj, prop_name))
         }
         "subscript_expression" => {
             let obj = node.child_by_field_name("object")?;
@@ -81,13 +79,6 @@ fn classify_cjs_export_lhs(left: Node<'_>, ctx: &TsCtx<'_>) -> Option<CjsExportT
     None
 }
 
-fn has_export_equals_token(export_stmt: Node<'_>) -> bool {
-    let mut c = export_stmt.walk();
-    export_stmt
-        .children(&mut c)
-        .any(|ch| !ch.is_named() && ch.kind() == "=")
-}
-
 fn record_declared_symbols(
     node: Node<'_>,
     ctx: &TsCtx<'_>,
@@ -119,19 +110,18 @@ fn record_declared_symbols(
                 let Some(name_node) = ch.child_by_field_name("name") else {
                     continue;
                 };
-                if name_node.kind() == "identifier" {
-                    let name = clean_name(ctx.text(name_node), 80);
-                    if !name.is_empty() {
-                        let val = ch.child_by_field_name("value").map(unwrap_js_parens);
-                        let kind = if val.is_some_and(is_js_fn_expr) {
-                            "function"
-                        } else if val.is_some_and(is_js_class_expr) {
-                            "class"
-                        } else {
-                            default_kind
-                        };
-                        declared.insert(name, kind);
-                    }
+                if name_node.kind() == "identifier"
+                    && let Some(name) = ctx.clean_text(name_node)
+                {
+                    let val = ch.child_by_field_name("value").map(unwrap_js_parens);
+                    let kind = if val.is_some_and(is_js_fn_expr) {
+                        "function"
+                    } else if val.is_some_and(is_js_class_expr) {
+                        "class"
+                    } else {
+                        default_kind
+                    };
+                    declared.insert(name, kind);
                 } else if matches!(name_node.kind(), "object_pattern" | "array_pattern") {
                     let mut names = Vec::new();
                     collect_js_pattern_idents(name_node, ctx, &mut names);
@@ -177,7 +167,7 @@ fn record_deferred_exports(
                 insert_ident(val, ctx, deferred);
                 return;
             }
-            let is_export_eq = has_export_equals_token(node);
+            let is_export_eq = has_direct_anon_token(node, "=");
             let mut c = node.walk();
             for ch in node.named_children(&mut c) {
                 if ch.kind() == "export_clause" {
@@ -216,8 +206,7 @@ fn record_deferred_exports(
                         for ch in rhs.named_children(&mut c) {
                             match ch.kind() {
                                 "shorthand_property_identifier" => {
-                                    let name = clean_name(ctx.text(ch), 80);
-                                    if !name.is_empty() {
+                                    if let Some(name) = ctx.clean_text(ch) {
                                         deferred.insert(name);
                                     }
                                 }
@@ -330,11 +319,11 @@ fn emit_cjs_exported_value(
     out: &mut Vec<OutlineSymbol>,
 ) {
     if is_js_fn_expr(val) {
-        out.push(make_symbol("function", name, span, true, None, Vec::new()));
+        out.push(leaf_symbol("function", name, span, true));
     } else if is_js_class_expr(val) {
         out.push(build_js_class(val, name, span, true, &[], depth, ctx));
     } else {
-        out.push(make_symbol("const", name, span, true, None, Vec::new()));
+        out.push(leaf_symbol("const", name, span, true));
     }
 }
 
@@ -363,16 +352,10 @@ pub(super) fn try_extract_cjs_export(
     match target {
         CjsExportTarget::ModuleExports => match rhs.kind() {
             "identifier" => {
-                let name = clean_name(ctx.text(rhs), 80);
-                if !name.is_empty() && !scope.declared_kinds.contains_key(&name) {
-                    out.push(make_symbol(
-                        "default",
-                        name,
-                        stmt_span,
-                        true,
-                        None,
-                        Vec::new(),
-                    ));
+                if let Some(name) = ctx.clean_text(rhs)
+                    && !scope.declared_kinds.contains_key(&name)
+                {
+                    out.push(leaf_symbol("default", name, stmt_span, true));
                 }
             }
             "object" => {
@@ -380,28 +363,15 @@ pub(super) fn try_extract_cjs_export(
                 for ch in rhs.named_children(&mut c) {
                     match ch.kind() {
                         "shorthand_property_identifier" => {
-                            let name = clean_name(ctx.text(ch), 80);
-                            if !name.is_empty() && !scope.declared_kinds.contains_key(&name) {
-                                out.push(make_symbol(
-                                    "const",
-                                    name,
-                                    ctx.span(ch),
-                                    true,
-                                    None,
-                                    Vec::new(),
-                                ));
+                            if let Some(name) = ctx.clean_text(ch)
+                                && !scope.declared_kinds.contains_key(&name)
+                            {
+                                out.push(leaf_symbol("const", name, ctx.span(ch), true));
                             }
                         }
                         "method_definition" => {
                             if let Some(name) = ctx.field_text(ch, "name") {
-                                out.push(make_symbol(
-                                    "function",
-                                    name,
-                                    ctx.span(ch),
-                                    true,
-                                    None,
-                                    Vec::new(),
-                                ));
+                                out.push(leaf_symbol("function", name, ctx.span(ch), true));
                             }
                         }
                         "pair" => {
@@ -441,14 +411,7 @@ pub(super) fn try_extract_cjs_export(
                     .get(&rhs_name)
                     .copied()
                     .unwrap_or("const");
-                out.push(make_symbol(
-                    kind,
-                    prop_name,
-                    stmt_span,
-                    true,
-                    None,
-                    Vec::new(),
-                ));
+                out.push(leaf_symbol(kind, prop_name, stmt_span, true));
             } else {
                 emit_cjs_exported_value(rhs, prop_name, stmt_span, depth, ctx, out);
             }

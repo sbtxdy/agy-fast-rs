@@ -132,23 +132,19 @@ fn parse_symbols_from_json(raw: Option<&Value>) -> Result<Option<Vec<String>>, T
 }
 
 fn parse_kinds_from_json(raw: Option<&Value>) -> Result<Option<Vec<String>>, ToolOutput> {
-    match raw {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => {
-            let items: Vec<String> = s
-                .split(',')
-                .map(|part| part.trim().to_string())
-                .filter(|part| !part.is_empty())
-                .collect();
-            if items.is_empty() {
-                return Err(ToolOutput::err(
-                    "Error: 'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn,method').",
-                ));
+    let mut items = Vec::new();
+    let mut push_csv = |s: &str| {
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                items.push(trimmed.to_string());
             }
-            Ok(Some(items))
         }
+    };
+    match raw {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => push_csv(s),
         Some(Value::Array(arr)) => {
-            let mut items = Vec::with_capacity(arr.len());
             for elem in arr {
                 let Some(s) = elem.as_str() else {
                     return Err(ToolOutput::err(format!(
@@ -156,25 +152,22 @@ fn parse_kinds_from_json(raw: Option<&Value>) -> Result<Option<Vec<String>>, Too
                         describe_value_type(Some(elem))
                     )));
                 };
-                for part in s.split(',') {
-                    let trimmed = part.trim();
-                    if !trimmed.is_empty() {
-                        items.push(trimmed.to_string());
-                    }
-                }
+                push_csv(s);
             }
-            if items.is_empty() {
-                return Err(ToolOutput::err(
-                    "Error: 'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn,method').",
-                ));
-            }
-            Ok(Some(items))
         }
-        Some(other) => Err(ToolOutput::err(format!(
-            "Error: 'kinds' must be a comma-separated string or array of strings (got {}).",
-            describe_value_type(Some(other))
-        ))),
+        Some(other) => {
+            return Err(ToolOutput::err(format!(
+                "Error: 'kinds' must be a comma-separated string or array of strings (got {}).",
+                describe_value_type(Some(other))
+            )));
+        }
     }
+    if items.is_empty() {
+        return Err(ToolOutput::err(
+            "Error: 'kinds' must contain at least one symbol kind (e.g. 'struct,enum,fn,method').",
+        ));
+    }
+    Ok(Some(items))
 }
 
 fn parse_view_from_json(raw: Option<&Value>) -> Result<Option<OutlineRenderMode>, ToolOutput> {
@@ -271,20 +264,14 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
 
     let encoding = match obj.get("encoding") {
         None | Some(Value::Null) => RequestedEncoding::Auto,
-        Some(Value::String(s)) => match normalize_requested_encoding(s) {
+        Some(other) => match other.as_str().and_then(normalize_requested_encoding) {
             Some(enc) => enc,
             None => {
-                let quoted = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
                 return Err(ToolOutput::err(format!(
-                    "Error: unsupported encoding {quoted}. Supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk."
+                    "Error: unsupported encoding {other}. Supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk."
                 )));
             }
         },
-        Some(other) => {
-            return Err(ToolOutput::err(format!(
-                "Error: unsupported encoding {other}. Supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk."
-            )));
-        }
     };
 
     let max_chars =
@@ -305,20 +292,6 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         .unwrap_or(false);
     let view = parse_view_from_json(obj.get("view"))?;
     let kinds = parse_kinds_from_json(obj.get("kinds"))?;
-
-    let has_explicit_view = matches!(
-        view,
-        Some(OutlineRenderMode::Names | OutlineRenderMode::Standard)
-    );
-    let precedence_note = compute_precedence_note(include_body, signatures, has_explicit_view);
-
-    let mode = if include_body {
-        OutlineRenderMode::IncludeBody
-    } else if signatures {
-        OutlineRenderMode::Signatures
-    } else {
-        view.unwrap_or(OutlineRenderMode::Auto)
-    };
 
     let filter = match obj.get("filter") {
         None | Some(Value::Null) => None,
@@ -341,7 +314,7 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         ));
     }
 
-    Ok(QuickOutlineRequest {
+    let mut req = QuickOutlineRequest {
         paths,
         filter,
         symbols,
@@ -349,11 +322,13 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         start_line,
         end_line,
         exported_only,
-        mode,
-        precedence_note,
+        mode: OutlineRenderMode::Auto,
+        precedence_note: None,
         encoding,
         max_chars,
-    })
+    };
+    req.apply_mode_flags(include_body, signatures, view);
+    Ok(req)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use super::CliOutcome;
 use super::help::subcommand_help_text;
 use super::options::{
-    parse_int_flag, resolve_cli_cwd, split_flag, take_value, unknown_option_error,
+    resolve_cli_cwd, split_flag, take_int_flag, take_value, unknown_option_error,
 };
 use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
 use agyrs_snapshot::build_workspace_snapshot;
@@ -26,12 +26,11 @@ pub(crate) async fn run_snapshot_cli(args: &[String]) -> Result<CliOutcome, CliO
                 dir_arg = Some(take_value(args, &mut i, inline_val, "--cwd")?);
             }
             "--max-bytes" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-bytes")?;
-                max_bytes = parse_int_flag(&raw, "--max-bytes", 128, 65_536)?;
+                max_bytes = take_int_flag(args, &mut i, inline_val, "--max-bytes", 128, 65_536)?;
             }
             "--git-timeout-ms" => {
-                let raw = take_value(args, &mut i, inline_val, "--git-timeout-ms")?;
-                git_timeout_ms = parse_int_flag(&raw, "--git-timeout-ms", 50, 30_000)?;
+                git_timeout_ms =
+                    take_int_flag(args, &mut i, inline_val, "--git-timeout-ms", 50, 30_000)?;
             }
             other if other.starts_with('-') => {
                 return Err(unknown_option_error("snapshot", other));

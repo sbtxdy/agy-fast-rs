@@ -14,9 +14,8 @@ use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, disambiguate_by_start_line_only,
     match_ignore_indent_fallback, match_trailing_ws_fallback,
 };
-use crate::plan::regex_match::{MAX_REGEX_COMPILED_BYTES, match_regex_hunk, parse_regex_flags};
+use crate::plan::regex_match::{build_regex, match_regex_hunk, parse_regex_flags};
 use crate::types::{EditHunk, MatchSpan};
-use regex::RegexBuilder;
 
 const PRIOR_HUNK_MATCH_NOTE: &str = "Note: all hunks match against the original file content (not sequentially); merge dependent edits into a single hunk.";
 const OVERLAP_HUNK_NOTE: &str = "Note: all hunks match against the original file content; merge overlapping edits into a single hunk.";
@@ -27,6 +26,22 @@ pub(crate) struct HunkPlanResult {
     pub(crate) spans: Vec<MatchSpan>,
     pub(crate) errors: Vec<String>,
     pub(crate) match_notes: Vec<String>,
+}
+
+impl HunkPlanResult {
+    fn failed(normalized_content: &str, errors: Vec<String>) -> Self {
+        Self {
+            new_normalized: normalized_content.to_string(),
+            applied_matches: 0,
+            spans: Vec::new(),
+            errors,
+            match_notes: Vec::new(),
+        }
+    }
+}
+
+fn next_char_step(s: &str, offset: usize) -> usize {
+    s[offset..].chars().next().map_or(1, char::len_utf8)
 }
 
 pub(crate) fn count_lines(text: &str) -> usize {
@@ -186,11 +201,7 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
 
     if !ctx.hunk.replace_all && found_offsets.len() == 1 {
         let first = found_offsets[0];
-        let step = ctx.normalized_content[first..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
-        let overlap_start = first + step;
+        let overlap_start = first + next_char_step(ctx.normalized_content, first);
         if overlap_start + ctx.norm_target.len() <= ctx.window_end
             && let Some(rel) =
                 ctx.normalized_content[overlap_start..ctx.window_end].find(ctx.norm_target)
@@ -227,11 +238,7 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
         if let Some((chosen_idx, note)) = disambiguate_by_start_line_only(ctx.hunk, &match_lines) {
             let start = found_offsets[chosen_idx];
             let chosen_line = match_lines[chosen_idx];
-            let step = ctx.normalized_content[start..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
-            let overlap_start = start + step;
+            let overlap_start = start + next_char_step(ctx.normalized_content, start);
             let has_same_line_overlap = overlap_start + ctx.norm_target.len() <= ctx.window_end
                 && ctx.normalized_content[overlap_start..ctx.window_end]
                     .find(ctx.norm_target)
@@ -396,13 +403,7 @@ fn hunk_matches_prior_replacement(
         let Ok(flags) = parse_regex_flags(hunk.regex_flags.as_deref()) else {
             return false;
         };
-        let Ok(re) = RegexBuilder::new(norm_target)
-            .case_insensitive(flags.case_insensitive)
-            .multi_line(flags.multi_line)
-            .dot_matches_new_line(flags.dot_matches_new_line)
-            .size_limit(MAX_REGEX_COMPILED_BYTES)
-            .build()
-        else {
+        let Ok(re) = build_regex(norm_target, flags) else {
             return false;
         };
         if let Some((preview, replaced_ranges)) =
@@ -556,13 +557,7 @@ pub(crate) fn plan_hunks_for_content(
     }
 
     if !errors.is_empty() {
-        return HunkPlanResult {
-            new_normalized: normalized_content.to_string(),
-            applied_matches: 0,
-            spans: Vec::new(),
-            errors,
-            match_notes: Vec::new(),
-        };
+        return HunkPlanResult::failed(normalized_content, errors);
     }
 
     spans.sort_by_key(|s| (s.start, s.end, s.hunk_index));
@@ -584,13 +579,7 @@ pub(crate) fn plan_hunks_for_content(
     }
 
     if !errors.is_empty() {
-        return HunkPlanResult {
-            new_normalized: normalized_content.to_string(),
-            applied_matches: 0,
-            spans: Vec::new(),
-            errors,
-            match_notes: Vec::new(),
-        };
+        return HunkPlanResult::failed(normalized_content, errors);
     }
 
     let mut out = String::with_capacity(normalized_content.len());
@@ -652,23 +641,18 @@ fn detect_local_span_eol(
     if lf_only_count > crlf_count {
         return "\n";
     }
-    for (i, &b) in bytes.iter().enumerate().skip(raw_end) {
-        if b == b'\n' {
-            return if i > 0 && bytes[i - 1] == b'\r' {
-                "\r\n"
-            } else {
-                "\n"
-            };
+    let eol_at = |i: usize| {
+        if i > 0 && bytes[i - 1] == b'\r' {
+            "\r\n"
+        } else {
+            "\n"
         }
+    };
+    if let Some(i) = (raw_end..bytes.len()).find(|&i| bytes[i] == b'\n') {
+        return eol_at(i);
     }
-    for i in (0..raw_start).rev() {
-        if bytes[i] == b'\n' {
-            return if i > 0 && bytes[i - 1] == b'\r' {
-                "\r\n"
-            } else {
-                "\n"
-            };
-        }
+    if let Some(i) = (0..raw_start).rev().find(|&i| bytes[i] == b'\n') {
+        return eol_at(i);
     }
     fallback_eol
 }

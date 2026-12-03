@@ -30,7 +30,7 @@
 - 默认工作区索引配置为 256 MiB。普通执行和作业最多占 32 个活动名额，已完成作业与独立日志各有 32 个历史名额。每个名额的 stdout、stderr 两路各最多保留 512 KiB 头部与 16 KiB 尾部。独立校验的 1 个名额另有一对普通日志缓冲，每路再留 8 MiB 压噪捕获。普通名额为 99 MiB，校验名额为 17 MiB 加 32 KiB，配置容量总计 372 MiB 加 32 KiB。传递同一输出句柄时共享其缓冲。磁盘转存有独立配额，进程 RSS 还包含解析临时数据及运行时分配。
   - 挂钩测试：`agyrs-app::registry::tests::combined_default_index_and_output_buffers_stay_bounded`。
 - 统一会话使用同一执行器、作业日志和工作区解析器。静态 `--workspace` 优先于反向查询。NDJSON 和 Content-Length 可混用，单条及批量请求均以各自帧格式回包。工具 panic 只影响该次调用，连接断开即取消运行中的进程和校验。
-  - 挂钩测试：`agyrs-shell::mcp::protocol::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
+  - 挂钩测试：`agyrs-core::mcp_proto::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
 
 - [x] **11 工具清单、3 预加载、中立指引、内联 Schema 无禁用关键字、精简字节预算与 `ToolFilter`**：
   - `locks_public_11_tool_mcp_contract`（`cargo test -p agyrs-shell --test contract_snapshot`）
@@ -50,9 +50,9 @@
   - `mcp::responses::tests::tool_invalid_params_matches_sdk_format_without_structured_content`
   - `tests/shell-blackbox/run.mjs`（Case 2、Case 15）
 - [x] **16 MiB 有界读帧恢复、并发请求保护、取消移交与进度心跳**：
-  - `mcp::protocol::tests::read_bounded_line_rejects_oversized_frame_and_recovers_on_next_line`
-  - `mcp::protocol::tests::peer_driver_recovers_after_oversized_frame_with_32600_and_serves_next_request`
-  - `mcp::protocol::tests::in_flight_guard_reusing_same_id_does_not_evict_newer_request`
+  - `agyrs-core::mcp_proto::tests::read_bounded_line_rejects_oversized_frame_and_recovers_on_next_line`
+  - `agyrs-core::mcp_proto::tests::peer_driver_recovers_after_oversized_frame_with_32600_and_serves_next_request`
+  - `agyrs-core::mcp_proto::tests::in_flight_guard_reusing_same_id_does_not_evict_newer_request`
   - `mcp::progress::tests::throttles_maps_phases_allows_finish_bypass_and_silences_after_stop`
   - `mcp::server::tests::notifications_cancelled_triggers_foreground_handoff`
   - `mcp::server::tests::handshake_tools_list_prompts_and_protocol_errors`

@@ -145,21 +145,39 @@ pub(crate) fn prepare_single_file_target(
     }))
 }
 
+pub(crate) fn matches_text_file(
+    query: &SearchQuery,
+    type_matcher: &FileTypeMatcher,
+    glob_filter: Option<&ParsedGlobFilter>,
+    display_prefix: Option<&str>,
+    rel_posix: &str,
+    is_dir: bool,
+) -> bool {
+    if !is_dir && should_skip_lockfile(query, rel_posix) {
+        return false;
+    }
+    if !type_matcher.matches(rel_posix) {
+        return false;
+    }
+    let Some(gf) = glob_filter else {
+        return true;
+    };
+    let display_rel = display_prefix.map(|prefix| format!("{prefix}/{rel_posix}"));
+    gf.matches_paths(rel_posix, display_rel.as_deref(), is_dir)
+}
+
 pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome {
     let rel_prefix = relative_prefix(p.base_cwd, p.search_root);
     let display_prefix = rel_prefix.as_deref().filter(|s| !s.is_empty());
     let matches_file = |rel_posix: &str, is_dir: bool| {
-        if !is_dir && should_skip_lockfile(p.query, rel_posix) {
-            return false;
-        }
-        if !p.type_matcher.matches(rel_posix) {
-            return false;
-        }
-        let Some(gf) = p.glob_filter else {
-            return true;
-        };
-        let display_rel = display_prefix.map(|prefix| format!("{prefix}/{rel_posix}"));
-        gf.matches_paths(rel_posix, display_rel.as_deref(), is_dir)
+        matches_text_file(
+            p.query,
+            p.type_matcher,
+            p.glob_filter,
+            display_prefix,
+            rel_posix,
+            is_dir,
+        )
     };
 
     let walk_opts = build_walk_options(

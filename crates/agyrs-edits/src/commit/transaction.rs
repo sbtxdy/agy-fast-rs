@@ -111,28 +111,21 @@ pub(crate) fn restore_regular_file_bytes(
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
+    let already_matches = || {
+        target_exists
+            && read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
+    };
     let tmp = match stage_temp_file(target, bytes, meta) {
         Ok(p) => p,
-        Err(err) => {
-            if target_exists
-                && read_file_bytes_capped(target, bytes.len() as u64)
-                    .is_ok_and(|(cur, _)| cur == bytes)
-            {
-                return Ok(());
-            }
-            return Err(err);
-        }
+        Err(_) if already_matches() => return Ok(()),
+        Err(err) => return Err(err),
     };
 
     if cfg!(windows) && target_exists {
         let old_bak = make_sibling_temp_path(target, "agy-rb-old");
         if let Err(err) = rename_with_retry(target, &old_bak) {
             let _ = remove_file_ignore_not_found(&tmp);
-            if read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
-            {
-                return Ok(());
-            }
-            return Err(err);
+            return if already_matches() { Ok(()) } else { Err(err) };
         }
         if let Err(err) = rename_with_retry(&tmp, target) {
             let _ = remove_file_ignore_not_found(&tmp);
@@ -154,12 +147,7 @@ pub(crate) fn restore_regular_file_bytes(
 
     if let Err(err) = rename_with_retry(&tmp, target) {
         let _ = remove_file_ignore_not_found(&tmp);
-        if target_exists
-            && read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
-        {
-            return Ok(());
-        }
-        return Err(err);
+        return if already_matches() { Ok(()) } else { Err(err) };
     }
     Ok(())
 }
@@ -303,6 +291,35 @@ fn undo_rename_or_record(
     }
 }
 
+fn swap_staged_temp_into_target(
+    target: &Path,
+    restore_target: &Path,
+    label: &str,
+    tmp: &Path,
+    target_existed_on_disk: bool,
+) -> Result<Option<PathBuf>, (io::Error, Vec<RollbackFailure>)> {
+    if target_existed_on_disk {
+        let bak = make_sibling_temp_path(target, "agy-bak");
+        if let Err(err) = rename_with_retry(target, &bak) {
+            let _ = remove_file_ignore_not_found(tmp);
+            return Err((err, Vec::new()));
+        }
+        if let Err(err) = rename_with_retry(tmp, target) {
+            let _ = remove_file_ignore_not_found(tmp);
+            let mut inline_failures = Vec::new();
+            undo_rename_or_record(&bak, restore_target, label, &mut inline_failures);
+            return Err((err, inline_failures));
+        }
+        return Ok(Some(bak));
+    }
+
+    if let Err(err) = rename_with_retry(tmp, target) {
+        let _ = remove_file_ignore_not_found(tmp);
+        return Err((err, Vec::new()));
+    }
+    Ok(None)
+}
+
 fn write_atomic_with_backup(
     target: &Path,
     restore_target: &Path,
@@ -319,31 +336,11 @@ fn write_atomic_with_backup(
         ensure_parent_dir_tracked(parent, tx)?;
     }
     let tmp = stage_temp_file(target, bytes, meta)?;
-
-    if target_existed_on_disk {
-        let bak = make_sibling_temp_path(target, "agy-bak");
-        if let Err(err) = rename_with_retry(target, &bak) {
-            let _ = remove_file_ignore_not_found(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = rename_with_retry(&tmp, target) {
-            let _ = remove_file_ignore_not_found(&tmp);
-            undo_rename_or_record(
-                &bak,
-                restore_target,
-                label,
-                &mut tx.inline_rollback_failures,
-            );
-            return Err(err);
-        }
-        return Ok(Some(bak));
-    }
-
-    if let Err(err) = rename_with_retry(&tmp, target) {
-        let _ = remove_file_ignore_not_found(&tmp);
-        return Err(err);
-    }
-    Ok(None)
+    swap_staged_temp_into_target(target, restore_target, label, &tmp, target_existed_on_disk)
+        .map_err(|(err, inline_failures)| {
+            tx.inline_rollback_failures.extend(inline_failures);
+            err
+        })
 }
 
 fn vacate_to_backup(
@@ -360,34 +357,6 @@ fn vacate_to_backup(
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
-}
-
-fn swap_staged_temp_into_target(
-    target: &Path,
-    label: &str,
-    tmp: &Path,
-    target_existed_on_disk: bool,
-) -> Result<Option<PathBuf>, (io::Error, Vec<RollbackFailure>)> {
-    if target_existed_on_disk {
-        let bak = make_sibling_temp_path(target, "agy-bak");
-        if let Err(err) = rename_with_retry(target, &bak) {
-            let _ = remove_file_ignore_not_found(tmp);
-            return Err((err, Vec::new()));
-        }
-        if let Err(err) = rename_with_retry(tmp, target) {
-            let _ = remove_file_ignore_not_found(tmp);
-            let mut inline_failures = Vec::new();
-            undo_rename_or_record(&bak, target, label, &mut inline_failures);
-            return Err((err, inline_failures));
-        }
-        return Ok(Some(bak));
-    }
-
-    if let Err(err) = rename_with_retry(tmp, target) {
-        let _ = remove_file_ignore_not_found(tmp);
-        return Err((err, Vec::new()));
-    }
-    Ok(None)
 }
 
 fn commit_parallel_writes<'a>(
@@ -459,6 +428,7 @@ fn commit_parallel_writes<'a>(
             let plan = &plans[*idx];
             let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
             let res = swap_staged_temp_into_target(
+                &plan.write_target_path,
                 &plan.write_target_path,
                 &plan.rel_path,
                 tmp,

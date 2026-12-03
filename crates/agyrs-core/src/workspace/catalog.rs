@@ -7,14 +7,12 @@ use super::repo::{
 };
 use super::trigram::extract_unique_trigrams;
 use crate::encoding::{
-    RequestedEncoding, TextEncodingError, decode_text_buffer, detect_utf16_bom, has_utf8_bom,
-    is_likely_binary,
+    BoundedBytesRead, DetectedEncoding, RequestedEncoding, TextEncodingError, decode_text_vec_core,
+    read_file_bytes_bounded,
 };
 use crate::paths::{DEFAULT_IGNORE_DIRS, to_posix_path};
 use ignore::{WalkBuilder, WalkState};
 use parking_lot::Mutex;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,132 +26,54 @@ pub(super) struct LoadedFileContent {
     pub(super) trigrams: Option<Vec<u32>>,
 }
 
+impl LoadedFileContent {
+    fn empty(decode_kind: IndexedDecodeKind) -> Self {
+        Self {
+            decode_kind,
+            text: None,
+            trigrams: None,
+        }
+    }
+}
+
 pub(super) fn read_and_decode_for_index(
     abs_path: &Path,
     rel_posix: &str,
     size_hint: u64,
 ) -> LoadedFileContent {
     if size_hint > MAX_INDEXED_FILE_BYTES {
-        return LoadedFileContent {
-            decode_kind: IndexedDecodeKind::TooLarge,
-            text: None,
-            trigrams: None,
-        };
+        return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
     }
-    let Ok(mut file) = File::open(abs_path) else {
-        return LoadedFileContent {
-            decode_kind: IndexedDecodeKind::Unreadable,
-            text: None,
-            trigrams: None,
-        };
+    let raw = match read_file_bytes_bounded(abs_path, MAX_INDEXED_FILE_BYTES) {
+        Ok(BoundedBytesRead::Ok(buf)) => buf,
+        Ok(BoundedBytesRead::TooLarge(_)) => {
+            return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
+        }
+        Ok(BoundedBytesRead::NotRegularFile) | Err(_) => {
+            return LoadedFileContent::empty(IndexedDecodeKind::Unreadable);
+        }
     };
-    let mut raw = Vec::with_capacity((size_hint as usize).min(256 * 1024));
-    if file
-        .by_ref()
-        .take(MAX_INDEXED_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut raw)
-        .is_err()
-    {
-        return LoadedFileContent {
-            decode_kind: IndexedDecodeKind::Unreadable,
-            text: None,
-            trigrams: None,
-        };
-    }
-    if raw.len() as u64 > MAX_INDEXED_FILE_BYTES {
-        return LoadedFileContent {
-            decode_kind: IndexedDecodeKind::TooLarge,
-            text: None,
-            trigrams: None,
-        };
-    }
-
-    if detect_utf16_bom(&raw).is_some() {
-        return match decode_text_buffer(&raw, rel_posix, RequestedEncoding::Auto, true) {
-            Ok(decoded) => {
-                let tris = extract_unique_trigrams(decoded.raw_content.as_bytes());
-                LoadedFileContent {
-                    decode_kind: IndexedDecodeKind::Utf16Bom,
-                    text: Some(Arc::from(decoded.raw_content)),
-                    trigrams: tris,
+    match decode_text_vec_core(raw, rel_posix, RequestedEncoding::Auto, true, false) {
+        Ok((decoded, used_non_utf8_auto)) => {
+            let decode_kind = match decoded.encoding {
+                DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be => {
+                    IndexedDecodeKind::Utf16Bom
                 }
-            }
-            Err(TextEncodingError::BinaryFile(_)) => LoadedFileContent {
-                decode_kind: IndexedDecodeKind::Binary,
-                text: None,
-                trigrams: None,
-            },
-            Err(_) => LoadedFileContent {
-                decode_kind: IndexedDecodeKind::Unreadable,
-                text: None,
-                trigrams: None,
-            },
-        };
-    }
-
-    if has_utf8_bom(&raw) {
-        if is_likely_binary(&raw) {
-            return LoadedFileContent {
-                decode_kind: IndexedDecodeKind::Binary,
-                text: None,
-                trigrams: None,
+                DetectedEncoding::Gb18030 => IndexedDecodeKind::NonUtf8Auto,
+                DetectedEncoding::Utf8 if used_non_utf8_auto => IndexedDecodeKind::NonUtf8Auto,
+                DetectedEncoding::Utf8 => IndexedDecodeKind::Utf8,
             };
-        }
-        if let Ok(s) = std::str::from_utf8(&raw[3..]) {
-            let tris = extract_unique_trigrams(s.as_bytes());
-            return LoadedFileContent {
-                decode_kind: IndexedDecodeKind::Utf8,
-                text: Some(Arc::from(s)),
-                trigrams: tris,
-            };
-        }
-    }
-
-    if is_likely_binary(&raw) {
-        return LoadedFileContent {
-            decode_kind: IndexedDecodeKind::Binary,
-            text: None,
-            trigrams: None,
-        };
-    }
-
-    match String::from_utf8(raw) {
-        Ok(s) => {
-            let tris = extract_unique_trigrams(s.as_bytes());
+            let trigrams = extract_unique_trigrams(decoded.raw_content.as_bytes());
             LoadedFileContent {
-                decode_kind: IndexedDecodeKind::Utf8,
-                text: Some(Arc::from(s)),
-                trigrams: tris,
+                decode_kind,
+                text: Some(Arc::from(decoded.raw_content)),
+                trigrams,
             }
         }
-        Err(utf8_err) => {
-            let raw = utf8_err.into_bytes();
-            let text_str =
-                match decode_text_buffer(&raw, rel_posix, RequestedEncoding::Gb18030, true) {
-                    Ok(decoded) => decoded.raw_content,
-                    Err(TextEncodingError::BinaryFile(_)) => {
-                        return LoadedFileContent {
-                            decode_kind: IndexedDecodeKind::Binary,
-                            text: None,
-                            trigrams: None,
-                        };
-                    }
-                    Err(_) => {
-                        let slice = if has_utf8_bom(&raw) {
-                            &raw[3..]
-                        } else {
-                            &raw[..]
-                        };
-                        String::from_utf8_lossy(slice).into_owned()
-                    }
-                };
-            let tris = extract_unique_trigrams(text_str.as_bytes());
-            LoadedFileContent {
-                decode_kind: IndexedDecodeKind::NonUtf8Auto,
-                text: Some(Arc::from(text_str)),
-                trigrams: tris,
-            }
+        Err(TextEncodingError::BinaryFile(_)) => {
+            LoadedFileContent::empty(IndexedDecodeKind::Binary)
         }
+        Err(_) => LoadedFileContent::empty(IndexedDecodeKind::Unreadable),
     }
 }
 

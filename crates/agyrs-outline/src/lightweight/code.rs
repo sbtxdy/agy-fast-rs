@@ -4,7 +4,7 @@ use agyrs_core::OutlineSymbol;
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::ts::extract::{MAX_CONTAINER_DEPTH, make_symbol};
+use crate::ts::extract::{MAX_CONTAINER_DEPTH, leaf_symbol};
 
 // ---------- GDScript ----------
 
@@ -47,27 +47,34 @@ fn indent_width(line: &str) -> usize {
     cols
 }
 
-fn strip_gd_annotations(mut text: &str) -> &str {
+fn strip_at_annotations(mut text: &str, allow_dotted: bool, require_ws_boundary: bool) -> &str {
     while text.starts_with('@') {
         let bytes = text.as_bytes();
         let mut idx = 1usize;
-        while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+        while idx < bytes.len()
+            && (bytes[idx].is_ascii_alphanumeric()
+                || bytes[idx] == b'_'
+                || (allow_dotted && matches!(bytes[idx], b'.' | b':')))
+        {
             idx += 1;
         }
         if idx == 1 {
             break;
         }
-        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
-            idx += 1;
+        let after_name = idx;
+        let mut ws = idx;
+        while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+            ws += 1;
         }
-        if bytes.get(idx) == Some(&b'(') {
+        if bytes.get(ws) == Some(&b'(') {
+            idx = ws;
             let mut depth = 0usize;
             let mut quote: Option<u8> = None;
             while idx < bytes.len() {
                 let b = bytes[idx];
                 if let Some(q) = quote {
                     if b == b'\\' {
-                        idx += 2;
+                        idx = (idx + 2).min(bytes.len());
                         continue;
                     }
                     if b == q {
@@ -86,6 +93,11 @@ fn strip_gd_annotations(mut text: &str) -> &str {
                 }
                 idx += 1;
             }
+        } else {
+            idx = after_name;
+        }
+        if require_ws_boundary && idx < bytes.len() && !matches!(bytes[idx], b' ' | b'\t') {
+            break;
         }
         while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
             idx += 1;
@@ -93,6 +105,15 @@ fn strip_gd_annotations(mut text: &str) -> &str {
         text = &text[idx.min(text.len())..];
     }
     text
+}
+
+fn skip_quoted_bytes(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut idx = start + 1;
+    while idx < bytes.len() && bytes[idx] != quote {
+        idx += if bytes[idx] == b'\\' { 2 } else { 1 };
+    }
+    (idx + 1).min(bytes.len())
 }
 
 fn scan_gd_lines(lines: &[&str]) -> Vec<GdLineInfo> {
@@ -141,17 +162,7 @@ fn scan_gd_lines(lines: &[&str]) -> Vec<GdLineInfo> {
             }
             if b == b'"' || b == b'\'' {
                 has_code = true;
-                j += 1;
-                while j < bytes.len() && bytes[j] != b {
-                    if bytes[j] == b'\\' {
-                        j += 2;
-                    } else {
-                        j += 1;
-                    }
-                }
-                if j < bytes.len() {
-                    j += 1;
-                }
+                j = skip_quoted_bytes(bytes, j);
                 continue;
             }
             if !matches!(b, b' ' | b'\t') {
@@ -295,29 +306,25 @@ pub(crate) fn extract_gdscript_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
         if after_indent.is_empty() || after_indent.starts_with('#') {
             continue;
         }
-        let rest = strip_gd_annotations(after_indent);
+        let rest = strip_at_annotations(after_indent, false, false);
         if rest.is_empty() || rest.starts_with('#') {
             continue;
         }
         let indent = indent_width(line);
 
-        if let Some(tail) = strip_kw(rest, "class_name")
-            && let Some(name) = gd_ident_prefix(tail)
-        {
+        const SIMPLE_KW_KINDS: &[(&str, GdRawKind)] = &[
+            ("class_name", GdRawKind::ClassName),
+            ("class", GdRawKind::Class),
+            ("signal", GdRawKind::Signal),
+            ("const", GdRawKind::Const),
+        ];
+        if let Some((kind, name)) = SIMPLE_KW_KINDS.iter().find_map(|&(kw, kind)| {
+            let tail = strip_kw(rest, kw)?;
+            Some((kind, gd_ident_prefix(tail)?))
+        }) {
             raw.push(GdRawItem {
                 indent,
-                kind: GdRawKind::ClassName,
-                name: name.to_string(),
-                start_idx: i,
-            });
-            continue;
-        }
-        if let Some(tail) = strip_kw(rest, "class")
-            && let Some(name) = gd_ident_prefix(tail)
-        {
-            raw.push(GdRawItem {
-                indent,
-                kind: GdRawKind::Class,
+                kind,
                 name: name.to_string(),
                 start_idx: i,
             });
@@ -331,28 +338,6 @@ pub(crate) fn extract_gdscript_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
             raw.push(GdRawItem {
                 indent,
                 kind: GdRawKind::Func,
-                name: name.to_string(),
-                start_idx: i,
-            });
-            continue;
-        }
-        if let Some(tail) = strip_kw(rest, "signal")
-            && let Some(name) = gd_ident_prefix(tail)
-        {
-            raw.push(GdRawItem {
-                indent,
-                kind: GdRawKind::Signal,
-                name: name.to_string(),
-                start_idx: i,
-            });
-            continue;
-        }
-        if let Some(tail) = strip_kw(rest, "const")
-            && let Some(name) = gd_ident_prefix(tail)
-        {
-            raw.push(GdRawItem {
-                indent,
-                kind: GdRawKind::Const,
                 name: name.to_string(),
                 start_idx: i,
             });
@@ -411,14 +396,7 @@ pub(crate) fn extract_gdscript_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
             GdRawKind::Enum => "enum",
             GdRawKind::Const => "const",
         };
-        let sym = make_symbol(
-            kind,
-            item.name.clone(),
-            (start_line, end_line),
-            true,
-            None,
-            Vec::new(),
-        );
+        let sym = leaf_symbol(kind, item.name.clone(), (start_line, end_line), true);
 
         if let Some(&(_, _, parent_idx)) = class_stack.last() {
             symbols[parent_idx].children.push(sym);
@@ -485,64 +463,6 @@ fn swift_init_re() -> &'static Regex {
     })
 }
 
-fn strip_kt_swift_annotations(mut text: &str) -> &str {
-    while text.starts_with('@') {
-        let bytes = text.as_bytes();
-        let mut idx = 1usize;
-        while idx < bytes.len()
-            && (bytes[idx].is_ascii_alphanumeric() || matches!(bytes[idx], b'_' | b'.' | b':'))
-        {
-            idx += 1;
-        }
-        if idx == 1 {
-            break;
-        }
-        let after_name = idx;
-        let mut ws = idx;
-        while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
-            ws += 1;
-        }
-        if bytes.get(ws) == Some(&b'(') {
-            idx = ws;
-            let mut depth = 0usize;
-            let mut quote: Option<u8> = None;
-            while idx < bytes.len() {
-                let b = bytes[idx];
-                if let Some(q) = quote {
-                    if b == b'\\' {
-                        idx = (idx + 2).min(bytes.len());
-                        continue;
-                    }
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'(' {
-                    depth += 1;
-                } else if b == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        idx += 1;
-                        break;
-                    }
-                }
-                idx += 1;
-            }
-        } else {
-            idx = after_name;
-        }
-        if idx < bytes.len() && !matches!(bytes[idx], b' ' | b'\t') {
-            break;
-        }
-        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
-            idx += 1;
-        }
-        text = &text[idx.min(text.len())..];
-    }
-    text
-}
-
 fn get_symbol_mut<'a>(
     roots: &'a mut [OutlineSymbol],
     path: &[usize],
@@ -605,17 +525,7 @@ fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
             continue;
         }
         if b == b'"' || b == b'\'' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != b {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
+            i = skip_quoted_bytes(bytes, i);
             continue;
         }
         if b == b'{' {
@@ -637,7 +547,7 @@ fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
 
     for (idx, &line) in lines.iter().enumerate().skip(start_idx) {
         if !seen_open && idx > start_idx {
-            let trimmed = strip_kt_swift_annotations(line.trim());
+            let trimmed = strip_at_annotations(line.trim(), true, true);
             if kt_companion_re().is_match(trimmed)
                 || kt_type_re().is_match(trimmed)
                 || swift_type_re().is_match(trimmed)
@@ -709,7 +619,7 @@ pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> V
         if indent_width(line) > 64 {
             continue;
         }
-        let decl_text = strip_kt_swift_annotations(trimmed);
+        let decl_text = strip_at_annotations(trimmed, true, true);
         if decl_text.is_empty() || decl_text.starts_with("//") || decl_text.starts_with('*') {
             continue;
         }
@@ -763,7 +673,7 @@ pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> V
                 find_brace_end(lines, i)
             };
             let exported = is_kt_swift_public(decl_text);
-            let sym = make_symbol(kind, name, (line_no, end_line), exported, None, Vec::new());
+            let sym = leaf_symbol(kind, name, (line_no, end_line), exported);
             let new_path = if let Some((_, parent_path)) = type_stack.last()
                 && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
             {
@@ -799,7 +709,7 @@ pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> V
             let in_type = !type_stack.is_empty();
             let kind = if in_type { "method" } else { "function" };
             let exported = is_kt_swift_public(decl_text);
-            let sym = make_symbol(kind, name, (line_no, end_line), exported, None, Vec::new());
+            let sym = leaf_symbol(kind, name, (line_no, end_line), exported);
             if let Some((_, parent_path)) = type_stack.last()
                 && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
             {

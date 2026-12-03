@@ -118,7 +118,7 @@ pub fn is_snapshot_uri(uri: &str) -> bool {
     uri == SNAPSHOT_RESOURCE_URI
 }
 
-fn unsafe_workspace_reason(dir: &Path, plugin_root: Option<&Path>) -> Option<String> {
+pub(crate) fn unsafe_workspace_reason(dir: &Path, plugin_root: Option<&Path>) -> Option<String> {
     if let Some(reason) = detect_unsafe_fallback_cwd(dir, plugin_root) {
         return Some(reason);
     }

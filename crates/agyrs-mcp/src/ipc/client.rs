@@ -203,6 +203,14 @@ fn is_non_idempotent_write(tool_name: &str, args: &Map<String, Value>) -> bool {
     tool_name == "apply_edits" && args.get("dryRun") != Some(&Value::Bool(true))
 }
 
+fn non_idempotent_or_fallback(req: IpcCallRequest<'_>, msg: &str) -> CandidateAttempt {
+    if is_non_idempotent_write(req.tool_name, req.args) {
+        CandidateAttempt::Handled(ToolOutput::err(msg))
+    } else {
+        CandidateAttempt::Fallback
+    }
+}
+
 async fn run_handshake_and_call<S>(
     stream: S,
     candidate: &IpcCandidate,
@@ -300,12 +308,10 @@ where
     })
     .await;
     if !matches!(write_call, Ok(Ok(()))) {
-        if is_non_idempotent_write(req.tool_name, req.args) {
-            return CandidateAttempt::Handled(ToolOutput::err(
-                "Error: host IPC write failed while dispatching apply_edits; inspect workspace state before retrying (re-run with --no-ipc if needed).",
-            ));
-        }
-        return CandidateAttempt::Fallback;
+        return non_idempotent_or_fallback(
+            req,
+            "Error: host IPC write failed while dispatching apply_edits; inspect workspace state before retrying (re-run with --no-ipc if needed).",
+        );
     }
 
     let response_budget = Duration::from_secs(req.timeout_secs.saturating_add(15).min(615));
@@ -322,22 +328,18 @@ where
             ));
         }
         _ => {
-            if is_non_idempotent_write(req.tool_name, req.args) {
-                return CandidateAttempt::Handled(ToolOutput::err(
-                    "Error: host IPC connection dropped after dispatching apply_edits; check workspace state before retrying (re-run with --no-ipc if needed).",
-                ));
-            }
-            return CandidateAttempt::Fallback;
+            return non_idempotent_or_fallback(
+                req,
+                "Error: host IPC connection dropped after dispatching apply_edits; check workspace state before retrying (re-run with --no-ipc if needed).",
+            );
         }
     };
 
     let Ok(resp_val) = serde_json::from_str::<Value>(&resp_line) else {
-        if is_non_idempotent_write(req.tool_name, req.args) {
-            return CandidateAttempt::Handled(ToolOutput::err(
-                "Error: malformed host IPC response after apply_edits; inspect workspace before retrying.",
-            ));
-        }
-        return CandidateAttempt::Fallback;
+        return non_idempotent_or_fallback(
+            req,
+            "Error: malformed host IPC response after apply_edits; inspect workspace before retrying.",
+        );
     };
 
     if resp_val.get("ok").and_then(Value::as_bool) == Some(true)
@@ -366,13 +368,10 @@ where
         return CandidateAttempt::Handled(ToolOutput::err(format!("Error: {err_msg}")));
     }
 
-    if is_non_idempotent_write(req.tool_name, req.args) {
-        return CandidateAttempt::Handled(ToolOutput::err(
-            "Error: ambiguous host IPC response after dispatching apply_edits; inspect workspace before retrying.",
-        ));
-    }
-
-    CandidateAttempt::Fallback
+    non_idempotent_or_fallback(
+        req,
+        "Error: ambiguous host IPC response after dispatching apply_edits; inspect workspace before retrying.",
+    )
 }
 
 async fn try_candidate(candidate: &IpcCandidate, req: IpcCallRequest<'_>) -> CandidateAttempt {

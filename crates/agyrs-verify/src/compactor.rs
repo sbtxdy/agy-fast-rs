@@ -1,14 +1,15 @@
 //! Failure-line candidate compaction and budget-convergent command output rendering.
 
 use crate::log_rules::{
-    FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line, fold_green_build_phase_lines,
-    is_failure_noise_line, is_summary_line, normalize_terminal_output,
-    parse_cargo_test_result_line,
+    CargoTestResult, FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line,
+    fold_green_build_phase_lines, is_failure_noise_line, is_summary_line,
+    normalize_terminal_output, parse_cargo_test_result_line,
 };
 use crate::source_context::extract_first_error_source_context;
 use agyrs_core::budget::{
-    slice_safe_chars, slice_safe_chars_tail, truncate_head_tail_with_byte_notice,
-    truncate_head_tail_with_char_notice, truncate_with_char_notice,
+    enforce_char_and_byte_budget, slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes,
+    slice_utf8_bytes_tail, truncate_head_tail_with_byte_notice,
+    truncate_head_tail_with_char_notice,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -40,6 +41,15 @@ pub struct PreparedCommandOutput {
 }
 
 impl PreparedCommandOutput {
+    fn plain(kind: PreparedKind, body_text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            body_text: body_text.into(),
+            folded_lines: Vec::new(),
+            source_context: None,
+        }
+    }
+
     /// Attach a workspace-bounded source context snippet around the first diagnostic location
     /// when this prepared output represents failing command lines.
     pub fn attach_source_context(&mut self, cwd: &Path) {
@@ -51,360 +61,288 @@ impl PreparedCommandOutput {
     /// Returns `true` when `rendered` contains the full prepared diagnostic without truncation
     /// (with or without the optional trailing source context block).
     pub fn is_unclipped_render(&self, rendered: &str) -> bool {
-        if rendered == self.body_text {
-            return true;
-        }
-        if let Some(ref ctx) = self.source_context {
-            let expected_len = self.body_text.len() + 2 + ctx.len();
-            if rendered.len() == expected_len
-                && rendered.starts_with(&self.body_text)
-                && rendered[self.body_text.len()..].starts_with("\n\n")
-                && rendered.ends_with(ctx)
-            {
-                return true;
-            }
-        }
-        false
+        rendered == self.body_text
+            || self.source_context.as_deref().is_some_and(|ctx| {
+                rendered
+                    .strip_prefix(&self.body_text)
+                    .and_then(|rest| rest.strip_prefix("\n\n"))
+                    == Some(ctx)
+            })
     }
 }
 
-fn format_omitted_lines_marker(omitted: usize) -> String {
+fn fits(text: &str, max_chars: usize, max_bytes: usize) -> bool {
+    text.len() <= max_bytes && text.chars().count() <= max_chars
+}
+
+fn clip_head(text: &str, max_chars: usize, max_bytes: usize) -> &str {
+    slice_utf8_bytes(slice_safe_chars(text, max_chars), max_bytes)
+}
+
+fn clip_tail(text: &str, max_chars: usize, max_bytes: usize) -> &str {
+    slice_utf8_bytes_tail(slice_safe_chars_tail(text, max_chars), max_bytes)
+}
+
+fn clamp_head(text: String, max_chars: usize, max_bytes: usize) -> String {
+    if fits(&text, max_chars, max_bytes) {
+        text
+    } else {
+        clip_head(&text, max_chars, max_bytes).to_string()
+    }
+}
+
+fn omitted_marker(omitted: usize) -> String {
     format!("... [truncated: {omitted} lines omitted] ...")
 }
 
-fn render_selected_indices(lines: &[String], indices: &[usize], leading_omission: bool) -> String {
-    if indices.is_empty() {
-        return String::new();
+fn gap_sep(prev: usize, next: usize) -> String {
+    match next.saturating_sub(prev + 1) {
+        0 => "\n".to_string(),
+        omitted => format!("\n{}\n", omitted_marker(omitted)),
     }
-    let mut out = Vec::new();
-    if leading_omission && indices[0] > 0 {
-        out.push(format_omitted_lines_marker(indices[0]));
-    }
-    let mut prev: Option<usize> = None;
-    for &idx in indices {
-        if let Some(p) = prev
-            && idx > p + 1
-        {
-            out.push(format_omitted_lines_marker(idx - p - 1));
-        }
-        out.push(lines[idx].clone());
-        prev = Some(idx);
-    }
-    out.join("\n")
 }
 
-fn pack_tail_indices(
+fn render_indices(lines: &[String], indices: &[usize], leading_omission: bool) -> String {
+    let Some(&first) = indices.first() else {
+        return String::new();
+    };
+    let mut out = if leading_omission && first > 0 {
+        format!("{}\n", omitted_marker(first))
+    } else {
+        String::new()
+    };
+    for (pos, &idx) in indices.iter().enumerate() {
+        if pos > 0 {
+            out.push_str(&gap_sep(indices[pos - 1], idx));
+        }
+        out.push_str(&lines[idx]);
+    }
+    out
+}
+
+fn pack_tail(
     lines: &[String],
     candidates: &[usize],
-    budget_chars: usize,
+    max_chars: usize,
+    max_bytes: usize,
     leading_omission: bool,
-) -> (Vec<usize>, String) {
-    if candidates.is_empty() || budget_chars == 0 {
-        return (Vec::new(), String::new());
+) -> Vec<usize> {
+    if max_chars == 0 || max_bytes == 0 {
+        return Vec::new();
     }
-    let mut chosen_rev: Vec<usize> = Vec::new();
-    let mut used_chars = 0usize;
-
+    let (mut chosen, mut used_c, mut used_b) = (Vec::new(), 0usize, 0usize);
     for &idx in candidates.iter().rev() {
-        let line_len = lines[idx].chars().count();
-        let add = if let Some(&next_idx) = chosen_rev.last() {
-            if next_idx > idx + 1 {
-                line_len
-                    + 2
-                    + format_omitted_lines_marker(next_idx - idx - 1)
-                        .chars()
-                        .count()
-            } else {
-                line_len + 1
-            }
-        } else {
-            line_len
-        };
-        let header_len = if leading_omission && idx > 0 {
-            format_omitted_lines_marker(idx).chars().count() + 1
+        let sep = chosen.last().map_or(0, |&next| gap_sep(idx, next).len());
+        let hdr = if leading_omission && idx > 0 {
+            omitted_marker(idx).len() + 1
         } else {
             0
         };
-        if used_chars + add + header_len <= budget_chars {
-            chosen_rev.push(idx);
-            used_chars += add;
-        } else {
+        let add_c = lines[idx].chars().count() + sep;
+        let add_b = lines[idx].len() + sep;
+        if used_c + add_c + hdr > max_chars || used_b + add_b + hdr > max_bytes {
             break;
         }
+        chosen.push(idx);
+        used_c += add_c;
+        used_b += add_b;
     }
-
-    chosen_rev.reverse();
-    let text = render_selected_indices(lines, &chosen_rev, leading_omission);
-    (chosen_rev, text)
+    chosen.reverse();
+    chosen
 }
 
-fn head_tail_fold_with_joiner(
-    line: &str,
-    avail: usize,
-    joiner: &str,
-    min_head: usize,
-    min_tail: usize,
-) -> String {
-    let content_avail = avail.saturating_sub(joiner.chars().count());
-    let head_chars = ((content_avail * 28) / 100).max(min_head);
-    let tail_chars = content_avail.saturating_sub(head_chars).max(min_tail);
-    format!(
-        "{}{joiner}{}",
-        slice_safe_chars(line, head_chars),
-        slice_safe_chars_tail(line, tail_chars)
-    )
-}
-
-fn compact_single_oversized_error_line(line: &str, line_idx: usize, limit_chars: usize) -> String {
-    let raw_prefix = if line_idx > 0 {
-        format!("{}\n", format_omitted_lines_marker(line_idx))
-    } else {
-        String::new()
-    };
-    let prefix = if limit_chars >= raw_prefix.chars().count() + 40 {
-        raw_prefix
-    } else {
-        String::new()
-    };
-    let avail = limit_chars.saturating_sub(prefix.chars().count());
-    let line_chars = line.chars().count();
-    if line_chars <= avail {
+fn fold_oversized_line(line: &str, line_idx: usize, max_chars: usize, max_bytes: usize) -> String {
+    let prefix = (line_idx > 0)
+        .then(|| format!("{}\n", omitted_marker(line_idx)))
+        .filter(|p| max_chars.min(max_bytes) >= p.len() + 40)
+        .unwrap_or_default();
+    let (avail_c, avail_b) = (
+        max_chars.saturating_sub(prefix.len()),
+        max_bytes.saturating_sub(prefix.len()),
+    );
+    if fits(line, avail_c, avail_b) {
         return format!("{prefix}{line}");
     }
-    let max_folded_marker = format!(" ... [truncated: folded {line_chars} chars] ... ");
-    if avail >= max_folded_marker.chars().count() + 24 {
-        let content_avail = avail - max_folded_marker.chars().count();
-        let head = slice_safe_chars(line, ((content_avail * 28) / 100).max(8));
-        let tail = slice_safe_chars_tail(
-            line,
-            content_avail.saturating_sub(head.chars().count()).max(16),
-        );
+    let min_avail = avail_c.min(avail_b);
+    if min_avail <= 7 {
+        return format!("{prefix}{}", clip_tail(line, avail_c, avail_b));
+    }
+    let line_chars = line.chars().count();
+    let full_len = format!(" ... [truncated: folded {line_chars} chars] ... ").len();
+    let (use_full, reserve, floor) = if min_avail >= full_len + 24 {
+        (true, full_len, 8)
+    } else {
+        (false, 5, 1)
+    };
+    let (cap_c, cap_b) = (avail_c - reserve, avail_b - reserve);
+    let head = clip_head(
+        line,
+        (cap_c.saturating_mul(28) / 100).max(floor),
+        (cap_b.saturating_mul(28) / 100).max(floor),
+    );
+    let tail = clip_tail(
+        line,
+        cap_c.saturating_sub(head.chars().count()),
+        cap_b.saturating_sub(head.len()),
+    );
+    if use_full {
         let omitted = line_chars
             .saturating_sub(head.chars().count() + tail.chars().count())
             .max(1);
-        return format!("{prefix}{head} ... [truncated: folded {omitted} chars] ... {tail}");
+        format!("{prefix}{head} ... [truncated: folded {omitted} chars] ... {tail}")
+    } else {
+        format!("{prefix}{head} ... {tail}")
     }
-    if avail <= 7 {
-        return format!("{prefix}{}", slice_safe_chars_tail(line, avail));
-    }
-    format!(
-        "{prefix}{}",
-        head_tail_fold_with_joiner(line, avail, " ... ", 1, 1)
-    )
 }
 
-fn join_head_and_tail_clamped(
-    head: &str,
-    head_last: usize,
-    tail_first: usize,
-    tail: &str,
-    max_chars: usize,
-) -> String {
-    let omitted = tail_first.saturating_sub(head_last + 1);
-    let sep = if omitted > 0 {
-        format!("\n{}\n", format_omitted_lines_marker(omitted))
+fn compact_failure_lines(lines: &[String], max_chars: usize, max_bytes: usize) -> String {
+    let min_cap = max_chars.min(max_bytes);
+    if min_cap == 0 || lines.is_empty() {
+        return String::new();
+    }
+    let full_text = lines.join("\n");
+    if fits(&full_text, max_chars, max_bytes) {
+        return full_text;
+    }
+    if min_cap < 80 {
+        return if min_cap <= 3 {
+            clip_tail(&full_text, max_chars, max_bytes).to_string()
+        } else {
+            format!("...{}", clip_tail(&full_text, max_chars - 3, max_bytes - 3))
+        };
+    }
+
+    let (mut first_root, mut first_err, mut keep) = (None, None, BTreeSet::new());
+    for (i, line) in lines.iter().enumerate() {
+        let after = match classify_failure_line(line) {
+            FailureLineSignal::RootCause => {
+                first_root.get_or_insert(i);
+                8
+            }
+            FailureLineSignal::Error => {
+                first_err.get_or_insert(i);
+                3
+            }
+            FailureLineSignal::None => continue,
+        };
+        keep.extend(i.saturating_sub(1)..=(i + after).min(lines.len() - 1));
+    }
+    keep.extend(lines.len().saturating_sub(PROTECTED_TAIL_LINES)..lines.len());
+
+    let anchor = first_root.or(first_err);
+    let candidates: Vec<usize> = if anchor.is_some() {
+        keep.into_iter().collect()
     } else {
-        "\n".to_string()
+        (0..lines.len()).collect()
     };
-    let combined = format!("{head}{sep}{tail}");
-    if combined.chars().count() <= max_chars {
-        combined
+    if anchor.is_some() {
+        let full_cand = render_indices(lines, &candidates, true);
+        if fits(&full_cand, max_chars, max_bytes) {
+            return full_cand;
+        }
+    }
+
+    let tail_only = pack_tail(lines, &candidates, max_chars, max_bytes, true);
+    let Some(anchor) = anchor else {
+        return if !tail_only.is_empty() {
+            render_indices(lines, &tail_only, true)
+        } else {
+            fold_oversized_line(
+                &lines[lines.len() - 1],
+                lines.len() - 1,
+                max_chars,
+                max_bytes,
+            )
+        };
+    };
+    if tail_only.first().is_some_and(|&idx| idx <= anchor) {
+        return render_indices(lines, &tail_only, true);
+    }
+
+    // 2-zone packing: preserve a head window around the first root cause/error plus a packed tail.
+    let max_sep = omitted_marker(lines.len()).len() + 2;
+    let head_c = max_chars.saturating_sub(max_sep).saturating_mul(28) / 100;
+    let head_b = max_bytes.saturating_sub(max_sep).saturating_mul(28) / 100;
+    let mut head_idx = Vec::new();
+    if head_c.min(head_b) >= 24 {
+        let start = if anchor > 0
+            && fits(
+                &lines[anchor - 1],
+                head_c.saturating_mul(35) / 100,
+                head_b.saturating_mul(35) / 100,
+            )
+            && fits(
+                &render_indices(lines, &[anchor - 1, anchor], true),
+                head_c,
+                head_b,
+            ) {
+            anchor - 1
+        } else {
+            anchor
+        };
+        for &idx in candidates.iter().skip_while(|&&c| c < start) {
+            if head_idx.last().is_some_and(|&last| idx > last + 1) {
+                break;
+            }
+            head_idx.push(idx);
+            if !fits(&render_indices(lines, &head_idx, true), head_c, head_b) {
+                head_idx.pop();
+                break;
+            }
+        }
+    }
+
+    let head_last = head_idx.last().copied().unwrap_or(anchor);
+    let rem = &candidates[candidates.partition_point(|&idx| idx <= head_last)..];
+    if !head_idx.is_empty() {
+        let head_text = render_indices(lines, &head_idx, true);
+        let tail_idx = pack_tail(
+            lines,
+            rem,
+            max_chars.saturating_sub(head_text.chars().count().saturating_add(max_sep)),
+            max_bytes.saturating_sub(head_text.len().saturating_add(max_sep)),
+            false,
+        );
+        head_idx.extend(tail_idx);
+        return clamp_head(render_indices(lines, &head_idx, true), max_chars, max_bytes);
+    }
+
+    let tail_idx = pack_tail(
+        lines,
+        rem,
+        max_chars.saturating_sub(head_c.max(40).saturating_add(max_sep)),
+        max_bytes.saturating_sub(head_b.max(40).saturating_add(max_sep)),
+        false,
+    );
+    if let Some(&tail_first) = tail_idx.first() {
+        let tail_text = render_indices(lines, &tail_idx, false);
+        let sep = gap_sep(anchor, tail_first);
+        let avail_c = max_chars.saturating_sub(tail_text.chars().count().saturating_add(sep.len()));
+        let avail_b = max_bytes.saturating_sub(tail_text.len().saturating_add(sep.len()));
+        if avail_c.min(avail_b) >= 24 {
+            let head = fold_oversized_line(&lines[anchor], anchor, avail_c, avail_b);
+            return clamp_head(format!("{head}{sep}{tail_text}"), max_chars, max_bytes);
+        }
+    }
+
+    if !tail_only.is_empty() {
+        render_indices(lines, &tail_only, true)
     } else {
-        slice_safe_chars(&combined, max_chars).to_string()
+        fold_oversized_line(&lines[anchor], anchor, max_chars, max_bytes)
     }
 }
 
 pub fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String {
-    if max_chars == 0 || lines.is_empty() {
-        return String::new();
-    }
-    let full_text = lines.join("\n");
-    if full_text.chars().count() <= max_chars {
-        return full_text;
-    }
-    if max_chars < 80 {
-        if max_chars <= 3 {
-            return slice_safe_chars_tail(&full_text, max_chars).to_string();
-        }
-        return format!("...{}", slice_safe_chars_tail(&full_text, max_chars - 3));
-    }
-
-    let mut first_root_cause_idx: Option<usize> = None;
-    let mut first_error_idx: Option<usize> = None;
-    let mut keep = BTreeSet::new();
-    for (i, line) in lines.iter().enumerate() {
-        match classify_failure_line(line) {
-            FailureLineSignal::RootCause => {
-                if first_root_cause_idx.is_none() {
-                    first_root_cause_idx = Some(i);
-                }
-                for j in i.saturating_sub(1)..=(i + 8).min(lines.len() - 1) {
-                    keep.insert(j);
-                }
-            }
-            FailureLineSignal::Error => {
-                if first_error_idx.is_none() {
-                    first_error_idx = Some(i);
-                }
-                for j in i.saturating_sub(1)..=(i + 3).min(lines.len() - 1) {
-                    keep.insert(j);
-                }
-            }
-            FailureLineSignal::None => {}
-        }
-    }
-
-    let tail_start = lines.len().saturating_sub(PROTECTED_TAIL_LINES);
-    for i in tail_start..lines.len() {
-        keep.insert(i);
-    }
-
-    let Some(first_err) = first_root_cause_idx.or(first_error_idx) else {
-        let all_indices: Vec<usize> = (0..lines.len()).collect();
-        let (_, tail_text) = pack_tail_indices(lines, &all_indices, max_chars, true);
-        if !tail_text.is_empty() {
-            return tail_text;
-        }
-        return compact_single_oversized_error_line(
-            &lines[lines.len() - 1],
-            lines.len() - 1,
-            max_chars,
-        );
-    };
-
-    let candidates: Vec<usize> = keep.into_iter().collect();
-    let full_cand = render_selected_indices(lines, &candidates, true);
-    if full_cand.chars().count() <= max_chars {
-        return full_cand;
-    }
-
-    let (tail_only_indices, tail_only_text) =
-        pack_tail_indices(lines, &candidates, max_chars, true);
-    if tail_only_indices
-        .first()
-        .is_some_and(|&idx| idx <= first_err)
-    {
-        return tail_only_text;
-    }
-
-    if candidates.last() == Some(&first_err) {
-        return compact_single_oversized_error_line(&lines[first_err], first_err, max_chars);
-    }
-
-    let max_sep_len = format!("\n{}\n", format_omitted_lines_marker(lines.len()))
-        .chars()
-        .count();
-    let head_budget = (max_chars.saturating_sub(max_sep_len) * 28) / 100;
-
-    let mut head_indices = Vec::new();
-    if head_budget >= 24
-        && let Some(first_pos) = candidates.iter().position(|&c| c == first_err)
-    {
-        if first_err > 0 {
-            let prev_idx = first_err - 1;
-            let lead_len = if prev_idx > 0 {
-                format_omitted_lines_marker(prev_idx).chars().count() + 1
-            } else {
-                0
-            };
-            let prev_len = lines[prev_idx].chars().count();
-            let first_len = lines[first_err].chars().count();
-            if prev_len <= (head_budget * 35) / 100
-                && lead_len + prev_len + 1 + first_len <= head_budget
-            {
-                head_indices.push(prev_idx);
-            }
-        }
-        for &idx in &candidates[first_pos..] {
-            if let Some(&last_h) = head_indices.last()
-                && idx > last_h + 1
-            {
-                break;
-            }
-            head_indices.push(idx);
-            if render_selected_indices(lines, &head_indices, true)
-                .chars()
-                .count()
-                > head_budget
-            {
-                head_indices.pop();
-                break;
-            }
-        }
-    }
-
-    let head_last = head_indices.last().copied().unwrap_or(first_err);
-    let rem: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&idx| idx > head_last)
-        .collect();
-
-    if head_indices.is_empty() {
-        let tail_budget = max_chars.saturating_sub(head_budget.max(40) + max_sep_len);
-        let (tail_idx, tail_txt) = pack_tail_indices(lines, &rem, tail_budget, false);
-        if let Some(&tail_first) = tail_idx.first() {
-            let omitted = tail_first.saturating_sub(first_err + 1);
-            let sep_chars = if omitted > 0 {
-                format_omitted_lines_marker(omitted).chars().count() + 2
-            } else {
-                1
-            };
-            let avail_first = max_chars.saturating_sub(tail_txt.chars().count() + sep_chars);
-            if avail_first >= 24 {
-                let first_rendered =
-                    compact_single_oversized_error_line(&lines[first_err], first_err, avail_first);
-                return join_head_and_tail_clamped(
-                    &first_rendered,
-                    first_err,
-                    tail_first,
-                    &tail_txt,
-                    max_chars,
-                );
-            }
-        }
-        return if !tail_only_text.is_empty() {
-            tail_only_text
-        } else {
-            compact_single_oversized_error_line(&lines[first_err], first_err, max_chars)
-        };
-    }
-
-    let head_text = render_selected_indices(lines, &head_indices, true);
-    let tail_budget = max_chars.saturating_sub(head_text.chars().count() + max_sep_len);
-    let (tail_idx, tail_txt) = pack_tail_indices(lines, &rem, tail_budget, false);
-
-    if let Some(&tail_first) = tail_idx.first() {
-        return join_head_and_tail_clamped(&head_text, head_last, tail_first, &tail_txt, max_chars);
-    }
-
-    if head_text.chars().count() <= max_chars {
-        head_text
-    } else {
-        slice_safe_chars(&head_text, max_chars).to_string()
-    }
+    compact_failure_lines(lines, max_chars, max_chars.saturating_mul(4))
 }
 
-pub fn describe_fatal_exit_code(exit_code: Option<i32>) -> Option<&'static str> {
-    match exit_code {
-        Some(137) => Some("exit 137 / SIGKILL - possible OOM"),
-        Some(139) => Some("exit 139 / SIGSEGV - segmentation fault"),
-        Some(134) => Some("exit 134 / SIGABRT - process aborted"),
-        Some(-1073741819) => Some("exit 0xC0000005 / STATUS_ACCESS_VIOLATION"),
-        Some(-1073741571) => Some("exit 0xC00000FD / STATUS_STACK_OVERFLOW"),
-        Some(-1073740791) => Some("exit 0xC0000409 / STATUS_STACK_BUFFER_OVERRUN"),
-        _ => None,
-    }
-}
+pub use agyrs_core::process::describe_fatal_exit_code;
 
 pub fn format_exit_failure_label(exit_code: Option<i32>) -> String {
-    if let Some(fatal) = describe_fatal_exit_code(exit_code) {
-        return fatal.to_string();
-    }
-    match exit_code {
-        Some(code) => format!("exit {code}"),
-        None => "exit err".to_string(),
-    }
+    describe_fatal_exit_code(exit_code).map_or_else(
+        || exit_code.map_or_else(|| "exit err".to_string(), |c| format!("exit {c}")),
+        str::to_string,
+    )
 }
 
 fn summarize_passing_output(combined: &str) -> String {
@@ -418,51 +356,45 @@ fn summarize_passing_output(combined: &str) -> String {
     }
 
     let mut cargo_targets = 0usize;
-    let mut cargo_passed = 0u64;
-    let mut cargo_failed = 0u64;
-    let mut cargo_ignored = 0u64;
-    let mut cargo_measured = 0u64;
-    let mut cargo_filtered = 0u64;
+    let mut totals = CargoTestResult::default();
     let mut other_summaries: Vec<&str> = Vec::new();
-
     for &line in &lines {
         if let Some(res) = parse_cargo_test_result_line(line) {
             cargo_targets += 1;
-            cargo_passed = cargo_passed.saturating_add(res.passed);
-            cargo_failed = cargo_failed.saturating_add(res.failed);
-            cargo_ignored = cargo_ignored.saturating_add(res.ignored);
-            cargo_measured = cargo_measured.saturating_add(res.measured);
-            cargo_filtered = cargo_filtered.saturating_add(res.filtered);
+            totals.passed = totals.passed.saturating_add(res.passed);
+            totals.failed = totals.failed.saturating_add(res.failed);
+            totals.ignored = totals.ignored.saturating_add(res.ignored);
+            totals.measured = totals.measured.saturating_add(res.measured);
+            totals.filtered = totals.filtered.saturating_add(res.filtered);
         } else if is_summary_line(line) {
             other_summaries.push(line);
         }
     }
 
     if cargo_targets > 0 {
-        let target_word = if cargo_targets == 1 {
+        let unit = if cargo_targets == 1 {
             "target"
         } else {
             "targets"
         };
-        let mut agg = format!(
-            "{cargo_targets} {target_word}: {cargo_passed} passed, {cargo_failed} failed, {cargo_ignored} ignored"
+        let mut out = format!(
+            "{cargo_targets} {unit}: {} passed, {} failed, {} ignored",
+            totals.passed, totals.failed, totals.ignored
         );
-        if cargo_measured > 0 {
-            let _ = write!(agg, ", {cargo_measured} measured");
+        if totals.measured > 0 {
+            let _ = write!(out, ", {} measured", totals.measured);
         }
-        if cargo_filtered > 0 {
-            let _ = write!(agg, ", {cargo_filtered} filtered out");
+        if totals.filtered > 0 {
+            let _ = write!(out, ", {} filtered out", totals.filtered);
         }
-        let mut out = vec![agg];
         let tail_start = other_summaries
             .len()
             .saturating_sub(MAX_CARGO_EXTRA_SUMMARY_LINES);
-        out.extend(
-            other_summaries[tail_start..]
-                .iter()
-                .map(ToString::to_string),
-        );
-        return out.join("\n");
+        for line in &other_summaries[tail_start..] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        return out;
     }
 
     let (label, source) = if !other_summaries.is_empty() {
@@ -487,83 +419,55 @@ pub fn prepare_compact_command_output(
     let out = normalize_terminal_output(stdout);
     let err = normalize_terminal_output(stderr);
     let combined = match (out.is_empty(), err.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => out,
-        (true, false) => err,
+        (true, _) => err,
+        (_, true) => out,
         (false, false) => format!("{out}\n{err}"),
     };
 
     if let Some(spawn_err) = error {
-        return PreparedCommandOutput {
-            kind: PreparedKind::Error,
-            body_text: format!("spawn error: {spawn_err}"),
-            folded_lines: Vec::new(),
-            source_context: None,
-        };
+        return PreparedCommandOutput::plain(
+            PreparedKind::Error,
+            format!("spawn error: {spawn_err}"),
+        );
     }
 
     if timed_out {
-        let tail = if combined.is_empty() {
-            String::new()
+        let body = if combined.is_empty() {
+            "TIMED OUT (no output)".to_string()
         } else {
             let all: Vec<&str> = combined.split('\n').collect();
-            all[all.len().saturating_sub(20)..].join("\n")
+            format!(
+                "TIMED OUT\n{}",
+                all[all.len().saturating_sub(20)..].join("\n")
+            )
         };
-        return PreparedCommandOutput {
-            kind: PreparedKind::Timeout,
-            body_text: if tail.is_empty() {
-                "TIMED OUT (no output)".to_string()
-            } else {
-                format!("TIMED OUT\n{tail}")
-            },
-            folded_lines: Vec::new(),
-            source_context: None,
-        };
+        return PreparedCommandOutput::plain(PreparedKind::Timeout, body);
     }
 
     if exit_code == Some(0) {
         if combined.is_empty() {
-            return PreparedCommandOutput {
-                kind: PreparedKind::PassEmpty,
-                body_text: "OK".to_string(),
-                folded_lines: Vec::new(),
-                source_context: None,
-            };
+            return PreparedCommandOutput::plain(PreparedKind::PassEmpty, "OK");
         }
-        let line_count = combined.split('\n').count();
-        if line_count <= PASS_VERBATIM_MAX_LINES
+        if combined.split('\n').count() <= PASS_VERBATIM_MAX_LINES
             && combined.chars().count() <= PASS_VERBATIM_MAX_CHARS
         {
-            return PreparedCommandOutput {
-                kind: PreparedKind::PassVerbatim,
-                body_text: combined,
-                folded_lines: Vec::new(),
-                source_context: None,
-            };
+            return PreparedCommandOutput::plain(PreparedKind::PassVerbatim, combined);
         }
-        return PreparedCommandOutput {
-            kind: PreparedKind::PassSummary,
-            body_text: summarize_passing_output(&combined),
-            folded_lines: Vec::new(),
-            source_context: None,
-        };
+        return PreparedCommandOutput::plain(
+            PreparedKind::PassSummary,
+            summarize_passing_output(&combined),
+        );
     }
 
     if combined.is_empty() {
-        let body = if let Some(fatal) = describe_fatal_exit_code(exit_code) {
-            format!("Terminated ({fatal})")
-        } else {
-            match exit_code {
+        let body = describe_fatal_exit_code(exit_code).map_or_else(
+            || match exit_code {
                 Some(code) => format!("Exited with code {code}"),
                 None => "Exited with code unknown".to_string(),
-            }
-        };
-        return PreparedCommandOutput {
-            kind: PreparedKind::FailEmpty,
-            body_text: body,
-            folded_lines: Vec::new(),
-            source_context: None,
-        };
+            },
+            |fatal| format!("Terminated ({fatal})"),
+        );
+        return PreparedCommandOutput::plain(PreparedKind::FailEmpty, body);
     }
 
     let split_lines: Vec<String> = combined.split('\n').map(ToString::to_string).collect();
@@ -572,48 +476,17 @@ pub fn prepare_compact_command_output(
         .filter(|l| !is_failure_noise_line(l))
         .cloned()
         .collect();
-    let cleaned = if filtered.is_empty() {
-        split_lines
+    let folded_lines = fold_green_build_phase_lines(if filtered.is_empty() {
+        &split_lines
     } else {
-        filtered
-    };
-    let folded_lines = fold_green_build_phase_lines(&cleaned);
+        &filtered
+    });
     let body_text = folded_lines.join("\n");
     PreparedCommandOutput {
         kind: PreparedKind::FailLines,
         body_text,
         folded_lines,
         source_context: None,
-    }
-}
-
-fn render_prepared_to_chars(prepared: &PreparedCommandOutput, max_chars: usize) -> String {
-    match prepared.kind {
-        PreparedKind::Error | PreparedKind::FailEmpty | PreparedKind::PassEmpty => {
-            truncate_with_char_notice(&prepared.body_text, max_chars)
-        }
-        PreparedKind::Timeout => {
-            truncate_head_tail_with_char_notice(&prepared.body_text, max_chars)
-        }
-        PreparedKind::PassVerbatim => {
-            let cap = max_chars.min(PASS_VERBATIM_MAX_CHARS);
-            if prepared.body_text.chars().count() <= cap {
-                prepared.body_text.clone()
-            } else {
-                let summary = summarize_passing_output(&prepared.body_text);
-                truncate_with_char_notice(&summary, max_chars.min(PASS_SUMMARY_MAX_CHARS))
-            }
-        }
-        PreparedKind::PassSummary => {
-            truncate_with_char_notice(&prepared.body_text, max_chars.min(PASS_SUMMARY_MAX_CHARS))
-        }
-        PreparedKind::FailLines => {
-            if prepared.body_text.chars().count() <= max_chars {
-                prepared.body_text.clone()
-            } else {
-                compact_long_failure_lines(&prepared.folded_lines, max_chars)
-            }
-        }
     }
 }
 
@@ -626,41 +499,61 @@ pub fn render_prepared_to_bytes(
         return String::new();
     }
     let ctx_block = prepared.source_context.as_deref().filter(|ctx| {
-        let needed_bytes = ctx.len().saturating_add(2);
-        let needed_chars = ctx.chars().count().saturating_add(2);
+        let need_b = ctx.len().saturating_add(2);
+        let need_c = ctx.chars().count().saturating_add(2);
         // Only reserve space for source context when ample room remains for primary diagnostics.
-        max_bytes >= needed_bytes.saturating_add(240)
-            && max_chars >= needed_chars.saturating_add(240)
-            && needed_bytes <= (max_bytes / 2)
+        max_bytes >= need_b.saturating_add(240)
+            && max_chars >= need_c.saturating_add(240)
+            && need_b <= max_bytes / 2
     });
-    let main_max_bytes = match ctx_block {
-        Some(ctx) => max_bytes.saturating_sub(ctx.len() + 2),
-        None => max_bytes,
-    };
-    let main_max_chars = match ctx_block {
-        Some(ctx) => max_chars.saturating_sub(ctx.chars().count() + 2),
-        None => max_chars,
+    let (main_c, main_b) = ctx_block.map_or((max_chars, max_bytes), |ctx| {
+        (
+            max_chars.saturating_sub(ctx.chars().count() + 2),
+            max_bytes.saturating_sub(ctx.len() + 2),
+        )
+    });
+
+    let mut text = match prepared.kind {
+        PreparedKind::Error | PreparedKind::FailEmpty | PreparedKind::PassEmpty => {
+            enforce_char_and_byte_budget(&prepared.body_text, main_c, main_b)
+        }
+        PreparedKind::Timeout => {
+            let mut out = truncate_head_tail_with_char_notice(&prepared.body_text, main_c);
+            if out.len() > main_b {
+                out = truncate_head_tail_with_byte_notice(&prepared.body_text, main_b);
+                if out.chars().count() > main_c {
+                    out = truncate_head_tail_with_char_notice(&out, main_c);
+                }
+            }
+            out
+        }
+        PreparedKind::PassVerbatim
+            if fits(
+                &prepared.body_text,
+                main_c.min(PASS_VERBATIM_MAX_CHARS),
+                main_b,
+            ) =>
+        {
+            prepared.body_text.clone()
+        }
+        PreparedKind::PassVerbatim => enforce_char_and_byte_budget(
+            &summarize_passing_output(&prepared.body_text),
+            main_c.min(PASS_SUMMARY_MAX_CHARS),
+            main_b,
+        ),
+        PreparedKind::PassSummary => enforce_char_and_byte_budget(
+            &prepared.body_text,
+            main_c.min(PASS_SUMMARY_MAX_CHARS),
+            main_b,
+        ),
+        PreparedKind::FailLines if fits(&prepared.body_text, main_c, main_b) => {
+            prepared.body_text.clone()
+        }
+        PreparedKind::FailLines => compact_failure_lines(&prepared.folded_lines, main_c, main_b),
     };
 
-    let mut target_chars = main_max_chars.min(main_max_bytes).max(1);
-    let mut text = render_prepared_to_chars(prepared, target_chars);
-    for _ in 0..4 {
-        let cur_bytes = text.len();
-        if cur_bytes <= main_max_bytes || target_chars <= 1 {
-            break;
-        }
-        let basis_chars = target_chars.min(text.chars().count());
-        if basis_chars <= 1 {
-            text = render_prepared_to_chars(prepared, 1);
-            break;
-        }
-        let scaled =
-            ((basis_chars as f64) * (main_max_bytes as f64 / cur_bytes as f64) * 0.98) as usize;
-        target_chars = scaled.min(basis_chars - 1).max(1);
-        text = render_prepared_to_chars(prepared, target_chars);
-    }
-    if text.len() > main_max_bytes {
-        text = truncate_head_tail_with_byte_notice(&text, main_max_bytes);
+    if text.len() > main_b {
+        text = truncate_head_tail_with_byte_notice(&text, main_b);
     }
     if let Some(ctx) = ctx_block
         && !text.is_empty()

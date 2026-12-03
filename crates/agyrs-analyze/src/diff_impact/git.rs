@@ -2,16 +2,18 @@
 
 #[cfg(test)]
 use agyrs_core::encoding::read_text_file;
-use agyrs_core::encoding::{RequestedEncoding, TextEncodingError, decode_text_buffer};
+use agyrs_core::encoding::{DecodedText, RequestedEncoding, TextEncodingError, decode_text_buffer};
 use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, exec_hardened_git_async, hardened_git_env_for_dir};
 use agyrs_core::lang::LOCKFILE_NAMES;
 use agyrs_core::paths::canonicalize_best_effort;
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 
 pub(super) const MAX_DIFF_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_AST_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -191,8 +193,30 @@ pub(super) fn format_git_failure(context: &str, out: &agyrs_core::process::ExecO
     }
 }
 
-fn git_ok(out: &agyrs_core::process::ExecOutput) -> bool {
+pub(super) fn git_ok(out: &agyrs_core::process::ExecOutput) -> bool {
     out.error.is_none() && !out.timed_out && out.exit_code == Some(0)
+}
+
+pub(super) fn hardened_git_command(cwd: &Path, sub_args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(HARDENED_GIT_BASE_ARGS)
+        .args(sub_args)
+        .current_dir(cwd)
+        .kill_on_drop(true);
+    for (k, v) in hardened_git_env_for_dir(cwd) {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+pub(super) fn map_decoded_text(
+    res: Result<DecodedText, TextEncodingError>,
+) -> Result<Option<String>, String> {
+    match res {
+        Ok(decoded) => Ok(Some(decoded.raw_content)),
+        Err(TextEncodingError::BinaryFile(_)) => Err("binary file".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub(super) async fn resolve_repo_root(cwd: &Path, deadline: Instant) -> Result<PathBuf, String> {
@@ -321,13 +345,7 @@ pub(crate) async fn fetch_file_content(
             if meta.len() > MAX_AST_FILE_BYTES as u64 {
                 return Err("exceeds 2 MiB limit".to_string());
             }
-            match read_text_file(&abs, RequestedEncoding::Auto, false) {
-                Ok(decoded) => Ok(Some(decoded.raw_content)),
-                Err(agyrs_core::encoding::TextEncodingError::BinaryFile(_)) => {
-                    Err("binary file".to_string())
-                }
-                Err(e) => Err(e.to_string()),
-            }
+            map_decoded_text(read_text_file(&abs, RequestedEncoding::Auto, false))
         }
         ContentSource::GitIndex => {
             fetch_git_blob(repo_root, &format!(":{rel_path}"), deadline).await
@@ -356,9 +374,7 @@ async fn read_capped_bytes<R: AsyncReadExt + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let mut guard = sink
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = sink.lock();
                 if guard.len() < max_bytes {
                     let keep = (max_bytes - guard.len()).min(n);
                     guard.extend_from_slice(&buf[..keep]);
@@ -368,60 +384,57 @@ async fn read_capped_bytes<R: AsyncReadExt + Unpin>(
     }
 }
 
+fn spawn_pipe_reader<R: AsyncReadExt + Unpin + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> (JoinHandle<()>, Arc<Mutex<Vec<u8>>>) {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&buf);
+    let handle = tokio::spawn(async move {
+        if let Some(p) = pipe {
+            read_capped_bytes(p, max_bytes, sink).await;
+        }
+    });
+    (handle, buf)
+}
+
+async fn finish_pipe_reader(
+    mut handle: JoinHandle<()>,
+    buf: Arc<Mutex<Vec<u8>>>,
+    window: Duration,
+) -> Vec<u8> {
+    if tokio::time::timeout(window, &mut handle).await.is_err() {
+        handle.abort();
+    }
+    std::mem::take(&mut *buf.lock())
+}
+
 async fn run_git_raw_bytes(
     cwd: &Path,
-    sub_args: &[String],
+    sub_args: &[&str],
     timeout_ms: u64,
     max_output_bytes: usize,
 ) -> RawGitOutput {
-    let mut full = Vec::with_capacity(HARDENED_GIT_BASE_ARGS.len() + sub_args.len());
-    full.extend(HARDENED_GIT_BASE_ARGS.iter().map(|s| (*s).to_string()));
-    full.extend(sub_args.iter().cloned());
-
-    let mut cmd = Command::new("git");
-    cmd.args(&full)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
+    let mut cmd = hardened_git_command(cwd, sub_args);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in hardened_git_env_for_dir(cwd) {
-        cmd.env(k, v);
-    }
+        .stderr(Stdio::piped());
+
+    let err_out = |e: std::io::Error| RawGitOutput {
+        exit_code: None,
+        stdout: Vec::new(),
+        stderr: String::new(),
+        timed_out: false,
+        error: Some(e.to_string()),
+    };
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => {
-            return RawGitOutput {
-                exit_code: None,
-                stdout: Vec::new(),
-                stderr: String::new(),
-                timed_out: false,
-                error: Some(e.to_string()),
-            };
-        }
+        Err(e) => return err_out(e),
     };
 
-    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut stdout_task = tokio::spawn({
-        let sink = Arc::clone(&stdout_buf);
-        async move {
-            if let Some(p) = stdout_pipe {
-                read_capped_bytes(p, max_output_bytes, sink).await;
-            }
-        }
-    });
-    let mut stderr_task = tokio::spawn({
-        let sink = Arc::clone(&stderr_buf);
-        async move {
-            if let Some(p) = stderr_pipe {
-                read_capped_bytes(p, 16 * 1024, sink).await;
-            }
-        }
-    });
+    let (stdout_task, stdout_buf) = spawn_pipe_reader(child.stdout.take(), max_output_bytes);
+    let (stderr_task, stderr_buf) = spawn_pipe_reader(child.stderr.take(), 16 * 1024);
 
     let wait_res =
         tokio::time::timeout(Duration::from_millis(timeout_ms.max(50)), child.wait()).await;
@@ -430,13 +443,7 @@ async fn run_git_raw_bytes(
         Ok(Err(e)) => {
             stdout_task.abort();
             stderr_task.abort();
-            return RawGitOutput {
-                exit_code: None,
-                stdout: Vec::new(),
-                stderr: String::new(),
-                timed_out: false,
-                error: Some(e.to_string()),
-            };
+            return err_out(e);
         }
         Err(_) => {
             let _ = child.start_kill();
@@ -446,34 +453,12 @@ async fn run_git_raw_bytes(
     };
 
     let drain_window = Duration::from_millis(400);
-    if tokio::time::timeout(drain_window, &mut stdout_task)
-        .await
-        .is_err()
-    {
-        stdout_task.abort();
-    }
-    if tokio::time::timeout(drain_window, &mut stderr_task)
-        .await
-        .is_err()
-    {
-        stderr_task.abort();
-    }
-
-    let stdout = std::mem::take(
-        &mut *stdout_buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let stderr_bytes = std::mem::take(
-        &mut *stderr_buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    let stdout = finish_pipe_reader(stdout_task, stdout_buf, drain_window).await;
+    let stderr_bytes = finish_pipe_reader(stderr_task, stderr_buf, drain_window).await;
     RawGitOutput {
         exit_code,
         stdout,
-        stderr,
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         timed_out,
         error: None,
     }
@@ -484,7 +469,7 @@ pub(super) async fn fetch_git_blob(
     spec: &str,
     deadline: Instant,
 ) -> Result<Option<String>, String> {
-    let args = ["show", "--no-ext-diff", "--no-textconv", spec].map(str::to_string);
+    let args = ["show", "--no-ext-diff", "--no-textconv", spec];
     let out = run_git_raw_bytes(
         repo_root,
         &args,
@@ -505,9 +490,10 @@ pub(super) async fn fetch_git_blob(
     if out.stdout.len() > MAX_AST_FILE_BYTES {
         return Err("exceeds 2 MiB limit".to_string());
     }
-    match decode_text_buffer(&out.stdout, spec, RequestedEncoding::Auto, false) {
-        Ok(decoded) => Ok(Some(decoded.raw_content)),
-        Err(TextEncodingError::BinaryFile(_)) => Err("binary file".to_string()),
-        Err(e) => Err(e.to_string()),
-    }
+    map_decoded_text(decode_text_buffer(
+        &out.stdout,
+        spec,
+        RequestedEncoding::Auto,
+        false,
+    ))
 }

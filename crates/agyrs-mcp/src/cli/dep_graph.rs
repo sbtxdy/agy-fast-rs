@@ -2,8 +2,8 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, parse_enum_flag, parse_int_flag, resolve_cli_cwd, split_flag,
-    take_value, unknown_option_error,
+    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, split_flag, take_enum_flag,
+    take_int_flag, try_forward_cli_ipc, unknown_option_error,
 };
 use agyrs_analyze::{
     DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH,
@@ -46,13 +46,20 @@ pub(crate) async fn run_dep_graph_cli(
                 ));
             }
             "-d" | "--direction" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                direction = Some(parse_enum_flag(&raw, "direction", "both, deps, rdeps")?);
+                direction = Some(take_enum_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    flag,
+                    "direction",
+                    "both, deps, rdeps",
+                )?);
             }
             "--depth" => {
-                let raw = take_value(args, &mut i, inline_val, "--depth")?;
-                depth = Some(parse_int_flag(
-                    &raw,
+                depth = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--depth",
                     MIN_DEP_GRAPH_DEPTH,
                     MAX_DEP_GRAPH_DEPTH,
@@ -129,38 +136,32 @@ pub(crate) async fn run_dep_graph_cli(
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let runtime_cfg = common.runtime_config();
     if !common.no_ipc {
-        let mut ipc_args = Map::new();
-        ipc_args.insert(
-            "cwd".to_string(),
-            Value::String(base_cwd.to_string_lossy().into_owned()),
-        );
-        ipc_args.insert("paths".to_string(), json!(request.paths));
         let dir_str = match request.direction {
             DepDirection::Both => "both",
             DepDirection::Deps => "deps",
             DepDirection::Rdeps => "rdeps",
         };
-        ipc_args.insert("direction".to_string(), json!(dir_str));
-        ipc_args.insert("depth".to_string(), json!(request.depth));
-        ipc_args.insert("detectCycles".to_string(), json!(request.detect_cycles));
-        ipc_args.insert(
-            "includeExternal".to_string(),
-            json!(request.include_external),
-        );
-        if let Some(mc) = request.max_chars {
-            ipc_args.insert("maxChars".to_string(), json!(mc));
-        }
-        if let Some(out) = crate::ipc::try_forward_tool(
+        let mut ipc_args = Map::from_iter([
+            ("paths".to_string(), json!(request.paths)),
+            ("direction".to_string(), json!(dir_str)),
+            ("depth".to_string(), json!(request.depth)),
+            ("detectCycles".to_string(), json!(request.detect_cycles)),
+            (
+                "includeExternal".to_string(),
+                json!(request.include_external),
+            ),
+        ]);
+        insert_opt(&mut ipc_args, "maxChars", request.max_chars);
+        if let Some(out) = try_forward_cli_ipc(
             "dep_graph",
-            &ipc_args,
+            &mut ipc_args,
             &base_cwd,
-            runtime_cfg.inline_max_bytes,
-            runtime_cfg.call_timeout_secs,
+            &runtime_cfg,
             common.no_ipc,
         )
         .await
         {
-            return Ok(CliOutcome::from_tool_output(out));
+            return Ok(out);
         }
     }
     let out = run_dep_graph_request(

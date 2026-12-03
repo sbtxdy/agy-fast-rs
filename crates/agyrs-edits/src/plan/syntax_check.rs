@@ -138,24 +138,28 @@ pub(crate) fn run_syntax_preflight(
     analyzer: &dyn AstAnalyzer,
     best_effort: bool,
 ) -> SyntaxPreflightResult {
-    match mode {
-        SyntaxCheckMode::Off => SyntaxPreflightResult {
+    if mode == SyntaxCheckMode::Off {
+        return SyntaxPreflightResult {
             valid_plans: plans,
             errors: Vec::new(),
             warnings: Vec::new(),
-        },
+        };
+    }
+    let issues_per_plan: Vec<Vec<SyntaxIssue>> = if plans.len() >= 2 {
+        plans
+            .par_iter()
+            .map(|plan| check_plan_net_new_issues(plan, analyzer))
+            .collect()
+    } else {
+        plans
+            .iter()
+            .map(|plan| check_plan_net_new_issues(plan, analyzer))
+            .collect()
+    };
+
+    match mode {
+        SyntaxCheckMode::Off => unreachable!(),
         SyntaxCheckMode::Warn => {
-            let issues_per_plan: Vec<Vec<SyntaxIssue>> = if plans.len() >= 2 {
-                plans
-                    .par_iter()
-                    .map(|plan| check_plan_net_new_issues(plan, analyzer))
-                    .collect()
-            } else {
-                plans
-                    .iter()
-                    .map(|plan| check_plan_net_new_issues(plan, analyzer))
-                    .collect()
-            };
             let mut warnings = Vec::new();
             for (plan, net_new) in plans.iter().zip(issues_per_plan) {
                 if net_new.is_empty() {
@@ -182,17 +186,6 @@ pub(crate) fn run_syntax_preflight(
             }
         }
         SyntaxCheckMode::Strict => {
-            let issues_per_plan: Vec<Vec<SyntaxIssue>> = if plans.len() >= 2 {
-                plans
-                    .par_iter()
-                    .map(|plan| check_plan_net_new_issues(plan, analyzer))
-                    .collect()
-            } else {
-                plans
-                    .iter()
-                    .map(|plan| check_plan_net_new_issues(plan, analyzer))
-                    .collect()
-            };
             let mut valid_plans = Vec::with_capacity(plans.len());
             let mut errors = Vec::new();
             let mut dropped_vacator_keys: HashMap<String, String> = HashMap::new();

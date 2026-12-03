@@ -45,10 +45,12 @@ dependencies = [
  "parking_lot 0.13.0",
  "rayon",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -77,6 +79,7 @@ dependencies = [
  "agyrs-snapshot",
  "agyrs-verify",
  "gix-hash",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -132,6 +135,7 @@ dependencies = [
 name = "agyrs-shell"
 version = "2.0.0"
 dependencies = [
+ "agyrs-core",
  "agyrs-win32",
  "aho-corasick",
  "base64",
@@ -155,9 +159,6 @@ name = "agyrs-snapshot"
 version = "2.0.0"
 dependencies = [
  "agyrs-core",
- "gix-hash",
- "gix-object",
- "gix-odb",
  "serde",
  "serde_json",
  "tokio",

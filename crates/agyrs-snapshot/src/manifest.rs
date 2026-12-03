@@ -30,7 +30,7 @@ const MANIFEST_SKIP_SUBDIRS: &[&str] = &[
 ];
 
 /// Reads a bounded UTF-8 file, rejecting oversized files and stripping any leading UTF-8 BOM.
-pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
     let file = File::open(path).ok()?;
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))

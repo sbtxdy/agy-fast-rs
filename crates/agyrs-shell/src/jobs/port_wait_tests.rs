@@ -3,13 +3,8 @@ use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
 use crate::jobs::registry::{AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits};
 use crate::output::StreamEncoding;
 use crate::win32::{SpawnSpec, spawn_process};
-use std::path::PathBuf;
 
-#[cfg(windows)]
-fn system_exe(name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(root).join("System32").join(name)
-}
+use crate::jobs::service::test_support::system_exe;
 
 #[cfg(windows)]
 fn register_spawned(reg: &JobRegistry, spec: SpawnSpec, runtime: Runtime) -> Arc<JobRecord> {

@@ -2,7 +2,7 @@
 //! and Windows case-only rename handling.
 
 use crate::commit::fs_ops::{
-    CappedReadError, canonicalize_target_path, has_windows_parent_dir_case_change,
+    canonicalize_target_path, format_capped_read_error, has_windows_parent_dir_case_change,
     normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
 };
 use crate::lock_diagnostics::LockConflicts;
@@ -104,29 +104,17 @@ fn inspect_rename_destination(
             dst_lst.len()
         ));
     }
-    let (bytes, read_meta) = match read_file_bytes_capped(effective_dest_path, MAX_EDIT_FILE_BYTES)
-    {
-        Ok(pair) => pair,
-        Err(CappedReadError::IsDir) => {
-            return Err(format!(
-                "{}: rename destination '{rename_rel}' is a directory",
-                item.rel_path
-            ));
-        }
-        Err(CappedReadError::TooLarge { actual, limit }) => {
-            return Err(format!(
-                "{}: rename destination '{rename_rel}' exceeds maximum size ({actual} bytes > {limit} bytes)",
-                item.rel_path
-            ));
-        }
-        Err(CappedReadError::Io(e)) => {
-            return Err(format!(
-                "{}: {}",
-                item.rel_path,
-                conflicts.format(effective_dest_path, &e)
-            ));
-        }
-    };
+    let (bytes, read_meta) = read_file_bytes_capped(effective_dest_path, MAX_EDIT_FILE_BYTES)
+        .map_err(|err| {
+            format_capped_read_error(
+                &item.rel_path,
+                effective_dest_path,
+                &format!("rename destination '{rename_rel}' is a directory"),
+                &format!("rename destination '{rename_rel}'"),
+                err,
+                conflicts,
+            )
+        })?;
     Ok(RenameDestInfo {
         dest_existed: true,
         dest_original_path,
@@ -188,28 +176,16 @@ fn inspect_rename_source(
         }
         check_max_edit_file_size(&item.rel_path, src_lst.len()).map_err(|e| vec![e])?;
         let (orig_buf, read_meta) =
-            match read_file_bytes_capped(&effective_src_path, MAX_EDIT_FILE_BYTES) {
-                Ok(pair) => pair,
-                Err(CappedReadError::IsDir) => {
-                    return Err(vec![format!(
-                        "{}: refusing to rename a directory",
-                        item.rel_path
-                    )]);
-                }
-                Err(CappedReadError::TooLarge { actual, limit }) => {
-                    return Err(vec![format!(
-                        "{}: File exceeds maximum size ({actual} bytes > {limit} bytes)",
-                        item.rel_path
-                    )]);
-                }
-                Err(CappedReadError::Io(e)) => {
-                    return Err(vec![format!(
-                        "{}: {}",
-                        item.rel_path,
-                        conflicts.format(&effective_src_path, &e)
-                    )]);
-                }
-            };
+            read_file_bytes_capped(&effective_src_path, MAX_EDIT_FILE_BYTES).map_err(|err| {
+                vec![format_capped_read_error(
+                    &item.rel_path,
+                    &effective_src_path,
+                    "refusing to rename a directory",
+                    "File",
+                    err,
+                    conflicts,
+                )]
+            })?;
         return Ok(MoveSourceState {
             effective_src_path,
             original_bytes: Some(orig_buf.clone()),
@@ -399,6 +375,23 @@ struct MoveRenameState<'a> {
     status: MoveStatus,
 }
 
+fn resolve_move_destination(
+    state: &mut MoveRenameState<'_>,
+    errors: &mut Vec<String>,
+    conflicts: &LockConflicts,
+) {
+    match inspect_rename_destination(state.item, &state.effective_dest_path, conflicts) {
+        Ok(info) => {
+            state.dest_info = Some(info);
+            state.status = MoveStatus::Ready;
+        }
+        Err(err) => {
+            state.status = MoveStatus::Failed;
+            errors.push(err);
+        }
+    }
+}
+
 pub(crate) fn plan_rename_batch(
     rename_entries: &[&MergedEditEntry],
     plans: &mut Vec<PlannedWrite>,
@@ -451,16 +444,7 @@ pub(crate) fn plan_rename_batch(
             state.dep_src_key = Some(state.dst_key.clone());
             state.status = MoveStatus::PendingDep;
         } else {
-            match inspect_rename_destination(state.item, &state.effective_dest_path, conflicts) {
-                Ok(info) => {
-                    state.dest_info = Some(info);
-                    state.status = MoveStatus::Ready;
-                }
-                Err(err) => {
-                    state.status = MoveStatus::Failed;
-                    errors.push(err);
-                }
-            }
+            resolve_move_destination(state, errors, conflicts);
         }
     }
 
@@ -476,20 +460,7 @@ pub(crate) fn plan_rename_batch(
                 .and_then(|k| idx_by_src_key.get(k))
                 .is_none_or(|&dep_idx| move_states[dep_idx].status == MoveStatus::Failed);
             if dep_failed {
-                match inspect_rename_destination(
-                    move_states[i].item,
-                    &move_states[i].effective_dest_path,
-                    conflicts,
-                ) {
-                    Ok(info) => {
-                        move_states[i].dest_info = Some(info);
-                        move_states[i].status = MoveStatus::Ready;
-                    }
-                    Err(err) => {
-                        move_states[i].status = MoveStatus::Failed;
-                        errors.push(err);
-                    }
-                }
+                resolve_move_destination(&mut move_states[i], errors, conflicts);
                 changed = true;
             }
         }

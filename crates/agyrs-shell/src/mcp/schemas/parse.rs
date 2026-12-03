@@ -21,25 +21,24 @@ fn parse_strict<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, String> 
     serde_json::from_value::<T>(args).map_err(|err| err.to_string())
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+fn require_non_empty_opt(val: Option<&str>, field: &str) -> Result<(), String> {
+    if val.is_some_and(str::is_empty) {
+        return Err(format!("{field} must be a non-empty string."));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecArgs {
     command: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     shell: Runtime,
     cwd: Option<String>,
     stdin: Option<String>,
     timeout_ms: Option<u64>,
     foreground_wait_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     login: bool,
     compact: Option<bool>,
     options: Option<ExecOptions>,
@@ -61,13 +60,13 @@ struct JobStartReadyInput {
     text: Option<String>,
     port: Option<u16>,
     abort_on_text: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     abort_on_error: bool,
     line_end: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     regex: bool,
     stream: Option<StreamSelection>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     case_insensitive: bool,
     wait_ms: Option<u64>,
 }
@@ -76,12 +75,12 @@ struct JobStartReadyInput {
 #[serde(deny_unknown_fields)]
 struct JobStartArgs {
     command: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     shell: Runtime,
     cwd: Option<String>,
     stdin: Option<String>,
     timeout_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     login: bool,
     compact: Option<bool>,
     options: Option<JobStartOptionsInput>,
@@ -115,7 +114,7 @@ struct JobWaitArgs {
     job_id: String,
     wait_ms: Option<u64>,
     ready: Option<ReadySpec>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     wait_for_output: bool,
     search_resume: Option<SearchResumeInput>,
     stream: Option<StreamSelection>,
@@ -130,13 +129,13 @@ struct JobWaitArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobListArgs {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     status: JobListStatus,
     audit_id: Option<String>,
     cwd: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     include_logs: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     cursor: u64,
     page_size: Option<usize>,
     compact: Option<bool>,
@@ -148,7 +147,7 @@ struct JobKillArgs {
     job_id: Option<String>,
     job_ids: Option<Vec<String>>,
     graceful_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     discard: bool,
     compact: Option<bool>,
 }
@@ -173,7 +172,7 @@ struct WslDoctorArgs {
 #[serde(deny_unknown_fields)]
 struct PortListenersArgs {
     port: u16,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     check_excluded: bool,
     compact: Option<bool>,
 }
@@ -266,12 +265,8 @@ pub fn parse_log_read_args(args: Value) -> Result<(ReadJobRequest, Option<bool>)
     if parsed.job_id.is_some() == parsed.log_id.is_some() {
         return Err("Supply one job_id or log_id.".to_string());
     }
-    if parsed.job_id.as_deref().is_some_and(str::is_empty) {
-        return Err("job_id must be a non-empty string.".to_string());
-    }
-    if parsed.log_id.as_deref().is_some_and(str::is_empty) {
-        return Err("log_id must be a non-empty string.".to_string());
-    }
+    require_non_empty_opt(parsed.job_id.as_deref(), "job_id")?;
+    require_non_empty_opt(parsed.log_id.as_deref(), "log_id")?;
     let compact = parsed.compact;
     let req = ReadJobRequest {
         job_id: parsed.job_id,
@@ -334,9 +329,7 @@ pub fn parse_job_wait_args(args: Value) -> Result<(ReadJobRequest, Option<bool>)
 
 pub fn parse_job_list_args(args: Value) -> Result<(JobListRequest, Option<bool>), String> {
     let parsed: JobListArgs = parse_strict(args)?;
-    if parsed.audit_id.as_deref().is_some_and(str::is_empty) {
-        return Err("audit_id must be a non-empty string.".to_string());
-    }
+    require_non_empty_opt(parsed.audit_id.as_deref(), "audit_id")?;
     if let Some(ps) = parsed.page_size
         && (ps == 0 || ps > MAX_RETAINED_JOBS)
     {

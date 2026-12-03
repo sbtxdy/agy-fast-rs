@@ -5,8 +5,8 @@ mod screen_fit;
 
 pub use screen_fit::DeferredScreenLog;
 pub(in crate::session) use screen_fit::{
-    BatchRefitContext, FIT_SEARCH_TOLERANCE, MIN_FIT_BUDGET, binary_search_fit, build_hint_for_log,
-    captured_streams, render_head_tail_streams,
+    BatchRefitContext, MIN_FIT_BUDGET, build_hint_for_log, captured_streams,
+    render_head_tail_streams,
 };
 
 use crate::exec::{

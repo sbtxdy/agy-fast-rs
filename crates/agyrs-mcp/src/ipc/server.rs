@@ -8,7 +8,7 @@ use super::{
 };
 use crate::protocol::{CodeTools, IpcDispatchRejection, McpServer, ToolCallOverrides};
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
-use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
+use agyrs_core::paths::canonicalize_best_effort;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -119,20 +119,7 @@ struct AcceptLoopContext {
 }
 
 fn is_safe_initial_root(dir: &Path, plugin_root: Option<&Path>) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    if detect_unsafe_fallback_cwd(dir, plugin_root).is_some() {
-        return false;
-    }
-    if let Some(pr) = plugin_root {
-        let canon_dir = canonicalize_best_effort(dir);
-        let canon_pr = canonicalize_best_effort(pr);
-        if rel_posix_under(&canon_pr, &canon_dir).is_some() {
-            return false;
-        }
-    }
-    true
+    dir.is_dir() && crate::resources::unsafe_workspace_reason(dir, plugin_root).is_none()
 }
 
 fn format_existing_roots(roots: &[PathBuf]) -> Vec<String> {
@@ -327,10 +314,15 @@ pub async fn start_ipc_server_for_tools(
     };
 
     #[cfg(windows)]
-    let task = tokio::spawn(run_windows_accept_loop(endpoint.clone(), first_pipe, ctx));
+    let source = IpcAcceptSource::Windows {
+        pipe_name: endpoint.clone(),
+        current_pipe: Some(first_pipe),
+    };
 
     #[cfg(unix)]
-    let task = tokio::spawn(run_unix_accept_loop(listener, ctx));
+    let source = IpcAcceptSource::Unix(listener);
+
+    let task = tokio::spawn(run_accept_loop(source, ctx));
 
     Ok(IpcServerHandle {
         #[cfg(test)]
@@ -392,79 +384,76 @@ fn spawn_connection_handler<S>(
     }
 }
 
-#[cfg(windows)]
-async fn run_windows_accept_loop(
-    pipe_name: String,
-    mut current_pipe: tokio::net::windows::named_pipe::NamedPipeServer,
-    mut ctx: AcceptLoopContext,
-) {
-    use tokio::net::windows::named_pipe::ServerOptions;
+enum IpcAcceptSource {
+    #[cfg(windows)]
+    Windows {
+        pipe_name: String,
+        current_pipe: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+    },
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
 
-    let mut roots_open = true;
-    let mut active_roots_open = true;
-
-    loop {
-        tokio::select! {
-            _ = &mut ctx.shutdown_rx => break,
-            changed = ctx.roots_rx.changed(), if roots_open => {
-                if changed.is_ok() {
-                    update_discovery_roots(&mut ctx);
-                } else {
-                    roots_open = false;
-                }
-            }
-            changed = ctx.active_roots_rx.changed(), if active_roots_open => {
-                if changed.is_ok() {
-                    update_discovery_roots(&mut ctx);
-                } else {
-                    active_roots_open = false;
-                }
-            }
-            connect_res = current_pipe.connect() => {
-                match connect_res {
-                    Ok(()) => {
-                        let connected = current_pipe;
-                        match ServerOptions::new()
-                            .reject_remote_clients(true)
-                            .create(&pipe_name)
-                        {
-                            Ok(next_pipe) => {
-                                current_pipe = next_pipe;
-                                spawn_connection_handler(
-                                    connected,
-                                    Arc::clone(&ctx.server),
-                                    Arc::clone(&ctx.token),
-                                    Arc::clone(&ctx.sem),
-                                );
-                            }
-                            Err(_) => {
-                                spawn_connection_handler(
-                                    connected,
-                                    Arc::clone(&ctx.server),
-                                    Arc::clone(&ctx.token),
-                                    Arc::clone(&ctx.sem),
-                                );
-                                break;
-                            }
-                        }
+impl IpcAcceptSource {
+    async fn accept_one(
+        &mut self,
+        server: &Arc<CodeTools>,
+        token: &Arc<str>,
+        sem: &Arc<Semaphore>,
+    ) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::Windows {
+                pipe_name,
+                current_pipe,
+            } => {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let Some(pipe) = current_pipe.as_mut() else {
+                    return false;
+                };
+                let connected = pipe.connect().await.is_ok();
+                let prev = current_pipe.take();
+                let keep_going = match ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(pipe_name.as_str())
+                {
+                    Ok(next_pipe) => {
+                        *current_pipe = Some(next_pipe);
+                        true
                     }
-                    Err(_) => {
-                        match ServerOptions::new()
-                            .reject_remote_clients(true)
-                            .create(&pipe_name)
-                        {
-                            Ok(next_pipe) => current_pipe = next_pipe,
-                            Err(_) => break,
-                        }
-                    }
+                    Err(_) => false,
+                };
+                if connected && let Some(stream) = prev {
+                    spawn_connection_handler(
+                        stream,
+                        Arc::clone(server),
+                        Arc::clone(token),
+                        Arc::clone(sem),
+                    );
                 }
+                keep_going
             }
+            #[cfg(unix)]
+            Self::Unix(listener) => match listener.accept().await {
+                Ok((stream, _addr)) => {
+                    spawn_connection_handler(
+                        stream,
+                        Arc::clone(server),
+                        Arc::clone(token),
+                        Arc::clone(sem),
+                    );
+                    true
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    true
+                }
+            },
         }
     }
 }
 
-#[cfg(unix)]
-async fn run_unix_accept_loop(listener: tokio::net::UnixListener, mut ctx: AcceptLoopContext) {
+async fn run_accept_loop(mut source: IpcAcceptSource, mut ctx: AcceptLoopContext) {
     let mut roots_open = true;
     let mut active_roots_open = true;
 
@@ -485,20 +474,9 @@ async fn run_unix_accept_loop(listener: tokio::net::UnixListener, mut ctx: Accep
                     active_roots_open = false;
                 }
             }
-            accept_res = listener.accept() => {
-                match accept_res {
-                    Ok((stream, _addr)) => {
-                        spawn_connection_handler(
-                            stream,
-                            Arc::clone(&ctx.server),
-                            Arc::clone(&ctx.token),
-                            Arc::clone(&ctx.sem),
-                        );
-                    }
-                    Err(_) => {
-                        // Brief backoff avoids tight-spinning on transient EMFILE/ENFILE errors.
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
+            keep_going = source.accept_one(&ctx.server, &ctx.token, &ctx.sem) => {
+                if !keep_going {
+                    break;
                 }
             }
         }

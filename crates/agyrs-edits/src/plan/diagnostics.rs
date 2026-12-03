@@ -1,5 +1,6 @@
 //! Line indexing, char-level inline diff, EOF newline hints, and regex literal token scoring.
 
+use crate::plan::reindent::get_leading_whitespace;
 use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -221,22 +222,14 @@ fn describe_leading_ws(ws: &str) -> String {
     }
 }
 
-fn split_leading_ws(line: &str) -> &str {
-    let idx = line
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    &line[..idx]
-}
-
 fn analyze_whitespace_mismatch_reasons(target_lines: &[&str], file_slice: &[&str]) -> Vec<String> {
     let mut reasons = Vec::new();
     for (&t_line, &f_line) in target_lines.iter().zip(file_slice.iter()) {
         if t_line == f_line {
             continue;
         }
-        let t_lead = split_leading_ws(t_line);
-        let f_lead = split_leading_ws(f_line);
+        let t_lead = get_leading_whitespace(t_line);
+        let f_lead = get_leading_whitespace(f_line);
         let reason = if t_lead != f_lead {
             let t_tab = t_lead.contains('\t');
             let f_tab = f_lead.contains('\t');

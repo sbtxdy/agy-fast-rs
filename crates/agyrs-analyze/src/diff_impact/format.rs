@@ -3,8 +3,9 @@
 use super::callers::{CallerReport, MAX_CALLER_SCAN_SYMBOLS};
 use super::diff_parse::FileDiffStatus;
 use super::symbols::{FileImpactSummary, SymbolChange, SymbolChangeKind};
-use crate::workspace_io::{DualBudget, format_preview_list, pack_lines_with_footer};
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use crate::workspace_io::{
+    DualBudget, append_omitted_footer, compact_display, format_preview_list, pack_lines_with_footer,
+};
 use agyrs_core::paths::extract_common_base_dir;
 use std::fmt::Write as _;
 
@@ -260,17 +261,6 @@ fn format_callers_section_budgeted(
     out
 }
 
-fn header_path_for<'a>(
-    summaries: &'a [FileImpactSummary],
-    base_compact: Option<&'a (String, Vec<&'a str>)>,
-    idx: usize,
-) -> &'a str {
-    match base_compact {
-        Some((_, shorts)) => shorts[idx],
-        None => summaries[idx].display_path.as_str(),
-    }
-}
-
 fn format_changed_symbols_full(
     summaries: &[FileImpactSummary],
     base_compact: Option<&(String, Vec<&str>)>,
@@ -283,7 +273,7 @@ fn format_changed_symbols_full(
     for (idx, s) in summaries.iter().enumerate() {
         out.push_str(&format_file_summary_full(
             s,
-            header_path_for(summaries, base_compact, idx),
+            compact_display(&s.display_path, base_compact, idx),
         ));
     }
     out.trim_end().to_string()
@@ -315,7 +305,7 @@ fn format_changed_symbols_budgeted(
         .map(|&idx| {
             format_file_summary_compact_breaking(
                 &summaries[idx],
-                header_path_for(summaries, base_compact, idx),
+                compact_display(&summaries[idx].display_path, base_compact, idx),
                 true,
             )
             .chars()
@@ -334,18 +324,28 @@ fn format_changed_symbols_budgeted(
         }
     };
 
+    let try_push = |out: &mut String, shown_files: &mut usize, entry: &str| -> bool {
+        let reserve = omitted_footer(total_files.saturating_sub(*shown_files + 1));
+        if budget.fits_joined(out, entry, &reserve) {
+            out.push_str(entry);
+            *shown_files += 1;
+            true
+        } else {
+            false
+        }
+    };
+
     for &idx in &breaking_indices {
         let block = format_file_summary_compact_breaking(
             &summaries[idx],
-            header_path_for(summaries, base_compact, idx),
+            compact_display(&summaries[idx].display_path, base_compact, idx),
             include_sig_diff,
         );
-        let entry = format!("\n{}", block.trim_end());
-        let reserve = omitted_footer(total_files.saturating_sub(shown_files + 1));
-        if budget.fits_joined(&out, &entry, &reserve) {
-            out.push_str(&entry);
-            shown_files += 1;
-        } else {
+        if !try_push(
+            &mut out,
+            &mut shown_files,
+            &format!("\n{}", block.trim_end()),
+        ) {
             break;
         }
     }
@@ -362,14 +362,10 @@ fn format_changed_symbols_budgeted(
                     "\n{}",
                     format_file_summary_oneline(
                         &summaries[idx],
-                        header_path_for(summaries, base_compact, idx)
+                        compact_display(&summaries[idx].display_path, base_compact, idx)
                     )
                 );
-                let reserve = omitted_footer(total_files.saturating_sub(shown_files + 1));
-                if budget.fits_joined(&out, &line, &reserve) {
-                    out.push_str(&line);
-                    shown_files += 1;
-                } else {
+                if !try_push(&mut out, &mut shown_files, &line) {
                     break;
                 }
             }
@@ -378,14 +374,12 @@ fn format_changed_symbols_budgeted(
 
     let omitted = total_files.saturating_sub(shown_files);
     if omitted > 0 {
-        let full_footer = omitted_footer(omitted);
-        let short_footer = format!("\n... (+{omitted} more changed files omitted)");
-        let rem = budget.sub(&out);
-        if rem.fits(&full_footer) {
-            out.push_str(&full_footer);
-        } else if rem.fits(&short_footer) {
-            out.push_str(&short_footer);
-        }
+        append_omitted_footer(
+            &mut out,
+            budget,
+            &omitted_footer(omitted),
+            &format!("\n... (+{omitted} more changed files omitted)"),
+        );
     }
     out
 }
@@ -450,7 +444,6 @@ pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> St
         })
         .flatten();
 
-    let sep = "\n\n";
     let full_changed = format_changed_symbols_full(summaries, base_compact.as_ref());
     let has_callers_content =
         !input.caller_reports.is_empty() || !input.noise_skipped_symbols.is_empty();
@@ -463,35 +456,19 @@ pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> St
         )
     });
 
-    let full_combined = match full_callers.as_deref() {
-        Some(cs) => format!("{header}{sep}{full_changed}{sep}{cs}"),
-        None => format!("{header}{sep}{full_changed}"),
-    };
-    if total_budget.fits(&full_combined) {
-        return full_combined;
-    }
-
-    let avail = total_budget.sub(&header).sub(sep);
-    let callers_section = (input.with_callers && has_callers_content).then(|| {
-        format_callers_section_budgeted(
-            input.caller_reports,
-            input.caller_scan_truncated,
-            input.skipped_caller_symbols,
-            input.noise_skipped_symbols,
-            avail.secondary_slice(40, 240, &full_changed, sep.len()),
-        )
-    });
-
-    let sym_budget = match callers_section.as_deref() {
-        Some(cs) => avail.sub(cs).sub(sep),
-        None => avail,
-    };
-    let changed_section =
-        format_changed_symbols_budgeted(summaries, base_compact.as_ref(), sym_budget);
-
-    let combined = match callers_section {
-        Some(cs) => format!("{header}{sep}{changed_section}{sep}{cs}"),
-        None => format!("{header}{sep}{changed_section}"),
-    };
-    enforce_char_and_byte_budget(&combined, input.max_chars, input.max_bytes)
+    total_budget.render_two_section(
+        &header,
+        &full_changed,
+        full_callers.as_deref().map(|s| (s, 40, 240)),
+        |budget| {
+            format_callers_section_budgeted(
+                input.caller_reports,
+                input.caller_scan_truncated,
+                input.skipped_caller_symbols,
+                input.noise_skipped_symbols,
+                budget,
+            )
+        },
+        |budget| format_changed_symbols_budgeted(summaries, base_compact.as_ref(), budget),
+    )
 }

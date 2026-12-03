@@ -6,31 +6,28 @@ pub(crate) mod graph;
 pub(crate) mod resolve;
 
 use crate::workspace_io::{
-    read_bounded_text, validate_checked_cwd, validate_request_paths, walk_repo_files,
+    compute_analyze_budget, is_posix_path_in_dir, read_bounded_text, reject_unknown_keys,
+    resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::args::{
-    HOST_TOP_LEVEL_EXTRA_KEYS, PathListOptions, collect_unknown_key_errors,
-    format_unknown_keys_error, parse_path_list, parse_strict_optional_bool,
-    parse_strict_optional_usize, with_validation_example,
+    PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
+    with_validation_example,
 };
 use agyrs_core::lang::{detect_file_lang, is_lockfile_path};
-use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, get_home_dir, infer_common_existing_dir,
     is_filesystem_root, is_full_abs_path, is_same_dir, rel_posix_under, resolve_checked_path,
 };
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use format::format_dep_graph_output;
-use graph::{
-    build_dependency_graph, collect_deps_within_depth, collect_relevant_nodes, detect_graph_cycles,
-};
+use format::render_dep_graph;
+use graph::build_dependency_graph;
 use resolve::ImportResolver;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const EXAMPLE_DEP_GRAPH: &str =
     r#"{"cwd":"C:\\path\\to\\repo","paths":["src/index.ts"],"direction":"both"}"#;
@@ -145,11 +142,14 @@ fn has_package_json_workspaces(dir: &Path) -> bool {
     })
 }
 
-fn is_workspace_root_dir(dir: &Path) -> bool {
-    dir.join(".git").exists()
-        || has_cargo_workspace_manifest(dir)
+fn has_manifest_workspace(dir: &Path) -> bool {
+    has_cargo_workspace_manifest(dir)
         || dir.join("pnpm-workspace.yaml").is_file()
         || has_package_json_workspaces(dir)
+}
+
+fn is_workspace_root_dir(dir: &Path) -> bool {
+    dir.join(".git").exists() || has_manifest_workspace(dir)
 }
 
 fn has_project_manifest(dir: &Path) -> bool {
@@ -321,10 +321,7 @@ pub(crate) fn detect_dep_graph_root(start_cwd: &Path, resolved_targets: &[PathBu
             break;
         }
         steps += 1;
-        if has_cargo_workspace_manifest(dir)
-            || dir.join("pnpm-workspace.yaml").is_file()
-            || has_package_json_workspaces(dir)
-        {
+        if has_manifest_workspace(dir) {
             if all_targets_under(dir) {
                 workspace_candidate = Some(dir.to_path_buf());
                 break;
@@ -384,11 +381,93 @@ fn is_dep_graph_source_path(path: &Path, ast_analyzer: &dyn AstAnalyzer) -> bool
         && ast_analyzer.is_supported_path(path)
 }
 
-fn is_rel_under_dir(rel: &str, dir_rel: &str) -> bool {
-    dir_rel.is_empty()
-        || rel
-            .strip_prefix(dir_rel)
-            .is_some_and(|rest| rest.starts_with('/'))
+pub(super) enum FocusResolveOutcome {
+    Ready { files: Vec<String>, truncated: bool },
+    Done(ToolOutput),
+    Fallback,
+}
+
+pub(super) fn resolve_focus_paths<C>(
+    opts: &DepGraphOpts,
+    ast_analyzer: &dyn AstAnalyzer,
+    ctx: &mut C,
+    mut on_file: impl FnMut(&mut C, &str, PathBuf) -> bool,
+    mut on_dir: impl FnMut(&mut C, &str, &Path) -> (Vec<String>, bool),
+) -> FocusResolveOutcome {
+    let mut focus_files: Vec<String> = Vec::new();
+    let mut focus_seen: HashSet<String> = HashSet::new();
+    let mut focus_truncated = false;
+
+    for raw in &opts.raw_paths {
+        let abs = match resolve_checked_path(raw, &opts.input_cwd) {
+            Ok(p) => p,
+            Err(err) => return FocusResolveOutcome::Done(ToolOutput::err(err)),
+        };
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            return FocusResolveOutcome::Done(ToolOutput::err(format!(
+                "Error: path does not exist: {raw}"
+            )));
+        };
+        let canon = canonicalize_best_effort(&abs);
+        if meta.is_file() {
+            let Some(rel) = rel_posix_under(&opts.root, &canon) else {
+                return FocusResolveOutcome::Done(ToolOutput::err(format!(
+                    "Error: path '{raw}' is outside workspace root ({}). Pass 'cwd' pointing to the target repository root.",
+                    opts.root.display()
+                )));
+            };
+            if rel.is_empty() || !is_dep_graph_source_path(&canon, ast_analyzer) {
+                continue;
+            }
+            if !on_file(ctx, &rel, canon) {
+                return FocusResolveOutcome::Fallback;
+            }
+            if focus_seen.insert(rel.clone()) {
+                if focus_files.len() >= MAX_FOCUS_FILES {
+                    focus_truncated = true;
+                } else {
+                    focus_files.push(rel);
+                }
+            }
+        } else if meta.is_dir() {
+            let Some(dir_rel) = rel_posix_under(&opts.root, &canon) else {
+                return FocusResolveOutcome::Done(ToolOutput::err(format!(
+                    "Error: directory '{raw}' is outside workspace root ({}). Pass 'cwd' pointing to the target repository root.",
+                    opts.root.display()
+                )));
+            };
+            let (mut dir_matches, dir_truncated) = on_dir(ctx, &dir_rel, &canon);
+            focus_truncated |= dir_truncated;
+            dir_matches.sort_unstable();
+            dir_matches.dedup();
+            if dir_matches.len() > MAX_FOCUS_FILES {
+                focus_truncated = true;
+            }
+            for rel in dir_matches {
+                if focus_seen.insert(rel.clone()) {
+                    if focus_files.len() >= MAX_FOCUS_FILES {
+                        focus_truncated = true;
+                        break;
+                    }
+                    focus_files.push(rel);
+                }
+            }
+        } else {
+            return FocusResolveOutcome::Done(ToolOutput::err(format!(
+                "Error: path is not a regular file or directory: {raw}"
+            )));
+        }
+    }
+
+    if focus_files.is_empty() {
+        return FocusResolveOutcome::Done(ToolOutput::ok(
+            "No supported source files found under the provided path(s).",
+        ));
+    }
+    FocusResolveOutcome::Ready {
+        files: focus_files,
+        truncated: focus_truncated,
+    }
 }
 
 fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>) -> ToolOutput {
@@ -424,103 +503,51 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
     }
 
     // Step 2: Validate and expand focus paths.
-    let mut focus_files: Vec<String> = Vec::new();
-    let mut focus_seen: HashSet<String> = HashSet::new();
-    let mut focus_truncated = false;
-
-    for raw in &opts.raw_paths {
-        let abs = match resolve_checked_path(raw, &opts.input_cwd) {
-            Ok(p) => p,
-            Err(err) => return ToolOutput::err(err),
-        };
-        let meta = match std::fs::metadata(&abs) {
-            Ok(m) => m,
-            Err(_) => {
-                return ToolOutput::err(format!("Error: path does not exist: {raw}"));
-            }
-        };
-        let canon = canonicalize_best_effort(&abs);
-        if meta.is_file() {
-            let Some(rel) = rel_posix_under(&opts.root, &canon) else {
-                return ToolOutput::err(format!(
-                    "Error: path '{raw}' is outside workspace root ({}). Pass 'cwd' pointing to the target repository root.",
-                    opts.root.display()
-                ));
-            };
-            if rel.is_empty() || !is_dep_graph_source_path(&canon, ast_analyzer.as_ref()) {
-                continue;
-            }
-            known_files.insert(rel.clone());
-            supported_abs_map.entry(rel.clone()).or_insert(canon);
-            if focus_seen.insert(rel.clone()) {
-                if focus_files.len() >= MAX_FOCUS_FILES {
-                    focus_truncated = true;
-                } else {
-                    focus_files.push(rel);
-                }
-            }
-        } else if meta.is_dir() {
-            let Some(dir_rel) = rel_posix_under(&opts.root, &canon) else {
-                return ToolOutput::err(format!(
-                    "Error: directory '{raw}' is outside workspace root ({}). Pass 'cwd' pointing to the target repository root.",
-                    opts.root.display()
-                ));
-            };
+    let mut ctx = (&mut known_files, &mut supported_abs_map);
+    let (focus_files, focus_truncated) = match resolve_focus_paths(
+        &opts,
+        ast_analyzer.as_ref(),
+        &mut ctx,
+        |(known, abs_map), rel, canon| {
+            known.insert(rel.to_string());
+            abs_map.entry(rel.to_string()).or_insert(canon);
+            true
+        },
+        |(known, abs_map), dir_rel, canon| {
             let mut dir_matches: Vec<String> = step1_supported_rels
                 .iter()
-                .filter(|rel| is_rel_under_dir(rel, &dir_rel))
+                .filter(|rel| is_posix_path_in_dir(rel, dir_rel))
                 .cloned()
                 .collect();
+            let mut dir_truncated = false;
             // Re-walk the target directory when Step 1 was truncated (large repo / deadline)
             // or when an explicit hidden/ignored subdirectory was skipped by the root walk.
             if walked_truncated || (dir_matches.is_empty() && !dir_rel.is_empty()) {
-                let dir_walk = walk_repo_files(
-                    &canon,
-                    &opts.root,
-                    MAX_KNOWN_FILES,
-                    opts.deadline,
-                    |p, _| is_dep_graph_source_path(p, ast_analyzer.as_ref()),
-                );
+                let dir_walk =
+                    walk_repo_files(canon, &opts.root, MAX_KNOWN_FILES, opts.deadline, |p, _| {
+                        is_dep_graph_source_path(p, ast_analyzer.as_ref())
+                    });
                 for wf in dir_walk.files {
-                    known_files.insert(wf.rel_path.clone());
-                    supported_abs_map
-                        .entry(wf.rel_path.clone())
-                        .or_insert(wf.abs_path);
+                    known.insert(wf.rel_path.clone());
+                    abs_map.entry(wf.rel_path.clone()).or_insert(wf.abs_path);
                     dir_matches.push(wf.rel_path);
                 }
-                if dir_walk.truncated {
-                    focus_truncated = true;
-                }
+                dir_truncated = dir_walk.truncated;
             }
-            dir_matches.sort_unstable();
-            dir_matches.dedup();
-            if dir_matches.len() > MAX_FOCUS_FILES {
-                focus_truncated = true;
-            }
-            for rel in dir_matches {
-                if focus_seen.insert(rel.clone()) {
-                    if focus_files.len() >= MAX_FOCUS_FILES {
-                        focus_truncated = true;
-                        break;
-                    }
-                    focus_files.push(rel);
-                }
-            }
-        } else {
-            return ToolOutput::err(format!(
-                "Error: path is not a regular file or directory: {raw}"
-            ));
+            (dir_matches, dir_truncated)
+        },
+    ) {
+        FocusResolveOutcome::Ready { files, truncated } => (files, truncated),
+        FocusResolveOutcome::Done(out) => return out,
+        FocusResolveOutcome::Fallback => {
+            return ToolOutput::ok("No supported source files found under the provided path(s).");
         }
-    }
-
-    if focus_files.is_empty() {
-        return ToolOutput::ok("No supported source files found under the provided path(s).");
-    }
+    };
 
     let focus_set: HashSet<String> = focus_files.iter().cloned().collect();
     let resolver = ImportResolver::build(&opts.root, known_files);
 
-    // Step 3: Build forward/reverse edges and detect cycles.
+    // Step 3: Build forward/reverse edges and render budgeted report.
     let built = build_dependency_graph(
         &opts,
         &focus_files,
@@ -532,31 +559,14 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
     );
     scan_truncated |= built.scan_truncated;
 
-    let view = built.as_view();
-    let cycles = if opts.detect_cycles {
-        let relevant_nodes = collect_relevant_nodes(&focus_files, opts.direction, view);
-        let deps_within_depth =
-            collect_deps_within_depth(&focus_files, opts.direction, opts.depth, view);
-        detect_graph_cycles(
-            view.cycle_forward_edges,
-            &focus_set,
-            &relevant_nodes,
-            &deps_within_depth,
-        )
-    } else {
-        Vec::new()
-    };
-
-    // Step 4: Render high-density budgeted report.
-    let output = format_dep_graph_output(
+    ToolOutput::ok(render_dep_graph(
         &opts,
         &focus_files,
+        &focus_set,
         focus_truncated,
         scan_truncated,
-        view,
-        &cycles,
-    );
-    ToolOutput::ok(output)
+        built.as_view(),
+    ))
 }
 
 pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOutput> {
@@ -576,14 +586,7 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         "includeExternal",
         "maxChars",
     ];
-    let unknown =
-        collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, HOST_TOP_LEVEL_EXTRA_KEYS, &[], "");
-    if !unknown.is_empty() {
-        return Err(ToolOutput::err(format_unknown_keys_error(
-            "dep_graph",
-            &unknown,
-        )));
-    }
+    reject_unknown_keys(obj, TOP_LEVEL_KEYS, "dep_graph")?;
 
     let Some(raw_paths_val) = obj.get("paths") else {
         return Err(ToolOutput::err(with_validation_example(
@@ -672,27 +675,16 @@ pub async fn run_dep_graph_request(
     let depth = request
         .depth
         .clamp(MIN_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_DEPTH);
-
-    let max_bytes = config.inline_max_bytes.max(1);
-    let (min_chars, default_chars) =
-        compute_default_max_chars(max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
-    let max_chars = request
-        .max_chars
-        .map(|v| v.clamp(min_chars, max_bytes))
-        .unwrap_or(default_chars);
+    let (budget, deadline) = compute_analyze_budget(&config, request.max_chars);
 
     let validated_cwd = match validate_checked_cwd(base_cwd) {
         Ok(dir) => dir,
         Err(err) => return err,
     };
-    let mut resolved_targets: Vec<PathBuf> = Vec::with_capacity(raw_paths.len());
-    for raw in &raw_paths {
-        let resolved = match resolve_checked_path(raw, &validated_cwd) {
-            Ok(p) => p,
-            Err(err) => return ToolOutput::err(err),
-        };
-        resolved_targets.push(canonicalize_best_effort(&resolved));
-    }
+    let resolved_targets = match resolve_canonical_paths(&raw_paths, &validated_cwd) {
+        Ok(targets) => targets,
+        Err(err) => return ToolOutput::err(err),
+    };
     let all_abs_paths = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
     let probe_start = if all_abs_paths
         && resolved_targets
@@ -708,9 +700,6 @@ pub async fn run_dep_graph_request(
     };
     let root = detect_dep_graph_root(&probe_start, &resolved_targets);
 
-    let budget_secs = config.call_timeout_secs.clamp(5, 300);
-    let deadline = Instant::now() + Duration::from_secs(budget_secs);
-
     let opts = DepGraphOpts {
         root,
         input_cwd: validated_cwd,
@@ -719,8 +708,8 @@ pub async fn run_dep_graph_request(
         depth,
         detect_cycles: request.detect_cycles,
         include_external: request.include_external,
-        max_chars,
-        max_bytes,
+        max_chars: budget.chars,
+        max_bytes: budget.bytes,
         deadline,
     };
 

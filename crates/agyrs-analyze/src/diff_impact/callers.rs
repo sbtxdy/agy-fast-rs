@@ -1,13 +1,12 @@
 //! Concurrent cross-file caller scan and AST noise filtering for `diff_impact`.
 
 use super::callers_ctor::{
-    SecondaryCtorRegexes, SecondaryScanInput, classify_constructor_target,
-    file_may_have_secondary_ctor_caller, is_target_lang_compatible, scan_secondary_ctor_callers,
-    target_regex_pattern,
+    SecondaryScanInput, classify_constructor_target, file_may_have_secondary_ctor_caller,
+    is_target_lang_compatible, scan_secondary_ctor_callers, target_regex_pattern,
 };
 use super::symbols::{FileImpactSummary, SymbolChangeKind};
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
-use crate::workspace_io::{read_bounded_text, walk_repo_files};
+use crate::workspace_io::{push_unique_str, read_bounded_text, walk_repo_files};
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{detect_file_lang, is_code_file_for_callers};
@@ -119,16 +118,18 @@ fn is_noise_symbol_name(bare_name: &str) -> bool {
     NOISE_SYMBOL_NAMES.contains(&bare_name.to_ascii_lowercase().as_str())
 }
 
+pub(super) fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+pub(super) fn has_ident_boundary_before(prefix: &str) -> bool {
+    !prefix.chars().next_back().is_some_and(is_ident_char)
+}
+
 pub(super) fn is_valid_ident_chars(bare_name: &str) -> bool {
     !bare_name.is_empty()
         && !bare_name.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && bare_name.chars().all(|c| c.is_alphanumeric() || c == '_')
-}
-
-fn push_unique_path(paths: &mut Vec<String>, candidate: &str) {
-    if !candidate.is_empty() && !paths.iter().any(|p| p == candidate) {
-        paths.push(candidate.to_string());
-    }
+        && bare_name.chars().all(is_ident_char)
 }
 
 pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> CollectedCallerTargets {
@@ -199,8 +200,8 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
                 }
             });
             entry.exported |= sym.exported;
-            push_unique_path(&mut entry.source_paths, &summary.new_path);
-            push_unique_path(&mut entry.source_paths, &summary.old_path);
+            push_unique_str(&mut entry.source_paths, summary.new_path.clone());
+            push_unique_str(&mut entry.source_paths, summary.old_path.clone());
             if matches!(sym.change, SymbolChangeKind::SignatureChanged { .. })
                 && !summary.new_path.is_empty()
             {
@@ -237,17 +238,12 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
 fn line_calls_symbol(line: &str, symbol: &str) -> bool {
     let mut search = line;
     while let Some(pos) = search.find(symbol) {
-        let before_ok = pos == 0
-            || !search[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
         let rest = &search[pos + symbol.len()..];
-        let after_ident_ok = !rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if before_ok && after_ident_ok && rest.trim_start().starts_with('(') {
+        let after_ident_ok = !rest.chars().next().is_some_and(is_ident_char);
+        if has_ident_boundary_before(&search[..pos])
+            && after_ident_ok
+            && rest.trim_start().starts_with('(')
+        {
             return true;
         }
         search = rest;
@@ -256,14 +252,10 @@ fn line_calls_symbol(line: &str, symbol: &str) -> bool {
 }
 
 fn is_python_class_def_at(line: &str, match_start: usize) -> bool {
-    let Some(before_kw) = line[..match_start].trim_end().strip_suffix("class") else {
-        return false;
-    };
-    before_kw.is_empty()
-        || !before_kw
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    line[..match_start]
+        .trim_end()
+        .strip_suffix("class")
+        .is_some_and(has_ident_boundary_before)
 }
 
 fn is_def_exclusion(target: &CallerTarget, rel_path: &str, line_num: usize) -> bool {
@@ -451,8 +443,6 @@ pub(crate) fn scan_callers(
         ImportResolver::build(repo_root, known_files)
     });
 
-    let secondary_regexes = SecondaryCtorRegexes::compile();
-
     let deadline_hit = AtomicBool::new(false);
     let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files
         .par_iter()
@@ -585,7 +575,6 @@ pub(crate) fn scan_callers(
                     &scan_input,
                     targets,
                     &special_targets,
-                    &secondary_regexes,
                     &symbols_arc,
                     &mut push_hit,
                 );

@@ -3,7 +3,7 @@
 use super::CliOutcome;
 use super::help::subcommand_help_text;
 use super::options::{
-    CLI_MAX_BYTES_CEILING, join_shell_tokens, parse_int_flag, resolve_cli_cwd, split_flag,
+    CLI_MAX_BYTES_CEILING, join_shell_tokens, resolve_cli_cwd, split_flag, take_int_flag,
     take_value,
 };
 use crate::edit_services::EditServices;
@@ -41,21 +41,27 @@ pub(super) async fn run_verify_cli_with_services(
             }
             "--cwd" => cwd = Some(take_value(args, &mut i, inline_val, "--cwd")?),
             "-t" | "--timeout" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                timeout_sec = parse_int_flag(&raw, flag, 1, 3_600)?;
+                timeout_sec = take_int_flag(args, &mut i, inline_val, flag, 1, 3_600)?;
             }
             "--max-chars" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-chars")?;
-                max_chars = parse_int_flag(
-                    &raw,
+                max_chars = take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--max-chars",
                     MIN_VERIFY_MAX_CHARS,
                     CLI_MAX_BYTES_CEILING,
                 )?;
             }
             "--max-bytes" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-bytes")?;
-                max_bytes = parse_int_flag(&raw, "--max-bytes", 256, CLI_MAX_BYTES_CEILING)?;
+                max_bytes = take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--max-bytes",
+                    256,
+                    CLI_MAX_BYTES_CEILING,
+                )?;
                 max_bytes_explicit = true;
             }
             other if other.starts_with('-') => {

@@ -4,7 +4,6 @@ pub mod cli;
 #[cfg(test)]
 mod contract_tests;
 pub mod edit_services;
-mod framing;
 pub mod ipc;
 pub mod protocol;
 pub mod resources;
@@ -14,8 +13,7 @@ use crate::cli::{
     CliOutcome, is_cli_subcommand, root_help_text, run_cli_subcommand, run_schema_cli, split_flag,
     subcommand_help_text,
 };
-use crate::framing::serve_stdio;
-use crate::protocol::McpServer;
+use crate::protocol::{McpServer, serve_stdio};
 #[cfg(test)]
 use crate::tools::register_tools_with_mode;
 use crate::tools::{TOOL_SPECS, register_tools_with_services};
@@ -239,7 +237,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                 }
                 read_only = true;
             }
-            "--read-only-dir" => {
+            "--read-only-dir" | "--workspace" | "--tools" => {
                 let val = match inline_val {
                     Some(v) => v,
                     None => {
@@ -247,63 +245,36 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                         match mcp_args.get(i) {
                             Some(v) => v.as_str(),
                             None => {
-                                emit_cli_outcome_sync(CliOutcome::usage_err(
-                                    "Error: --read-only-dir requires a directory path",
-                                ));
+                                let expect = if flag == "--tools" {
+                                    "a comma-separated list"
+                                } else {
+                                    "a directory path"
+                                };
+                                emit_cli_outcome_sync(CliOutcome::usage_err(format!(
+                                    "Error: {flag} requires {expect}"
+                                )));
                             }
                         }
                     }
                 };
-                let trimmed = val.trim();
-                if trimmed.is_empty() {
-                    emit_cli_outcome_sync(CliOutcome::usage_err(
-                        "Error: --read-only-dir requires a non-empty directory path",
-                    ));
-                }
-                read_only_dirs.push(PathBuf::from(trimmed));
-            }
-            "--workspace" => {
-                let val = match inline_val {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        match mcp_args.get(i) {
-                            Some(v) => v.as_str(),
-                            None => {
-                                emit_cli_outcome_sync(CliOutcome::usage_err(
-                                    "Error: --workspace requires a directory path",
-                                ));
-                            }
+                if flag == "--tools" {
+                    match parse_tool_filter(val) {
+                        Ok(set) => tool_filter = Some(set),
+                        Err(e) => {
+                            emit_cli_outcome_sync(CliOutcome::usage_err(format!("Error: {e}")));
                         }
                     }
-                };
-                let trimmed = val.trim();
-                if trimmed.is_empty() {
-                    emit_cli_outcome_sync(CliOutcome::usage_err(
-                        "Error: --workspace requires a non-empty directory path",
-                    ));
-                }
-                workspace_dir = Some(PathBuf::from(trimmed));
-            }
-            "--tools" => {
-                let val = match inline_val {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        match mcp_args.get(i) {
-                            Some(v) => v.as_str(),
-                            None => {
-                                emit_cli_outcome_sync(CliOutcome::usage_err(
-                                    "Error: --tools requires a comma-separated list",
-                                ));
-                            }
-                        }
+                } else {
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        emit_cli_outcome_sync(CliOutcome::usage_err(format!(
+                            "Error: {flag} requires a non-empty directory path"
+                        )));
                     }
-                };
-                match parse_tool_filter(val) {
-                    Ok(set) => tool_filter = Some(set),
-                    Err(e) => {
-                        emit_cli_outcome_sync(CliOutcome::usage_err(format!("Error: {e}")));
+                    if flag == "--read-only-dir" {
+                        read_only_dirs.push(PathBuf::from(trimmed));
+                    } else {
+                        workspace_dir = Some(PathBuf::from(trimmed));
                     }
                 }
             }

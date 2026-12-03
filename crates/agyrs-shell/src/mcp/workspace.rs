@@ -10,6 +10,7 @@ use crate::shared::limits::{
 };
 use crate::shared::settings::{configured_default_cwd, is_cwd_required};
 use crate::shared::win_path::{has_drive_root_prefix, is_bare_drive, is_network_path};
+pub use agyrs_core::paths::file_uri_to_path;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -341,6 +342,24 @@ impl McpWorkspaceResolver {
         Ok(outcome.into_default(false, false))
     }
 
+    /// Resolve the diagnostic workspace directory, querying `roots/list` with the standard
+    /// `roots_timeout + 500ms` budget only when `allow_roots` is `true`.
+    pub async fn resolve_for_diagnostic_with_roots(
+        &self,
+        allow_roots: bool,
+        cancel: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> Result<WorkspaceDefault, WorkspaceError> {
+        if allow_roots {
+            let timeout = self
+                .roots_timeout()
+                .saturating_add(Duration::from_millis(500));
+            self.resolve_for_diagnostic(timeout, cancel, shutdown).await
+        } else {
+            self.resolve_for_diagnostic_no_roots(cancel, shutdown).await
+        }
+    }
+
     async fn resolve_raw(
         &self,
         caller_timeout: Duration,
@@ -584,85 +603,6 @@ fn select_workspace_with(
         configured: false,
         cwd_required,
     }
-}
-
-/// Convert an RFC 8089 `file://` URI into a local or UNC [`PathBuf`].
-///
-/// Supports `file:///D:/repo`, `file://localhost/D:/repo`, `file:///d%3A/repo`,
-/// `file:///D:` (normalized to `D:\`), `file://server/share/dir`, and UTF-8 percent-encoding.
-/// Returns `None` on non-`file://` schemes, invalid percent sequences, invalid UTF-8, or NUL/encoded separators.
-pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let prefix = uri.get(..7)?;
-    if !prefix.eq_ignore_ascii_case("file://") {
-        return None;
-    }
-    let after_scheme = &uri[7..];
-    let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
-    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-
-    let slash_pos = without_query.find('/')?;
-    let host = &without_query[..slash_pos];
-    let raw_path = &without_query[slash_pos..];
-
-    let decoded_path = percent_decode(raw_path)?;
-
-    let is_local_host = host.is_empty() || host.eq_ignore_ascii_case("localhost");
-    if is_local_host {
-        let stripped = decoded_path.strip_prefix('/')?;
-        let bytes = stripped.as_bytes();
-        let is_windows_drive = bytes.len() >= 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes.get(2), None | Some(b'/'));
-        if is_windows_drive {
-            let mut win = stripped.replace('/', "\\");
-            if win.len() == 2 {
-                win.push('\\');
-            }
-            return Some(PathBuf::from(win));
-        }
-        return None;
-    }
-
-    let decoded_host = percent_decode(host)?;
-    if decoded_host.is_empty() || decoded_host.contains('\\') {
-        return None;
-    }
-    let share_tail = decoded_path.strip_prefix('/')?;
-    if share_tail.is_empty() {
-        return None;
-    }
-    let win_tail = share_tail.replace('/', "\\");
-    Some(PathBuf::from(format!(r"\\{decoded_host}\{win_tail}")))
-}
-
-fn percent_decode(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            0 => return None,
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return None;
-                }
-                let hi = (bytes[i + 1] as char).to_digit(16)? as u8;
-                let lo = (bytes[i + 2] as char).to_digit(16)? as u8;
-                let decoded = (hi << 4) | lo;
-                if decoded == 0 || decoded == b'/' || decoded == b'\\' {
-                    return None;
-                }
-                out.push(decoded);
-                i += 3;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]

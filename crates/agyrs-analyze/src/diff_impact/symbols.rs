@@ -34,6 +34,36 @@ struct FlatAstSymbol {
     signature: String,
 }
 
+impl FlatAstSymbol {
+    fn to_change(&self, exported: bool, change: SymbolChangeKind) -> SymbolChange {
+        SymbolChange {
+            qualified_name: self.qualified_name.clone(),
+            bare_name: self.bare_name.clone(),
+            kind: self.kind.clone(),
+            start_line: self.start_line,
+            end_line: self.end_line,
+            sig_end_line: self.sig_end_line,
+            exported,
+            change,
+        }
+    }
+}
+
+type SymbolKey = (String, String, usize);
+
+fn index_symbols_by_occurrence(syms: Vec<FlatAstSymbol>) -> Vec<(SymbolKey, FlatAstSymbol)> {
+    let mut counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut out = Vec::with_capacity(syms.len());
+    for sym in syms {
+        let base_key = (sym.match_name.clone(), sym.kind.clone());
+        let entry = counts.entry(base_key.clone()).or_insert(0);
+        let occ = *entry;
+        *entry += 1;
+        out.push(((base_key.0, base_key.1, occ), sym));
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum SymbolChangeKind {
     Added,
@@ -199,31 +229,30 @@ pub(super) fn analyze_file_symbols(
     } else {
         pair.diff.old_path.as_str()
     };
-    let caller_eligible = is_code_file_for_callers(Path::new(probe_rel));
+
+    let mut summary = FileImpactSummary {
+        display_path,
+        old_path: pair.diff.old_path.clone(),
+        new_path: pair.diff.new_path.clone(),
+        status: pair.diff.status,
+        added_lines: pair.diff.added_lines,
+        removed_lines: pair.diff.removed_lines,
+        ast_supported: pair.ast_supported,
+        caller_eligible: false,
+        is_binary: pair.diff.is_binary,
+        is_untracked: pair.is_untracked,
+        skipped_reason: pair.skipped_reason.clone(),
+        changes: Vec::new(),
+    };
 
     if pair.diff.is_binary || !pair.ast_supported || pair.skipped_reason.is_some() {
-        return FileImpactSummary {
-            display_path,
-            old_path: pair.diff.old_path.clone(),
-            new_path: pair.diff.new_path.clone(),
-            status: pair.diff.status,
-            added_lines: pair.diff.added_lines,
-            removed_lines: pair.diff.removed_lines,
-            ast_supported: pair.ast_supported,
-            caller_eligible: false,
-            is_binary: pair.diff.is_binary,
-            is_untracked: pair.is_untracked,
-            skipped_reason: pair.skipped_reason.clone(),
-            changes: Vec::new(),
-        };
+        return summary;
     }
 
+    summary.caller_eligible = is_code_file_for_callers(Path::new(probe_rel));
+
     let old_abs = repo_root.join(&pair.diff.old_path);
-    let new_abs = repo_root.join(if !pair.diff.new_path.is_empty() {
-        &pair.diff.new_path
-    } else {
-        &pair.diff.old_path
-    });
+    let new_abs = repo_root.join(probe_rel);
 
     let old_syms = pair
         .old_text
@@ -238,37 +267,12 @@ pub(super) fn analyze_file_symbols(
 
     // Key by `(match_name, kind, occurrence_idx)` so separate trait impls match independently
     // and Go receiver variable renames match the same method instead of false remove + add.
-    let mut old_counts: HashMap<(String, String), usize> = HashMap::new();
-    let mut old_map: HashMap<(String, String, usize), FlatAstSymbol> = HashMap::new();
-    let mut old_order: Vec<(String, String, usize)> = Vec::with_capacity(old_syms.len());
-    for sym in old_syms {
-        let base_key = (sym.match_name.clone(), sym.kind.clone());
-        let occ = {
-            let entry = old_counts.entry(base_key.clone()).or_insert(0);
-            let cur = *entry;
-            *entry += 1;
-            cur
-        };
-        let key = (base_key.0, base_key.1, occ);
-        old_order.push(key.clone());
-        old_map.insert(key, sym);
-    }
+    let old_indexed = index_symbols_by_occurrence(old_syms);
+    let old_order: Vec<SymbolKey> = old_indexed.iter().map(|(k, _)| k.clone()).collect();
+    let old_map: HashMap<SymbolKey, FlatAstSymbol> = old_indexed.into_iter().collect();
+    let new_order = index_symbols_by_occurrence(new_syms);
 
-    let mut new_counts: HashMap<(String, String), usize> = HashMap::new();
-    let mut new_order: Vec<((String, String, usize), FlatAstSymbol)> =
-        Vec::with_capacity(new_syms.len());
-    for sym in new_syms {
-        let base_key = (sym.match_name.clone(), sym.kind.clone());
-        let occ = {
-            let entry = new_counts.entry(base_key.clone()).or_insert(0);
-            let cur = *entry;
-            *entry += 1;
-            cur
-        };
-        new_order.push(((base_key.0, base_key.1, occ), sym));
-    }
-
-    let mut matched_old_keys: HashSet<(String, String, usize)> = HashSet::new();
+    let mut matched_old_keys: HashSet<SymbolKey> = HashSet::new();
     let mut raw_changes: Vec<(SymbolChange, Option<(usize, usize)>)> = Vec::new();
     let mut non_container_changed_new_spans: Vec<(usize, usize)> = Vec::new();
     let mut non_container_changed_old_spans: Vec<(usize, usize)> = Vec::new();
@@ -288,15 +292,9 @@ pub(super) fn analyze_file_symbols(
                 }
                 if old_sym.signature != new_sym.signature {
                     raw_changes.push((
-                        SymbolChange {
-                            qualified_name: new_sym.qualified_name.clone(),
-                            bare_name: new_sym.bare_name.clone(),
-                            kind: new_sym.kind.clone(),
-                            start_line: new_sym.start_line,
-                            end_line: new_sym.end_line,
-                            sig_end_line: new_sym.sig_end_line,
-                            exported: new_sym.exported || old_sym.exported,
-                            change: SymbolChangeKind::SignatureChanged {
+                        new_sym.to_change(
+                            new_sym.exported || old_sym.exported,
+                            SymbolChangeKind::SignatureChanged {
                                 before: truncate_signature_display(
                                     &old_sym.signature,
                                     MAX_SIG_DISPLAY_CHARS,
@@ -306,21 +304,12 @@ pub(super) fn analyze_file_symbols(
                                     MAX_SIG_DISPLAY_CHARS,
                                 ),
                             },
-                        },
+                        ),
                         None,
                     ));
                 } else {
                     raw_changes.push((
-                        SymbolChange {
-                            qualified_name: new_sym.qualified_name.clone(),
-                            bare_name: new_sym.bare_name.clone(),
-                            kind: new_sym.kind.clone(),
-                            start_line: new_sym.start_line,
-                            end_line: new_sym.end_line,
-                            sig_end_line: new_sym.sig_end_line,
-                            exported: new_sym.exported,
-                            change: SymbolChangeKind::BodyChanged,
-                        },
+                        new_sym.to_change(new_sym.exported, SymbolChangeKind::BodyChanged),
                         is_container.then_some((old_sym.start_line, old_sym.end_line)),
                     ));
                 }
@@ -333,16 +322,7 @@ pub(super) fn analyze_file_symbols(
                     non_container_changed_new_spans.push((new_sym.start_line, new_sym.end_line));
                 }
                 raw_changes.push((
-                    SymbolChange {
-                        qualified_name: new_sym.qualified_name.clone(),
-                        bare_name: new_sym.bare_name.clone(),
-                        kind: new_sym.kind.clone(),
-                        start_line: new_sym.start_line,
-                        end_line: new_sym.end_line,
-                        sig_end_line: new_sym.sig_end_line,
-                        exported: new_sym.exported,
-                        change: SymbolChangeKind::Added,
-                    },
+                    new_sym.to_change(new_sym.exported, SymbolChangeKind::Added),
                     None,
                 ));
             }
@@ -361,16 +341,7 @@ pub(super) fn analyze_file_symbols(
                     non_container_changed_old_spans.push((old_sym.start_line, old_sym.end_line));
                 }
                 raw_changes.push((
-                    SymbolChange {
-                        qualified_name: old_sym.qualified_name.clone(),
-                        bare_name: old_sym.bare_name.clone(),
-                        kind: old_sym.kind.clone(),
-                        start_line: old_sym.start_line,
-                        end_line: old_sym.end_line,
-                        sig_end_line: old_sym.sig_end_line,
-                        exported: old_sym.exported,
-                        change: SymbolChangeKind::Removed,
-                    },
+                    old_sym.to_change(old_sym.exported, SymbolChangeKind::Removed),
                     None,
                 ));
             }
@@ -379,29 +350,28 @@ pub(super) fn analyze_file_symbols(
 
     // Suppress redundant container `[body]` entries only when every touched old/new range
     // inside that container (in its respective old/new line coordinates) is explained by children.
+    let ranges_covered =
+        |ranges: &[LineRange], start: usize, end: usize, spans: &[(usize, usize)]| {
+            ranges
+                .iter()
+                .filter(|r| r.overlaps(start, end))
+                .all(|r| spans.iter().any(|&(cs, ce)| r.overlaps(cs, ce)))
+        };
     let mut changes: Vec<SymbolChange> = Vec::with_capacity(raw_changes.len());
     for (sym_change, container_old_span) in raw_changes {
         if let Some((old_start, old_end)) = container_old_span {
-            let new_covered = pair
-                .diff
-                .new_ranges
-                .iter()
-                .filter(|r| r.overlaps(sym_change.start_line, sym_change.end_line))
-                .all(|r| {
-                    non_container_changed_new_spans
-                        .iter()
-                        .any(|&(cs, ce)| r.overlaps(cs, ce))
-                });
-            let old_covered = pair
-                .diff
-                .old_ranges
-                .iter()
-                .filter(|r| r.overlaps(old_start, old_end))
-                .all(|r| {
-                    non_container_changed_old_spans
-                        .iter()
-                        .any(|&(cs, ce)| r.overlaps(cs, ce))
-                });
+            let new_covered = ranges_covered(
+                &pair.diff.new_ranges,
+                sym_change.start_line,
+                sym_change.end_line,
+                &non_container_changed_new_spans,
+            );
+            let old_covered = ranges_covered(
+                &pair.diff.old_ranges,
+                old_start,
+                old_end,
+                &non_container_changed_old_spans,
+            );
             let has_child_inside = non_container_changed_new_spans
                 .iter()
                 .any(|&(cs, ce)| cs >= sym_change.start_line && ce <= sym_change.end_line)
@@ -416,19 +386,6 @@ pub(super) fn analyze_file_symbols(
     }
 
     changes.sort_by_key(|c| (c.start_line, c.end_line, c.qualified_name.clone()));
-
-    FileImpactSummary {
-        display_path,
-        old_path: pair.diff.old_path.clone(),
-        new_path: pair.diff.new_path.clone(),
-        status: pair.diff.status,
-        added_lines: pair.diff.added_lines,
-        removed_lines: pair.diff.removed_lines,
-        ast_supported: pair.ast_supported,
-        caller_eligible,
-        is_binary: pair.diff.is_binary,
-        is_untracked: pair.is_untracked,
-        skipped_reason: pair.skipped_reason.clone(),
-        changes,
-    }
+    summary.changes = changes;
+    summary
 }

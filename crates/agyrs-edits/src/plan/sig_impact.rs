@@ -304,21 +304,5 @@ fn build_signature_fingerprint(sym: &OutlineSymbol, lines: &[&str]) -> String {
 }
 
 fn collapse_ws(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev_space = false;
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
 }

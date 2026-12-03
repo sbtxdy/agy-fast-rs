@@ -402,6 +402,22 @@ fn format_rollback_failure_item(failure: &RollbackFailure) -> String {
     format!("{}: {}", failure.path, failure.reason)
 }
 
+fn format_warning_bullets_section(
+    heading: &str,
+    bullets: &[String],
+    omit_label: &str,
+    max_bytes: usize,
+) -> String {
+    let full = format!("{heading}\n{}", bullets.join("\n"));
+    if full.len() <= max_bytes {
+        return full;
+    }
+    pack_lines_within_bytes(&format!("{heading}\n"), bullets, max_bytes, |rem| {
+        format!("\n... (+{rem} more {omit_label} omitted)")
+    })
+    .unwrap_or_else(|| truncate_with_byte_notice(&full, max_bytes))
+}
+
 pub(crate) fn format_syntax_warnings_section(
     warnings: &[SyntaxWarningEntry],
     max_bytes: usize,
@@ -414,14 +430,7 @@ pub(crate) fn format_syntax_warnings_section(
         .iter()
         .map(|w| format_issue_line("- ", &w.rel_path, &w.issue, ": "))
         .collect();
-    let full = format!("{heading}\n{}", bullets.join("\n"));
-    if full.len() <= max_bytes {
-        return full;
-    }
-    pack_lines_within_bytes(&format!("{heading}\n"), &bullets, max_bytes, |rem| {
-        format!("\n... (+{rem} more syntax warning(s) omitted)")
-    })
-    .unwrap_or_else(|| truncate_with_byte_notice(&full, max_bytes))
+    format_warning_bullets_section(&heading, &bullets, "syntax warning(s)", max_bytes)
 }
 
 pub(crate) fn format_cleanup_warnings_section(warnings: &[String], max_bytes: usize) -> String {
@@ -433,12 +442,5 @@ pub(crate) fn format_cleanup_warnings_section(warnings: &[String], max_bytes: us
         warnings.len()
     );
     let bullets: Vec<String> = warnings.iter().map(|w| format!("- {w}")).collect();
-    let full = format!("{heading}\n{}", bullets.join("\n"));
-    if full.len() <= max_bytes {
-        return full;
-    }
-    pack_lines_within_bytes(&format!("{heading}\n"), &bullets, max_bytes, |rem| {
-        format!("\n... (+{rem} more cleanup warning(s) omitted)")
-    })
-    .unwrap_or_else(|| truncate_with_byte_notice(&full, max_bytes))
+    format_warning_bullets_section(&heading, &bullets, "cleanup warning(s)", max_bytes)
 }

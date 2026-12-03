@@ -1,7 +1,7 @@
 //! Normalized declaration signature fingerprinting for `diff_impact`.
 
 use agyrs_core::budget::slice_safe_chars;
-use agyrs_core::lang::FileLang;
+use agyrs_core::lang::{DepLangFamily, FileLang};
 use agyrs_core::lex::{lang_uses_char_single_quote, match_char_literal_byte};
 
 const MAX_SIGNATURE_SCAN_LINES: usize = 24;
@@ -67,10 +67,6 @@ fn is_preprocessor_directive(s: &str) -> bool {
         || s.starts_with("#pragma")
 }
 
-fn match_char_literal_str(line: &str, i: usize) -> Option<usize> {
-    match_char_literal_byte(line, i)
-}
-
 fn is_digit_separator(bytes: &[u8], i: usize) -> bool {
     i > 0 && bytes[i - 1].is_ascii_hexdigit() && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
 }
@@ -130,6 +126,20 @@ fn should_skip_single_quote_as_non_string(
     }
 }
 
+fn scan_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if bytes[i] == quote {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
 /// Single-pass line scanner stripping `//`, inline `/* ... */`, and `#` comments while keeping
 /// string/char literals intact. Invokes `visit(chunk, is_literal)`; returning `false` stops early.
 fn scan_sig_line(
@@ -144,7 +154,7 @@ fn scan_sig_line(
     while i < len {
         let b = bytes[i];
         if b == b'\'' {
-            if let Some(end) = match_char_literal_str(line, i) {
+            if let Some(end) = match_char_literal_byte(line, i) {
                 if !visit(i, &line[i..end], true) {
                     return;
                 }
@@ -158,40 +168,20 @@ fn scan_sig_line(
                 i += 1;
                 continue;
             }
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b'\'' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            if !visit(start, &line[start..i], true) {
+            let end = scan_quoted(bytes, i, b'\'');
+            if !visit(i, &line[i..end], true) {
                 return;
             }
+            i = end;
             continue;
         }
 
         if b == b'"' || b == b'`' {
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            if !visit(start, &line[start..i], true) {
+            let end = scan_quoted(bytes, i, b);
+            if !visit(i, &line[i..end], true) {
                 return;
             }
+            i = end;
             continue;
         }
 
@@ -249,16 +239,7 @@ fn lang_has_angle_generics(lang: Option<FileLang>) -> bool {
 }
 
 fn is_js_ts_or_auto(lang: Option<FileLang>) -> bool {
-    matches!(
-        lang,
-        None | Some(
-            FileLang::TypeScript
-                | FileLang::Tsx
-                | FileLang::JavaScript
-                | FileLang::Vue
-                | FileLang::Svelte
-        )
-    )
+    lang.is_none() || lang.and_then(FileLang::dep_family) == Some(DepLangFamily::JsTs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,39 +337,45 @@ fn ends_with_word(collected: &str, line_buf: &str, word: &str) -> bool {
         .is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// Advances across `s` updating `paren`/`bracket`/`brace` depths while ignoring strings, char
-/// literals, and comments. Returns the byte offset right after the delimiter that brings all
-/// depths back to 0 (or `s.len()` if still open).
-fn advance_balanced_delims(
-    s: &str,
-    sq_mode: SingleQuoteMode,
-    paren: &mut usize,
-    bracket: &mut usize,
-    brace: &mut usize,
-) -> usize {
-    let mut stop_at = s.len();
-    scan_sig_line(s, sq_mode, |start, chunk, is_literal| {
-        if is_literal {
-            return true;
-        }
-        for (offset, b) in chunk.bytes().enumerate() {
-            match b {
-                b'(' => *paren += 1,
-                b')' => *paren = paren.saturating_sub(1),
-                b'[' => *bracket += 1,
-                b']' => *bracket = bracket.saturating_sub(1),
-                b'{' => *brace += 1,
-                b'}' => *brace = brace.saturating_sub(1),
-                _ => continue,
+#[derive(Default)]
+struct DelimDepths {
+    paren: usize,
+    bracket: usize,
+    brace: usize,
+}
+
+impl DelimDepths {
+    fn is_open(&self) -> bool {
+        self.paren > 0 || self.bracket > 0 || self.brace > 0
+    }
+
+    /// Advances across `s` updating delimiter depths while ignoring strings, char literals, and
+    /// comments. Returns `Some(consumed)` once all depths balance back to 0, or `None` if still open.
+    fn advance_to_balance(&mut self, s: &str, sq_mode: SingleQuoteMode) -> Option<usize> {
+        let mut stop_at = s.len();
+        scan_sig_line(s, sq_mode, |start, chunk, is_literal| {
+            if is_literal {
+                return true;
             }
-            if matches!(b, b')' | b']' | b'}') && *paren == 0 && *bracket == 0 && *brace == 0 {
-                stop_at = start + offset + 1;
-                return false;
+            for (offset, b) in chunk.bytes().enumerate() {
+                match b {
+                    b'(' => self.paren += 1,
+                    b')' => self.paren = self.paren.saturating_sub(1),
+                    b'[' => self.bracket += 1,
+                    b']' => self.bracket = self.bracket.saturating_sub(1),
+                    b'{' => self.brace += 1,
+                    b'}' => self.brace = self.brace.saturating_sub(1),
+                    _ => continue,
+                }
+                if matches!(b, b')' | b']' | b'}') && !self.is_open() {
+                    stop_at = start + offset + 1;
+                    return false;
+                }
             }
-        }
-        true
-    });
-    stop_at
+            true
+        });
+        (!self.is_open()).then_some(stop_at)
+    }
 }
 
 /// Strips leading Rust attributes (`#[...]`), decorators (`@name(...)`), and comments from a line,
@@ -397,9 +384,7 @@ fn strip_leading_attrs_and_comments<'a>(
     raw_line: &'a str,
     sq_mode: SingleQuoteMode,
     in_block_comment: &mut bool,
-    delim_paren: &mut usize,
-    delim_bracket: &mut usize,
-    delim_brace: &mut usize,
+    delims: &mut DelimDepths,
 ) -> &'a str {
     let mut rest = raw_line;
     if *in_block_comment {
@@ -410,12 +395,10 @@ fn strip_leading_attrs_and_comments<'a>(
             return "";
         }
     }
-    if *delim_paren > 0 || *delim_bracket > 0 || *delim_brace > 0 {
-        let consumed =
-            advance_balanced_delims(rest, sq_mode, delim_paren, delim_bracket, delim_brace);
-        if *delim_paren > 0 || *delim_bracket > 0 || *delim_brace > 0 {
+    if delims.is_open() {
+        let Some(consumed) = delims.advance_to_balance(rest, sq_mode) else {
             return "";
-        }
+        };
         rest = &rest[consumed..];
     }
 
@@ -436,16 +419,9 @@ fn strip_leading_attrs_and_comments<'a>(
         }
         if let Some(after_prefix) = rest.strip_prefix("#![").or_else(|| rest.strip_prefix("#[")) {
             let bracket_start = rest.len() - after_prefix.len() - 1;
-            let consumed = advance_balanced_delims(
-                &rest[bracket_start..],
-                sq_mode,
-                delim_paren,
-                delim_bracket,
-                delim_brace,
-            );
-            if *delim_paren > 0 || *delim_bracket > 0 || *delim_brace > 0 {
+            let Some(consumed) = delims.advance_to_balance(&rest[bracket_start..], sq_mode) else {
                 return "";
-            }
+            };
             rest = &rest[bracket_start + consumed..];
             stripped_any = true;
             continue;
@@ -460,16 +436,9 @@ fn strip_leading_attrs_and_comments<'a>(
                 .count();
             let after_ident = &after_at[ident_len..];
             if after_ident.starts_with('(') {
-                let consumed = advance_balanced_delims(
-                    after_ident,
-                    sq_mode,
-                    delim_paren,
-                    delim_bracket,
-                    delim_brace,
-                );
-                if *delim_paren > 0 || *delim_bracket > 0 || *delim_brace > 0 {
+                let Some(consumed) = delims.advance_to_balance(after_ident, sq_mode) else {
                     return "";
-                }
+                };
                 rest = &after_ident[consumed..];
             } else if ident_len > 0 {
                 rest = after_ident;
@@ -513,7 +482,7 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
     let mut idx = start_line.saturating_sub(1);
     let base_sq_mode = single_quote_mode_for_lang(lang);
 
-    let (mut delim_paren, mut delim_bracket, mut delim_brace) = (0usize, 0usize, 0usize);
+    let mut delims = DelimDepths::default();
     let mut in_block_comment = false;
     let mut first_line_override: Option<&str> = None;
 
@@ -522,9 +491,7 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
             lines[idx],
             base_sq_mode,
             &mut in_block_comment,
-            &mut delim_paren,
-            &mut delim_bracket,
-            &mut delim_brace,
+            &mut delims,
         );
         if remaining.is_empty() {
             idx += 1;
