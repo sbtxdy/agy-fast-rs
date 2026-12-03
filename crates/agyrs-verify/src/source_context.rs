@@ -314,11 +314,22 @@ mod tests {
             "binary files must be skipped"
         );
 
-        // 6. External UNC path is rejected lexically without SMB metadata calls, and
-        //    Windows-spaced absolute paths & MSVC line-only diagnostics still resolve.
+        // 6. External UNC path is rejected lexically without SMB metadata calls on Windows
+        //    (and never resolves to a workspace file on any OS), while Windows-spaced
+        //    absolute paths & MSVC line-only diagnostics still resolve.
+        if cfg!(windows) {
+            assert!(
+                is_external_unc_rejected_lexically(r"\\192.0.2.1\share\evil.rs", &work),
+                "external UNC must be blocked lexically before fs::metadata"
+            );
+        }
         assert!(
-            is_external_unc_rejected_lexically(r"\\192.0.2.1\share\evil.rs", &work),
-            "external UNC must be blocked lexically before fs::metadata"
+            extract_first_error_source_context(
+                "error: boom\n --> \\\\192.0.2.1\\share\\evil.rs:1:1\n",
+                &work,
+            )
+            .is_none(),
+            "UNC diagnostic path must never resolve to a workspace snippet"
         );
         let spaced_dir = work.join("my dir");
         fs::create_dir_all(&spaced_dir).expect("mkdir spaced");

@@ -660,8 +660,11 @@ async fn cas_reread_attributes_locks_acquired_after_planning_on_rename_source_or
     }
 
     let dir = TestDir::new("cas-lock-owner");
-    let src = dir.path().join("before.rs");
-    let dst = dir.path().join("after.rs");
+    // Expand Windows 8.3 short temp paths (e.g. `RUNNER~1` on GitHub Actions) to match
+    // the canonicalized paths reported by `LockDiagnostics::owners` and `file_locks`.
+    let canon_dir = agyrs_core::paths::canonicalize_best_effort(dir.path());
+    let src = canon_dir.join("before.rs");
+    let dst = canon_dir.join("after.rs");
     fs::write(&src, "fn old_source() {}").expect("seed source");
     fs::write(&dst, "fn old_destination() {}").expect("seed destination");
     for path in [&src, &dst] {
