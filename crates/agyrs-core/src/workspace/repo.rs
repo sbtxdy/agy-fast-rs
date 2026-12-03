@@ -153,11 +153,8 @@ impl RepoState {
         self.content_partial = mark_partial;
     }
 
-    pub(super) fn rebuild_lookups(&mut self) {
-        self.files
-            .sort_unstable_by(|a, b| cmp_dfs_posix(&a.rel_posix, &b.rel_posix));
-        self.dirs
-            .sort_unstable_by(|a, b| cmp_dfs_posix(&a.rel_posix, &b.rel_posix));
+    /// Rebuilds the 3 lookup maps assuming `files` and `dirs` are already in DFS order.
+    pub(super) fn rebuild_lookups_sorted(&mut self) {
         self.path_to_idx.clear();
         self.abs_to_idx.clear();
         self.id_to_idx.clear();
@@ -529,10 +526,21 @@ impl RepoHandle {
             .iter()
             .map(|p| {
                 let norm = normalize_event_path(p, &self.root);
-                self.ast_cache.invalidate_path(&norm);
+                self.ast_cache.invalidate_canonical_path(&norm);
                 norm
             })
             .collect();
+        self.enqueue_write_through_normalized(normalized);
+    }
+
+    pub(super) fn apply_write_through_pre_normalized(&self, normalized: Vec<PathBuf>) {
+        if normalized.is_empty() {
+            return;
+        }
+        self.enqueue_write_through_normalized(normalized);
+    }
+
+    fn enqueue_write_through_normalized(&self, normalized: Vec<PathBuf>) {
         let mut d = self.dirty.lock();
         d.worktree_event_dirty = true;
         if d.full_rescan {
@@ -706,9 +714,39 @@ pub(super) fn platform_path_key(path: PathBuf) -> PathBuf {
 pub(super) fn path_is_under_dir(path: &Path, dir: &Path) -> bool {
     #[cfg(windows)]
     {
-        let p = path.to_string_lossy().to_ascii_lowercase();
-        let d = dir.to_string_lossy().to_ascii_lowercase();
-        p == d || p.starts_with(&format!("{d}\\")) || p.starts_with(&format!("{d}/"))
+        let p_lossy = path.to_string_lossy();
+        let d_lossy = dir.to_string_lossy();
+        let pb = p_lossy.as_bytes();
+        let db = d_lossy.as_bytes();
+        let mut d_len = db.len();
+        while d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/') {
+            if d_len == 3 && db[1] == b':' {
+                break;
+            }
+            d_len -= 1;
+        }
+        if pb.len() < d_len {
+            return false;
+        }
+        for i in 0..d_len {
+            let a = if pb[i] == b'/' {
+                b'\\'
+            } else {
+                pb[i].to_ascii_lowercase()
+            };
+            let b = if db[i] == b'/' {
+                b'\\'
+            } else {
+                db[i].to_ascii_lowercase()
+            };
+            if a != b {
+                return false;
+            }
+        }
+        pb.len() == d_len
+            || pb[d_len] == b'\\'
+            || pb[d_len] == b'/'
+            || (d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/'))
     }
     #[cfg(not(windows))]
     {

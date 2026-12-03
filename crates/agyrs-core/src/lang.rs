@@ -95,30 +95,47 @@ impl FileLang {
 
 /// Detects the canonical `FileLang` from filename or extension without reading disk.
 pub fn detect_file_lang(path: &Path) -> Option<FileLang> {
-    let base = path.file_name()?.to_string_lossy();
-    let base_lower = base.to_ascii_lowercase();
-
-    match base_lower.as_str() {
-        "cargo.lock" | "pipfile" | "poetry.lock" | "uv.lock" => return Some(FileLang::Toml),
-        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" => {
+    if let Some(base) = path.file_name()?.to_str() {
+        if base.eq_ignore_ascii_case("cargo.lock")
+            || base.eq_ignore_ascii_case("pipfile")
+            || base.eq_ignore_ascii_case("poetry.lock")
+            || base.eq_ignore_ascii_case("uv.lock")
+        {
+            return Some(FileLang::Toml);
+        }
+        if base.eq_ignore_ascii_case(".bashrc")
+            || base.eq_ignore_ascii_case(".zshrc")
+            || base.eq_ignore_ascii_case(".profile")
+            || base.eq_ignore_ascii_case(".bash_profile")
+            || base.eq_ignore_ascii_case(".zprofile")
+        {
             return Some(FileLang::Bash);
         }
-        "makefile" | "gnumakefile" => return Some(FileLang::Makefile),
-        "dockerfile" => return Some(FileLang::Dockerfile),
-        "gemfile" | "rakefile" => return Some(FileLang::Ruby),
-        _ => {}
+        if base.eq_ignore_ascii_case("makefile") || base.eq_ignore_ascii_case("gnumakefile") {
+            return Some(FileLang::Makefile);
+        }
+        if base.eq_ignore_ascii_case("dockerfile")
+            || (base.len() > 11 && base.as_bytes()[..11].eq_ignore_ascii_case(b"dockerfile."))
+        {
+            return Some(FileLang::Dockerfile);
+        }
+        if base.eq_ignore_ascii_case("gemfile") || base.eq_ignore_ascii_case("rakefile") {
+            return Some(FileLang::Ruby);
+        }
     }
 
-    if base_lower.starts_with("dockerfile.") {
-        return Some(FileLang::Dockerfile);
+    let ext_raw = path.extension()?.to_str()?;
+    let ext_bytes = ext_raw.as_bytes();
+    if ext_bytes.is_empty() || ext_bytes.len() > 16 || !ext_raw.is_ascii() {
+        return None;
     }
+    let mut buf = [0u8; 16];
+    for (dst, &b) in buf.iter_mut().zip(ext_bytes.iter()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let ext = std::str::from_utf8(&buf[..ext_bytes.len()]).ok()?;
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-
-    match ext.as_str() {
+    match ext {
         "ts" | "mts" | "cts" => Some(FileLang::TypeScript),
         "tsx" => Some(FileLang::Tsx),
         "js" | "jsx" | "mjs" | "cjs" => Some(FileLang::JavaScript),

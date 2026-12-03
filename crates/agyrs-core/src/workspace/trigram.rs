@@ -5,15 +5,20 @@
 //! candidate list (or `TrigramQueryResult::All` is returned when sound pruning is
 //! not possible), and downstream exact verification preserves 100% accuracy.
 
+use super::trigram_hash::{FastU32BuildHasher, FastU32Map, TrigramDedupTable};
 use rayon::prelude::*;
 use regex_syntax::hir::{Class, Hir, HirKind};
-use std::collections::HashMap;
+use std::cell::RefCell;
 
 /// Maximum number of unique trigrams indexed per single file. Files exceeding this
 /// (e.g. giant minified bundles with high entropy) are recorded in `overflow_files`
 /// and always included in candidate sets so pruning remains 100% sound.
 const MAX_TRIGRAMS_PER_FILE: usize = 40_000;
 const POSTING_SHARDS: usize = 16;
+
+thread_local! {
+    static DEDUP_TABLE: RefCell<TrigramDedupTable> = RefCell::new(TrigramDedupTable::new(8_192));
+}
 
 /// Result of querying the trigram index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,18 +32,20 @@ pub enum TrigramQueryResult {
 /// Incremental 3-byte trigram inverted index sharded across 16 buckets for parallel bulk builds.
 #[derive(Debug)]
 pub struct TrigramIndex {
-    shards: Vec<HashMap<u32, Vec<u32>>>,
-    file_trigrams: HashMap<u32, Vec<u32>>,
+    shards: Vec<FastU32Map<Vec<u32>>>,
+    file_trigrams: FastU32Map<Vec<u32>>,
     /// Files skipped from posting lists due to high trigram cardinality or partial indexing.
     overflow_files: Vec<u32>,
+    cached_approx_bytes: usize,
 }
 
 impl Default for TrigramIndex {
     fn default() -> Self {
         Self {
-            shards: (0..POSTING_SHARDS).map(|_| HashMap::new()).collect(),
-            file_trigrams: HashMap::new(),
+            shards: (0..POSTING_SHARDS).map(|_| FastU32Map::default()).collect(),
+            file_trigrams: FastU32Map::default(),
             overflow_files: Vec::new(),
+            cached_approx_bytes: 0,
         }
     }
 }
@@ -50,7 +57,21 @@ fn pack_trigram(a: u8, b: u8, c: u8) -> u32 {
         | (c.to_ascii_lowercase() as u32)
 }
 
-/// Extracts sorted, deduplicated 3-byte ASCII-lowercased trigrams from `bytes`.
+#[inline]
+fn vec_entry_bytes(v: &Vec<u32>) -> usize {
+    v.capacity().saturating_mul(4).saturating_add(32)
+}
+
+#[inline]
+fn apply_byte_delta(base: usize, delta: isize) -> usize {
+    if delta >= 0 {
+        base.saturating_add(delta as usize)
+    } else {
+        base.saturating_sub(delta.unsigned_abs())
+    }
+}
+
+/// Extracts deduplicated 3-byte ASCII-lowercased trigrams from `bytes` in O(N) time.
 /// Returns `None` if the file exceeds `MAX_TRIGRAMS_PER_FILE` unique trigrams or contains
 /// rare Unicode codepoints that fold to ASCII under Rust `regex` case-insensitive matching
 /// (`U+017F` 'ſ' -> 's', `U+212A` 'K' -> 'k'), ensuring those files stay in `overflow_files`.
@@ -58,32 +79,45 @@ pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() < 3 {
         return Some(Vec::new());
     }
-    let mut tris = Vec::with_capacity((bytes.len() / 4).clamp(16, MAX_TRIGRAMS_PER_FILE));
-    for w in bytes.windows(3) {
-        if w[0] >= 0x80
-            && ((w[0] == 0xC5 && w[1] == 0xBF) // U+017F 'ſ'
-                || (w[0] == 0xE2 && w[1] == 0x84 && w[2] == 0xAA))
-        // U+212A 'K'
-        {
-            return None;
-        }
-        tris.push(pack_trigram(w[0], w[1], w[2]));
-    }
-    // Check final 2 bytes for trailing 2-byte UTF-8 U+017F 'ſ'.
+    // Check final 2 bytes early for trailing 2-byte UTF-8 U+017F 'ſ'.
     if bytes[bytes.len() - 2] == 0xC5 && bytes[bytes.len() - 1] == 0xBF {
         return None;
     }
-    tris.sort_unstable();
-    tris.dedup();
-    if tris.len() > MAX_TRIGRAMS_PER_FILE {
-        return None;
-    }
-    tris.shrink_to_fit();
-    Some(tris)
+
+    let est_unique = (bytes.len() / 4).clamp(16, MAX_TRIGRAMS_PER_FILE);
+    DEDUP_TABLE.with(|cell| {
+        let mut table = cell.borrow_mut();
+        table.reset_for(est_unique);
+        let mut grow_at = (table.slots.len() * 2) / 3;
+        let mut tris = Vec::with_capacity(est_unique.min(4_096));
+
+        for w in bytes.windows(3) {
+            if w[0] >= 0x80
+                && ((w[0] == 0xC5 && w[1] == 0xBF) // U+017F 'ſ'
+                    || (w[0] == 0xE2 && w[1] == 0x84 && w[2] == 0xAA))
+            // U+212A 'K'
+            {
+                return None;
+            }
+            let tri = pack_trigram(w[0], w[1], w[2]);
+            if table.insert(tri) {
+                if tris.len() >= MAX_TRIGRAMS_PER_FILE {
+                    return None;
+                }
+                tris.push(tri);
+                if tris.len() >= grow_at && table.slots.len() < 131_072 {
+                    table.grow_preserving(&tris);
+                    grow_at = (table.slots.len() * 2) / 3;
+                }
+            }
+        }
+        tris.shrink_to_fit();
+        Some(tris)
+    })
 }
 
 impl TrigramIndex {
-    /// Bulk-builds a trigram index in parallel across 16 shards from pre-extracted per-file lists.
+    /// Bulk-builds a trigram index via two-phase parallel partitioning (1x scan instead of 16x).
     pub fn build_from_files(mut entries: Vec<(u32, Option<Vec<u32>>)>) -> Self {
         entries.sort_unstable_by_key(|(id, _)| *id);
         let mut overflow_files = Vec::new();
@@ -96,36 +130,63 @@ impl TrigramIndex {
         }
         overflow_files.dedup();
 
-        // Build all 16 posting shards in parallel with zero lock contention.
-        let shards: Vec<HashMap<u32, Vec<u32>>> = (0..POSTING_SHARDS)
-            .into_par_iter()
-            .map(|shard_idx| {
-                let mut map: HashMap<u32, Vec<u32>> = HashMap::with_capacity(4_096);
-                for (file_id, tris) in &indexed {
-                    for &tri in tris {
-                        if ((tri as usize) & (POSTING_SHARDS - 1)) != shard_idx {
-                            continue;
-                        }
-                        let list = map.entry(tri).or_default();
-                        if list.last().copied() != Some(*file_id) {
-                            list.push(*file_id);
+        // Phase 1: each chunk scans its own files ONCE and scatters `(tri, file_id)` into 16 local buckets.
+        // Because `indexed` is sorted by `file_id`, bucket entries remain ordered across chunks.
+        let shards: Vec<FastU32Map<Vec<u32>>> = if indexed.is_empty() {
+            (0..POSTING_SHARDS).map(|_| FastU32Map::default()).collect()
+        } else {
+            let chunk_size = (indexed.len() / POSTING_SHARDS).clamp(16, 256);
+            let chunk_buckets: Vec<[Vec<(u32, u32)>; POSTING_SHARDS]> = indexed
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut local: [Vec<(u32, u32)>; POSTING_SHARDS] =
+                        std::array::from_fn(|_| Vec::new());
+                    for (file_id, tris) in chunk {
+                        let fid = *file_id;
+                        for &tri in tris {
+                            local[Self::shard_idx(tri)].push((tri, fid));
                         }
                     }
-                }
-                map
-            })
-            .collect();
+                    local
+                })
+                .collect();
 
-        let mut file_trigrams: HashMap<u32, Vec<u32>> = HashMap::with_capacity(indexed.len());
+            // Phase 2: 16 shards build their HashMaps in parallel, touching each trigram exactly ONCE.
+            (0..POSTING_SHARDS)
+                .into_par_iter()
+                .map(|shard_idx| {
+                    let total_pairs: usize = chunk_buckets.iter().map(|b| b[shard_idx].len()).sum();
+                    let mut map: FastU32Map<Vec<u32>> = FastU32Map::with_capacity_and_hasher(
+                        (total_pairs / 4).clamp(64, 65_536),
+                        FastU32BuildHasher,
+                    );
+                    for buckets in &chunk_buckets {
+                        for &(tri, file_id) in &buckets[shard_idx] {
+                            let list = map.entry(tri).or_default();
+                            if list.last().copied() != Some(file_id) {
+                                list.push(file_id);
+                            }
+                        }
+                    }
+                    map
+                })
+                .collect()
+        };
+
+        let mut file_trigrams: FastU32Map<Vec<u32>> =
+            FastU32Map::with_capacity_and_hasher(indexed.len(), FastU32BuildHasher);
         for (file_id, tris) in indexed {
             file_trigrams.insert(file_id, tris);
         }
 
-        Self {
+        let mut index = Self {
             shards,
             file_trigrams,
             overflow_files,
-        }
+            cached_approx_bytes: 0,
+        };
+        index.cached_approx_bytes = index.compute_approx_bytes();
+        index
     }
 
     #[inline]
@@ -133,45 +194,189 @@ impl TrigramIndex {
         (tri as usize) & (POSTING_SHARDS - 1)
     }
 
+    fn compute_approx_bytes(&self) -> usize {
+        let posting_entries: usize = self
+            .shards
+            .iter()
+            .flat_map(|s| s.values())
+            .map(vec_entry_bytes)
+            .sum();
+        let file_entries: usize = self.file_trigrams.values().map(vec_entry_bytes).sum();
+        posting_entries + file_entries + self.overflow_files.capacity() * 4
+    }
+
     /// Incrementally removes `file_id` from all posting lists.
     pub fn remove_file(&mut self, file_id: u32) {
+        let mut delta: isize = 0;
         if let Some(old_tris) = self.file_trigrams.remove(&file_id) {
+            delta -= vec_entry_bytes(&old_tris) as isize;
             for tri in old_tris {
                 let shard = &mut self.shards[Self::shard_idx(tri)];
                 if let Some(list) = shard.get_mut(&tri) {
+                    let before = vec_entry_bytes(list) as isize;
                     if let Ok(pos) = list.binary_search(&file_id) {
                         list.remove(pos);
                     }
                     if list.is_empty() {
                         shard.remove(&tri);
+                        delta -= before;
+                    } else {
+                        delta += vec_entry_bytes(list) as isize - before;
                     }
                 }
             }
         }
+        let ov_before = self.overflow_files.capacity() * 4;
         if let Ok(pos) = self.overflow_files.binary_search(&file_id) {
             self.overflow_files.remove(pos);
         }
+        delta += (self.overflow_files.capacity() * 4) as isize - ov_before as isize;
+        self.cached_approx_bytes = apply_byte_delta(self.cached_approx_bytes, delta);
     }
 
     /// Incrementally replaces or inserts `file_id`'s trigrams.
     pub fn upsert_file(&mut self, file_id: u32, maybe_tris: Option<Vec<u32>>) {
         self.remove_file(file_id);
+        let mut delta: isize = 0;
         match maybe_tris {
             Some(tris) => {
                 for &tri in &tris {
-                    let list = self.shards[Self::shard_idx(tri)].entry(tri).or_default();
+                    let shard = &mut self.shards[Self::shard_idx(tri)];
+                    let existed = shard.contains_key(&tri);
+                    let list = shard.entry(tri).or_default();
+                    let before = if existed {
+                        vec_entry_bytes(list) as isize
+                    } else {
+                        0
+                    };
                     match list.binary_search(&file_id) {
                         Ok(_) => {}
                         Err(pos) => list.insert(pos, file_id),
                     }
+                    delta += vec_entry_bytes(list) as isize - before;
                 }
+                delta += vec_entry_bytes(&tris) as isize;
                 self.file_trigrams.insert(file_id, tris);
             }
-            None => match self.overflow_files.binary_search(&file_id) {
-                Ok(_) => {}
-                Err(pos) => self.overflow_files.insert(pos, file_id),
-            },
+            None => {
+                let ov_before = self.overflow_files.capacity() * 4;
+                match self.overflow_files.binary_search(&file_id) {
+                    Ok(_) => {}
+                    Err(pos) => self.overflow_files.insert(pos, file_id),
+                }
+                delta += (self.overflow_files.capacity() * 4) as isize - ov_before as isize;
+            }
         }
+        self.cached_approx_bytes = apply_byte_delta(self.cached_approx_bytes, delta);
+    }
+
+    /// Batch-applies removals and upserts across all 16 posting shards in parallel when beneficial.
+    pub fn batch_update_files(
+        &mut self,
+        remove_ids: &[u32],
+        upserts: Vec<(u32, Option<Vec<u32>>)>,
+    ) {
+        let total_files = remove_ids.len() + upserts.len();
+        if total_files == 0 {
+            return;
+        }
+        if total_files <= 3 {
+            for &id in remove_ids {
+                self.remove_file(id);
+            }
+            for (id, tris) in upserts {
+                self.upsert_file(id, tris);
+            }
+            return;
+        }
+
+        let mut delta: isize = 0;
+        let mut shard_removals: [Vec<(u32, u32)>; POSTING_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        let mut shard_additions: [Vec<(u32, u32)>; POSTING_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+
+        let ov_before = self.overflow_files.capacity() * 4;
+        let remove_from_overflow = |fid: u32, ov: &mut Vec<u32>| {
+            if let Ok(pos) = ov.binary_search(&fid) {
+                ov.remove(pos);
+            }
+        };
+
+        for &fid in remove_ids {
+            if let Some(old_tris) = self.file_trigrams.remove(&fid) {
+                delta -= vec_entry_bytes(&old_tris) as isize;
+                for tri in old_tris {
+                    shard_removals[Self::shard_idx(tri)].push((tri, fid));
+                }
+            }
+            remove_from_overflow(fid, &mut self.overflow_files);
+        }
+
+        for (fid, maybe_tris) in upserts {
+            if let Some(old_tris) = self.file_trigrams.remove(&fid) {
+                delta -= vec_entry_bytes(&old_tris) as isize;
+                for tri in old_tris {
+                    shard_removals[Self::shard_idx(tri)].push((tri, fid));
+                }
+            }
+            remove_from_overflow(fid, &mut self.overflow_files);
+
+            match maybe_tris {
+                Some(tris) => {
+                    for &tri in &tris {
+                        shard_additions[Self::shard_idx(tri)].push((tri, fid));
+                    }
+                    delta += vec_entry_bytes(&tris) as isize;
+                    self.file_trigrams.insert(fid, tris);
+                }
+                None => {
+                    if let Err(pos) = self.overflow_files.binary_search(&fid) {
+                        self.overflow_files.insert(pos, fid);
+                    }
+                }
+            }
+        }
+        delta += (self.overflow_files.capacity() * 4) as isize - ov_before as isize;
+
+        let shard_deltas: isize = self
+            .shards
+            .par_iter_mut()
+            .enumerate()
+            .map(|(shard_idx, shard)| {
+                let mut local_delta: isize = 0;
+                for &(tri, fid) in &shard_removals[shard_idx] {
+                    if let Some(list) = shard.get_mut(&tri) {
+                        let before = vec_entry_bytes(list) as isize;
+                        if let Ok(pos) = list.binary_search(&fid) {
+                            list.remove(pos);
+                        }
+                        if list.is_empty() {
+                            shard.remove(&tri);
+                            local_delta -= before;
+                        } else {
+                            local_delta += vec_entry_bytes(list) as isize - before;
+                        }
+                    }
+                }
+                for &(tri, fid) in &shard_additions[shard_idx] {
+                    let existed = shard.contains_key(&tri);
+                    let list = shard.entry(tri).or_default();
+                    let before = if existed {
+                        vec_entry_bytes(list) as isize
+                    } else {
+                        0
+                    };
+                    if let Err(pos) = list.binary_search(&fid) {
+                        list.insert(pos, fid);
+                    }
+                    local_delta += vec_entry_bytes(list) as isize - before;
+                }
+                local_delta
+            })
+            .sum();
+
+        self.cached_approx_bytes = apply_byte_delta(self.cached_approx_bytes, delta + shard_deltas);
     }
 
     /// Returns the number of indexed unique trigrams currently stored for `file_id`.
@@ -179,20 +384,10 @@ impl TrigramIndex {
         self.file_trigrams.get(&file_id).map_or(0, Vec::len)
     }
 
-    /// Approximate memory footprint of the trigram index in bytes.
+    /// Approximate memory footprint of the trigram index in bytes in O(1) time.
+    #[inline]
     pub fn approx_bytes(&self) -> usize {
-        let posting_entries: usize = self
-            .shards
-            .iter()
-            .flat_map(|s| s.values())
-            .map(|v| v.capacity() * 4 + 32)
-            .sum();
-        let file_entries: usize = self
-            .file_trigrams
-            .values()
-            .map(|v| v.capacity() * 4 + 32)
-            .sum();
-        posting_entries + file_entries + self.overflow_files.capacity() * 4
+        self.cached_approx_bytes
     }
 
     /// Queries candidate file IDs for a plain literal string.
@@ -636,5 +831,40 @@ mod tests {
         // Rare Unicode characters folding to ASCII ('K' -> 'k', 'ſ' -> 's') stay in overflow_files.
         assert!(contains(idx.query_literal("kelvin", false), 5));
         assert!(contains(idx.query_literal("string", false), 5));
+    }
+
+    #[test]
+    fn batch_update_files_matches_exact_bytes_and_queries() {
+        let initial: Vec<(u32, Option<Vec<u32>>)> = (1..=12u32)
+            .map(|id| {
+                let body = format!("pub fn alpha_item_{id}() {{ let v = common_tok; }}\n");
+                (id, extract_unique_trigrams(body.as_bytes()))
+            })
+            .collect();
+        let mut idx = TrigramIndex::build_from_files(initial);
+        assert_eq!(idx.approx_bytes(), idx.compute_approx_bytes());
+
+        let upserts: Vec<(u32, Option<Vec<u32>>)> = (1..=6u32)
+            .map(|id| {
+                let body = format!("pub fn beta_updated_{id}() {{ let z = fresh_tok; }}\n");
+                (id, extract_unique_trigrams(body.as_bytes()))
+            })
+            .chain(std::iter::once((7u32, None)))
+            .collect();
+        idx.batch_update_files(&[10, 11, 12], upserts);
+
+        assert_eq!(idx.approx_bytes(), idx.compute_approx_bytes());
+        assert_eq!(
+            idx.query_literal("alpha_item_10", true),
+            TrigramQueryResult::Candidates(vec![7])
+        );
+        assert_eq!(
+            idx.query_literal("beta_updated_3", true),
+            TrigramQueryResult::Candidates(vec![3, 7])
+        );
+        assert_eq!(
+            idx.query_literal("alpha_item_8", true),
+            TrigramQueryResult::Candidates(vec![7, 8])
+        );
     }
 }

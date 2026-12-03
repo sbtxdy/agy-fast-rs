@@ -7,6 +7,7 @@ mod dirty;
 pub mod repo;
 mod sync;
 pub mod trigram;
+mod trigram_hash;
 mod watcher_idle;
 
 pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
@@ -165,6 +166,15 @@ impl WorkspaceEngine {
     /// Resolves the canonical workspace root to track for `target_dir`: prefers an already-tracked
     /// ancestor repo or the enclosing git root so subdirectory queries share one live index.
     pub fn resolve_tracked_root(&self, target_dir: &Path) -> PathBuf {
+        let lex = crate::paths::normalize_lexical(&crate::paths::strip_windows_verbatim(
+            target_dir.to_path_buf(),
+        ));
+        if let Some(existing) = self.find_tracked_ancestor(&lex)
+            && (repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
+                || !existing.read_state().has_symlinks)
+        {
+            return existing.root.clone();
+        }
         let canon = canonicalize_best_effort(target_dir);
         if let Some(existing) = self.find_tracked_ancestor(&canon) {
             return existing.root.clone();
@@ -226,7 +236,7 @@ impl WorkspaceEngine {
         }
         let canon_paths: Vec<PathBuf> = paths.iter().map(|p| canonicalize_best_effort(p)).collect();
         for p in &canon_paths {
-            self.ast_cache.invalidate_path(p);
+            self.ast_cache.invalidate_canonical_path(p);
         }
 
         let matching_repos: Vec<(Arc<RepoHandle>, Vec<PathBuf>)> = {
@@ -249,7 +259,7 @@ impl WorkspaceEngine {
         };
 
         for (handle, hits) in matching_repos {
-            handle.apply_write_through(&hits);
+            handle.apply_write_through_pre_normalized(hits);
         }
     }
 
@@ -288,7 +298,16 @@ impl WorkspaceEngine {
 
     /// Hold an access lease and synchronize an existing watched repo before using its caches.
     pub fn sync_tracked_path(&self, path: &Path) -> Option<Arc<RepoHandle>> {
-        let repo = self.find_tracked_ancestor(&canonicalize_best_effort(path))?;
+        let lex = crate::paths::normalize_lexical(&crate::paths::strip_windows_verbatim(
+            path.to_path_buf(),
+        ));
+        let repo = self
+            .find_tracked_ancestor(&lex)
+            .filter(|existing| {
+                repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
+                    || !existing.read_state().has_symlinks
+            })
+            .or_else(|| self.find_tracked_ancestor(&canonicalize_best_effort(path)))?;
         if !repo.has_watcher_or_needs_restart() {
             return None;
         }
