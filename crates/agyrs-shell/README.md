@@ -1,21 +1,16 @@
 # agyrs-shell
 
-Windows 插件通过 `agyrs-app` 调用本库。开发与兼容测试仍可编译独立入口 `agyrs-shell` / `agyrs-shell.exe`；非 Windows 仅保留返回退出码 `2` 的轻量入口。
+Windows 终端与系统诊断引擎库（由 Windows 统一入口调用，并保留独立开发/兼容入口 `agyrs-shell`；非 Windows 仅留退出码 `2` 的空桩）。
 
 ## 职责边界
-- 提供 Git Bash / PowerShell 7 / Python / WSL 2 干净冷启执行、批处理并发控制、后台作业与动态紧凑首屏（`1–9.8 KiB`，插件默认 `9 KiB`）流式转存分页。
-- 提供本机环境体检（`doctor` / `wsl_doctor`）、TCP 端口监听（`port_listeners`）与文件占用锁（`file_locks`）诊断，以及脱敏审计日志。
-- 内部由 `tests/architecture.rs` 物理强守卫 7 层严格单向无环 DAG（`shared(T0) ← win32(T1) ← env/output/audit(T2) ← exec(T3) ← jobs/diag(T4) ← session(T5) ← mcp/cli(T6) ← main`）、仅独立 crate `agyrs-win32` 的 FFI 模块允许 `unsafe`、单生产文件 ≤700 行与 `docs/REPO_MAP.md` 1:1 映射。
+- 提供 Git Bash / PowerShell 7 / Python / WSL 2 干净冷启执行、批处理门禁、后台作业管理、动态紧凑首屏与流式转存分页。
+- 提供宿主/WSL 体检、TCP 端口监听与文件占用锁诊断，以及凭据脱敏审计日志。
+- **硬红线**：由 `tests/architecture.rs` 强守卫 7 层无环 DAG、仅 `agyrs-win32` 允许 `unsafe`、生产文件 ≤700 行、`docs/REPO_MAP.md` 1:1 索引与工作区反向依赖边界。
 
-## 对外入口（`src/lib.rs` / `src/main.rs`）
-- 二进制入口：`agyrs-shell`（默认 stdio MCP 11 工具与只读 `resources` 服务，支持 `--tools`/`--eager-tools`/`--read-only`/`--workspace`/`--build-info`，以及 `exec` / `schema` / `doctor` / `wsl-doctor` / `port-listeners` / `file-locks` / `audit` 子命令）。
-- 库门面模块：`shared`、`win32`、`env`、`output`、`audit`、`exec`、`jobs`、`diag`、`session`、`mcp`、`cli`。
-
-## 依赖关系
-- Workspace 内部依赖：Windows 上使用 `agyrs-win32`。被依赖方：`agyrs-app`。内联验证和前后台作业共享一个 `ExecutionService` 与日志注册表。
-- 内部技术档案：[`docs/REPO_MAP.md`](docs/REPO_MAP.md)、[`docs/CONTRACT.md`](docs/CONTRACT.md)、[`docs/DESIGN_NOTES.md`](docs/DESIGN_NOTES.md)。
+## 入口与依赖
+- 入口：`src/lib.rs`（各分层门面模块）与 `src/main.rs`（独立 `agyrs-shell` 入口）；内部档案见 [`docs/REPO_MAP.md`](docs/REPO_MAP.md)、[`docs/CONTRACT.md`](docs/CONTRACT.md)、[`docs/DESIGN_NOTES.md`](docs/DESIGN_NOTES.md)。
+- Workspace 正向依赖：Windows 上仅依赖 `agyrs-win32`。
 
 ## 规格与校验
 - 基准规格：[`specs/shell/`](../../specs/shell/) 下 6 份子域规格
-- L1 快检：`cargo check -p agyrs-shell && cargo nextest run -p agyrs-shell --lib`
-- L2 收尾：`cargo clippy -p agyrs-shell --all-targets -- -D warnings && cargo test -p agyrs-shell --test architecture --test contract_snapshot && cargo nextest run -p agyrs-shell`
+- 快速校验：`pwsh -File scripts/check.ps1 l1 agyrs-shell` / `l2 agyrs-shell`（架构与契约守卫：`cargo test -p agyrs-shell --test architecture --test contract_snapshot`）

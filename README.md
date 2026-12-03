@@ -7,66 +7,66 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.96%2B%20(Edition%202024)-orange.svg)](Cargo.toml)
 
-A high-performance Rust **dual-engine (MCP + CLI)** AI coding workbench built in a single unified workspace with zero external `rg` / LSP / Node.js / script runtimes:
+A native Rust **dual-engine (MCP + CLI)** AI coding workbench built in one Cargo workspace with zero external `rg`, LSP, Node.js, or script runtime dependencies:
 
-- **`agyrs`** (Windows / macOS / Linux): Cross-platform workspace code accelerator with a persistent RAM trigram/AST engine, 18 Tree-sitter + 12 lightweight symbol outlines, atomic multi-file CAS edits, AST diff impact, static dependency graphs, noise-compacted verification, and instant `SessionStart` snapshots.
-- **`agyrs-shell`** (Windows): Native Windows shell & diagnostics engine for Git Bash (MSYS2), PowerShell 7, Python, and WSL 2 with FIFO queuing, batch execution, foreground-to-background handoff, dynamic compact screen retention (up to `9,800 B`; `9 KiB` plugin default), bounded log paging, credential-redacting audit logs, and Win32 `port_listeners` / `file_locks` diagnostics.
+- **Code Engine (`agyrs` — Windows / macOS / Linux)**: Persistent in-memory workspace trigram/AST indexing, multi-language symbol outlines, atomic multi-file CAS edits, AST diff impact, static dependency graphs, noise-compacted verification, and instant `SessionStart` snapshots.
+- **Windows Shell & Diagnostics Engine (`agyrs-shell` — Windows)**: Native execution across Git Bash (MSYS2), PowerShell 7, Python, and WSL 2 with FIFO queuing, batch gates, foreground-to-background handoff, spill-backed paging with dynamic compact screen fit, credential-redacting audit logs, and in-process `port_listeners` / `file_locks` diagnostics.
 
-> **Origin**: The code engine originated as a ground-up Rust rewrite of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (Node.js, MIT License) and evolved into a full native workspace engine; in v1.0.0 it merged with the native Windows Rust shell & diagnostics engine into the unified **`agyrs`** project.
+> **Origin**: The code engine originated as a Rust rewrite of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (Node.js, MIT License) and merged with the native Windows shell & diagnostics engine in v1.0.0. Exact limits, budgets, and invariants live in [`specs/`](specs/) and `agyrs schema`.
 
 ## Highlights
 
-- **Persistent RAM Workspace Engine (`agyrs`)**: OS file watcher (`notify`) + 16-shard parallel `TrigramIndex` + 256 MiB LRU content store + 64 MiB `FileAstCache` + synchronous write-through invalidation on edits/rollbacks.
-- **Zero-LSP Code Intelligence (`agyrs`)**: 18 bundled Tree-sitter grammars + 12 lightweight format scanners powering symbol outlines, API signature skeletons, comment/string AST noise filtering, `diff_impact` caller blast-radius analysis, and `dep_graph` static dependencies & cycle detection.
-- **Atomic Multi-File Transactions (`agyrs`)**: 1–50 file two-phase CAS transactions, 256-slot cross-process write locks, pre-commit Tree-sitter net-new syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, default workspace `cwd` write confinement (`AGYRS_ALLOW_OUTSIDE_CWD=1` opt-out), and `verify` with `rollbackOnVerifyFail`.
-- **Native Windows Shell & Diagnostics (`agyrs-shell`)**: Direct cold-spawn execution across `bash`, `pwsh`, `python`, and `wsl` (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` pipe-leak prevention, per-command + server-level Windows Job Objects, 64 MiB spill-backed paging with dynamic compact screen fit (up to `9,800 B`; `9 KiB` plugin default), automatic credential redaction, and sub-millisecond in-process `port_listeners` & `file_locks`.
+- **Persistent RAM Workspace Engine**: OS file watcher (`notify`) + sharded trigram index + LRU content & AST caches with synchronous write-through invalidation on edits and rollbacks.
+- **Zero-LSP Code Intelligence**: Bundled Tree-sitter grammars + lightweight scanners for symbol outlines, API signature skeletons, comment/string AST filtering, `diff_impact` caller blast radius, and `dep_graph` cycle detection.
+- **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit net-new Tree-sitter syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write confinement (`AGYRS_ALLOW_OUTSIDE_CWD=1` opt-out), and inline `verify` with optional rollback.
+- **Native Windows Process & Handle Isolation**: Clean cold-spawn execution (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, and sub-millisecond Win32 port/file-lock diagnostics.
 
 ## Tool Reference
 
-### Code Engine (`agyrs` — `mcpServers.agyrs`)
+Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL] --pretty` and specified under [`specs/`](specs/).
+
+### Code Engine (`mcpServers.agyrs` on Windows / `mcpServers.code` on Unix)
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `batch_search` / `agyrs search` | Parallel text, regex, glob & read-only Git search | In-process ripgrep crates, MCP RAM trigram pruning, CLI fused single-pass scans, AST `enclosing` (`def`/`ref` + comment/string exclusion), `kind: directory`, `maxDepth`, auto UTF-8/GB18030 fallback |
-| `quick_outline` / `agyrs outline` | Symbol outlines, API skeletons & body extraction | 18 Tree-sitter + 12 lightweight formats, `Parent.member`/`Parent::member` `filter` & exact `symbols[]`, `--signatures` (compact field previews), `--body` |
-| `apply_edits` / `agyrs apply` | Atomic 1–50 file edits, renames, creates & deletes | Rayon-parallel planning/CAS/staging, flat single-hunk shorthand or `hunks[]`, whole-line `endTarget` & `insert`, regex `$1`/`\1`, `syntaxCheck: off\|warn\|strict`, `verify` + `rollbackOnVerifyFail`, post-edit `[api-impact]` hint |
-| `diff_impact` / `agyrs diff-impact` | AST Git diff summary & cross-file caller impact | Pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
-| `dep_graph` / `agyrs dep-graph` | Zero-LSP static dependency graph & cycle detection | MCP incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
-| `agyrs verify` | Noise-compacted build/test runner | 8 MiB capture (`CI=1 NO_COLOR=1`), verbatim short passes, multi-target Cargo test aggregation, failure root-cause extraction |
-| `session-start` / `agyrs snapshot` | Instant workspace briefing (`<50 ms`, `2800 B` cap) | `gix-odb` recent commits + concurrent `git status` (`Modified`/`Untracked`) + single-pass manifests & 2-level tree + 24 KB rule-cap warning |
+| `batch_search` / `agyrs search` | Parallel text, regex, glob & read-only Git search | In-process ripgrep, RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref` + comment/string exclusion), directory globs, auto UTF-8/GB18030 fallback |
+| `quick_outline` / `agyrs outline` | Symbol outlines, API skeletons & body extraction | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures`, `--body`, line-range paging |
+| `apply_edits` / `agyrs apply` | Atomic multi-file edits, renames, creates & deletes | Flat single-hunk shorthand or `hunks[]`, whole-line `endTarget` & `insert`, regex `$1`/`\1`, `syntaxCheck`, `verify` + `rollbackOnVerifyFail`, post-edit `[api-impact]` hint |
+| `diff_impact` / `agyrs diff-impact` | AST Git diff summary & caller blast radius | Pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
+| `dep_graph` / `agyrs dep-graph` | Static module dependency graph & cycle detection | Incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
+| `agyrs verify` | Noise-compacted build/test runner | Controlled `CI=1 NO_COLOR=1` capture, verbatim short passes, Cargo multi-target aggregation, root-cause & first-error source context extraction |
+| `session-start` / `agyrs snapshot` | Fast workspace briefing (`SessionStart` hook) | `gix-odb` recent commits + concurrent `git status` (`Modified`/`Untracked`) + manifests & top-level tree + rule-cap warning |
 
-### Windows Shell & Diagnostics Engine (`agyrs-shell` — `mcpServers.agyrs`)
+### Windows Shell & Diagnostics Engine (`mcpServers.agyrs`)
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; 1 MiB stdin; `options.verify_compact` build/test compaction; automatic foreground-to-background handoff; CLI supports named flags, positional JSON, or `--stdin-json` |
-| `exec_batch` | 1–8 parallel or sequential commands | Up to 4 concurrent or sequential gates (`concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`, `options.verify_compact`) |
-| `log_read` | Snapshot, byte paging & RE2 regex filtering | 64 MiB spill-backed logs, dynamic compact screen fit (`9 KiB` plugin default, `4 KiB` compatible), `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
+| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; `options.verify_compact` compaction; automatic foreground-to-background handoff; named/JSON/stdin CLI modes |
+| `exec_batch` | Parallel or sequential command gates | Concurrent runs or sequential gates (`concurrency: 1`, `fail_fast`, `omit_passing_output`, `options.verify_compact`) |
+| `log_read` | Snapshot, byte paging & RE2 regex filtering | Spill-backed logs, dynamic compact screen fit, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
-| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | Native read-only Windows & WSL 2 diagnostics | Also exposed as direct CLI subcommands (`doctor`, `wsl-doctor`, `port-listeners`, `file-locks`, `audit`, `schema`) |
+| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | Read-only Windows & WSL 2 diagnostics | Native CLI subcommands by default (`doctor`, `wsl-doctor`, `port-listeners`, `file-locks`, `audit`, `schema`), opt-in on MCP via `--tools` |
 
 ## Installation
 
 ### Option 1: Prebuilt Binaries (Recommended)
 
-The Windows x86_64 release ZIP contains `agyrs.exe` and the plugin installer. Linux and macOS users can build the code engine from source with the script below. [GitHub Releases](https://github.com/sbtxdy/agyrs/releases)
+The Windows x86_64 release ZIP ships `agyrs.exe` and the plugin installer ([GitHub Releases](https://github.com/sbtxdy/agyrs/releases)). Linux and macOS users can build the portable code engine from source below.
 
 ### Option 2: Build from Source & Install as Antigravity Plugin
 
-Requires **Rust 1.96+** (Edition 2024) and a C toolchain (for Tree-sitter grammars):
+Requires **Rust 1.96+** (Edition 2024) and a C toolchain (for bundled Tree-sitter grammars):
 
 ```bash
 git clone https://github.com/sbtxdy/agyrs.git
 cd agyrs
 ```
 
-**Windows (PowerShell)** — verifies version alignment, builds & lock-safe hot-swaps `agyrs.exe`, renders `mcp_config.json` / `hooks.json`, and syncs `rules/` & 4 `skills/` into `~/.gemini/config/plugins/agyrs/`:
+**Windows (PowerShell)** — verifies version alignment, builds & lock-safe hot-swaps `agyrs.exe`, renders configs, and syncs `rules/` & `skills/` into `~/.gemini/config/plugins/agyrs/` (see [`plugin/README.md`](plugin/README.md) for optional flags such as `-SkipShell`, `-SkipChecks`, `-ShellBashPath`, `-Verify`):
 
 ```powershell
 pwsh -File scripts/sync-plugin.ps1
 ```
-
-> Pass `-SkipShell` for a code-only Windows install, `-SkipChecks` to skip clippy/tests, or `-ShellBashPath <bash.exe>` to pin Git Bash.
 
 **macOS / Linux**:
 
@@ -76,14 +76,14 @@ bash scripts/install-plugin.sh
 
 ## MCP Client Configuration
 
-The Windows MCP configuration exposes 12 tools, including 3 eager tools.
+Minimal Windows unified MCP configuration (plugin templates under [`plugin/`](plugin/) also configure `--tools`, `--eager-tools`, `--ipc`, and default budgets):
 
 ```json
 {
   "mcpServers": {
     "agyrs": {
       "command": "C:/path/to/agyrs.exe",
-      "args": ["mcp"],
+      "args": ["mcp", "--ipc"],
       "tools": {
         "batch_search": { "eager": true },
         "apply_edits": { "eager": true },
@@ -99,13 +99,14 @@ Optional `SessionStart` hook template: [`plugin/hooks.template.json`](plugin/hoo
 ## Dual-Shell CLI Quickstart
 
 ```bash
-agyrs snapshot .                                                    # <50ms workspace briefing
+agyrs snapshot .
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
 agyrs diff-impact --base main...WORKTREE
 agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both
 agyrs verify --timeout 120 cargo test --workspace
+agyrs schema batch_search --pretty
 
 # Windows shell & diagnostics CLI
 agyrs doctor --json
@@ -114,17 +115,17 @@ agyrs file-locks "D:\path\to\file.lock" --json
 printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
 
-## Workspace Architecture
+## Workspace Architecture & Verification
 
-11-crate Cargo workspace with strict safety boundaries (see [`AGENTS.md`](AGENTS.md) and [`specs/`](specs/)):
+Full architecture rules, crate navigation, and module specifications live in [`AGENTS.md`](AGENTS.md) and [`specs/`](specs/):
 
-- **Code engine (`unsafe_code = "forbid"`, zero `#[allow(...)]`)**: `crates/agyrs-core` (L0), `crates/agyrs-verify` (L1), `crates/agyrs-search`, `crates/agyrs-outline`, `crates/agyrs-edits`, `crates/agyrs-analyze`, `crates/agyrs-snapshot`, `crates/agyrs-mcp` (portable binary `agyrs-code`; on Linux/macOS use `target/release/agyrs-code`, since `target/release/agyrs` is the Windows-only host stub).
-- The Windows host `agyrs-app` combines the code engine with `agyrs-shell`. Win32 FFI is isolated in `agyrs-win32/src/win32/`.
-- **Distribution & SDD**: `plugin/` (manifest, templates, OS routing rules), `skills/` (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`), `scripts/` (Windows/Unix installers), `specs/` (`code/`, `shell/`, `plugin-packaging.md`), `tests/` (code S1–S12, shell 17-case, and unified cross-engine black-box suites).
-
-## Verification Commands
+- **Portable code engine (`unsafe_code = "forbid"`)**: `crates/agyrs-{core,verify,search,outline,edits,snapshot,analyze,mcp}` (portable binary `agyrs-code` on Unix/macOS).
+- **Windows host & Win32 isolation**: `crates/agyrs-app` builds `agyrs.exe` combining the code engine with `crates/agyrs-shell`; all Win32 FFI is quarantined in `crates/agyrs-win32/src/win32/`.
+- **Plugin & black-box suites**: `plugin/`, `skills/`, `scripts/`, `specs/`, and `tests/` (code, shell, and unified cross-engine black-box suites).
 
 ```bash
+# Quick full-gate check (Windows: pwsh -File scripts/check.ps1 l3 -WithE2e / Unix: bash scripts/check.sh l3 --e2e)
+node scripts/check-hygiene.mjs
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p agyrs-shell --test architecture --test contract_snapshot
 cargo test --workspace
@@ -135,12 +136,10 @@ node --test tests/unified-blackbox.mjs
 AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
 ```
 
-## Security & Trust Boundary
-
-See [`SECURITY.md`](SECURITY.md) for the workspace write confinement model (`AGYRS_ALLOW_OUTSIDE_CWD`), Windows shell privilege model (`AGYRS_SHELL_SCRUB_ENV`), audit redaction, and vulnerability reporting.
+See [`SECURITY.md`](SECURITY.md) for trust boundaries & audit redaction, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution gates.
 
 ## Attribution & License
 
-The code engine originated from a Rust rewrite and evolution of [**INK-Q/agy-fast**](https://github.com/INK-Q/agy-fast) (MIT License). Thanks to [INK-Q](https://github.com/INK-Q) for pioneering the Antigravity MCP acceleration workflow, batched tool design (`batch_search`, `apply_edits`, `quick_outline`, `SessionStart`), strict context budgets, and visual identity.
+Originated from a Rust rewrite and evolution of [**INK-Q/agy-fast**](https://github.com/INK-Q/agy-fast) (MIT License). Thanks to [INK-Q](https://github.com/INK-Q) for pioneering the Antigravity MCP acceleration workflow, batched tool design, strict context budgets, and visual identity.
 
 Licensed under the [MIT License](LICENSE).

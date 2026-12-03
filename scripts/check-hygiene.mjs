@@ -1131,6 +1131,154 @@ function checkReachableExitsAndProvenance() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6. Orphan docs/scripts, stale doc patterns, and source-to-skill sync
+// ---------------------------------------------------------------------------
+function checkDocDriftAndOrphans(members) {
+  const indexDocs = ["AGENTS.md", "README.md", "README.zh-CN.md", "CONTRIBUTING.md"]
+    .map((rel) => path.join(ROOT, rel))
+    .filter((p) => fs.existsSync(p));
+  const indexCorpus = indexDocs.map((p) => readUtf8(p)).join("\n");
+
+  // 6a. Every evergreen doc under docs/ must be indexed from root AGENTS/README/CONTRIBUTING.
+  for (const docFile of walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md"))) {
+    const rel = toPosix(docFile);
+    if (!indexCorpus.includes(rel)) {
+      addError(
+        "ORPHAN_DOC",
+        `${rel} is not indexed in root AGENTS.md / README*.md / CONTRIBUTING.md`,
+        "Either index this evergreen doc from AGENTS.md (or README.md), or move one-off records to commit/PR notes and delete the file."
+      );
+    }
+  }
+
+  // 6b. Every non-test script under scripts/ must be referenced outside itself and its paired test.
+  const scriptExts = /\.(?:mjs|ps1|sh|bash)$/i;
+  const isTestScript = (name) => /\.(?:test|spec)\.[a-z0-9]+$/i.test(name);
+  const allScripts = walkFiles(path.join(ROOT, "scripts"), (_, n) => scriptExts.test(n));
+
+  const managedDocFiles = [
+    path.join(ROOT, "AGENTS.md"),
+    path.join(ROOT, "README.md"),
+    path.join(ROOT, "README.zh-CN.md"),
+    path.join(ROOT, "CONTRIBUTING.md"),
+    path.join(ROOT, "SECURITY.md"),
+    path.join(ROOT, "CHANGELOG.md"),
+    ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "crates", "agyrs-shell", "docs"), (_, n) => n.endsWith(".md")),
+    ...members
+      .map((m) => path.join(ROOT, m, "README.md"))
+      .filter((p) => fs.existsSync(p)),
+  ].filter((p) => fs.existsSync(p));
+
+  const refSources = [
+    ...managedDocFiles,
+    ...walkFiles(path.join(ROOT, ".github", "workflows"), (_, n) => /\.ya?ml$/i.test(n)),
+    ...walkFiles(path.join(ROOT, "tests"), (_, n) => /\.(?:m?js|ps1|sh)$/i.test(n)),
+    ...allScripts.filter((p) => toPosix(p) !== "scripts/check-hygiene.mjs"),
+  ];
+  const refEntries = refSources.map((p) => ({ rel: toPosix(p), text: readUtf8(p) }));
+
+  for (const scriptFile of allScripts) {
+    const base = path.basename(scriptFile);
+    if (isTestScript(base)) continue;
+    const rel = toPosix(scriptFile);
+    const stem = base.replace(scriptExts, "");
+    const pairedTestPrefix = `scripts/${stem}.test.`;
+    const pairedSpecPrefix = `scripts/${stem}.spec.`;
+    const referenced = refEntries.some(
+      (src) =>
+        src.rel !== rel &&
+        !src.rel.startsWith(pairedTestPrefix) &&
+        !src.rel.startsWith(pairedSpecPrefix) &&
+        src.text.includes(base)
+    );
+    if (!referenced) {
+      addError(
+        "ORPHAN_SCRIPT",
+        `${rel} is not referenced by any doc, workflow, test suite, or other script`,
+        "Document and wire this script into docs/CI, or delete it (along with any paired test) if deprecated."
+      );
+    }
+  }
+
+  // 6c. Ratchet stale command/path patterns out of evergreen docs & issue templates.
+  const staleDocTargets = [
+    ...managedDocFiles.filter((p) => toPosix(p) !== "CHANGELOG.md"),
+    ...walkFiles(path.join(ROOT, ".github", "ISSUE_TEMPLATE"), (_, n) => /\.ya?ml$/i.test(n)),
+  ];
+  const stalePatterns = [
+    {
+      re: /\bcargo\s+test\s+--test\s+(?:architecture|contract_snapshot)\b/,
+      fix: "Pass `-p agyrs-shell` (e.g. `cargo test -p agyrs-shell --test architecture`) so the command works from workspace root.",
+    },
+    {
+      re: /\bcargo\s+test(?:\s+-p\s+agyrs-shell)?\s+win32::/,
+      fix: "Win32 FFI unit tests live in `agyrs-win32`; use `cargo test -p agyrs-win32`.",
+    },
+    {
+      re: /Windows Shell MCP server \(agyrs-shell\)/,
+      fix: "Windows uses the unified `agyrs` MCP service (`Unified Windows MCP server (agyrs)`).",
+    },
+    {
+      re: /(?<![A-Za-z0-9_/-])`src\/win32\/`/,
+      exclude: new Set(["crates/agyrs-win32/README.md"]),
+      fix: "Win32 FFI lives in `crates/agyrs-win32/src/win32/`, not `src/win32/`.",
+    },
+  ];
+
+  for (const targetFile of staleDocTargets) {
+    const rel = toPosix(targetFile);
+    const lines = splitFileLines(readUtf8(targetFile));
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      for (const rule of stalePatterns) {
+        if (rule.exclude?.has(rel)) continue;
+        if (rule.re.test(line)) {
+          addError("STALE_DOC_REF", `${rel}:${i + 1}: ${line.trim()}`, rule.fix);
+        }
+      }
+    }
+  }
+
+  // 6d. Source-driven sync guard for high-value MCP/CLI features in skills/*/SKILL.md.
+  const shellSchemasPath = path.join(ROOT, "crates", "agyrs-shell", "src", "shared", "schemas.rs");
+  const codeToolsPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs");
+  const skillCache = new Map();
+  const readSkill = (rel) => {
+    if (!skillCache.has(rel)) {
+      const full = path.join(ROOT, ...rel.split("/"));
+      skillCache.set(rel, fs.existsSync(full) ? readUtf8(full) : "");
+    }
+    return skillCache.get(rel);
+  };
+  const requireSkillFeature = (sourceText, sourceMarker, skillRel, skillToken) => {
+    if (sourceText.includes(sourceMarker) && !readSkill(skillRel).includes(skillToken)) {
+      addError(
+        "SKILL_FEATURE_DRIFT",
+        `${skillRel} omits active feature \`${skillToken}\` (present in source as \`${sourceMarker}\`)`,
+        `Document \`${skillToken}\` in ${skillRel} so agent playbooks stay in sync with tool schemas.`
+      );
+    }
+  };
+
+  if (fs.existsSync(shellSchemasPath)) {
+    const shellSchemas = readUtf8(shellSchemasPath);
+    requireSkillFeature(shellSchemas, '"verify_compact"', "skills/agyrs-shell/SKILL.md", "verify_compact");
+    requireSkillFeature(shellSchemas, '"abort_on_error"', "skills/agyrs-shell/SKILL.md", "abort_on_error");
+  }
+  if (fs.existsSync(codeToolsPath)) {
+    const codeTools = readUtf8(codeToolsPath);
+    requireSkillFeature(codeTools, '"symbols"', "skills/agyrs-recon/SKILL.md", "symbols");
+    requireSkillFeature(codeTools, '"symbols"', "skills/agyrs-cli/SKILL.md", "--symbol");
+    requireSkillFeature(codeTools, "[api-impact:", "skills/agyrs-atomic-refactor/SKILL.md", "api-impact");
+    requireSkillFeature(codeTools, "Single-hunk shorthand", "skills/agyrs-atomic-refactor/SKILL.md", "shorthand");
+  }
+}
+
 const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
 const members = parseWorkspaceMembers(rootCargo);
 checkDocsAndManifests(members);
@@ -1138,6 +1286,7 @@ checkMarkdownLinksAndSpecs(members);
 checkCratesAndRustHygiene(members);
 checkCrossPlatformScripts();
 checkReachableExitsAndProvenance();
+checkDocDriftAndOrphans(members);
 checkStaleExemptions();
 
 if (errors.length > 0) {

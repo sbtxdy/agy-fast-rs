@@ -4,17 +4,12 @@ Tree-sitter 多语言 AST 解析与轻量结构大纲 crate（对应 `quick_outl
 
 ## 职责边界
 - 唯一允许引入 `tree-sitter-*` C 语法库的 crate，通过 `TreeSitterAstAnalyzer` 实现 `agyrs_core::AstAnalyzer`。
-- 负责 30 种格式（18 Tree-sitter + 12 轻量）的文件/目录大纲（含紧凑 `names` 视图、`kinds` 过滤与文件 `startLine`/`endLine` 切片续翻）、函数签名骨架、源码体裁剪、语法检查、注释/字符串噪声区间与静态导入提取。
+- 提供文件/目录大纲（`names`/`standard`、`kinds`、`filter`/`symbols`、行号切片）、签名骨架、源码体提取、语法检查、噪音区间与静态导入分析。
 
-## 对外入口（`src/lib.rs`）
-- AST 提供者：`TreeSitterAstAnalyzer`。
-- 工具入口：`run_quick_outline`、`run_quick_outline_request`、`parse_quick_outline_from_json`、`QuickOutlineRequest`、`OutlineRenderMode`、`OutlineRuntimeConfig`、`MAX_OUTLINES`、`MAX_DIR_OUTLINE_FILES`、`MAX_SYMBOLS_FILTER`。
-
-## 依赖关系
-- Workspace 内部依赖：`agyrs-core`。
-- 被依赖方：`agyrs-mcp`（及 `agyrs-search`/`agyrs-edits`/`agyrs-analyze` 的 `dev-dependencies`）。
+## 入口与依赖
+- 对外契约以 `src/lib.rs` 为准（`TreeSitterAstAnalyzer` 与 `quick_outline` 执行/解析入口）。
+- Workspace 正向依赖：`agyrs-core`。
 
 ## 规格与校验
 - 基准规格：[`specs/code/quick-outline.md`](../../specs/code/quick-outline.md)
-- L1 快检：`cargo check -p agyrs-outline && cargo nextest run -p agyrs-outline --lib`
-- L2 收尾：`cargo clippy -p agyrs-outline --all-targets -- -D warnings && cargo nextest run -p agyrs-outline`
+- 快速校验：`pwsh -File scripts/check.ps1 l1 agyrs-outline` / `l2 agyrs-outline`
