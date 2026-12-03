@@ -231,39 +231,119 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": { "type": "string" },
+                "cwd": {
+                    "type": "string",
+                    "description": "Absolute workspace root (optional if all query paths are absolute)."
+                },
                 "queries": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_QUERIES_PER_CALL,
+                    "description": "1-20 parallel queries.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "type": { "type": "string", "enum": ["text", "regex", "glob", "git"] },
-                            "pattern": { "type": "string" },
-                            "path": { "type": "string" },
-                            "glob": { "type": "string" },
-                            "kind": { "type": "string", "enum": ["file", "directory", "all"] },
-                            "maxDepth": { "type": "integer", "minimum": MIN_MAX_DEPTH, "maximum": MAX_MAX_DEPTH },
-                            "multiline": { "type": "boolean" },
+                            "type": {
+                                "type": "string",
+                                "enum": ["text", "regex", "glob", "git"],
+                                "description": "Literal text, regex, filename glob, or read-only git."
+                            },
+                            "pattern": {
+                                "type": "string",
+                                "description": "Text/regex, glob pattern, or read-only git args (e.g. 'log -n 5')."
+                            },
+                            "path": {
+                                "type": "string",
+                                "description": "Subdir or file scope (relative to cwd or absolute)."
+                            },
+                            "glob": {
+                                "type": "string",
+                                "description": "File filter glob (supports '!dir/' exclusions)."
+                            },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["file", "directory", "all"],
+                                "description": "Entry kind for glob queries (default file)."
+                            },
+                            "maxDepth": {
+                                "type": "integer",
+                                "minimum": MIN_MAX_DEPTH,
+                                "maximum": MAX_MAX_DEPTH,
+                                "description": "Max directory depth (1-32)."
+                            },
+                            "multiline": {
+                                "type": "boolean",
+                                "description": "Allow regex matches across newlines."
+                            },
                             "outputMode": {
                                 "type": "string",
-                                "enum": ["content", "files_with_matches", "count", "summary"]
+                                "enum": ["content", "files_with_matches", "count", "summary"],
+                                "description": "Output shape (default content); use summary/count for wide scans."
                             },
-                            "fileType": { "type": "string" },
-                            "sortBy": { "type": "string", "enum": ["path", "mtime"] },
-                            "caseSensitive": { "type": "boolean" },
-                            "contextLines": { "type": "integer", "minimum": 0, "maximum": MAX_CONTEXT_LINES },
-                            "maxResults": { "type": "integer", "minimum": MIN_MAX_RESULTS, "maximum": MAX_MAX_RESULTS },
-                            "maxLineChars": { "type": "integer", "minimum": MIN_MAX_LINE_CHARS, "maximum": MAX_MAX_LINE_CHARS },
-                            "includeIgnored": { "type": "boolean" },
-                            "withStats": { "type": "boolean" },
-                            "encoding": { "type": "string" },
-                            "wordBoundary": { "type": "boolean" },
-                            "enclosing": { "type": "boolean" },
-                            "enclosingRole": { "type": "string", "enum": ["all", "def", "ref"] },
-                            "excludeComments": { "type": "boolean" },
-                            "excludeStrings": { "type": "boolean" }
+                            "fileType": {
+                                "type": "string",
+                                "description": "Language/extension filter (e.g. rs, ts, py)."
+                            },
+                            "sortBy": {
+                                "type": "string",
+                                "enum": ["path", "mtime"],
+                                "description": "Ordering (default path; mtime sorts newest first)."
+                            },
+                            "caseSensitive": {
+                                "type": "boolean",
+                                "description": "Case sensitivity (text/regex default true; glob default false)."
+                            },
+                            "contextLines": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": MAX_CONTEXT_LINES,
+                                "description": "Surrounding context lines (0-10, default 0)."
+                            },
+                            "maxResults": {
+                                "type": "integer",
+                                "minimum": MIN_MAX_RESULTS,
+                                "maximum": MAX_MAX_RESULTS,
+                                "description": "Max matches per query (1-200, default 40)."
+                            },
+                            "maxLineChars": {
+                                "type": "integer",
+                                "minimum": MIN_MAX_LINE_CHARS,
+                                "maximum": MAX_MAX_LINE_CHARS,
+                                "description": "Max chars per matched line (80-2000, default 240)."
+                            },
+                            "includeIgnored": {
+                                "type": "boolean",
+                                "description": "Include gitignored and hidden files."
+                            },
+                            "withStats": {
+                                "type": "boolean",
+                                "description": "Include file/match summary stats."
+                            },
+                            "encoding": {
+                                "type": "string",
+                                "description": "Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."
+                            },
+                            "wordBoundary": {
+                                "type": "boolean",
+                                "description": "Match whole ASCII identifier words only."
+                            },
+                            "enclosing": {
+                                "type": "boolean",
+                                "description": "Annotate matches with enclosing AST symbol."
+                            },
+                            "enclosingRole": {
+                                "type": "string",
+                                "enum": ["all", "def", "ref"],
+                                "description": "Filter AST matches to all, def, or ref."
+                            },
+                            "excludeComments": {
+                                "type": "boolean",
+                                "description": "Skip matches inside comments."
+                            },
+                            "excludeStrings": {
+                                "type": "boolean",
+                                "description": "Skip matches inside string literals."
+                            }
                         },
                         "required": ["type", "pattern"]
                     }
@@ -271,7 +351,8 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
                 "maxChars": {
                     "type": "integer",
                     "minimum": min_max_chars,
-                    "maximum": inline_max_bytes
+                    "maximum": inline_max_bytes,
+                    "description": format!("Total output char budget (default {default_search_max_chars}).")
                 }
             },
             "required": ["queries"]
@@ -283,40 +364,71 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     let max_verify_chars_upper = compute_max_verify_chars_upper(inline_max_bytes);
     let min_verify_chars = MIN_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let default_verify_chars = DEFAULT_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
-    let hunk_props = || {
-        json!({
-            "target": { "type": "string" },
-            "endTarget": { "type": "string" },
-            "replacement": { "type": "string" },
-            "insert": { "type": "string", "enum": ["before", "after"] },
-            "startLine": { "type": "integer", "minimum": 1 },
-            "endLine": { "type": "integer", "minimum": 1 },
-            "replaceAll": { "type": "boolean" },
-            "ignoreIndentation": { "type": "boolean" },
-            "regex": { "type": "boolean" },
-            "regexFlags": { "type": "string" }
-        })
+    let hunk_props = |with_desc: bool| {
+        if with_desc {
+            json!({
+                "target": { "type": "string", "description": "Exact text or regex to match in original file." },
+                "endTarget": { "type": "string", "description": "Whole-line inclusive end anchor (target..endTarget)." },
+                "replacement": { "type": "string", "description": "Replacement or inserted text (literal unless regex: true)." },
+                "insert": { "type": "string", "enum": ["before", "after"], "description": "Insert whole line(s) before/after target without replacing it." },
+                "startLine": { "type": "integer", "minimum": 1, "description": "1-based start line filter/disambiguator." },
+                "endLine": { "type": "integer", "minimum": 1, "description": "1-based inclusive end line filter." },
+                "replaceAll": { "type": "boolean", "description": "Replace all matches in range (default false, requires unique)." },
+                "ignoreIndentation": { "type": "boolean", "description": "Ignore leading whitespace and re-indent replacement." },
+                "regex": { "type": "boolean", "description": "Regex target ($1/\\1 refs; incompatible with ignoreIndentation)." },
+                "regexFlags": { "type": "string", "description": "Regex flags (e.g. i, m, s)." }
+            })
+        } else {
+            json!({
+                "target": { "type": "string" },
+                "endTarget": { "type": "string" },
+                "replacement": { "type": "string" },
+                "insert": { "type": "string", "enum": ["before", "after"] },
+                "startLine": { "type": "integer", "minimum": 1 },
+                "endLine": { "type": "integer", "minimum": 1 },
+                "replaceAll": { "type": "boolean" },
+                "ignoreIndentation": { "type": "boolean" },
+                "regex": { "type": "boolean" },
+                "regexFlags": { "type": "string" }
+            })
+        }
     };
-    let mut edit_item_props = hunk_props()
+    let mut edit_item_props = hunk_props(true)
         .as_object()
         .cloned()
         .expect("hunk properties object");
-    edit_item_props.insert("path".to_string(), json!({ "type": "string" }));
+    edit_item_props.insert(
+        "path".to_string(),
+        json!({ "type": "string", "description": "File path (relative to cwd or absolute)." }),
+    );
     edit_item_props.insert(
         "hunks".to_string(),
         json!({
             "type": "array",
+            "description": "Multi-hunk edits against original text (exclusive with flat target/create/delete).",
             "items": {
                 "type": "object",
-                "properties": hunk_props(),
+                "properties": hunk_props(false),
                 "required": ["target", "replacement"]
             }
         }),
     );
-    edit_item_props.insert("create".to_string(), json!({ "type": "string" }));
-    edit_item_props.insert("overwrite".to_string(), json!({ "type": "boolean" }));
-    edit_item_props.insert("delete".to_string(), json!({ "type": "boolean" }));
-    edit_item_props.insert("renameTo".to_string(), json!({ "type": "string" }));
+    edit_item_props.insert(
+        "create".to_string(),
+        json!({ "type": "string", "description": "Create file with full text (needs overwrite: true if exists)." }),
+    );
+    edit_item_props.insert(
+        "overwrite".to_string(),
+        json!({ "type": "boolean", "description": "Allow create to overwrite an existing file." }),
+    );
+    edit_item_props.insert(
+        "delete".to_string(),
+        json!({ "type": "boolean", "description": "Delete the file at path." }),
+    );
+    edit_item_props.insert(
+        "renameTo".to_string(),
+        json!({ "type": "string", "description": "Destination path to rename/move file (combinable with edits)." }),
+    );
     json!({
         "name": "apply_edits",
         "description": format!(
@@ -326,33 +438,61 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": { "type": "string" },
+                "cwd": {
+                    "type": "string",
+                    "description": "Absolute workspace root; writes outside cwd are rejected by default."
+                },
                 "edits": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_EDITS_PER_CALL,
+                    "description": "1-50 file ops; flat target+replacement and hunks[] are mutually exclusive.",
                     "items": {
                         "type": "object",
                         "properties": Value::Object(edit_item_props),
                         "required": ["path"]
                     }
                 },
-                "dryRun": { "type": "boolean" },
-                "bestEffort": { "type": "boolean" },
-                "showDiff": { "type": "boolean" },
-                "syntaxCheck": { "type": "string", "enum": ["off", "warn", "strict"] },
-                "rollbackOnVerifyFail": { "type": "boolean" },
-                "verify": { "type": "string" },
-                "verifyCwd": { "type": "string" },
+                "dryRun": {
+                    "type": "boolean",
+                    "description": "Validate and preview without modifying disk (skips verify)."
+                },
+                "bestEffort": {
+                    "type": "boolean",
+                    "description": "Commit valid files even if others fail (default false, atomic)."
+                },
+                "showDiff": {
+                    "type": "boolean",
+                    "description": "Include unified diff in response."
+                },
+                "syntaxCheck": {
+                    "type": "string",
+                    "enum": ["off", "warn", "strict"],
+                    "description": "Net-new Tree-sitter syntax gate (default warn)."
+                },
+                "rollbackOnVerifyFail": {
+                    "type": "boolean",
+                    "description": "Roll back committed edits if verify fails (default false)."
+                },
+                "verify": {
+                    "type": "string",
+                    "description": "Single post-commit check command (compact output; returns log_id if clipped)."
+                },
+                "verifyCwd": {
+                    "type": "string",
+                    "description": "Working directory for verify command (defaults to cwd)."
+                },
                 "verifyTimeoutSec": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": MCP_CALL_BUDGET_SEC
+                    "maximum": MCP_CALL_BUDGET_SEC,
+                    "description": format!("Verify timeout seconds (default {DEFAULT_VERIFY_TIMEOUT_SEC}, max {MCP_CALL_BUDGET_SEC}).")
                 },
                 "maxVerifyChars": {
                     "type": "integer",
                     "minimum": min_verify_chars,
-                    "maximum": max_verify_chars_upper
+                    "maximum": max_verify_chars_upper,
+                    "description": format!("Max verify output chars (default {default_verify_chars}).")
                 }
             },
             "required": ["edits"]
@@ -372,32 +512,68 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": { "type": "string" },
+                "cwd": {
+                    "type": "string",
+                    "description": "Absolute workspace root (optional if all paths are absolute)."
+                },
                 "paths": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_OUTLINES,
-                    "items": { "type": "string" }
+                    "items": { "type": "string" },
+                    "description": format!("1-{MAX_OUTLINES} file or directory paths (dirs expand up to {MAX_DIR_OUTLINE_FILES} files).")
                 },
-                "view": { "type": "string", "enum": ["auto", "names", "standard"] },
-                "kinds": { "type": "string" },
-                "filter": { "type": "string" },
+                "view": {
+                    "type": "string",
+                    "enum": ["auto", "names", "standard"],
+                    "description": "Layout: auto (files=standard, dirs=names), names, or standard (line spans)."
+                },
+                "kinds": {
+                    "type": "string",
+                    "description": "Comma-separated kinds (e.g. struct,enum,fn,method; method is separate from fn)."
+                },
+                "filter": {
+                    "type": "string",
+                    "description": "Substring, /regex/, a|b, or Parent::member filter (exclusive with symbols)."
+                },
                 "symbols": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_SYMBOLS_FILTER,
-                    "items": { "type": "string" }
+                    "items": { "type": "string" },
+                    "description": format!("Up to {MAX_SYMBOLS_FILTER} exact names or Parent::member paths (exclusive with filter).")
                 },
-                "startLine": { "type": "integer", "minimum": 1 },
-                "endLine": { "type": "integer", "minimum": 1 },
-                "exportedOnly": { "type": "boolean" },
-                "signatures": { "type": "boolean" },
-                "includeBody": { "type": "boolean" },
-                "encoding": { "type": "string" },
+                "startLine": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based start line filter (files only; rejects directories)."
+                },
+                "endLine": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based inclusive end line filter (files only)."
+                },
+                "exportedOnly": {
+                    "type": "boolean",
+                    "description": "Include only exported/public symbols."
+                },
+                "signatures": {
+                    "type": "boolean",
+                    "description": "Include doc summaries, signatures, and compact type fields."
+                },
+                "includeBody": {
+                    "type": "boolean",
+                    "description": "Include full source bodies for matched symbols within budget."
+                },
+                "encoding": {
+                    "type": "string",
+                    "description": "Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."
+                },
                 "maxChars": {
                     "type": "integer",
                     "minimum": min_max_chars,
-                    "maximum": inline_max_bytes
+                    "maximum": inline_max_bytes,
+                    "description": format!("Output char budget (default {default_outline_max_chars}).")
                 }
             },
             "required": ["paths"]
@@ -417,24 +593,39 @@ pub fn build_diff_impact_definition(inline_max_bytes: usize) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": { "type": "string" },
-                "base": { "type": "string" },
-                "staged": { "type": "boolean" },
+                "cwd": {
+                    "type": "string",
+                    "description": "Absolute git repo root (optional if all paths are absolute)."
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Diff range: ref, a..b, a...b, or main...WORKTREE (default HEAD..WORKTREE)."
+                },
+                "staged": {
+                    "type": "boolean",
+                    "description": "Analyze staged index diff only (incompatible with base range)."
+                },
                 "paths": {
                     "type": "array",
                     "maxItems": MAX_DIFF_IMPACT_PATHS,
-                    "items": { "type": "string" }
+                    "items": { "type": "string" },
+                    "description": format!("Up to {MAX_DIFF_IMPACT_PATHS} path filters to scope analysis.")
                 },
-                "withCallers": { "type": "boolean" },
+                "withCallers": {
+                    "type": "boolean",
+                    "description": "Scan cross-file callers for breaking changes (default true)."
+                },
                 "maxCallersPerSymbol": {
                     "type": "integer",
                     "minimum": MIN_CALLERS_PER_SYMBOL,
-                    "maximum": MAX_CALLERS_PER_SYMBOL
+                    "maximum": MAX_CALLERS_PER_SYMBOL,
+                    "description": "Max caller sites per symbol (1-30, default 8)."
                 },
                 "maxChars": {
                     "type": "integer",
                     "minimum": min_max_chars,
-                    "maximum": inline_max_bytes
+                    "maximum": inline_max_bytes,
+                    "description": format!("Output char budget (default {default_max_chars}).")
                 }
             }
         }
@@ -453,25 +644,41 @@ pub fn build_dep_graph_definition(inline_max_bytes: usize) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": { "type": "string" },
+                "cwd": {
+                    "type": "string",
+                    "description": "Absolute workspace root (optional if all paths are absolute)."
+                },
                 "paths": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_DEP_GRAPH_PATHS,
-                    "items": { "type": "string" }
+                    "items": { "type": "string" },
+                    "description": format!("1-{MAX_DEP_GRAPH_PATHS} focus file or dir paths.")
                 },
-                "direction": { "type": "string", "enum": ["both", "deps", "rdeps"] },
+                "direction": {
+                    "type": "string",
+                    "enum": ["both", "deps", "rdeps"],
+                    "description": "Graph direction: both (default), deps (outgoing), or rdeps (incoming)."
+                },
                 "depth": {
                     "type": "integer",
                     "minimum": MIN_DEP_GRAPH_DEPTH,
-                    "maximum": MAX_DEP_GRAPH_DEPTH
+                    "maximum": MAX_DEP_GRAPH_DEPTH,
+                    "description": "Traversal hop depth (1-5, default 1)."
                 },
-                "detectCycles": { "type": "boolean" },
-                "includeExternal": { "type": "boolean" },
+                "detectCycles": {
+                    "type": "boolean",
+                    "description": "Run focus-scoped Tarjan cycle detection (default true)."
+                },
+                "includeExternal": {
+                    "type": "boolean",
+                    "description": "Include external package dependencies."
+                },
                 "maxChars": {
                     "type": "integer",
                     "minimum": min_max_chars,
-                    "maximum": inline_max_bytes
+                    "maximum": inline_max_bytes,
+                    "description": format!("Output char budget (default {default_max_chars}).")
                 }
             },
             "required": ["paths"]

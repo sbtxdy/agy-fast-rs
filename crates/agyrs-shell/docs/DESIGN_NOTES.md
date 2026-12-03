@@ -96,14 +96,14 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
   - `RawReader` 内存头直读 + 单句柄复用 `SpillReader`，连同 `newline_forward` / `newline_backward` / `strip_line_ending` / `rewind_to_line_start` / `index_at_byte` 由 `log_lines` 与 `text_wait` 共用，避免重复实现并消除逐块重复 `open`/`stat`。
   - `log_lines_fast.rs` 提供 `BlockPrefilter`（基于 `multi_line(true)`，含 `$` 且不含 `.` 时另备 `crlf(true)`），对 `SCAN_CHUNK_BYTES = 1 MiB` 内无 ANSI 且经 `no_overlong_lines`（步长 `OVERLONG_STEP_BYTES = MAX_REGEX_LINE / 2`）步进证明无超长行的整块数据执行 SIMD 跳扫，命中行再以原始单行正则复核；显式排除 `\A`/`\z`/`\Z` 及 `has_inline_multiline_or_negated_flag` 捕获的 `(?m)` / 含 `-` 否定标志组（防覆盖 `.multi_line(true)` 语义）；`context_lines > 0` 的非匹配行通过固定容量 `PrecedingRing` 复用槽位缓冲实现稳态零堆分配。
 - **实测转义密度翻页估算**（`src/output/read_hint.rs`）：
-  - `channel_expansion_ratio` 扫描前 `SAMPLE_SCAN_BYTES = 4096` 字节，对已落定 UTF-8（4 KiB 采样切片截断末尾多字节字符且 `err.error_len().is_none()` 时取合法前缀）与 `StreamEncoding::Utf16Le`（经 `complete_utf16_end` 对齐解码）按实际 JSON 转义增量叠加 `+8%` 安全余量（`108 / 100`，单流上限 `BODY_BUDGET_CAP_BYTES = 3072`）计算建议页大小；仅对未落定流、单字节未对齐 UTF-16LE 或真实非 UTF-8（如 GB18030）流回退保守 2 倍估算，避免因普通换行或 UTF-16LE 字节流触发 2 倍估算而使翻页轮数翻倍。
+  - `channel_expansion_ratio` 扫描前 `SAMPLE_SCAN_BYTES = 4096` 字节，对已落定 UTF-8（4 KiB 采样切片截断末尾多字节字符且 `err.error_len().is_none()` 时取合法前缀）与 `StreamEncoding::Utf16Le`（经 `complete_utf16_end` 对齐解码）按实际 JSON 转义增量叠加 `+8%` 安全余量（`108 / 100`，单流正文上限 `body_budget_cap(screen_budget)` 在 4 KiB 下为 `3072` B、9 KiB 下为 `8192` B）计算建议页大小；仅对未落定流、单字节未对齐 UTF-16LE 或真实非 UTF-8（如 GB18030）流回退保守 2 倍估算，避免因普通换行或 UTF-16LE 字节流触发 2 倍估算而使翻页轮数翻倍。
 
 ### 2.4 `src/shared/schemas.rs` 与 `src/mcp/schemas/` — 刻意手写的严格内联 JSON Schema 与按需过滤
 
 - 全部 11 工具的 Schema 唯一真源在 `src/shared/schemas.rs` 中手写内联生成（由 `src/mcp/schemas/mod.rs` 与 CLI `schema` 共同复用，严格参数解析统一位于 `src/mcp/schemas/parse.rs`），并由 `tests/contract_snapshot.rs`（`walk_schema_invariants` + `locks_public_11_tool_mcp_contract`）强制守卫：
   - **严禁** `$ref`、`$defs`、`definitions`、`anyOf`、`oneOf`、`outputSchema`；
   - 每一层 `type: "object"` 必须显式声明 `"additionalProperties": false`；
-  - 序列化 Schema 字节预算受 `MAX_EAGER_SCHEMA_BYTES = 8_500` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 16_500` 守卫（超预算仅精简冗余说明，不削弱边界与互斥约束）；
+  - 序列化 Schema 字节预算受 `MAX_EAGER_SCHEMA_BYTES = 12_000` 与 `MAX_ALL_TOOLS_SCHEMA_BYTES = 24_000` 守卫（超预算仅精简冗余说明，不削弱边界与互斥约束）；
   - 按需过滤由 `ToolFilter`（`--tools`/`--eager-tools`）在 `McpSession` 构造期预生成不可变 `tools_list_json` 并在 `dispatch_tool_inner` 首行拦截未启用工具调用；
   - 解析统一经 `parse_strict`（直接 `serde_json::from_value` + `#[serde(deny_unknown_fields)]`，允许可选字段传 JSON `null`，仍严格拒绝未知字段与非法类型）。
 - **切勿改用 `schemars` 等自动派生**：自动生成器极易产出 `$defs`/`$ref`/`anyOf` 导致部分 MCP 客户端或模型校验器拒载工具定义。
@@ -162,9 +162,9 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 - **自适应 TTL 与回退隔离**：`McpWorkspaceResolver::cache_ttl_for` 仅在客户端于 `initialize` 声明 `capabilities.roots.listChanged: true` 且结果为已校验客户端根目录（`outcome.fallback_reason.is_none()`）时延长至 `ROOTS_LIST_CHANGED_CACHE_TTL_MS`（`60_000 ms`）；任何回退结果必须维持 `ROOTS_CACHE_TTL_MS`（`3_000 ms`），且收到 `notifications/roots/list_changed` 仍立即调用 `invalidate()` 清空缓存并作废在途查询。
 - **跳过重复出队 `check_windows_cwd` 的严格条件**：`McpWorkspaceResolver::resolve_default` 仅对当次新鲜查询（非缓存命中）、已校验且非网络路径的根目录置 `freshly_verified = true`，并仅在省略 `cwd` 时由 `resolve_cwd_stage` 传递为 `AdmittedLaunch.cwd_verified`；`acquire_foreground_slot` 仅在非 WSL、`cwd_verified == true` 且未排队（`queued_ms == 0`）时跳过重复 `check_windows_cwd`（仍检查 `shutdown`/`cancel`）。凡缓存命中、显式/相对路径或排队等待（`queued_ms > 0`），**必须**执行 `recheck_directory_after_queue`，防止缓存或排队期间目录被删时漏报 `INVALID_CWD`。
 
-### 3.8 4 KiB 紧凑首屏二分拟合与防重放/EOF 偏移不变量（`src/session/foreground_result/screen_fit.rs`、`src/session/foreground_result/mod.rs`、`src/mcp/server.rs`）
+### 3.8 动态紧凑首屏二分拟合与防重放/EOF 偏移不变量（`src/session/foreground_result/screen_fit.rs`、`src/session/foreground_result/mod.rs`、`src/mcp/server.rs`）
 
-- **单次留档 + 二分拟合**：单条常规头尾预览超出 4 KiB 紧凑首屏时，`fit_outcome_to_compact_screen` 先经 `ensure_retained_log` 复用或登记**唯一** `log_id`（避免试探循环产生重复注册项），再在 `[MIN_FIT_BUDGET = 64, min(max_stream_bytes, preview_budget) - 1]` 内以 `FIT_SEARCH_TOLERANCE = 32` 二分探测，每次探测按包含最终 `log_id` 与 `read_hint`（仅纳入真实存在未读间隙的 `gap_unread_streams`）的真实紧凑 JSON 线长校验 `exceeds_compact_screen_outcome`。
+- **单次留档 + 二分拟合**：单条常规头尾预览超出配置的紧凑首屏预算（`1,024..=9,800 B`，统一插件默认 `9,216 B` / 9 KiB，兼容 `4,096 B` / 4 KiB）时，`fit_outcome_to_compact_screen` 先经 `ensure_retained_log` 复用或登记**唯一** `log_id`（避免试探循环产生重复注册项），再在 `[MIN_FIT_BUDGET = 64, min(max_stream_bytes, preview_budget) - 1]` 内以 `FIT_SEARCH_TOLERANCE = 32` 二分探测，每次探测按包含最终 `log_id` 与 `read_hint`（仅纳入真实存在未读间隙的 `gap_unread_streams`）的真实紧凑 JSON 线长校验 `exceeds_compact_screen_outcome`。
 - **`preview_overlap` 与 EOF 双重防护**：
   - 当头尾存在重叠（`preview_overlap.is_some()`）时，紧凑呈现会裁掉 `head` 末尾重叠段，因此 `effective_head_end_offset` 必须取 `tail_offset.min(head_next_offset)` 作为续读起点，防止漏读或错位；
   - `deferred_head_offset` 与拟合候选均强制 `0 < offset < total_bytes`：凡未截断短流（`offset == total_bytes`）、最小预算仍溢出（`fitted_within_screen == false`）或无连续原始开头的模式（行选择/`tail_bytes`/`omit_passing`），**必须**回退偏移 `0`（或 `clipped_line_start`），严禁生成指向 EOF 的无效 `read_hint`。

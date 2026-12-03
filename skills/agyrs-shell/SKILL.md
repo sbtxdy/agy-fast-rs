@@ -24,13 +24,13 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 ## Output & Filtering
 
 - Inspect `exit_code`, plus optional `error_code`, `hint`, and `read_hint`. On truncated failures, check `stderr_tail` / `stdout_tail`.
-- Set `AGYRS_SHELL_COMPACT_DEFAULT=1` to default to compact replies (add `AGYRS_SHELL_STRUCTURED_CONTENT=0` and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096`—set by default in the unified plugin—to activate 4 KiB text-only screen fitting); pass `compact: false` for full fields.
+- Set `AGYRS_SHELL_COMPACT_DEFAULT=1` to default to compact replies (add `AGYRS_SHELL_STRUCTURED_CONTENT=0` and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216`—set by default in the unified plugin, or any value in `1024..=9800` such as `4096`—to activate compact text-only screen fitting); pass `compact: false` for full fields.
 - Put preview/decoding/filtering flags under `options`: `output_encoding` / `stdout_encoding` / `stderr_encoding` (`auto`, `utf-16le`, `gb18030`), `merge_stderr`, `strip_ansi`, `max_output_bytes`, `tail_bytes`, `tail_lines`, `filter_regex`, `context_lines`, `case_insensitive`.
 
 | Goal | Exact `options` shape | Notes |
 | :--- | :--- | :--- |
 | Search newest matching lines (`log_read` / `job_wait`) | `{"options":{"tail_lines":200,"filter_regex":"ERR","max_matches":50}}` | `max_matches` is supported only on `log_read` and `job_wait` (omit it on `exec`/`exec_batch`). Omit stream byte cursor for latest matches; pass an explicit cursor (including `0`) to search forward from that offset. |
-| Page a 4 KiB text-only retained log | `log_read` `{"log_id":"...","stream":"stdout","offset_bytes":0,"options":{"tail_bytes":512}}` | Active when `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096` (default in unified plugin). Follow `read_hint` when present (including `offset_bytes` line-start jumps). Use `stderr_offset_bytes` for separate stderr; merged output uses `stdout`. |
+| Page a compact text-only retained log | `log_read` `{"log_id":"...","stream":"stdout","offset_bytes":0,"options":{"tail_bytes":4096}}` | Active when `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` is in `1024..=9800` (unified plugin default `9216`). Follow `read_hint` when present (including `offset_bytes` line-start jumps and suggested `tail_bytes`). Use `stderr_offset_bytes` for separate stderr; merged output uses `stdout`. |
 
 ## Batches & Background Jobs
 

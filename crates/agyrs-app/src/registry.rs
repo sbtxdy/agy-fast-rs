@@ -419,4 +419,30 @@ mod tests {
             .collect();
         assert_eq!(eager, defaults.eager);
     }
+
+    #[test]
+    fn unified_default_schema_byte_budgets_stay_bounded() {
+        const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 11_500;
+        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 28_000;
+
+        let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
+        let definitions = defaults.definitions();
+        let mut eager_bytes = 0usize;
+        let mut all_bytes = 0usize;
+        for (entry, def) in defaults.enabled.iter().zip(&definitions) {
+            let bytes = serde_json::to_string(def).expect("serialize tool").len();
+            all_bytes += bytes;
+            if defaults.eager.contains(entry.name) {
+                eager_bytes += bytes;
+            }
+        }
+        assert!(
+            eager_bytes <= MAX_UNIFIED_EAGER_SCHEMA_BYTES,
+            "unified eager 3-tool schema grew to {eager_bytes} B (limit {MAX_UNIFIED_EAGER_SCHEMA_BYTES} B)"
+        );
+        assert!(
+            all_bytes <= MAX_UNIFIED_ALL_SCHEMA_BYTES,
+            "unified default 12-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
+        );
+    }
 }

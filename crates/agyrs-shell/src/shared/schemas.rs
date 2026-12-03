@@ -25,7 +25,7 @@ const DESC_FILTER_REGEX: &str = "RE2 filter.";
 const DESC_CONTEXT_LINES: &str = "Context lines.";
 const DESC_CASE_INSENSITIVE: &str = "Ignore case.";
 const DESC_INCLUDE_CMD: &str = "Include command.";
-const DESC_STDIN_FULL: &str = "UTF-8 stdin (<=1 MiB).";
+const DESC_STDIN_FULL: &str = "UTF-8 stdin (<=1 MiB, closed after write).";
 const DESC_SHELL_FULL: &str = "bash|pwsh|python (Windows) or wsl.";
 const DESC_CWD_FULL: &str = "Working dir (abs path).";
 
@@ -191,7 +191,7 @@ fn prop_arr(min: usize, max: usize, items: Value, desc: &str) -> Value {
 fn exec_options_schema(compact_override: bool) -> Value {
     let pick = |l: &'static str| if compact_override { "" } else { l };
     let desc = if compact_override {
-        "Per-item options override.".to_string()
+        "Per-item options override (same fields as top-level options).".to_string()
     } else {
         format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B).")
     };
@@ -241,7 +241,7 @@ fn job_start_options_schema() -> Value {
     Obj::new()
         .bool("merge_stderr", DESC_MERGE_STDERR)
         .bool("strip_ansi", DESC_STRIP_ANSI)
-        .encodings(true)
+        .encodings(false)
         .build_desc("Capture/decoding options.")
 }
 
@@ -347,12 +347,12 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .nonempty("command", "Source.")
         .p(
             "stdin",
-            json!({ "type": "string", "maxLength": MAX_STDIN_BYTES }),
+            json!({ "type": "string", "maxLength": MAX_STDIN_BYTES, "description": "Item UTF-8 stdin (closed after write)." }),
         )
-        .str("cwd", "")
-        .enm("shell", &RUNTIME_NAMES, "")
-        .timeout("")
-        .bool("login", "")
+        .str("cwd", "Item cwd override.")
+        .enm("shell", &RUNTIME_NAMES, "Item shell override.")
+        .timeout("Item lifetime ms.")
+        .bool("login", "Item bash login.")
         .p("options", exec_options_schema(true))
         .build_req(&["command"]);
     let batch_commands = json!({
@@ -384,7 +384,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-8 independent commands (default concurrency 4) or sequential gates (concurrency: 1, fail_fast: true) in one budget.",
+            "Run 1-8 independent commands (default concurrency 4) or sequential gates (concurrency: 1, fail_fast: true) in one budget. Non-passing items set top-level ok=false (failed items populate failure_summary); fail_fast skips unstarted items.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
@@ -428,7 +428,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "log_read",
             "Read log",
-            "Read snapshot, byte page, tail, or RE2-filtered lines by job_id or log_id.",
+            "Read immediate snapshot, byte page, tail, or RE2-filtered lines by job_id or log_id (non-blocking; use job_wait to wait).",
             READ_ONLY_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Job ID.")
@@ -444,14 +444,14 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "job_wait",
             "Wait for job",
-            "Wait for exit, new output, or text/port readiness.",
+            "Wait for exit, new output, or text/port readiness; use log_read for immediate snapshots/paging.",
             READ_ONLY_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Job ID.")
                 .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
                 .p(
                     "ready",
-                    readiness_schema(false, true, "Text/port readiness."),
+                    readiness_schema(false, false, "Text/port readiness; aborts early on exit or abort_on_error/abort_on_text."),
                 )
                 .bool("wait_for_output", "Wait for new bytes past cursors.")
                 .p(
@@ -462,7 +462,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 )
                 .stream()
                 .offsets()
-                .p("options", log_options_schema(true))
+                .p("options", log_options_schema(false))
                 .bool("include_command", DESC_INCLUDE_CMD)
                 .bool("include_output", "Include output (default !ready).")
                 .compact()

@@ -9,14 +9,14 @@
 ## 2. 可量化达标标准（Metrics）
 
 - **三层流缓冲与转存上限**：单流内存保留前 `512 KiB`（`CHANNEL_MEMORY_CAP_BYTES`）+ 环形真尾（默认 `16 KiB`）+ 单流磁盘转存 `64 MiB`（`SPILL_CAP_BYTES`，全局配额 `512 MiB`）；一次性 CLI `--log-dir` 经直通通道落盘不受 `64 MiB` 截断。
-- **首屏预算与单页边界**：紧凑纯文本首屏严格控制在序列化后 `<= 4,096` UTF-8 字节（`COMPACT_SCREEN_BYTES`）；单流 API 预览/分页与 GB18030 行首回溯对齐上限 `64 KiB`（`OUTPUT_CAP_BYTES`）；跨页 ANSI/OSC 状态恢复有界回看 `2 KiB`（`ANSI_RECOVERY_LOOKBACK_BYTES`）。
+- **首屏预算与单页边界**：紧凑纯文本首屏在 `compact` 启用、`structuredContent` 关闭且 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` 处于 `1,024..=9,800` UTF-8 字节（`MIN_PREVIEW_BYTES..=MAX_COMPACT_SCREEN_BYTES`；Windows 统一插件默认 `9,216 B` / 9 KiB，历史 `4,096 B` / 4 KiB 保持 100% 兼容，未设该变量时保持 `16 KiB` 常规预览不启用控屏）时严格控制在配置字节预算内；单流 API 预览/分页与 GB18030 行首回溯对齐上限 `64 KiB`（`OUTPUT_CAP_BYTES`）；跨页 ANSI/OSC 状态恢复有界回看 `2 KiB`（`ANSI_RECOVERY_LOOKBACK_BYTES`）。
 - **静默探测阈值**：连续无输出达 `4 s` 且末尾命中交互式提示模式时给出只读静默提示（不终止进程）。
 
 ## 3. 核心使用场景（Scenarios）
 
 1. **多编码保真与控制符清洗**：按 `auto`（UTF-8 优先 + Windows ACP / `AGYRS_SHELL_OUTPUT_ENCODING` 回退）、`gb18030` 或 `utf-16le` 准确解码中英文与代理对，自动剥离 ANSI/CSI/OSC 序列且跨分页不断字、不漏颜色残留。
 2. **超大日志分页与精准过滤**：通过 `log_read` 按字节偏移、尾部字节、`tail_lines` 或 RE2 正则（含上下文行去重）翻阅已转存日志；命中尾部被截断行时在 `read_hint` 给出该行起始偏移，支持直接从行首重读。
-3. **4 KiB 首屏自适应拟合**：常规长输出超首屏时自动留档 `log_id`、在内存中缩小头尾预览以整体压进 `4 KiB`，并把 `read_hint` 起点精确推到已展示开头之后（不重复回放开头、扣减头尾重叠、永不指向 EOF），按实测转义密度给出合理翻页页长。
+3. **动态紧凑首屏自适应拟合（默认 9 KiB，兼容 4 KiB）**：常规长输出超首屏时自动留档 `log_id`、在内存中缩小头尾预览以整体压进配置的紧凑首屏预算，并把 `read_hint` 起点精确推到已展示开头之后（不重复回放开头、扣减头尾重叠、永不指向 EOF），按实测转义密度与当前屏宽动态给出合理翻页页长。
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 
@@ -42,17 +42,21 @@
   - `output::log_lines::tests::block_prefilter_terminates_cleanly_on_empty_matching_regexes`
   - `output::log_lines::tests::tail_bytes_without_offset_selects_newest_and_sets_clipped_line_start`
   - `tests/shell-blackbox/run.mjs`（Case 5）
-- [x] **4 KiB 首屏拟合、批处理/默认快照/移交收口、实测转义页长与无损重构**：
+- [x] **动态紧凑首屏拟合（4 KiB / 9 KiB）、批处理/默认快照/移交收口、实测转义页长与无损重构**：
+  - `mcp::responses::tests::resolves_dynamic_compact_text_budget_up_to_cap_and_disables_default_16k`
   - `shared::present::tests::present_value_unifies_overlap_trim_and_screen_budget_measurement`
   - `shared::present::tests::compact_wire_len_matches_full_serialization_for_large_escaped_and_nested_streams`
   - `shared::preview::tests::accounts_for_json_escaping_in_utf8_budget`
   - `output::read_hint::tests::estimates_page_bytes_from_measured_escape_density_and_utf8_boundaries`
   - `output::read_hint::tests::estimates_page_bytes_accurately_for_utf16le_ascii_and_cjk`
+  - `output::read_hint::tests::estimates_page_bytes_dynamically_for_9kib_compact_screen_budget`
   - `session::service::tests::real_git_bash_compact_screen_fit_advances_read_hint_without_replaying_head`
   - `session::service::tests::real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reconstructs_exact_bytes`
   - `session::service::tests::real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within_budget`
+  - `session::service::tests::real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget`
   - `session::foreground_result::tests::single_stream_handoff_preserves_full_budget_and_tightens_extreme_escapes`
   - `jobs::read::tests::default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint`
+  - `jobs::read::tests::default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint`
   - `jobs::read::tests::heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly`
 - [x] **致命退出码识别、静默交互提示只读探测、Windows 抢锁删除重试与多会话自动孤儿转存 GC**：
   - `output::tests::describes_known_posix_and_windows_fatal_exit_codes`
@@ -69,7 +73,7 @@
 
 ## 5. 明确不做什么（Non-Goals）
 
-- **不内置构建/测试压噪或 JSON 结构摘要**：已移除 `compact_mode: "verify"` / `"json"`（避免与插件内其他验证/压噪工具重叠）；只做通用原始流解码、过滤、分页与 4 KiB 首屏拟合。
+- **不内置构建/测试压噪或 JSON 结构摘要**：已移除 `compact_mode: "verify"` / `"json"`（避免与插件内其他验证/压噪工具重叠）；只做通用原始流解码、过滤、分页与动态紧凑首屏拟合。
 - **不做 O(N) 全文件从头重扫**：随机偏移分页严禁为了恢复 ANSI 状态或编码边界从第 `0` 字节重扫整份大日志。
 
 ## 6. 技术约束（Constraints）
