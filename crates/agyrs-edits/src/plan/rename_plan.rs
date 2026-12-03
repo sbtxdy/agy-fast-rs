@@ -2,8 +2,8 @@
 //! and Windows case-only rename handling.
 
 use crate::commit::fs_ops::{
-    canonicalize_target_path, format_capped_read_error, has_windows_parent_dir_case_change,
-    normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
+    DirCaseCache, canonicalize_target_path, format_capped_read_error,
+    has_windows_parent_dir_case_change, normalize_path_key, read_file_bytes_capped,
 };
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::{
@@ -53,6 +53,7 @@ fn inspect_rename_destination(
     item: &MergedEditEntry,
     effective_dest_path: &Path,
     conflicts: &LockConflicts,
+    dir_cache: &DirCaseCache,
 ) -> Result<RenameDestInfo, String> {
     let rename_rel = item.rename_rel_path.as_deref().unwrap_or(&item.rel_path);
     let dst_lst = match fs::symlink_metadata(effective_dest_path) {
@@ -80,7 +81,7 @@ fn inspect_rename_destination(
         ));
     }
 
-    let dest_original_path = resolve_actual_disk_path(effective_dest_path);
+    let dest_original_path = dir_cache.resolve_actual_disk_path(effective_dest_path);
     if dst_lst.file_type().is_symlink() {
         let link_target = fs::read_link(effective_dest_path).map_err(|e| {
             format!(
@@ -254,11 +255,12 @@ fn plan_same_key_rename(
     plans: &mut Vec<PlannedWrite>,
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
+    dir_cache: &DirCaseCache,
 ) {
     let Some(rename_to_abs) = item.rename_to_abs.as_deref() else {
         return;
     };
-    let actual_src = resolve_actual_disk_path(&item.write_target_path);
+    let actual_src = dir_cache.resolve_actual_disk_path(&item.write_target_path);
     let src_path = actual_src
         .clone()
         .unwrap_or_else(|| item.write_target_path.clone());
@@ -379,8 +381,9 @@ fn resolve_move_destination(
     state: &mut MoveRenameState<'_>,
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
+    dir_cache: &DirCaseCache,
 ) {
-    match inspect_rename_destination(state.item, &state.effective_dest_path, conflicts) {
+    match inspect_rename_destination(state.item, &state.effective_dest_path, conflicts, dir_cache) {
         Ok(info) => {
             state.dest_info = Some(info);
             state.status = MoveStatus::Ready;
@@ -398,6 +401,7 @@ pub(crate) fn plan_rename_batch(
     confirmed_vacated_keys: &mut HashSet<String>,
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
+    dir_cache: &DirCaseCache,
 ) {
     let mut move_states: Vec<MoveRenameState<'_>> = Vec::new();
     let mut idx_by_src_key: HashMap<String, usize> = HashMap::new();
@@ -409,7 +413,7 @@ pub(crate) fn plan_rename_batch(
         let src_key = normalize_path_key(&item.write_target_path);
         let dst_key = normalize_path_key(ren_target);
         if src_key == dst_key {
-            plan_same_key_rename(item, plans, errors, conflicts);
+            plan_same_key_rename(item, plans, errors, conflicts, dir_cache);
             continue;
         }
         idx_by_src_key.insert(src_key.clone(), move_states.len());
@@ -426,7 +430,8 @@ pub(crate) fn plan_rename_batch(
     }
 
     for state in &mut move_states {
-        let actual_src = resolve_actual_disk_path(&state.item.write_target_path)
+        let actual_src = dir_cache
+            .resolve_actual_disk_path(&state.item.write_target_path)
             .unwrap_or_else(|| state.item.write_target_path.clone());
         match inspect_rename_source(state.item, actual_src, conflicts) {
             Ok(source) => state.source = Some(source),
@@ -444,7 +449,7 @@ pub(crate) fn plan_rename_batch(
             state.dep_src_key = Some(state.dst_key.clone());
             state.status = MoveStatus::PendingDep;
         } else {
-            resolve_move_destination(state, errors, conflicts);
+            resolve_move_destination(state, errors, conflicts, dir_cache);
         }
     }
 
@@ -460,7 +465,7 @@ pub(crate) fn plan_rename_batch(
                 .and_then(|k| idx_by_src_key.get(k))
                 .is_none_or(|&dep_idx| move_states[dep_idx].status == MoveStatus::Failed);
             if dep_failed {
-                resolve_move_destination(&mut move_states[i], errors, conflicts);
+                resolve_move_destination(&mut move_states[i], errors, conflicts, dir_cache);
                 changed = true;
             }
         }

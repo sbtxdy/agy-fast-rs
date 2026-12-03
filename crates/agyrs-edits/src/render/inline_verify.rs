@@ -31,7 +31,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) max_verify_chars: usize,
     pub(crate) show_diff: bool,
     pub(crate) rollback_on_verify_fail: bool,
-    pub(crate) commit_receipt: Option<&'a CommitReceipt>,
+    pub(crate) commit_receipt: Option<CommitReceipt>,
     pub(crate) plans: &'a [PlannedWrite],
     pub(crate) header: &'a str,
     pub(crate) applied_full: &'a str,
@@ -41,6 +41,11 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) sig_deltas: &'a [ExportedSigDelta],
     pub(crate) conflicts: &'a LockConflicts,
     pub(crate) max_bytes: usize,
+}
+
+pub(crate) struct InlineVerifyOutcome {
+    pub(crate) output: ToolOutput,
+    pub(crate) rolled_back: bool,
 }
 
 fn format_incomplete_verify_rollback_header(
@@ -63,7 +68,7 @@ fn format_incomplete_verify_rollback_header(
     truncate_with_byte_notice(&full, max_bytes)
 }
 
-pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutput {
+pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> InlineVerifyOutcome {
     let verify_cwd = ctx.spec.cwd.as_deref().map_or_else(
         || ctx.base_cwd.to_path_buf(),
         |c| resolve_path(c, ctx.base_cwd),
@@ -94,24 +99,39 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
 
     if failed
         && ctx.rollback_on_verify_fail
-        && let Some(receipt) = ctx.commit_receipt
+        && let Some(receipt) = ctx.commit_receipt.take()
     {
-        let rollback_failures = {
+        let (rollback_failures, did_rollback) = {
             let _guard = commit_mutex().lock().await;
             let lock_paths = collect_plan_lock_paths(ctx.plans);
-            let lock_res = tokio::task::spawn_blocking(move || {
+            let plans_bg = ctx.plans.to_vec();
+            let conflicts_bg = ctx.conflicts.clone();
+            tokio::task::spawn_blocking(move || {
                 let refs: Vec<&Path> = lock_paths.iter().map(PathBuf::as_path).collect();
-                acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)
+                match acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT) {
+                    Ok(_file_locks) => (
+                        rollback_committed_receipt(&receipt, &plans_bg, &conflicts_bg),
+                        true,
+                    ),
+                    Err(lock_err) => (
+                        vec![RollbackFailure {
+                            path: "edit-lock".to_string(),
+                            reason: lock_err,
+                        }],
+                        false,
+                    ),
+                }
             })
             .await
-            .unwrap_or_else(|join_err| Err(format!("Failed to join edit lock task: {join_err}")));
-            match lock_res {
-                Ok(_file_locks) => rollback_committed_receipt(receipt, ctx.plans, ctx.conflicts),
-                Err(lock_err) => vec![RollbackFailure {
-                    path: "edit-lock".to_string(),
-                    reason: lock_err,
-                }],
-            }
+            .unwrap_or_else(|join_err| {
+                (
+                    vec![RollbackFailure {
+                        path: "edit-lock".to_string(),
+                        reason: format!("Failed to join edit lock task: {join_err}"),
+                    }],
+                    false,
+                )
+            })
         };
         let written_count = ctx.plans.len().saturating_sub(ctx.no_op_count);
         let rollback_header = if rollback_failures.is_empty() {
@@ -124,7 +144,7 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
                 (ctx.max_bytes / 2).max(128),
             )
         };
-        return with_log_reference(
+        let output = with_log_reference(
             &mut result,
             ctx.log_read_enabled,
             ctx.max_bytes,
@@ -143,14 +163,22 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
                 )
             },
         );
+        return InlineVerifyOutcome {
+            output,
+            rolled_back: did_rollback,
+        };
     }
 
-    with_log_reference(
+    let output = with_log_reference(
         &mut result,
         ctx.log_read_enabled,
         ctx.max_bytes,
         |executed, budget| render_forward_result(&ctx, executed, &verify_prefix, budget),
-    )
+    );
+    InlineVerifyOutcome {
+        output,
+        rolled_back: false,
+    }
 }
 
 fn with_log_reference(
@@ -199,6 +227,7 @@ fn render_forward_result(
     let prepared = &executed.prepared;
     let cleanup_warnings: &[String] = ctx
         .commit_receipt
+        .as_ref()
         .map(|r| r.cleanup_warnings.as_slice())
         .unwrap_or(&[]);
     let cleanup_section = render_cleanup_warnings_budgeted(cleanup_warnings, max_bytes);

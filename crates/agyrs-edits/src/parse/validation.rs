@@ -489,6 +489,7 @@ pub(crate) fn prepare_request_batch(
     let (all_entries, errors) = merge_and_validate_entries(
         request.edits,
         &norm_base,
+        &canon_base,
         allow_outside_cwd,
         &read_only_dirs,
     );

@@ -1,17 +1,23 @@
 //! Phase 2 compare-and-swap (CAS) disk snapshot verification and vacate propagation.
 
 use crate::commit::fs_ops::{
-    CappedReadError, canonicalize_link_path, canonicalize_target_path, find_matching_read_only_dir,
-    is_git_internal_path, is_path_within_dir, normalize_path_key, read_file_bytes_capped,
+    CappedReadError, canonicalize_target_path, find_matching_read_only_dir, is_git_internal_path,
+    is_path_within_dir, normalize_path_key, read_file_bytes_capped,
 };
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use agyrs_core::paths::to_posix_path;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Files modified within this safety window always fall back to a full-byte CAS comparison
+/// to catch same-second/coarse-clock same-size concurrent overwrites.
+const CAS_MTIME_FAST_WINDOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct LockBoundaryPolicy<'a> {
     pub(crate) cwd_boundary: Option<(&'a Path, &'a Path)>,
@@ -32,15 +38,24 @@ fn verify_regular_file_unchanged(
     path: &Path,
     expected_bytes: &[u8],
     expected_meta: Option<&CasMetadata>,
+    now: SystemTime,
 ) -> io::Result<bool> {
     let lst = fs::symlink_metadata(path)?;
     if !lst.is_file() || lst.len() != expected_bytes.len() as u64 {
         return Ok(false);
     }
-    if let Some(meta) = expected_meta
-        && (meta.len != lst.len() || meta.modified != lst.modified().ok())
-    {
-        return Ok(false);
+    let current_modified = lst.modified().ok();
+    if let Some(meta) = expected_meta {
+        if meta.len != lst.len() || meta.modified != current_modified {
+            return Ok(false);
+        }
+        if let Some(mtime) = current_modified
+            && now
+                .duration_since(mtime)
+                .is_ok_and(|age| age >= CAS_MTIME_FAST_WINDOW)
+        {
+            return Ok(true);
+        }
     }
     match read_file_bytes_capped(path, expected_bytes.len() as u64) {
         Ok((cur, _)) => Ok(cur == expected_bytes),
@@ -94,11 +109,12 @@ fn verify_snapshot_unchanged(
     orig_bytes: Option<&[u8]>,
     orig_meta: Option<&CasMetadata>,
     check_absent: bool,
+    now: SystemTime,
 ) -> io::Result<bool> {
     if let Some(link) = orig_symlink {
         verify_symlink_unchanged(path, link)
     } else if existed && let Some(bytes) = orig_bytes {
-        verify_regular_file_unchanged(path, bytes, orig_meta)
+        verify_regular_file_unchanged(path, bytes, orig_meta, now)
     } else if check_absent {
         verify_path_absent(path)
     } else {
@@ -106,7 +122,11 @@ fn verify_snapshot_unchanged(
     }
 }
 
-fn check_single_plan_cas(plan: &PlannedWrite, conflicts: &LockConflicts) -> Option<String> {
+fn check_single_plan_cas(
+    plan: &PlannedWrite,
+    conflicts: &LockConflicts,
+    now: SystemTime,
+) -> Option<String> {
     if plan.is_no_op {
         return None;
     }
@@ -119,6 +139,7 @@ fn check_single_plan_cas(plan: &PlannedWrite, conflicts: &LockConflicts) -> Opti
         plan.original_bytes.as_deref(),
         plan.original_meta.as_ref(),
         plan.kind == PlanKind::Write && !plan.existed && !plan.dest_was_vacated_in_batch,
+        now,
     );
     if let Some(error) = describe_cas_mismatch(source, path, &plan.rel_path, conflicts) {
         return Some(error);
@@ -137,6 +158,7 @@ fn check_single_plan_cas(plan: &PlannedWrite, conflicts: &LockConflicts) -> Opti
             plan.dest_original_bytes.as_deref(),
             plan.dest_original_meta.as_ref(),
             !plan.dest_existed,
+            now,
         );
         return describe_cas_mismatch(dest, dest_path, label, conflicts);
     }
@@ -184,41 +206,16 @@ fn plan_vacator_failed(
     has_failed_vacated_ancestor(dest_path, vacator_by_key, failed_indices)
 }
 
-fn filter_plans_with_vacate_propagation<F, E>(
+fn propagate_vacate_failures_and_partition<E>(
     plans: Vec<PlannedWrite>,
-    parallel: bool,
-    check_plan: F,
+    vacator_by_key: HashMap<String, usize>,
+    mut failed_indices: HashSet<usize>,
+    mut error_by_index: HashMap<usize, String>,
     vacate_err: E,
 ) -> CasVerificationResult
 where
-    F: Fn(&PlannedWrite) -> Option<String> + Sync,
     E: Fn(&PlannedWrite) -> String,
 {
-    let mut failed_indices = HashSet::new();
-    let mut error_by_index: HashMap<usize, String> = HashMap::new();
-    let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
-
-    for (i, plan) in plans.iter().enumerate() {
-        if !plan.is_no_op
-            && (plan.kind == PlanKind::Delete
-                || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename))
-        {
-            vacator_by_key.insert(normalize_path_key(&plan.write_target_path), i);
-        }
-    }
-
-    let initial_checks: Vec<Option<String>> = if parallel && plans.len() >= 2 {
-        plans.par_iter().map(&check_plan).collect()
-    } else {
-        plans.iter().map(&check_plan).collect()
-    };
-    for (i, err_opt) in initial_checks.into_iter().enumerate() {
-        if let Some(err) = err_opt {
-            failed_indices.insert(i);
-            error_by_index.insert(i, err);
-        }
-    }
-
     loop {
         let mut changed = false;
         for (i, plan) in plans.iter().enumerate() {
@@ -261,14 +258,60 @@ where
     }
 }
 
+fn filter_plans_with_vacate_propagation<F, E>(
+    plans: Vec<PlannedWrite>,
+    parallel: bool,
+    check_plan: F,
+    vacate_err: E,
+) -> CasVerificationResult
+where
+    F: Fn(&PlannedWrite) -> Option<String> + Sync,
+    E: Fn(&PlannedWrite) -> String,
+{
+    let mut failed_indices = HashSet::new();
+    let mut error_by_index: HashMap<usize, String> = HashMap::new();
+    let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
+
+    for (i, plan) in plans.iter().enumerate() {
+        if !plan.is_no_op
+            && (plan.kind == PlanKind::Delete
+                || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename))
+        {
+            vacator_by_key.insert(normalize_path_key(&plan.write_target_path), i);
+        }
+    }
+
+    let initial_checks: Vec<Option<String>> = if parallel && plans.len() >= 2 {
+        plans.par_iter().map(&check_plan).collect()
+    } else {
+        plans.iter().map(&check_plan).collect()
+    };
+    for (i, err_opt) in initial_checks.into_iter().enumerate() {
+        if let Some(err) = err_opt {
+            failed_indices.insert(i);
+            error_by_index.insert(i, err);
+        }
+    }
+
+    propagate_vacate_failures_and_partition(
+        plans,
+        vacator_by_key,
+        failed_indices,
+        error_by_index,
+        vacate_err,
+    )
+}
+
 pub(crate) fn verify_plans_unchanged_on_disk(
     plans: Vec<PlannedWrite>,
     conflicts: &LockConflicts,
 ) -> CasVerificationResult {
+    let now = SystemTime::now();
+    let parallel = plans.len() >= 2;
     filter_plans_with_vacate_propagation(
         plans,
-        true,
-        |plan| check_single_plan_cas(plan, conflicts),
+        parallel,
+        |plan| check_single_plan_cas(plan, conflicts, now),
         |plan| format_cas_conflict(&plan.rel_path),
     )
 }
@@ -279,12 +322,52 @@ fn check_target_boundary_under_lock(
     operates_on_link: bool,
     check_real_target: bool,
     policy: &LockBoundaryPolicy<'_>,
+    parent_canon_map: &HashMap<&Path, PathBuf>,
 ) -> Option<String> {
-    let link_path = canonicalize_link_path(target);
-    let real_path = canonicalize_target_path(target);
-    let parent_real = target.parent().map(canonicalize_target_path);
+    let parent_real: Option<Cow<'_, Path>> = target.parent().map(|parent| {
+        if let Some(cached) = parent_canon_map.get(parent) {
+            Cow::Borrowed(cached.as_path())
+        } else {
+            Cow::Owned(canonicalize_target_path(parent))
+        }
+    });
+    let link_path: Cow<'_, Path> = match (&parent_real, target.file_name()) {
+        (Some(real_parent), Some(name)) if target.parent() != Some(target) => {
+            Cow::Owned(real_parent.join(name))
+        }
+        (Some(real_parent), None) if target.parent() != Some(target) => {
+            Cow::Borrowed(real_parent.as_ref())
+        }
+        _ => Cow::Borrowed(target),
+    };
 
-    if is_git_internal_path(&link_path) || is_git_internal_path(&real_path) {
+    let leaf_meta = fs::symlink_metadata(target);
+    let is_leaf_symlink = leaf_meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
+    let has_win_short_leaf = cfg!(windows)
+        && target
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains('~'));
+    let leaf_needs_canonicalize = match &leaf_meta {
+        Ok(m) => {
+            m.file_type().is_symlink()
+                || m.is_dir()
+                || target.file_name().is_none()
+                || has_win_short_leaf
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            target.file_name().is_none() || has_win_short_leaf
+        }
+        Err(_) => true,
+    };
+    let real_path: Cow<'_, Path> = if leaf_needs_canonicalize {
+        Cow::Owned(canonicalize_target_path(target))
+    } else {
+        Cow::Borrowed(link_path.as_ref())
+    };
+    let same_real_and_link = real_path.as_ref() == link_path.as_ref();
+
+    if is_git_internal_path(&link_path) || (!same_real_and_link && is_git_internal_path(&real_path))
+    {
         return Some(format!(
             "{label}: target resolved into Git internal metadata (.git) before commit (TOCTOU guard)"
         ));
@@ -295,10 +378,13 @@ fn check_target_boundary_under_lock(
         let parent_ok = parent_real
             .as_deref()
             .is_none_or(|p| is_path_within_dir(p, canon_base));
-        let real_ok = !check_real_target || is_path_within_dir(&real_path, canon_base);
-        let unexpected_symlink_escape = !operates_on_link
-            && fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink())
-            && !is_path_within_dir(&real_path, canon_base);
+        let real_within = if same_real_and_link {
+            link_ok
+        } else {
+            is_path_within_dir(&real_path, canon_base)
+        };
+        let real_ok = !check_real_target || real_within;
+        let unexpected_symlink_escape = !operates_on_link && is_leaf_symlink && !real_within;
         if !link_ok || !parent_ok || !real_ok || unexpected_symlink_escape {
             let cwd_display = to_posix_path(&norm_base.to_string_lossy());
             return Some(format!(
@@ -307,8 +393,13 @@ fn check_target_boundary_under_lock(
         }
     }
 
-    if let Some(ro_dir) =
-        find_matching_read_only_dir(target, &real_path, Some(&link_path), policy.read_only_dirs)
+    if !policy.read_only_dirs.is_empty()
+        && let Some(ro_dir) = find_matching_read_only_dir(
+            target,
+            &real_path,
+            (!same_real_and_link).then_some(link_path.as_ref()),
+            policy.read_only_dirs,
+        )
     {
         let ro_display = to_posix_path(&ro_dir.to_string_lossy());
         return Some(format!(
@@ -322,6 +413,7 @@ fn check_target_boundary_under_lock(
 fn check_single_plan_boundary_under_lock(
     plan: &PlannedWrite,
     policy: &LockBoundaryPolicy<'_>,
+    parent_canon_map: &HashMap<&Path, PathBuf>,
 ) -> Option<String> {
     if plan.is_no_op {
         return None;
@@ -335,6 +427,7 @@ fn check_single_plan_boundary_under_lock(
         operates_on_link,
         check_real,
         policy,
+        parent_canon_map,
     ) {
         return Some(err);
     }
@@ -342,9 +435,14 @@ fn check_single_plan_boundary_under_lock(
         && let Some(ref dest_path) = plan.rename_target_path
     {
         let dest_label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
-        if let Some(err) =
-            check_target_boundary_under_lock(dest_path, dest_label, true, false, policy)
-        {
+        if let Some(err) = check_target_boundary_under_lock(
+            dest_path,
+            dest_label,
+            true,
+            false,
+            policy,
+            parent_canon_map,
+        ) {
             return Some(err);
         }
     }
@@ -357,10 +455,78 @@ pub(crate) fn verify_plans_boundaries_under_lock(
     plans: Vec<PlannedWrite>,
     policy: &LockBoundaryPolicy<'_>,
 ) -> CasVerificationResult {
-    filter_plans_with_vacate_propagation(
+    let mut unique_parents: Vec<&Path> = Vec::new();
+    let mut seen_parents: HashSet<&Path> = HashSet::new();
+    for plan in &plans {
+        if plan.is_no_op {
+            continue;
+        }
+        if let Some(parent) = plan.write_target_path.parent()
+            && parent != plan.write_target_path.as_path()
+            && seen_parents.insert(parent)
+        {
+            unique_parents.push(parent);
+        }
+        if plan.kind == PlanKind::Rename
+            && let Some(ref dest) = plan.rename_target_path
+            && let Some(parent) = dest.parent()
+            && parent != dest.as_path()
+            && seen_parents.insert(parent)
+        {
+            unique_parents.push(parent);
+        }
+    }
+    let parent_canon_map: HashMap<&Path, PathBuf> = if unique_parents.len() >= 4 {
+        unique_parents
+            .par_iter()
+            .map(|&p| (p, canonicalize_target_path(p)))
+            .collect()
+    } else {
+        unique_parents
+            .iter()
+            .map(|&p| (p, canonicalize_target_path(p)))
+            .collect()
+    };
+
+    let parallel = plans.len() >= 4;
+    let check_plan = |plan: &PlannedWrite| {
+        check_single_plan_boundary_under_lock(plan, policy, &parent_canon_map)
+    };
+    let mut failed_indices = HashSet::new();
+    let mut error_by_index: HashMap<usize, String> = HashMap::new();
+    let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
+
+    for (i, plan) in plans.iter().enumerate() {
+        if !plan.is_no_op
+            && (plan.kind == PlanKind::Delete
+                || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename))
+        {
+            vacator_by_key.insert(normalize_path_key(&plan.write_target_path), i);
+        }
+    }
+
+    let initial_checks: Vec<Option<String>> = if parallel {
+        plans.par_iter().map(check_plan).collect()
+    } else {
+        plans.iter().map(check_plan).collect()
+    };
+    for (i, err_opt) in initial_checks.into_iter().enumerate() {
+        if let Some(err) = err_opt {
+            failed_indices.insert(i);
+            error_by_index.insert(i, err);
+        }
+    }
+
+    // Drop borrowed parent references before consuming `plans`.
+    drop(parent_canon_map);
+    drop(unique_parents);
+    drop(seen_parents);
+
+    propagate_vacate_failures_and_partition(
         plans,
-        false,
-        |plan| check_single_plan_boundary_under_lock(plan, policy),
+        vacator_by_key,
+        failed_indices,
+        error_by_index,
         |plan| {
             format!(
                 "{}: aborted because preceding vacate operation failed TOCTOU boundary check",

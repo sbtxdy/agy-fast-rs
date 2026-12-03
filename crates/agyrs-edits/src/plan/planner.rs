@@ -1,8 +1,8 @@
 //! Phase 1 in-memory batch planning (delete, hunk writes, create/overwrite) and CAS snapshots.
 
 use crate::commit::fs_ops::{
-    format_capped_read_error, normalize_path_key, read_file_bytes_capped, read_overwrite_original,
-    resolve_actual_disk_path,
+    DirCaseCache, format_capped_read_error, normalize_path_key, read_file_bytes_capped,
+    read_overwrite_original,
 };
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::hunk_plan::{
@@ -15,6 +15,7 @@ use agyrs_core::encoding::{
     encode_text_buffer, encode_text_buffer_strict,
 };
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::io;
@@ -92,8 +93,19 @@ pub(crate) fn read_and_plan_text_hunks(
         }
     };
 
-    let eol_info = detect_eol_info(&decoded.raw_content);
-    let normalized_original = decoded.raw_content.replace("\r\n", "\n");
+    let (eol, raw_for_mixed, normalized_original) =
+        if !decoded.raw_content.as_bytes().contains(&b'\r') {
+            ("\n", None, decoded.raw_content)
+        } else {
+            let info = detect_eol_info(&decoded.raw_content);
+            if !info.mixed_eol && info.eol != "\r\n" {
+                (info.eol, None, decoded.raw_content)
+            } else {
+                let norm = decoded.raw_content.replace("\r\n", "\n");
+                let raw = info.mixed_eol.then_some(decoded.raw_content);
+                (info.eol, raw, norm)
+            }
+        };
     let planned = plan_hunks_for_content(&normalized_original, &item.hunks, &item.rel_path);
     if !planned.errors.is_empty() {
         return Err(planned.errors);
@@ -101,17 +113,17 @@ pub(crate) fn read_and_plan_text_hunks(
 
     let normalized_unchanged = planned.new_normalized == normalized_original;
     let (new_bytes, is_no_op) = if !normalized_unchanged {
-        let final_text = if eol_info.mixed_eol {
-            apply_spans_preserving_mixed_eol(
-                &decoded.raw_content,
+        let final_text: Cow<'_, str> = if let Some(ref raw_content) = raw_for_mixed {
+            Cow::Owned(apply_spans_preserving_mixed_eol(
+                raw_content,
                 normalized_original.len(),
                 &planned.spans,
-                eol_info.eol,
-            )
-        } else if eol_info.eol == "\r\n" {
-            planned.new_normalized.replace('\n', "\r\n")
+                eol,
+            ))
+        } else if eol == "\r\n" {
+            Cow::Owned(planned.new_normalized.replace('\n', "\r\n"))
         } else {
-            planned.new_normalized.clone()
+            Cow::Borrowed(planned.new_normalized.as_str())
         };
         let encoded = match encode_text_buffer_strict(
             &final_text,
@@ -181,8 +193,10 @@ pub(crate) fn plan_delete_entry(
     confirmed_vacated_keys: &mut HashSet<String>,
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
+    dir_cache: &DirCaseCache,
 ) {
-    let actual_path = resolve_actual_disk_path(&item.write_target_path)
+    let actual_path = dir_cache
+        .resolve_actual_disk_path(&item.write_target_path)
         .unwrap_or_else(|| item.write_target_path.clone());
     let lst = match fs::symlink_metadata(&actual_path) {
         Ok(m) => m,
@@ -368,6 +382,7 @@ pub(crate) fn plan_create_entry(
     confirmed_vacated_keys: &HashSet<String>,
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
+    dir_cache: &DirCaseCache,
 ) {
     let Some(create_text) = item.create.as_deref() else {
         return;
@@ -381,7 +396,8 @@ pub(crate) fn plan_create_entry(
         match inspect_existing_create_target(item, confirmed_vacated_keys, conflicts) {
             Ok(info) => {
                 if info.exists
-                    && let Some(actual) = resolve_actual_disk_path(&item.write_target_path)
+                    && let Some(actual) =
+                        dir_cache.resolve_actual_disk_path(&item.write_target_path)
                 {
                     write_target_path = actual;
                 }
@@ -452,6 +468,7 @@ pub(crate) fn plan_batch_entries(
         }
     }
 
+    let dir_cache = DirCaseCache::default();
     for item in deletes {
         plan_delete_entry(
             item,
@@ -459,6 +476,7 @@ pub(crate) fn plan_batch_entries(
             &mut confirmed_vacated_keys,
             &mut errors,
             conflicts,
+            &dir_cache,
         );
     }
     if !renames.is_empty() {
@@ -468,6 +486,7 @@ pub(crate) fn plan_batch_entries(
             &mut confirmed_vacated_keys,
             &mut errors,
             conflicts,
+            &dir_cache,
         );
     }
     let plan_hunk = |item: &&MergedEditEntry| {
@@ -494,7 +513,14 @@ pub(crate) fn plan_batch_entries(
     let plan_create = |item: &&MergedEditEntry| {
         let mut p = Vec::with_capacity(1);
         let mut e = Vec::new();
-        plan_create_entry(item, &mut p, &confirmed_vacated_keys, &mut e, conflicts);
+        plan_create_entry(
+            item,
+            &mut p,
+            &confirmed_vacated_keys,
+            &mut e,
+            conflicts,
+            &dir_cache,
+        );
         (p, e)
     };
     let planned_creates: Vec<(Vec<PlannedWrite>, Vec<String>)> = if creates.len() >= 2 {

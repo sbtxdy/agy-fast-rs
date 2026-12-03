@@ -1,14 +1,15 @@
 //! Path safety guards, per-path edit merging, and batch destination collision checks.
 
 use crate::commit::fs_ops::{
-    anchor_workspace_boundary, canonicalize_link_path, canonicalize_target_path,
-    find_matching_read_only_dir, is_git_internal_path, is_path_within_dir, normalize_path_key,
+    canonicalize_link_path, canonicalize_target_path, find_matching_read_only_dir,
+    is_git_internal_path, is_path_within_dir, normalize_path_key,
 };
-use crate::types::{FileEditInput, MergedEditEntry};
+use crate::types::{EditHunk, FileEditInput, MergedEditEntry};
 use agyrs_core::paths::{
     is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical, rel_posix_under,
     resolve_checked_path, to_posix_path,
 };
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -264,121 +265,200 @@ fn collect_entries_and_check_collisions(
     all_entries
 }
 
+struct ValidatedEntry {
+    abs_path: PathBuf,
+    write_target_path: PathBuf,
+    path_key: String,
+    rel_path: String,
+    create: Option<String>,
+    overwrite: bool,
+    delete: bool,
+    rename_to_abs: Option<PathBuf>,
+    rename_target_path: Option<PathBuf>,
+    rename_rel_path: Option<String>,
+    hunks: Vec<EditHunk>,
+}
+
+fn validate_single_entry(
+    i: usize,
+    entry: FileEditInput,
+    effective_base: &Path,
+    boundary: Option<CwdBoundary<'_>>,
+    read_only_dirs: &[(PathBuf, PathBuf)],
+) -> Result<ValidatedEntry, String> {
+    if entry.path.trim().is_empty() || entry.path.contains('\0') {
+        return Err(format!("edits[{i}]: 'path' must be a non-empty string"));
+    }
+    let raw_path = entry.path;
+    let trimmed_path = raw_path.trim();
+    let abs_path = resolve_checked_path(&raw_path, effective_base).map_err(|err| {
+        let detail = err.strip_prefix("Error: ").unwrap_or(&err);
+        format!("{trimmed_path}: {detail}")
+    })?;
+    let rel_path = format_edit_display_path(effective_base, &abs_path);
+
+    let resolved_rename_abs = if let Some(ref raw_ren) = entry.rename_to {
+        let trimmed_ren = raw_ren.trim();
+        if trimmed_ren.is_empty() || raw_ren.contains('\0') {
+            return Err(format!(
+                "{rel_path}: 'renameTo' must be a non-empty string path"
+            ));
+        }
+        let p = resolve_checked_path(raw_ren, effective_base).map_err(|err| {
+            let detail =
+                err.strip_prefix("Error: ")
+                    .unwrap_or(&err)
+                    .replacen("path ", "'renameTo' ", 1);
+            format!("{rel_path}: {detail}")
+        })?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let has_create = entry.create.is_some();
+    let has_hunks = !entry.hunks.is_empty();
+    let has_delete = entry.delete;
+    let has_rename = resolved_rename_abs.is_some();
+
+    if !has_create && !has_hunks && !has_delete && !has_rename {
+        return Err(format!(
+            "{rel_path}: must specify 'hunks', 'create', 'delete: true', or 'renameTo'"
+        ));
+    }
+    if has_delete && (has_create || has_hunks || has_rename) {
+        return Err(format!(
+            "{rel_path}: 'delete: true' cannot be combined with 'create', 'hunks', or 'renameTo'"
+        ));
+    }
+    if has_create && (has_hunks || has_rename) {
+        return Err(format!(
+            "{rel_path}: cannot specify 'create' together with 'hunks' or 'renameTo'"
+        ));
+    }
+
+    let operates_on_link = has_create || has_delete || has_rename;
+    let write_target_path = resolve_safe_paths(
+        &abs_path,
+        &rel_path,
+        operates_on_link,
+        has_hunks,
+        false,
+        boundary,
+        read_only_dirs,
+    )?;
+    let path_key = normalize_path_key(&write_target_path);
+
+    if has_create {
+        return Ok(ValidatedEntry {
+            abs_path,
+            write_target_path,
+            path_key,
+            rel_path,
+            create: entry.create,
+            overwrite: entry.overwrite,
+            delete: false,
+            rename_to_abs: None,
+            rename_target_path: None,
+            rename_rel_path: None,
+            hunks: Vec::new(),
+        });
+    }
+
+    let mut rename_to_abs = None;
+    let mut rename_target_path = None;
+    let mut rename_rel_path = None;
+    if let Some(ren_abs) = resolved_rename_abs {
+        let ren_link = resolve_safe_paths(
+            &ren_abs,
+            &rel_path,
+            true,
+            false,
+            true,
+            boundary,
+            read_only_dirs,
+        )?;
+        rename_rel_path = Some(format_edit_display_path(effective_base, &ren_abs));
+        rename_target_path = Some(ren_link);
+        rename_to_abs = Some(ren_abs);
+    }
+
+    Ok(ValidatedEntry {
+        abs_path,
+        write_target_path,
+        path_key,
+        rel_path,
+        create: None,
+        overwrite: entry.overwrite,
+        delete: has_delete,
+        rename_to_abs,
+        rename_target_path,
+        rename_rel_path,
+        hunks: entry.hunks,
+    })
+}
+
 pub(crate) fn merge_and_validate_entries(
     edits: Vec<FileEditInput>,
-    base_cwd: &Path,
+    norm_base: &Path,
+    canon_base: &Path,
     allow_outside_cwd: bool,
     read_only_dirs: &[(PathBuf, PathBuf)],
 ) -> (Vec<MergedEditEntry>, Vec<String>) {
-    let (norm_base, canon_base) = anchor_workspace_boundary(base_cwd);
-    let effective_base = norm_base.as_path();
+    let effective_base = norm_base;
     let boundary = (!allow_outside_cwd).then_some(CwdBoundary {
         norm: effective_base,
-        canon: canon_base.as_path(),
+        canon: canon_base,
     });
+
+    let validated: Vec<Result<ValidatedEntry, String>> = if edits.len() >= 4 {
+        edits
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                validate_single_entry(i, entry, effective_base, boundary, read_only_dirs)
+            })
+            .collect()
+    } else {
+        edits
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                validate_single_entry(i, entry, effective_base, boundary, read_only_dirs)
+            })
+            .collect()
+    };
+
     let mut merged_by_path: HashMap<String, MergedEditEntry> = HashMap::new();
     let mut merged_order: Vec<String> = Vec::new();
     let mut creates_by_path: HashMap<String, MergedEditEntry> = HashMap::new();
     let mut create_order: Vec<String> = Vec::new();
     let mut errors = Vec::new();
 
-    for (i, entry) in edits.into_iter().enumerate() {
-        if entry.path.trim().is_empty() || entry.path.contains('\0') {
-            errors.push(format!("edits[{i}]: 'path' must be a non-empty string"));
-            continue;
-        }
-        let raw_path = entry.path;
-        let trimmed_path = raw_path.trim();
-        let abs_path = match resolve_checked_path(&raw_path, effective_base) {
-            Ok(p) => p,
-            Err(err) => {
-                let detail = err.strip_prefix("Error: ").unwrap_or(&err);
-                errors.push(format!("{trimmed_path}: {detail}"));
-                continue;
-            }
-        };
-        let rel_path = format_edit_display_path(effective_base, &abs_path);
-
-        let resolved_rename_abs = if let Some(ref raw_ren) = entry.rename_to {
-            let trimmed_ren = raw_ren.trim();
-            if trimmed_ren.is_empty() || raw_ren.contains('\0') {
-                errors.push(format!(
-                    "{rel_path}: 'renameTo' must be a non-empty string path"
-                ));
-                continue;
-            }
-            match resolve_checked_path(raw_ren, effective_base) {
-                Ok(p) => Some(p),
-                Err(err) => {
-                    let detail = err.strip_prefix("Error: ").unwrap_or(&err).replacen(
-                        "path ",
-                        "'renameTo' ",
-                        1,
-                    );
-                    errors.push(format!("{rel_path}: {detail}"));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
-        let has_create = entry.create.is_some();
-        let has_hunks = !entry.hunks.is_empty();
-        let has_delete = entry.delete;
-        let has_rename = resolved_rename_abs.is_some();
-
-        if !has_create && !has_hunks && !has_delete && !has_rename {
-            errors.push(format!(
-                "{rel_path}: must specify 'hunks', 'create', 'delete: true', or 'renameTo'"
-            ));
-            continue;
-        }
-        if has_delete && (has_create || has_hunks || has_rename) {
-            errors.push(format!(
-                "{rel_path}: 'delete: true' cannot be combined with 'create', 'hunks', or 'renameTo'"
-            ));
-            continue;
-        }
-        if has_create && (has_hunks || has_rename) {
-            errors.push(format!(
-                "{rel_path}: cannot specify 'create' together with 'hunks' or 'renameTo'"
-            ));
-            continue;
-        }
-
-        let operates_on_link = has_create || has_delete || has_rename;
-        let write_target_path = match resolve_safe_paths(
-            &abs_path,
-            &rel_path,
-            operates_on_link,
-            has_hunks,
-            false,
-            boundary,
-            read_only_dirs,
-        ) {
-            Ok(path) => path,
+    for outcome in validated {
+        let entry = match outcome {
+            Ok(v) => v,
             Err(err) => {
                 errors.push(err);
                 continue;
             }
         };
-        let path_key = normalize_path_key(&write_target_path);
 
-        if has_create {
-            if creates_by_path.contains_key(&path_key) {
+        if entry.create.is_some() {
+            if creates_by_path.contains_key(&entry.path_key) {
                 errors.push(format!(
-                    "{rel_path}: duplicate entries cannot mix 'create' with other edits"
+                    "{}: duplicate entries cannot mix 'create' with other edits",
+                    entry.rel_path
                 ));
                 continue;
             }
-            create_order.push(path_key.clone());
+            create_order.push(entry.path_key.clone());
             creates_by_path.insert(
-                path_key,
+                entry.path_key,
                 MergedEditEntry {
-                    abs_path,
-                    write_target_path,
-                    rel_path,
+                    abs_path: entry.abs_path,
+                    write_target_path: entry.write_target_path,
+                    rel_path: entry.rel_path,
                     create: entry.create,
                     overwrite: entry.overwrite,
                     delete: false,
@@ -391,69 +471,48 @@ pub(crate) fn merge_and_validate_entries(
             continue;
         }
 
-        let mut rename_to_abs = None;
-        let mut rename_target_path = None;
-        let mut rename_rel_path = None;
-        if let Some(ren_abs) = resolved_rename_abs {
-            match resolve_safe_paths(
-                &ren_abs,
-                &rel_path,
-                true,
-                false,
-                true,
-                boundary,
-                read_only_dirs,
-            ) {
-                Ok(ren_link) => {
-                    rename_rel_path = Some(format_edit_display_path(effective_base, &ren_abs));
-                    rename_target_path = Some(ren_link);
-                    rename_to_abs = Some(ren_abs);
-                }
-                Err(err) => {
-                    errors.push(err);
-                    continue;
-                }
-            }
-        }
-
-        if let Some(existing) = merged_by_path.get_mut(&path_key) {
+        let has_delete = entry.delete;
+        let has_rename = entry.rename_target_path.is_some();
+        if let Some(existing) = merged_by_path.get_mut(&entry.path_key) {
             if has_delete || existing.delete {
                 errors.push(format!(
-                    "{rel_path}: duplicate entries cannot mix 'delete' with other edits"
+                    "{}: duplicate entries cannot mix 'delete' with other edits",
+                    entry.rel_path
                 ));
                 continue;
             }
             if has_rename {
                 if let Some(ref prev_ren) = existing.rename_target_path
-                    && rename_target_path.as_deref() != Some(prev_ren.as_path())
+                    && entry.rename_target_path.as_deref() != Some(prev_ren.as_path())
                 {
                     errors.push(format!(
-                        "{rel_path}: conflicting 'renameTo' destinations across duplicate entries"
+                        "{}: conflicting 'renameTo' destinations across duplicate entries",
+                        entry.rel_path
                     ));
                     continue;
                 }
-                existing.rename_to_abs = rename_to_abs;
-                existing.rename_target_path = rename_target_path;
-                existing.rename_rel_path = rename_rel_path;
+                existing.rename_to_abs = entry.rename_to_abs;
+                existing.rename_target_path = entry.rename_target_path;
+                existing.rename_rel_path = entry.rename_rel_path;
                 existing.overwrite |= entry.overwrite;
             }
             if !entry.hunks.is_empty() {
                 existing.hunks.extend(entry.hunks);
             }
         } else {
-            merged_order.push(path_key.clone());
+            merged_order.push(entry.path_key.clone());
             merged_by_path.insert(
-                path_key,
+                entry.path_key,
                 MergedEditEntry {
-                    abs_path,
-                    write_target_path,
-                    rel_path,
+                    abs_path: entry.abs_path,
+                    write_target_path: entry.write_target_path,
+                    rel_path: entry.rel_path,
                     create: None,
                     overwrite: entry.overwrite,
                     delete: has_delete,
-                    rename_to_abs,
-                    rename_target_path,
-                    rename_rel_path,
+                    rename_to_abs: entry.rename_to_abs,
+                    rename_target_path: entry.rename_target_path,
+                    rename_rel_path: entry.rename_rel_path,
                     hunks: entry.hunks,
                 },
             );

@@ -4,10 +4,12 @@ use crate::lock_diagnostics::LockConflicts;
 use crate::types::MAX_EDIT_FILE_BYTES;
 use agyrs_core::encoding::is_likely_binary_text_buffer;
 use agyrs_core::paths::{normalize_lexical, rel_posix_under, resolve_path, strip_windows_verbatim};
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
 
@@ -320,6 +322,49 @@ pub(crate) fn canonicalize_link_path(abs_path: &Path) -> PathBuf {
     match abs_path.file_name() {
         Some(name) => real_parent.join(name),
         None => real_parent,
+    }
+}
+
+/// Per-batch cache of directory entry names keyed by parent directory, avoiding repeated
+/// `fs::read_dir` scans when resolving exact on-disk filename casing on Windows.
+#[derive(Default)]
+pub(crate) struct DirCaseCache {
+    dirs: Mutex<HashMap<PathBuf, Option<HashMap<String, OsString>>>>,
+}
+
+impl DirCaseCache {
+    pub(crate) fn resolve_actual_disk_path(&self, link_path: &Path) -> Option<PathBuf> {
+        if !cfg!(windows) {
+            return fs::symlink_metadata(link_path)
+                .ok()
+                .map(|_| link_path.to_path_buf());
+        }
+        let dir = link_path.parent()?;
+        let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
+        {
+            let guard = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(dir) {
+                return cached
+                    .as_ref()
+                    .and_then(|map| map.get(&base_lower))
+                    .map(|name| dir.join(name));
+            }
+        }
+        let scanned = fs::read_dir(dir).ok().map(|entries| {
+            let mut map = HashMap::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                map.entry(name.to_string_lossy().to_lowercase())
+                    .or_insert(name);
+            }
+            map
+        });
+        let mut guard = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        let entry_map = guard.entry(dir.to_path_buf()).or_insert(scanned);
+        entry_map
+            .as_ref()
+            .and_then(|map| map.get(&base_lower))
+            .map(|name| dir.join(name))
     }
 }
 
