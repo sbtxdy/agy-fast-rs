@@ -1,6 +1,6 @@
 //! `dep_graph`: Zero-LSP static import/reverse-dependency graph and cycle detection.
 
-mod cache;
+pub(crate) mod cache;
 mod format;
 pub(crate) mod graph;
 pub(crate) mod resolve;
@@ -258,6 +258,20 @@ fn find_enclosing_js_workspace(
 
 /// Probes upward from `start_cwd` to locate the enclosing repository/workspace root when
 /// `base_cwd` was narrowed to a leaf source directory (e.g. omitted `cwd` with absolute `paths`).
+fn cached_canon_temp_dir() -> &'static Path {
+    static CANON_TEMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CANON_TEMP
+        .get_or_init(|| canonicalize_best_effort(&std::env::temp_dir()))
+        .as_path()
+}
+
+fn cached_canon_home_dir() -> Option<&'static Path> {
+    static CANON_HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CANON_HOME
+        .get_or_init(|| get_home_dir().map(|h| canonicalize_best_effort(&h)))
+        .as_deref()
+}
+
 pub(crate) fn detect_dep_graph_root(start_cwd: &Path, resolved_targets: &[PathBuf]) -> PathBuf {
     let canon_start = canonicalize_best_effort(start_cwd);
     let all_targets_under = |cand: &Path| {
@@ -270,19 +284,19 @@ pub(crate) fn detect_dep_graph_root(start_cwd: &Path, resolved_targets: &[PathBu
         return canon_start;
     }
 
-    let canon_temp = canonicalize_best_effort(&std::env::temp_dir());
-    let in_temp = rel_posix_under(&canon_temp, &canon_start).is_some_and(|rel| !rel.is_empty());
-    let canon_home = get_home_dir().map(|h| canonicalize_best_effort(&h));
+    let canon_temp = cached_canon_temp_dir();
+    let in_temp = rel_posix_under(canon_temp, &canon_start).is_some_and(|rel| !rel.is_empty());
+    let canon_home = cached_canon_home_dir();
 
     let is_allowed_dir = |dir: &Path| -> bool {
         if is_filesystem_root(dir) {
             return false;
         }
-        if canon_home.as_ref().is_some_and(|h| is_same_dir(dir, h)) {
+        if canon_home.is_some_and(|h| is_same_dir(dir, h)) {
             return false;
         }
         if in_temp {
-            return rel_posix_under(&canon_temp, dir).is_some_and(|rel| !rel.is_empty());
+            return rel_posix_under(canon_temp, dir).is_some_and(|rel| !rel.is_empty());
         }
         true
     };
@@ -343,14 +357,10 @@ fn is_safe_inferred_root(dir: &Path) -> bool {
     if is_filesystem_root(&canon) {
         return false;
     }
-    let canon_temp = canonicalize_best_effort(&std::env::temp_dir());
-    if is_same_dir(&canon, &canon_temp) {
+    if is_same_dir(&canon, cached_canon_temp_dir()) {
         return false;
     }
-    if get_home_dir()
-        .map(|h| canonicalize_best_effort(&h))
-        .is_some_and(|h| is_same_dir(&canon, &h))
-    {
+    if cached_canon_home_dir().is_some_and(|h| is_same_dir(&canon, h)) {
         return false;
     }
     true

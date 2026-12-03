@@ -88,6 +88,10 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
     if !req.symbols && !want_noise && !want_imports {
         return AstBundle::default();
     }
+    if !req.symbols && !want_noise && want_imports && !imports::source_may_have_imports(lang, clean)
+    {
+        return AstBundle::default();
+    }
 
     let Some(tree) = parse_tree_for_lang(lang, clean) else {
         return AstBundle::default();

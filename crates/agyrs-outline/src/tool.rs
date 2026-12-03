@@ -87,7 +87,18 @@ fn load_single_target(target: OutlineTarget, opts: &OutlineExecutionOpts) -> Loa
             abs_path,
             rel_display,
             from_dir,
-        } => load_file_target(abs_path, rel_display, from_dir, opts),
+            fingerprint,
+            ram_text,
+            canonical_path,
+        } => load_file_target(
+            abs_path,
+            rel_display,
+            from_dir,
+            fingerprint,
+            ram_text,
+            canonical_path,
+            opts,
+        ),
     }
 }
 
@@ -95,26 +106,46 @@ fn load_file_target(
     abs_path: PathBuf,
     rel_display: String,
     from_dir: bool,
+    pre_fp: Option<FileFingerprint>,
+    pre_ram: Option<Arc<str>>,
+    pre_canon: Option<PathBuf>,
     opts: &OutlineExecutionOpts,
 ) -> LoadedTarget {
     const MAX_OUTLINE_FILE_BYTES: u64 = 10 * 1024 * 1024;
     let analyzer = TreeSitterAstAnalyzer;
     let supported = analyzer.is_supported_path(&abs_path);
 
-    let _repo_lease = opts
-        .workspace_engine
-        .and_then(|engine| engine.sync_tracked_path(&abs_path));
+    // Directory targets hydrated from a freshly-synced WorkspaceEngine already carry verified
+    // fingerprints and canonical paths, avoiding 200x redundant sync + metadata + canonicalize calls.
+    let _repo_lease = if pre_fp.is_some() {
+        None
+    } else {
+        opts.workspace_engine
+            .and_then(|engine| engine.sync_tracked_path(&abs_path))
+    };
     let mut cached_fp: Option<FileFingerprint> = None;
     let cached_hit = if opts.encoding == RequestedEncoding::Auto
         && supported
         && let Some(engine) = opts.workspace_engine
-        && let Ok(meta) = std::fs::metadata(&abs_path)
-        && meta.is_file()
-        && meta.len() <= MAX_OUTLINE_FILE_BYTES
     {
-        let fp = FileFingerprint::from_metadata(&meta);
-        cached_fp = Some(fp);
-        engine.ast_cache().get_outline(&abs_path, fp)
+        let fp_opt = if let Some(fp) = pre_fp {
+            (fp.len <= MAX_OUTLINE_FILE_BYTES).then_some(fp)
+        } else {
+            std::fs::metadata(&abs_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= MAX_OUTLINE_FILE_BYTES)
+                .map(|m| FileFingerprint::from_metadata(&m))
+        };
+        if let Some(fp) = fp_opt {
+            cached_fp = Some(fp);
+            if let Some(ref canon) = pre_canon {
+                engine.ast_cache().get_outline_canonical(canon, fp)
+            } else {
+                engine.ast_cache().get_outline(&abs_path, fp)
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -123,6 +154,36 @@ fn load_file_target(
         cached_hit
     {
         (hit.source_text, hit.symbols)
+    } else if opts.encoding == RequestedEncoding::Auto
+        && supported
+        && let Some(ram) = pre_ram
+        && ram.len() as u64 <= MAX_OUTLINE_FILE_BYTES
+    {
+        let source_arc: Arc<str> = match normalize_crlf_cow(&ram) {
+            Cow::Borrowed(_) => ram,
+            Cow::Owned(s) => Arc::from(s),
+        };
+        let symbols = Arc::new(analyzer.extract_symbols_from_str(&abs_path, &source_arc));
+        if let Some(fp) = cached_fp
+            && let Some(engine) = opts.workspace_engine
+        {
+            if let Some(ref canon) = pre_canon {
+                engine.ast_cache().put_outline_canonical(
+                    canon,
+                    fp,
+                    Arc::clone(&source_arc),
+                    Arc::clone(&symbols),
+                );
+            } else {
+                engine.ast_cache().put_outline(
+                    &abs_path,
+                    fp,
+                    Arc::clone(&source_arc),
+                    Arc::clone(&symbols),
+                );
+            }
+        }
+        (source_arc, symbols)
     } else {
         let decoded = match read_text_file_bounded_auto_gb(
             &abs_path,
@@ -188,12 +249,21 @@ fn load_file_target(
         if let Some(fp) = cached_fp
             && let Some(engine) = opts.workspace_engine
         {
-            engine.ast_cache().put_outline(
-                &abs_path,
-                fp,
-                Arc::clone(&source_arc),
-                Arc::clone(&symbols),
-            );
+            if let Some(ref canon) = pre_canon {
+                engine.ast_cache().put_outline_canonical(
+                    canon,
+                    fp,
+                    Arc::clone(&source_arc),
+                    Arc::clone(&symbols),
+                );
+            } else {
+                engine.ast_cache().put_outline(
+                    &abs_path,
+                    fp,
+                    Arc::clone(&source_arc),
+                    Arc::clone(&symbols),
+                );
+            }
         }
         (source_arc, symbols)
     };
@@ -457,8 +527,19 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
 
     let analyzer = TreeSitterAstAnalyzer;
     let expanded = match opts.dir_file_cap_override {
-        Some(cap) => expand_outline_paths_with_cap(&opts.paths, &opts.base_cwd, &analyzer, cap),
-        None => expand_outline_paths(&opts.paths, &opts.base_cwd, &analyzer),
+        Some(cap) => expand_outline_paths_with_cap(
+            &opts.paths,
+            &opts.base_cwd,
+            &analyzer,
+            cap,
+            opts.workspace_engine,
+        ),
+        None => expand_outline_paths(
+            &opts.paths,
+            &opts.base_cwd,
+            &analyzer,
+            opts.workspace_engine,
+        ),
     };
 
     let effective_mode = match opts.mode {

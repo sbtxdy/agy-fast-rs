@@ -6,8 +6,9 @@ use agyrs_core::paths::{
     canonicalize_best_effort, join_posix, normalize_rel_posix, parent_posix, rel_posix_under,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAX_TSCONFIG_DEPTH: usize = 12;
 
@@ -64,6 +65,10 @@ impl ImportResolver {
             return Some(hit);
         }
 
+        // Reuse a single scratch buffer across all extension probes (~30 candidates) to avoid
+        // repeated `format!` heap allocations per import edge.
+        let mut buf = String::with_capacity(normalized.len() + 16);
+
         // ESM TypeScript imports often write `./foo.js` for on-disk `./foo.ts`, `./foo.tsx`, or `.d.ts`.
         const REMAPS: &[(&str, &[&str])] = &[
             (".js", &[".ts", ".tsx", ".mts", ".cts", ".d.ts", ".jsx"]),
@@ -74,7 +79,10 @@ impl ImportResolver {
         for (src_ext, replacements) in REMAPS {
             if let Some(stem) = normalized.strip_suffix(src_ext) {
                 for rep in *replacements {
-                    if let Some(hit) = self.lookup_known(&format!("{stem}{rep}")) {
+                    buf.clear();
+                    buf.push_str(stem);
+                    buf.push_str(rep);
+                    if let Some(hit) = self.lookup_known(&buf) {
                         return Some(hit);
                     }
                 }
@@ -82,12 +90,19 @@ impl ImportResolver {
         }
 
         for ext in JS_TS_EXTS {
-            if let Some(hit) = self.lookup_known(&format!("{normalized}{ext}")) {
+            buf.clear();
+            buf.push_str(&normalized);
+            buf.push_str(ext);
+            if let Some(hit) = self.lookup_known(&buf) {
                 return Some(hit);
             }
         }
         for ext in JS_TS_EXTS {
-            if let Some(hit) = self.lookup_known(&format!("{normalized}/index{ext}")) {
+            buf.clear();
+            buf.push_str(&normalized);
+            buf.push_str("/index");
+            buf.push_str(ext);
+            if let Some(hit) = self.lookup_known(&buf) {
                 return Some(hit);
             }
         }
@@ -114,6 +129,8 @@ impl ImportResolver {
         }
 
         if let Some(ref ts) = self.ts_config {
+            // `ts.rules` is pre-sorted by `(Reverse(config_dir.len()), prefix_specificity_key)`
+            // during construction, so filtering preserves exact priority with zero allocations.
             let try_rule = |rule: &TsPathRule| -> Option<String> {
                 let captured = rule.pattern.capture(cleaned)?;
                 rule.targets.iter().find_map(|target| {
@@ -121,13 +138,12 @@ impl ImportResolver {
                     self.probe_js_ts_target(&join_posix(&target.base_dir, &replaced))
                 })
             };
-            let mut scoped_rules: Vec<&TsPathRule> = ts
+            if let Some(hit) = ts
                 .rules
                 .iter()
                 .filter(|r| is_posix_path_in_dir(source_rel, &r.config_dir))
-                .collect();
-            scoped_rules.sort_by_key(|r| std::cmp::Reverse(r.config_dir.len()));
-            if let Some(hit) = scoped_rules.into_iter().find_map(try_rule) {
+                .find_map(try_rule)
+            {
                 return ResolvedImport::Local(vec![hit]);
             }
         }
@@ -137,13 +153,11 @@ impl ImportResolver {
         }
 
         if let Some(ref ts) = self.ts_config {
-            let mut scoped_bases: Vec<&(String, String)> = ts
+            for (_, base_url) in ts
                 .explicit_base_urls
                 .iter()
                 .filter(|(cfg_dir, _)| is_posix_path_in_dir(source_rel, cfg_dir))
-                .collect();
-            scoped_bases.sort_by_key(|(cfg_dir, _)| std::cmp::Reverse(cfg_dir.len()));
-            for (_, base_url) in scoped_bases {
+            {
                 if let Some(hit) = self.probe_js_ts_target(&join_posix(base_url, cleaned)) {
                     return ResolvedImport::Local(vec![hit]);
                 }
@@ -293,6 +307,7 @@ struct TsConfigLoadState<'a> {
     canon_root: &'a Path,
     visited_concrete: HashSet<PathBuf>,
     active_stack: HashSet<PathBuf>,
+    parsed_cache: HashMap<PathBuf, Option<Arc<Value>>>,
     remaining_visits: usize,
 }
 
@@ -403,11 +418,21 @@ fn load_tsconfig_body(
     concrete_config_dir: Option<&str>,
     depth: usize,
 ) -> Option<LoadedTsConfig> {
-    let raw = read_bounded_text(canon_cfg, MAX_CONFIG_BYTES)?;
-    let val: Value = serde_json::from_str(&strip_jsonc(&raw)).ok()?;
+    let val = if let Some(cached) = state.parsed_cache.get(canon_cfg) {
+        cached.clone()?
+    } else {
+        let parsed = read_bounded_text(canon_cfg, MAX_CONFIG_BYTES)
+            .and_then(|raw| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
+            .map(Arc::new);
+        state
+            .parsed_cache
+            .insert(canon_cfg.to_path_buf(), parsed.clone());
+        parsed?
+    };
 
     let cfg_parent = canon_cfg.parent().unwrap_or(state.canon_root);
-    let own_config_dir = rel_posix_under(state.canon_root, &canonicalize_best_effort(cfg_parent))
+    let own_config_dir = rel_posix_under(state.canon_root, cfg_parent)
+        .or_else(|| rel_posix_under(state.canon_root, &canonicalize_best_effort(cfg_parent)))
         .unwrap_or_default();
     let target_config_dir = concrete_config_dir.unwrap_or(&own_config_dir);
 
@@ -507,6 +532,7 @@ pub(super) fn load_tsconfig_paths(
         canon_root: &canon_root,
         visited_concrete: HashSet::new(),
         active_stack: HashSet::new(),
+        parsed_cache: HashMap::new(),
         remaining_visits: MAX_TSCONFIG_VISITS,
     };
 
@@ -549,12 +575,19 @@ pub(super) fn load_tsconfig_paths(
     }
 
     merged.rules.sort_by(|a, b| {
-        a.pattern
-            .prefix_specificity_key()
-            .cmp(&b.pattern.prefix_specificity_key())
-            .then_with(|| b.config_dir.len().cmp(&a.config_dir.len()))
+        b.config_dir
+            .len()
+            .cmp(&a.config_dir.len())
+            .then_with(|| {
+                a.pattern
+                    .prefix_specificity_key()
+                    .cmp(&b.pattern.prefix_specificity_key())
+            })
             .then_with(|| a.config_dir.cmp(&b.config_dir))
     });
+    merged
+        .explicit_base_urls
+        .sort_by_key(|(cfg_dir, _)| std::cmp::Reverse(cfg_dir.len()));
 
     if merged.explicit_base_urls.is_empty() && merged.rules.is_empty() {
         return None;

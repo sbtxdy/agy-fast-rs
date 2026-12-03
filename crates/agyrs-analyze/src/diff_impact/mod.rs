@@ -312,11 +312,13 @@ pub async fn run_diff_impact_request(
         None => Vec::new(),
     };
     let workspace_engine = config.workspace_engine;
+    let mut synced_repo: Option<Arc<agyrs_core::workspace::RepoHandle>> = None;
     let diff_cache_key: Option<String> = if let Some(engine) = workspace_engine {
         let repo = engine.get_or_create_repo(&repo_root);
         if repo.root() == repo_root {
             let repo_for_sync = Arc::clone(&repo);
             let _ = spawn_rayon(move || repo_for_sync.sync_if_needed(false)).await;
+            synced_repo = Some(Arc::clone(&repo));
             let state = repo.read_state();
             if state.initialized
                 && state.watcher_active
@@ -604,8 +606,10 @@ pub async fn run_diff_impact_request(
     }
 
     let wt_root = repo_root.clone();
-    let wt_fut =
-        tokio::task::spawn_blocking(move || batch_load_worktree_files(&wt_root, &worktree_paths));
+    let wt_repo = synced_repo.clone();
+    let wt_fut = tokio::task::spawn_blocking(move || {
+        batch_load_worktree_files(&wt_root, &worktree_paths, wt_repo.as_deref())
+    });
     let git_fut = batch_load_git_blobs(&repo_root, git_requests, deadline);
     let (wt_join, mut git_results) = tokio::join!(wt_fut, git_fut);
     let mut wt_results = wt_join.unwrap_or_default();

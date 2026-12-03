@@ -17,7 +17,7 @@ use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{FileFingerprint, RepoHandle, WorkspaceEngine};
-use agyrs_core::{AstAnalyzer, AstBundleRequest, ToolOutput};
+use agyrs_core::{AstAnalyzer, AstBundleRequest, ImportedModule, ToolOutput};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -30,6 +30,7 @@ const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 struct CachedFileEntry {
     fingerprint: FileFingerprint,
+    imports: Arc<Vec<ImportedModule>>,
     edges: ResolvedFileEdges,
 }
 
@@ -57,19 +58,6 @@ struct DepGraphCacheState {
 }
 
 impl DepGraphCacheState {
-    fn clear_edges(&mut self) {
-        self.files.clear();
-        self.full_graph_built = false;
-        self.synced_content_generation = 0;
-        self.supported_count = 0;
-        self.supported_truncated = false;
-        self.forward_edges.clear();
-        self.cycle_forward_edges.clear();
-        self.reverse_edges.clear();
-        self.external_edges.clear();
-        self.rendered_cache.clear();
-    }
-
     fn remove_file_edges(&mut self, rel: &str) {
         if let Some(old) = self.files.remove(rel) {
             self.forward_edges.remove(rel);
@@ -109,6 +97,53 @@ impl DepGraphCacheState {
         self.files.insert(rel, entry);
     }
 
+    fn apply_recomputed_edges(&mut self, rel: &str, new_edges: ResolvedFileEdges) {
+        let changed = self
+            .files
+            .get(rel)
+            .is_some_and(|old| old.edges != new_edges);
+        if !changed {
+            return;
+        }
+        if let Some(old) = self.files.get(rel) {
+            for dst in &old.edges.locals {
+                if let Some(rev) = self.reverse_edges.get_mut(dst) {
+                    rev.remove(rel);
+                    if rev.is_empty() {
+                        self.reverse_edges.remove(dst);
+                    }
+                }
+            }
+        }
+        if new_edges.locals.is_empty() {
+            self.forward_edges.remove(rel);
+        } else {
+            for dst in &new_edges.locals {
+                self.reverse_edges
+                    .entry(dst.clone())
+                    .or_default()
+                    .insert(rel.to_string());
+            }
+            self.forward_edges
+                .insert(rel.to_string(), new_edges.locals.clone());
+        }
+        if new_edges.cycle_locals.is_empty() {
+            self.cycle_forward_edges.remove(rel);
+        } else {
+            self.cycle_forward_edges
+                .insert(rel.to_string(), new_edges.cycle_locals.clone());
+        }
+        if new_edges.externals.is_empty() {
+            self.external_edges.remove(rel);
+        } else {
+            self.external_edges
+                .insert(rel.to_string(), new_edges.externals.clone());
+        }
+        if let Some(entry) = self.files.get_mut(rel) {
+            entry.edges = new_edges;
+        }
+    }
+
     fn is_stale_writeback(&self, catalog_gen: u64, manifest_gen: u64, content_gen: u64) -> bool {
         self.catalog_generation != catalog_gen
             || self.manifest_generation != manifest_gen
@@ -137,14 +172,29 @@ impl DepGraphCacheState {
 }
 
 /// Thread-safe incremental dependency graph stored inside `RepoHandle::dep_graph_extension`.
-pub(super) struct CachedRepoDepGraph {
+pub(crate) struct CachedRepoDepGraph {
     inner: Mutex<DepGraphCacheState>,
 }
 
 impl CachedRepoDepGraph {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(DepGraphCacheState::default()),
+        }
+    }
+
+    /// Returns the cached `ImportResolver` when catalog & manifest generations still match,
+    /// allowing `diff_impact` caller resolution to avoid rebuilding manifests from disk.
+    pub(crate) fn cached_resolver_if_fresh(
+        &self,
+        catalog_gen: u64,
+        manifest_gen: u64,
+    ) -> Option<Arc<ImportResolver>> {
+        let guard = self.inner.lock();
+        if guard.catalog_generation == catalog_gen && guard.manifest_generation == manifest_gen {
+            guard.resolver.as_ref().map(Arc::clone)
+        } else {
+            None
         }
     }
 }
@@ -162,39 +212,53 @@ fn extract_one_cached(
     resolver: &ImportResolver,
     engine: &WorkspaceEngine,
 ) -> (String, CachedFileEntry) {
-    let raw_text: Option<Cow<'_, str>> = if let Some(ref text) = task.ram_text {
-        Some(Cow::Borrowed(text.as_ref()))
-    } else if task.fingerprint.len <= MAX_SOURCE_FILE_BYTES {
-        read_bounded_text(&task.abs_path, MAX_SOURCE_FILE_BYTES).map(Cow::Owned)
-    } else {
-        None
+    const WANT_IMPORTS: AstBundleRequest = AstBundleRequest {
+        symbols: false,
+        noise_spans: false,
+        imports: true,
     };
 
-    let edges = raw_text
-        .and_then(|raw| {
-            let norm = normalize_crlf_cow(&raw);
-            engine
-                .ast_cache()
-                .get_or_compute_bundle(
-                    &task.abs_path,
-                    task.fingerprint,
-                    &norm,
-                    ast_analyzer,
-                    AstBundleRequest {
-                        symbols: false,
-                        noise_spans: false,
-                        imports: true,
-                    },
-                )
-                .imports
-        })
-        .map(|imports| resolve_imports_to_edges(&task.rel_path, &imports, resolver, true))
-        .unwrap_or_default();
+    // Fast path: check `FileAstCache` BEFORE reading file bytes from disk.
+    // `task.abs_path` comes from `WorkspaceEngine::state.files` and is already canonical.
+    let imports_arc: Arc<Vec<ImportedModule>> = if let Some(cached_imports) = engine
+        .ast_cache()
+        .get_cached_bundle_canonical(&task.abs_path, task.fingerprint, WANT_IMPORTS)
+        .and_then(|b| b.imports)
+    {
+        cached_imports
+    } else {
+        let raw_text: Option<Cow<'_, str>> = if let Some(ref text) = task.ram_text {
+            Some(Cow::Borrowed(text.as_ref()))
+        } else if task.fingerprint.len <= MAX_SOURCE_FILE_BYTES {
+            read_bounded_text(&task.abs_path, MAX_SOURCE_FILE_BYTES).map(Cow::Owned)
+        } else {
+            None
+        };
+
+        raw_text
+            .and_then(|raw| {
+                let norm = normalize_crlf_cow(&raw);
+                engine
+                    .ast_cache()
+                    .get_or_compute_bundle_canonical(
+                        &task.abs_path,
+                        task.fingerprint,
+                        &norm,
+                        ast_analyzer,
+                        WANT_IMPORTS,
+                    )
+                    .imports
+            })
+            .unwrap_or_else(|| Arc::new(Vec::new()))
+    };
+
+    let edges = resolve_imports_to_edges(&task.rel_path, &imports_arc, resolver, true);
 
     (
         task.rel_path.clone(),
         CachedFileEntry {
             fingerprint: task.fingerprint,
+            imports: imports_arc,
             edges,
         },
     )
@@ -294,32 +358,111 @@ pub(super) fn try_execute_dep_graph_cached(
         cache.rendered_generation = state.content_generation;
     }
 
-    // Step 2: Rebuild ImportResolver ONLY when catalog or manifests changed.
+    // Step 2: Incrementally refresh ImportResolver & existing file edges when catalog/manifests change.
+    // Release `state` and `cache` locks before disk manifest loads or Rayon edge re-resolution so
+    // concurrent requests never block or self-deadlock on the global Rayon pool.
+    let snap_content_gen = state.content_generation;
+    let snap_catalog_gen = state.catalog_generation;
+    let snap_manifest_gen = state.manifest_generation;
     let need_resolver_rebuild = cache.resolver.is_none()
-        || cache.catalog_generation != state.catalog_generation
-        || cache.manifest_generation != state.manifest_generation;
-    if need_resolver_rebuild {
+        || cache.catalog_generation != snap_catalog_gen
+        || cache.manifest_generation != snap_manifest_gen;
+
+    let mut cache = if need_resolver_rebuild {
         let known_files: HashSet<String> =
             state.files.iter().map(|f| f.rel_posix.clone()).collect();
-        cache.resolver = Some(Arc::new(ImportResolver::build(&opts.root, known_files)));
-        cache.catalog_generation = state.catalog_generation;
-        cache.manifest_generation = state.manifest_generation;
-        // Resolution targets may have changed; re-resolve lazily/incrementally from FileAstCache!
-        cache.clear_edges();
-    }
+        let manifest_changed =
+            cache.resolver.is_none() || cache.manifest_generation != snap_manifest_gen;
+        let prev_resolver = cache.resolver.clone();
+        drop(cache);
+        drop(state);
+
+        let new_resolver = if !manifest_changed && let Some(prev) = prev_resolver {
+            Arc::new(prev.with_updated_known_files(known_files))
+        } else {
+            Arc::new(ImportResolver::build(&opts.root, known_files))
+        };
+
+        // Snapshot existing cached imports under lock, prune removed files, then re-resolve in
+        // parallel outside the lock (0 disk IO, 0 Tree-sitter re-parsing) and diff-apply edges.
+        let reresolve_items: Vec<(String, Arc<Vec<ImportedModule>>)> = {
+            let mut guard = cache_ext.inner.lock();
+            if guard.catalog_generation == snap_catalog_gen
+                && guard.manifest_generation == snap_manifest_gen
+                && guard.resolver.is_some()
+            {
+                Vec::new()
+            } else {
+                guard.resolver = Some(Arc::clone(&new_resolver));
+                guard.catalog_generation = snap_catalog_gen;
+                guard.manifest_generation = snap_manifest_gen;
+                guard.full_graph_built = false;
+                guard.rendered_cache.clear();
+                let removed: Vec<String> = guard
+                    .files
+                    .keys()
+                    .filter(|rel| !new_resolver.contains_known_file(rel))
+                    .cloned()
+                    .collect();
+                for rel in removed {
+                    guard.remove_file_edges(&rel);
+                }
+                guard
+                    .files
+                    .iter()
+                    .map(|(rel, entry)| (rel.clone(), Arc::clone(&entry.imports)))
+                    .collect()
+            }
+        };
+
+        if !reresolve_items.is_empty() {
+            let recomputed: Vec<(String, ResolvedFileEdges)> = if reresolve_items.len() >= 16 {
+                reresolve_items
+                    .par_iter()
+                    .map(|(rel, imports)| {
+                        (
+                            rel.clone(),
+                            resolve_imports_to_edges(rel, imports, new_resolver.as_ref(), true),
+                        )
+                    })
+                    .collect()
+            } else {
+                reresolve_items
+                    .iter()
+                    .map(|(rel, imports)| {
+                        (
+                            rel.clone(),
+                            resolve_imports_to_edges(rel, imports, new_resolver.as_ref(), true),
+                        )
+                    })
+                    .collect()
+            };
+            let mut guard = cache_ext.inner.lock();
+            if guard.catalog_generation != snap_catalog_gen
+                || guard.manifest_generation != snap_manifest_gen
+            {
+                return None;
+            }
+            for (rel, new_edges) in recomputed {
+                guard.apply_recomputed_edges(&rel, new_edges);
+            }
+            guard
+        } else {
+            cache_ext.inner.lock()
+        }
+    } else {
+        drop(state);
+        cache
+    };
 
     // Step 3: Incrementally update ONLY dirty or unextracted files required by `opts.direction`.
     // Strict invariant: NEVER hold `state` or `cache` across `rayon::par_iter()`, preventing
     // global-pool work-stealing self-deadlocks when concurrent requests hit the same repository.
-    let snap_content_gen = state.content_generation;
-    let snap_catalog_gen = state.catalog_generation;
-    let snap_manifest_gen = state.manifest_generation;
     let resolver = Arc::clone(cache.resolver.as_ref()?);
     let mut scan_truncated = false;
 
     if opts.direction == DepDirection::Deps {
         drop(cache);
-        drop(state);
 
         let max_hops = if opts.detect_cycles {
             usize::MAX
@@ -463,6 +606,13 @@ pub(super) fn try_execute_dep_graph_cached(
         !cache.full_graph_built || cache.synced_content_generation != snap_content_gen;
     let mut pending_sync: Option<(Vec<ExtractTask>, usize, bool)> = None;
     if need_full_sync {
+        let state = repo.read_state();
+        if state.catalog_generation != snap_catalog_gen
+            || state.manifest_generation != snap_manifest_gen
+            || state.content_generation != snap_content_gen
+        {
+            return None;
+        }
         let mut dirty_tasks: Vec<ExtractTask> = Vec::new();
         let mut supported_count = 0usize;
         let mut supported_truncated = false;
@@ -491,8 +641,6 @@ pub(super) fn try_execute_dep_graph_cached(
         }
         pending_sync = Some((dirty_tasks, supported_count, supported_truncated));
     }
-    // Release `state` before parallel extraction or graph formatting.
-    drop(state);
 
     let mut cache = if let Some((dirty_tasks, supported_count, supported_truncated)) = pending_sync
     {

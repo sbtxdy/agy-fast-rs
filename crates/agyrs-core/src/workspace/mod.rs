@@ -296,6 +296,37 @@ impl WorkspaceEngine {
         }
     }
 
+    /// Looks up an already-tracked ancestor repository without creating a new entry.
+    pub fn get_tracked_repo(&self, path: &Path) -> Option<Arc<RepoHandle>> {
+        let lex = crate::paths::normalize_lexical(&crate::paths::strip_windows_verbatim(
+            path.to_path_buf(),
+        ));
+        if let Some(existing) = self.find_tracked_ancestor(&lex)
+            && (repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
+                || !existing.read_state().has_symlinks)
+        {
+            existing.touch(self.registry.next_tick());
+            return Some(existing);
+        }
+        let canon = canonicalize_best_effort(path);
+        let existing = self.find_tracked_ancestor(&canon)?;
+        existing.touch(self.registry.next_tick());
+        Some(existing)
+    }
+
+    /// Returns an already-tracked ancestor repo, or creates one ONLY when `path` is outside
+    /// ephemeral OS temp directories (avoiding catalog allocation for disposable test folders).
+    pub fn get_tracked_or_persistent_repo(&self, path: &Path) -> Option<Arc<RepoHandle>> {
+        if let Some(existing) = self.get_tracked_repo(path) {
+            return Some(existing);
+        }
+        let root = self.resolve_tracked_root(path);
+        if repo::is_ephemeral_temp_dir(&root) {
+            return None;
+        }
+        Some(self.get_or_create_repo(&root))
+    }
+
     /// Hold an access lease and synchronize an existing watched repo before using its caches.
     pub fn sync_tracked_path(&self, path: &Path) -> Option<Arc<RepoHandle>> {
         let lex = crate::paths::normalize_lexical(&crate::paths::strip_windows_verbatim(

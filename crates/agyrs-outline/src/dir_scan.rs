@@ -6,10 +6,13 @@ use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, is_windows_reserved_device_path,
     rel_posix_under, resolve_checked_path, to_display_rel_path, to_posix_path,
 };
-use agyrs_core::workspace::{cmp_dfs_posix, is_agy_transient_file};
+use agyrs_core::workspace::{
+    FileFingerprint, WorkspaceEngine, cmp_dfs_posix, is_agy_transient_file,
+};
 use ignore::WalkBuilder;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Maximum number of supported source files expanded from directory paths in one call.
@@ -25,6 +28,9 @@ pub(crate) enum OutlineTarget {
         abs_path: PathBuf,
         rel_display: String,
         from_dir: bool,
+        fingerprint: Option<FileFingerprint>,
+        ram_text: Option<Arc<str>>,
+        canonical_path: Option<PathBuf>,
     },
     EmptyDir {
         display_path: String,
@@ -42,16 +48,24 @@ pub(crate) struct ExpandedOutlineTargets {
     pub incomplete_reasons: Vec<String>,
 }
 
+struct WalkedOutlineFile {
+    rel_display: String,
+    abs_path: PathBuf,
+    canonical_path: PathBuf,
+    fingerprint: Option<FileFingerprint>,
+    ram_text: Option<Arc<str>>,
+}
+
 struct DirWalkOutcome {
-    files: Vec<(String, PathBuf)>,
+    files: Vec<WalkedOutlineFile>,
     candidate_cap_hit: bool,
     dirs_cap_hit: bool,
     timed_out: bool,
     skipped_errors: usize,
 }
 
-fn canon_dedup_key(path: &Path) -> String {
-    let canon = canonicalize_best_effort(path);
+#[inline]
+fn dedup_key_from_canonical(canon: &Path) -> String {
     let raw = canon.to_string_lossy();
     #[cfg(windows)]
     {
@@ -63,12 +77,115 @@ fn canon_dedup_key(path: &Path) -> String {
     }
 }
 
+fn canon_dedup_key(path: &Path) -> (PathBuf, String) {
+    let canon = canonicalize_best_effort(path);
+    let key = dedup_key_from_canonical(&canon);
+    (canon, key)
+}
+
+fn try_walk_dir_from_workspace(
+    dir_abs: &Path,
+    canon_dir: &Path,
+    base_cwd: &Path,
+    analyzer: &dyn AstAnalyzer,
+    engine: &WorkspaceEngine,
+    max_scan_candidates: usize,
+) -> Option<DirWalkOutcome> {
+    let repo = engine.get_tracked_or_persistent_repo(canon_dir)?;
+    repo.sync_if_needed(false);
+
+    let state = repo.read_state();
+    if !state.initialized
+        || state.has_symlinks
+        || state.catalog_truncated
+        || (repo.is_ephemeral() && !state.watcher_active)
+    {
+        return None;
+    }
+
+    let dir_rel = rel_posix_under(repo.root(), canon_dir)?;
+    // Hidden subdirectories are excluded from the default catalog; fall back to disk walk.
+    if !dir_rel.is_empty() && dir_rel.split('/').any(|seg| seg.starts_with('.')) {
+        return None;
+    }
+    let dir_prefix = if dir_rel.is_empty() {
+        String::new()
+    } else {
+        format!("{dir_rel}/")
+    };
+    let same_base_as_dir = canon_dir == base_cwd
+        || rel_posix_under(base_cwd, repo.root()).is_some_and(|r| r.is_empty());
+
+    let mut files: Vec<WalkedOutlineFile> = Vec::with_capacity(MAX_DIR_OUTLINE_FILES.min(256));
+    let mut file_count = 0usize;
+    let mut candidate_cap_hit = false;
+
+    for f in &state.files {
+        let rel_under_dir = if dir_prefix.is_empty() {
+            f.rel_posix.as_str()
+        } else if let Some(rest) = f.rel_posix.strip_prefix(&dir_prefix) {
+            rest
+        } else {
+            continue;
+        };
+        // `WalkBuilder::max_depth(Some(32))` counts direct children as depth 1 (0 slashes).
+        if rel_under_dir.bytes().filter(|&b| b == b'/').count() >= MAX_DIR_OUTLINE_DEPTH {
+            continue;
+        }
+        if is_lockfile_path(&f.abs_path) || !analyzer.is_supported_path(&f.abs_path) {
+            continue;
+        }
+        file_count += 1;
+        if file_count > max_scan_candidates {
+            candidate_cap_hit = true;
+            break;
+        }
+        let rel_display = if same_base_as_dir && dir_prefix.is_empty() {
+            f.rel_posix.clone()
+        } else if canon_dir == base_cwd {
+            rel_under_dir.to_string()
+        } else {
+            display_path_for_walked_file(base_cwd, &f.abs_path)
+        };
+        let abs_for_target = if dir_abs == canon_dir {
+            f.abs_path.clone()
+        } else {
+            dir_abs.join(rel_under_dir)
+        };
+        files.push(WalkedOutlineFile {
+            rel_display,
+            abs_path: abs_for_target,
+            canonical_path: f.abs_path.clone(),
+            fingerprint: Some(f.fingerprint),
+            ram_text: f.text.clone(),
+        });
+    }
+
+    // `state.files` is already sorted by `cmp_dfs_posix`; only re-sort if display base reordered it.
+    if !same_base_as_dir
+        && files
+            .windows(2)
+            .any(|w| cmp_dfs_posix(&w[0].rel_display, &w[1].rel_display).is_gt())
+    {
+        files.sort_unstable_by(|a, b| cmp_dfs_posix(&a.rel_display, &b.rel_display));
+    }
+
+    Some(DirWalkOutcome {
+        files,
+        candidate_cap_hit,
+        dirs_cap_hit: false,
+        timed_out: false,
+        skipped_errors: 0,
+    })
+}
+
 fn display_path_for_walked_file(base_cwd: &Path, path: &Path) -> String {
     rel_posix_under(base_cwd, path).unwrap_or_else(|| to_posix_path(&path.to_string_lossy()))
 }
 
 fn walk_supported_dir_with_candidate_cap(
     dir_abs: &Path,
+    canon_dir: &Path,
     base_cwd: &Path,
     analyzer: &dyn AstAnalyzer,
     max_scan_candidates: usize,
@@ -127,7 +244,7 @@ fn walk_supported_dir_with_candidate_cap(
         true
     });
 
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<WalkedOutlineFile> = Vec::new();
     let mut dir_count = 0usize;
     let mut file_count = 0usize;
     let mut skipped_errors = 0usize;
@@ -186,10 +303,22 @@ fn walk_supported_dir_with_candidate_cap(
         }
 
         let display_rel = display_path_for_walked_file(base_cwd, path);
-        files.push((display_rel, path.to_path_buf()));
+        // `follow_links(false)` + skipping symlinks means `canon_dir.join(rel)` is already canonical,
+        // avoiding up to 4,000 per-file `canonicalize` syscalls during directory expansion.
+        let canonical_path = path
+            .strip_prefix(dir_abs)
+            .map(|rel| canon_dir.join(rel))
+            .unwrap_or_else(|_| canonicalize_best_effort(path));
+        files.push(WalkedOutlineFile {
+            rel_display: display_rel,
+            abs_path: path.to_path_buf(),
+            canonical_path,
+            fingerprint: None,
+            ram_text: None,
+        });
     }
 
-    files.sort_unstable_by(|a, b| cmp_dfs_posix(&a.0, &b.0));
+    files.sort_unstable_by(|a, b| cmp_dfs_posix(&a.rel_display, &b.rel_display));
 
     DirWalkOutcome {
         files,
@@ -204,13 +333,15 @@ pub(crate) fn expand_outline_paths(
     raw_paths: &[String],
     base_cwd: &Path,
     analyzer: &dyn AstAnalyzer,
+    workspace_engine: Option<&WorkspaceEngine>,
 ) -> ExpandedOutlineTargets {
-    expand_outline_paths_with_caps(
+    expand_outline_paths_with_caps_and_engine(
         raw_paths,
         base_cwd,
         analyzer,
         MAX_DIR_OUTLINE_FILES,
         MAX_DIR_SCAN_CANDIDATES,
+        workspace_engine,
     )
 }
 
@@ -219,22 +350,43 @@ pub(crate) fn expand_outline_paths_with_cap(
     base_cwd: &Path,
     analyzer: &dyn AstAnalyzer,
     dir_file_cap: usize,
+    workspace_engine: Option<&WorkspaceEngine>,
 ) -> ExpandedOutlineTargets {
-    expand_outline_paths_with_caps(
+    expand_outline_paths_with_caps_and_engine(
         raw_paths,
         base_cwd,
         analyzer,
         dir_file_cap,
         MAX_DIR_SCAN_CANDIDATES,
+        workspace_engine,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn expand_outline_paths_with_caps(
     raw_paths: &[String],
     base_cwd: &Path,
     analyzer: &dyn AstAnalyzer,
     dir_file_cap: usize,
     max_scan_candidates: usize,
+) -> ExpandedOutlineTargets {
+    expand_outline_paths_with_caps_and_engine(
+        raw_paths,
+        base_cwd,
+        analyzer,
+        dir_file_cap,
+        max_scan_candidates,
+        None,
+    )
+}
+
+pub(crate) fn expand_outline_paths_with_caps_and_engine(
+    raw_paths: &[String],
+    base_cwd: &Path,
+    analyzer: &dyn AstAnalyzer,
+    dir_file_cap: usize,
+    max_scan_candidates: usize,
+    workspace_engine: Option<&WorkspaceEngine>,
 ) -> ExpandedOutlineTargets {
     let mut out = ExpandedOutlineTargets::default();
     let mut seen_canon: HashSet<String> = HashSet::new();
@@ -287,41 +439,80 @@ pub(crate) fn expand_outline_paths_with_caps(
 
         if meta.is_dir() {
             out.has_dir = true;
-            let walk = walk_supported_dir_with_candidate_cap(
-                &abs_path,
-                base_cwd,
-                analyzer,
-                max_scan_candidates,
-            );
+            let canon_dir = canonicalize_best_effort(&abs_path);
+            let walk = workspace_engine
+                .and_then(|engine| {
+                    try_walk_dir_from_workspace(
+                        &abs_path,
+                        &canon_dir,
+                        base_cwd,
+                        analyzer,
+                        engine,
+                        max_scan_candidates,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    walk_supported_dir_with_candidate_cap(
+                        &abs_path,
+                        &canon_dir,
+                        base_cwd,
+                        analyzer,
+                        max_scan_candidates,
+                    )
+                });
             hit_candidate_cap |= walk.candidate_cap_hit;
             hit_dirs_cap |= walk.dirs_cap_hit;
             hit_timeout |= walk.timed_out;
             walk_errors += walk.skipped_errors;
 
+            let single_input = raw_paths.len() == 1;
             let mut added_for_this_dir = 0usize;
             let mut omitted_for_this_dir = 0usize;
             let mut deduped_for_this_dir = 0usize;
-            for (rel_display, file_abs) in walk.files {
-                let key = canon_dedup_key(&file_abs);
-                if seen_canon.contains(&key) {
-                    deduped_for_this_dir += 1;
-                    continue;
-                }
-                if dir_files_added >= dir_file_cap {
-                    if omitted_canon.insert(key) {
+            if single_input {
+                for wf in walk.files {
+                    if dir_files_added >= dir_file_cap {
                         omitted_by_cap += 1;
+                        omitted_for_this_dir += 1;
+                        continue;
                     }
-                    omitted_for_this_dir += 1;
-                    continue;
+                    dir_files_added += 1;
+                    added_for_this_dir += 1;
+                    out.targets.push(OutlineTarget::File {
+                        abs_path: wf.abs_path,
+                        rel_display: wf.rel_display,
+                        from_dir: true,
+                        fingerprint: wf.fingerprint,
+                        ram_text: wf.ram_text,
+                        canonical_path: Some(wf.canonical_path),
+                    });
                 }
-                seen_canon.insert(key);
-                dir_files_added += 1;
-                added_for_this_dir += 1;
-                out.targets.push(OutlineTarget::File {
-                    abs_path: file_abs,
-                    rel_display,
-                    from_dir: true,
-                });
+            } else {
+                for wf in walk.files {
+                    let key = dedup_key_from_canonical(&wf.canonical_path);
+                    if seen_canon.contains(&key) {
+                        deduped_for_this_dir += 1;
+                        continue;
+                    }
+                    if dir_files_added >= dir_file_cap {
+                        if omitted_canon.insert(key) {
+                            omitted_by_cap += 1;
+                        }
+                        omitted_for_this_dir += 1;
+                        continue;
+                    }
+                    seen_canon.insert(key);
+                    dir_files_added += 1;
+                    added_for_this_dir += 1;
+                    out.targets.push(OutlineTarget::File {
+                        abs_path: wf.abs_path,
+                        rel_display: wf.rel_display,
+                        from_dir: true,
+                        fingerprint: wf.fingerprint,
+                        ram_text: wf.ram_text,
+                        canonical_path: Some(wf.canonical_path),
+                    });
+                }
             }
 
             if added_for_this_dir == 0
@@ -334,7 +525,7 @@ pub(crate) fn expand_outline_paths_with_caps(
                 out.targets.push(OutlineTarget::EmptyDir { display_path });
             }
         } else {
-            let key = canon_dedup_key(&abs_path);
+            let (canon_path, key) = canon_dedup_key(&abs_path);
             if seen_canon.insert(key.clone()) {
                 if omitted_canon.remove(&key) {
                     omitted_by_cap = omitted_by_cap.saturating_sub(1);
@@ -343,6 +534,9 @@ pub(crate) fn expand_outline_paths_with_caps(
                     abs_path,
                     rel_display: display_path,
                     from_dir: false,
+                    fingerprint: None,
+                    ram_text: None,
+                    canonical_path: Some(canon_path),
                 });
             }
         }

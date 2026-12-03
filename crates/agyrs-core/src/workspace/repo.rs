@@ -317,7 +317,7 @@ impl RepoHandle {
         before.saturating_sub(after)
     }
 
-    pub(super) fn is_ephemeral(&self) -> bool {
+    pub fn is_ephemeral(&self) -> bool {
         self.ephemeral_temp
     }
 
@@ -766,7 +766,7 @@ pub(super) fn normalize_event_path(path: &Path, root: &Path) -> PathBuf {
 /// On Windows, holding an OS `ReadDirectoryChangesW` handle on short-lived temp dirs
 /// can cause `fs.rmSync` in test harnesses to hit `EBUSY`; those directories use fast
 /// stat-diff sync instead of an open watcher handle.
-fn is_ephemeral_temp_dir(root: &Path) -> bool {
+pub(super) fn is_ephemeral_temp_dir(root: &Path) -> bool {
     let temp_root = canonicalize_best_effort(&std::env::temp_dir());
     let norm_root = canonicalize_best_effort(root);
     path_is_under_dir(&norm_root, &temp_root)

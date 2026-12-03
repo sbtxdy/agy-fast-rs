@@ -466,14 +466,37 @@ pub(super) async fn batch_load_git_blobs(
     final_out
 }
 
-/// Reads multiple worktree files in parallel via Rayon with bounded size checks.
+/// Reads multiple worktree files in parallel via Rayon with bounded size checks, reusing
+/// `WorkspaceEngine` RAM text when a freshly synced tracked repo already holds the file.
 pub(super) fn batch_load_worktree_files(
     repo_root: &Path,
     rel_paths: &[String],
+    synced_repo: Option<&agyrs_core::workspace::RepoHandle>,
 ) -> Vec<Result<Option<String>, String>> {
+    let mut ram_hits: Vec<Option<Result<Option<String>, String>>> = vec![None; rel_paths.len()];
+    if let Some(repo) = synced_repo {
+        let state = repo.read_state();
+        if state.initialized && !state.has_symlinks && !state.catalog_truncated {
+            for (i, rel) in rel_paths.iter().enumerate() {
+                if let Some(&idx) = state.path_to_idx.get(rel.as_str()) {
+                    let f = &state.files[idx];
+                    if f.fingerprint.len > MAX_AST_FILE_BYTES as u64 {
+                        ram_hits[i] = Some(Err("exceeds 2 MiB limit".to_string()));
+                    } else if let Some(ref text) = f.text {
+                        ram_hits[i] = Some(Ok(Some(text.to_string())));
+                    }
+                }
+            }
+        }
+    }
+
     rel_paths
         .par_iter()
-        .map(|rel| {
+        .zip(ram_hits.into_par_iter())
+        .map(|(rel, cached)| {
+            if let Some(res) = cached {
+                return res;
+            }
             if rel.is_empty() {
                 return Ok(None);
             }
