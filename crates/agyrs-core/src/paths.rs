@@ -473,45 +473,60 @@ pub fn is_same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Parses an RFC 8089 `file://` URI into a local filesystem path (handles Windows drive letters and `%XX`).
+/// Parses an RFC 8089 `file://` URI into a local or UNC filesystem path.
+///
+/// Handles Windows drive letters (`file:///D:/repo`, `file://localhost/D:/repo`, `file:///D:` -> `D:\`),
+/// UNC hosts (`file://server/share/dir`), Unix paths on non-Windows, and UTF-8 `%XX` decoding while
+/// stripping `#fragment`/`?query` and rejecting invalid percent sequences, NUL bytes, or encoded path separators.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    if uri.len() < 7 || !uri.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+    let prefix = uri.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
         return None;
     }
-    let rest = &uri[7..];
-    let decoded = percent_decode(rest)?;
+    let after_scheme = &uri[7..];
+    let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+
+    let slash_pos = without_query.find('/')?;
+    let host = &without_query[..slash_pos];
+    let raw_path = &without_query[slash_pos..];
+
+    let decoded_path = percent_decode(raw_path)?;
+    let is_local_host = host.is_empty() || host.eq_ignore_ascii_case("localhost");
+
     if cfg!(windows) {
-        let local_decoded = if decoded.len() >= 10
-            && decoded.as_bytes()[9] == b'/'
-            && decoded[..9].eq_ignore_ascii_case("localhost")
-        {
-            &decoded[9..]
-        } else {
-            decoded.as_str()
-        };
-        if let Some(without_slash) = local_decoded.strip_prefix('/') {
-            let b = without_slash.as_bytes();
-            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                return Some(PathBuf::from(without_slash.replace('/', "\\")));
+        if is_local_host {
+            let stripped = decoded_path.strip_prefix('/')?;
+            let bytes = stripped.as_bytes();
+            let is_windows_drive = bytes.len() >= 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes.get(2), None | Some(b'/'));
+            if is_windows_drive {
+                let mut win = stripped.replace('/', "\\");
+                if win.len() == 2 {
+                    win.push('\\');
+                }
+                return Some(PathBuf::from(win));
             }
+            return None;
         }
-        // Handle UNC file://server/share
-        if !local_decoded.starts_with('/') {
-            return Some(PathBuf::from(format!(
-                r"\\{}",
-                local_decoded.replace('/', "\\")
-            )));
+        let decoded_host = percent_decode(host)?;
+        if decoded_host.is_empty() || decoded_host.contains('\\') {
+            return None;
         }
-        Some(PathBuf::from(local_decoded.replace('/', "\\")))
+        let share_tail = decoded_path.strip_prefix('/')?;
+        if share_tail.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(format!(
+            r"\\{decoded_host}\{}",
+            share_tail.replace('/', "\\")
+        )))
+    } else if is_local_host && decoded_path.starts_with('/') {
+        Some(PathBuf::from(decoded_path))
     } else {
-        if let Some(stripped) = decoded.strip_prefix("localhost/") {
-            return Some(PathBuf::from(format!("/{stripped}")));
-        }
-        if decoded.starts_with('/') {
-            Some(PathBuf::from(decoded))
-        } else {
-            None
-        }
+        None
     }
 }
 
@@ -520,14 +535,25 @@ fn percent_decode(input: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16)?;
-            let lo = (bytes[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+        match bytes[i] {
+            0 => return None,
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)? as u8;
+                let lo = (bytes[i + 2] as char).to_digit(16)? as u8;
+                let decoded = (hi << 4) | lo;
+                if decoded == 0 || decoded == b'/' || decoded == b'\\' {
+                    return None;
+                }
+                out.push(decoded);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
         }
     }
     String::from_utf8(out).ok()

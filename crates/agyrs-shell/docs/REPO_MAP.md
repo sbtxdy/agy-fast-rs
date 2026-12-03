@@ -184,11 +184,7 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/mcp/mod.rs` | `mcp` 严格门面重导出根 |
-| `src/mcp/protocol/mod.rs` | 双向 stdio JSON-RPC 会话、并发收发与反向 `roots/list` |
-| `src/mcp/protocol/framing.rs` | 有界 NDJSON 与 Content-Length 读写，回包沿用入站帧格式 |
-| `src/mcp/protocol/inbound.rs` | 单请求与批量回包、并发请求追踪、取消和 panic 隔离 |
-| `src/mcp/protocol/dispatch.rs` | MCP 方法派发（`initialize`/`ping`/`tools/list`/`prompts/*`/`resources/*`/`tools/call`）、`notifications/cancelled` 与 `notifications/roots/list_changed` 路由及响应发送 |
+| `src/mcp/mod.rs` | `mcp` 严格门面重导出根（复导共享底座 `agyrs_core::mcp_proto`） |
 | `src/mcp/workspace.rs` | MCP `roots/list` 并行探测、自适应 TTL 缓存（基础 3 秒、客户端声明 `capabilities.roots.listChanged` 时已校验根 60 秒；回退保持 3 秒且 `list_changed` 通知立即失效）、新鲜校验标记（`freshly_verified`）、本地优先 stat 与回退告警去重 |
 | `src/mcp/workspace_roots.rs` | 在同一截止时间内收集并行目录检查并将已验证根目录发布给 IPC |
 | `src/mcp/progress.rs` | 节流 MCP `notifications/progress` 心跳实现 |

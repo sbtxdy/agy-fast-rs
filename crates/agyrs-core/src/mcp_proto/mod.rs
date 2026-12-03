@@ -1,7 +1,7 @@
-//! Minimal bidirectional NDJSON stdio JSON-RPC 2.0 transport engine for MCP.
+//! Cross-platform bidirectional NDJSON / Content-Length stdio JSON-RPC 2.0 transport engine for MCP.
 //!
-//! Supports arbitrary `AsyncBufRead` / `AsyncWrite` streams (real stdio or in-memory duplex
-//! streams in tests), concurrent per-request execution with `notifications/cancelled` routing,
+//! Shared by `agyrs-mcp`, `agyrs-shell`, and `agyrs-app`. Supports arbitrary `AsyncBufRead` /
+//! `AsyncWrite` streams, concurrent per-request execution with `notifications/cancelled` routing,
 //! reverse Server → Client RPC (`roots/list`), and Server → Client notifications
 //! (`notifications/progress`). Never writes logs to stdout.
 
@@ -9,7 +9,7 @@ mod dispatch;
 mod framing;
 mod inbound;
 
-use crate::mcp::progress::NotificationSink;
+pub use dispatch::{META_PROTOCOL_VERSION_KEY, META_SERVER_INFO_KEY};
 #[cfg(test)]
 use framing::{BoundedLine, read_bounded_line};
 use framing::{ReadFrame, WireFormat, read_frame};
@@ -27,6 +27,9 @@ use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+/// Callback emitting a single JSON-RPC notification frame (`method`, `params`).
+pub type NotificationSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// Modern MCP 2026-07-28 protocol revision supported via `server/discover` and request `_meta`.
 pub const PROTOCOL_VERSION_2026: &str = "2026-07-28";
@@ -156,10 +159,33 @@ pub struct RequestContext {
 /// Application-level MCP session handler invoked by [`PeerDriver`].
 pub trait McpHandler: Send + Sync + 'static {
     fn on_initialize(&self, client_supports_roots: bool, client_roots_list_changed: bool);
+    fn on_initialized(&self) {}
     fn on_roots_list_changed(&self);
     fn on_protocol_era(&self, _modern_2026: bool) {}
     fn is_modern_2026(&self) -> bool {
         false
+    }
+    fn require_initialize_object_params(&self) -> bool {
+        true
+    }
+    fn supports_2026_on_initialize(&self) -> bool {
+        true
+    }
+    fn initialize_capabilities(&self) -> Value {
+        json!({
+            "tools": { "listChanged": false },
+            "prompts": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+        })
+    }
+    fn discover_capabilities(&self) -> Value {
+        self.initialize_capabilities()
+    }
+    fn list_resources_cache(&self) -> Option<(u64, &'static str)> {
+        Some((0, "private"))
+    }
+    fn is_public_resource(&self, uri: &str) -> bool {
+        uri.starts_with("skill://")
     }
     fn list_tools(&self) -> Vec<Value>;
     fn list_tools_raw_json(&self) -> Option<&str> {
@@ -170,7 +196,10 @@ pub trait McpHandler: Send + Sync + 'static {
         false
     }
     fn server_name(&self) -> &'static str {
-        crate::shared::PACKAGE_NAME
+        "agyrs"
+    }
+    fn server_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
     }
     fn prepare_arguments(&self, _name: &str, arguments: Value) -> Result<Value, RpcError> {
         match arguments {
@@ -181,11 +210,15 @@ pub trait McpHandler: Send + Sync + 'static {
             )),
         }
     }
-    fn instructions(&self) -> Cow<'_, str> {
-        Cow::Borrowed(crate::shared::tools::INSTRUCTIONS)
+    fn instructions(&self) -> Option<Cow<'_, str>> {
+        None
     }
-    fn list_prompts(&self) -> Value;
-    fn get_prompt(&self, name: &str) -> Result<Value, RpcError>;
+    fn list_prompts(&self) -> Value {
+        json!({ "prompts": [] })
+    }
+    fn get_prompt(&self, name: &str) -> Result<Value, RpcError> {
+        Err(RpcError::invalid_params(format!("Prompt {name} not found")))
+    }
     fn list_resources(&self) -> Value {
         json!({ "resources": [] })
     }

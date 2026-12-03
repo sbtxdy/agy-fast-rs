@@ -6,41 +6,14 @@
 //! not possible), and downstream exact verification preserves 100% accuracy.
 
 use rayon::prelude::*;
+use regex_syntax::hir::{Class, Hir, HirKind};
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
 /// Maximum number of unique trigrams indexed per single file. Files exceeding this
 /// (e.g. giant minified bundles with high entropy) are recorded in `overflow_files`
 /// and always included in candidate sets so pruning remains 100% sound.
 const MAX_TRIGRAMS_PER_FILE: usize = 40_000;
 const POSTING_SHARDS: usize = 16;
-
-/// Fast non-cryptographic hasher for internal `u32` trigram/file-id maps (zero SipHash overhead).
-#[derive(Default)]
-struct FastU32Hasher(u64);
-
-impl Hasher for FastU32Hasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = u64::from(i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-type FastU32Map<V> = HashMap<u32, V, BuildHasherDefault<FastU32Hasher>>;
 
 /// Result of querying the trigram index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +27,8 @@ pub enum TrigramQueryResult {
 /// Incremental 3-byte trigram inverted index sharded across 16 buckets for parallel bulk builds.
 #[derive(Debug)]
 pub struct TrigramIndex {
-    shards: Vec<FastU32Map<Vec<u32>>>,
-    file_trigrams: FastU32Map<Vec<u32>>,
+    shards: Vec<HashMap<u32, Vec<u32>>>,
+    file_trigrams: HashMap<u32, Vec<u32>>,
     /// Files skipped from posting lists due to high trigram cardinality or partial indexing.
     overflow_files: Vec<u32>,
 }
@@ -63,8 +36,8 @@ pub struct TrigramIndex {
 impl Default for TrigramIndex {
     fn default() -> Self {
         Self {
-            shards: (0..POSTING_SHARDS).map(|_| FastU32Map::default()).collect(),
-            file_trigrams: FastU32Map::default(),
+            shards: (0..POSTING_SHARDS).map(|_| HashMap::new()).collect(),
+            file_trigrams: HashMap::new(),
             overflow_files: Vec::new(),
         }
     }
@@ -123,12 +96,11 @@ impl TrigramIndex {
         }
         overflow_files.dedup();
 
-        // Build all 16 posting shards in parallel with zero lock contention and zero SipHash cost.
-        let shards: Vec<FastU32Map<Vec<u32>>> = (0..POSTING_SHARDS)
+        // Build all 16 posting shards in parallel with zero lock contention.
+        let shards: Vec<HashMap<u32, Vec<u32>>> = (0..POSTING_SHARDS)
             .into_par_iter()
             .map(|shard_idx| {
-                let mut map: FastU32Map<Vec<u32>> =
-                    FastU32Map::with_capacity_and_hasher(4_096, BuildHasherDefault::default());
+                let mut map: HashMap<u32, Vec<u32>> = HashMap::with_capacity(4_096);
                 for (file_id, tris) in &indexed {
                     for &tri in tris {
                         if ((tri as usize) & (POSTING_SHARDS - 1)) != shard_idx {
@@ -144,8 +116,7 @@ impl TrigramIndex {
             })
             .collect();
 
-        let mut file_trigrams: FastU32Map<Vec<u32>> =
-            FastU32Map::with_capacity_and_hasher(indexed.len(), BuildHasherDefault::default());
+        let mut file_trigrams: HashMap<u32, Vec<u32>> = HashMap::with_capacity(indexed.len());
         for (file_id, tris) in indexed {
             file_trigrams.insert(file_id, tris);
         }
@@ -390,30 +361,31 @@ fn merge_sorted_in_place(dst: &mut Vec<u32>, src: &[u32]) {
 }
 
 /// Conservatively extracts guaranteed mandatory literal byte runs (>= 3 bytes) for each
-/// top-level alternation branch of `pattern`. Returns `None` if any branch cannot be
-/// soundly constrained (e.g. empty/short branch, optional quantifier on the only run,
-/// or non-ASCII under case-insensitive flags).
+/// top-level alternation branch of `pattern` via `regex_syntax::Hir`. Returns `None` if any
+/// branch cannot be soundly constrained.
 fn extract_sound_regex_literal_branches(
     pattern: &str,
     case_sensitive: bool,
 ) -> Option<Vec<Vec<Vec<u8>>>> {
-    let bytes = pattern.as_bytes();
-    // Bail out on inline flags that could enable Unicode case folding or free-spacing (`(?x)`).
-    if bytes.windows(2).any(|w| w == b"(?") {
-        // Allow simple non-capturing `(?:...)`; bail on other inline flags like `(?i)`, `(?x)`.
-        let mut idx = 0usize;
-        while idx + 2 < bytes.len() {
-            if bytes[idx] == b'(' && bytes[idx + 1] == b'?' && bytes[idx + 2] != b':' {
-                return None;
-            }
-            idx += 1;
-        }
+    let hir = regex_syntax::ParserBuilder::new()
+        .case_insensitive(!case_sensitive)
+        .build()
+        .parse(pattern)
+        .ok()?;
+    let mut root = &hir;
+    while let HirKind::Capture(cap) = root.kind() {
+        root = &cap.sub;
     }
-
-    let top_branches = split_top_level_alternations(bytes)?;
+    let top_branches: &[Hir] = match root.kind() {
+        HirKind::Alternation(branches) => branches.as_slice(),
+        _ => std::slice::from_ref(root),
+    };
     let mut all_branches = Vec::with_capacity(top_branches.len());
     for branch in top_branches {
-        let runs = extract_mandatory_runs(branch, case_sensitive)?;
+        let mut cur = Vec::new();
+        let mut runs = Vec::new();
+        collect_hir_mandatory_runs(branch, &mut cur, &mut runs, case_sensitive);
+        flush_run(&mut cur, &mut runs);
         if runs.is_empty() {
             return None;
         }
@@ -422,344 +394,110 @@ fn extract_sound_regex_literal_branches(
     Some(all_branches)
 }
 
-/// Advances past a regex escape starting at `bytes[start] == b'\\'`.
-/// Handles multi-byte hex/unicode/property escapes (`\xNN`, `\x{...}`, `\uNNNN`, `\u{...}`,
-/// `\UNNNNNNNN`, `\U{...}`, `\pL`, `\p{...}`, `\PL`, `\P{...}`). Returns `None` on
-/// malformed escapes or `\Q...\E` literal-quote blocks so callers fall back to `All`.
-fn skip_regex_escape(bytes: &[u8], start: usize) -> Option<usize> {
-    let esc = *bytes.get(start + 1)?;
-    match esc {
-        b'x' => {
-            if bytes.get(start + 2) == Some(&b'{') {
-                skip_braced_escape(bytes, start + 2)
-            } else if start + 4 <= bytes.len()
-                && bytes[start + 2].is_ascii_hexdigit()
-                && bytes[start + 3].is_ascii_hexdigit()
-            {
-                Some(start + 4)
-            } else {
-                None
-            }
-        }
-        b'u' => {
-            if bytes.get(start + 2) == Some(&b'{') {
-                skip_braced_escape(bytes, start + 2)
-            } else if start + 6 <= bytes.len()
-                && bytes[start + 2..start + 6]
-                    .iter()
-                    .all(u8::is_ascii_hexdigit)
-            {
-                Some(start + 6)
-            } else {
-                None
-            }
-        }
-        b'U' => {
-            if bytes.get(start + 2) == Some(&b'{') {
-                skip_braced_escape(bytes, start + 2)
-            } else if start + 10 <= bytes.len()
-                && bytes[start + 2..start + 10]
-                    .iter()
-                    .all(u8::is_ascii_hexdigit)
-            {
-                Some(start + 10)
-            } else {
-                None
-            }
-        }
-        b'p' | b'P' => {
-            if bytes.get(start + 2) == Some(&b'{') {
-                skip_braced_escape(bytes, start + 2)
-            } else {
-                let prop = *bytes.get(start + 2)?;
-                if prop.is_ascii_alphabetic() {
-                    Some(start + 3)
-                } else {
-                    None
-                }
-            }
-        }
-        b'Q' | b'0'..=b'7' => None,
-        _ => {
-            let next = start + 1 + utf8_char_len(esc);
-            (next <= bytes.len()).then_some(next)
-        }
+fn flush_run(cur: &mut Vec<u8>, runs: &mut Vec<Vec<u8>>) {
+    if cur.len() >= 3 {
+        runs.push(std::mem::take(cur));
+    } else {
+        cur.clear();
     }
 }
 
-fn skip_braced_escape(bytes: &[u8], open_brace: usize) -> Option<usize> {
-    let mut j = open_brace + 1;
-    while j < bytes.len() {
-        if bytes[j] == b'}' {
-            return Some(j + 1);
-        }
-        j += 1;
-    }
-    None
-}
-
-/// Advances past a regex character class starting at `bytes[start] == b'['`, honoring
-/// Rust `regex-syntax` nesting (`[a-z&&[^c]]`), POSIX classes (`[[:alpha:]]`), leading
-/// literal `]` (`[]a]`, `[^]a]`), and escapes inside classes.
-fn skip_char_class(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    let mut depth = 1usize;
-    if bytes.get(i) == Some(&b'^') {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b']') {
-        i += 1;
-    }
-    while i < bytes.len() && depth > 0 {
-        match bytes[i] {
-            b'\\' => {
-                i = skip_regex_escape(bytes, i)?;
+/// Returns `Some(ascii_lower)` when `cls` matches only a single ASCII byte (optionally with its
+/// ASCII case twin and the two Unicode codepoints `U+017F`/`U+212A` that fold to ASCII `s`/`k`,
+/// whose files are already kept in `overflow_files`).
+fn single_ascii_folded_byte(cls: &Class) -> Option<u8> {
+    let mut base: Option<u8> = None;
+    let mut accept_ascii = |b: u8| -> bool {
+        let lower = b.to_ascii_lowercase();
+        match base {
+            Some(prev) => prev == lower,
+            None => {
+                base = Some(lower);
+                true
             }
-            b'[' => {
-                if bytes.get(i + 1) == Some(&b':') {
-                    let mut j = i + 2;
-                    while j + 1 < bytes.len() && !(bytes[j] == b':' && bytes[j + 1] == b']') {
-                        j += 1;
-                    }
-                    if j + 1 >= bytes.len() {
-                        return None;
-                    }
-                    i = j + 2;
-                } else {
-                    depth += 1;
-                    i += 1;
-                    if bytes.get(i) == Some(&b'^') {
-                        i += 1;
-                    }
-                    if bytes.get(i) == Some(&b']') {
-                        i += 1;
-                    }
-                }
-            }
-            b']' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    (depth == 0).then_some(i)
-}
-
-fn split_top_level_alternations(bytes: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut branches = Vec::new();
-    let mut start = 0usize;
-    let mut paren_depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                i = skip_regex_escape(bytes, i)?;
-                continue;
-            }
-            b'[' => {
-                i = skip_char_class(bytes, i)?;
-                continue;
-            }
-            b'(' => {
-                paren_depth += 1;
-            }
-            b')' => {
-                paren_depth = paren_depth.checked_sub(1)?;
-            }
-            b'|' if paren_depth == 0 => {
-                branches.push(&bytes[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if paren_depth != 0 {
-        return None;
-    }
-    branches.push(&bytes[start..]);
-    Some(branches)
-}
-
-fn is_zero_allowing_quantifier(bytes: &[u8], pos: usize) -> bool {
-    match bytes.get(pos).copied() {
-        Some(b'?' | b'*') => true,
-        Some(b'{') => {
-            // `{0}` or `{0,N}` or `{,N}` allows zero occurrences.
-            matches!(bytes.get(pos + 1).copied(), Some(b'0' | b','))
-        }
-        _ => false,
-    }
-}
-
-fn skip_quantifier(bytes: &[u8], pos: usize) -> usize {
-    match bytes.get(pos).copied() {
-        Some(b'?' | b'*' | b'+') => {
-            if bytes.get(pos + 1) == Some(&b'?') {
-                pos + 2
-            } else {
-                pos + 1
-            }
-        }
-        Some(b'{') => {
-            let mut j = pos + 1;
-            while j < bytes.len() && bytes[j] != b'}' {
-                j += 1;
-            }
-            if j < bytes.len() {
-                let end = j + 1;
-                if bytes.get(end) == Some(&b'?') {
-                    end + 1
-                } else {
-                    end
-                }
-            } else {
-                pos + 1
-            }
-        }
-        _ => pos,
-    }
-}
-
-fn extract_mandatory_runs(branch: &[u8], case_sensitive: bool) -> Option<Vec<Vec<u8>>> {
-    let mut runs: Vec<Vec<u8>> = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
-    let mut i = 0usize;
-
-    let flush = |cur: &mut Vec<u8>, runs: &mut Vec<Vec<u8>>| {
-        if cur.len() >= 3 {
-            runs.push(std::mem::take(cur));
-        } else {
-            cur.clear();
         }
     };
+    match cls {
+        Class::Unicode(u) => {
+            let mut extra_k = false;
+            let mut extra_s = false;
+            for r in u.iter() {
+                if r.start() != r.end() {
+                    return None;
+                }
+                let ch = r.start();
+                if ch.is_ascii() {
+                    if !accept_ascii(ch as u8) {
+                        return None;
+                    }
+                } else if ch == '\u{212A}' {
+                    extra_k = true;
+                } else if ch == '\u{017F}' {
+                    extra_s = true;
+                } else {
+                    return None;
+                }
+            }
+            let b = base?;
+            if (extra_k && b != b'k') || (extra_s && b != b's') {
+                return None;
+            }
+            Some(b)
+        }
+        Class::Bytes(bs) => {
+            for r in bs.iter() {
+                if r.start() != r.end() || !r.start().is_ascii() || !accept_ascii(r.start()) {
+                    return None;
+                }
+            }
+            base
+        }
+    }
+}
 
-    while i < branch.len() {
-        let b = branch[i];
-        match b {
-            b'\\' => {
-                let esc = *branch.get(i + 1)?;
-                let next_pos = skip_regex_escape(branch, i)?;
-                // Escaped punctuation/metacharacters are literal bytes; character-class
-                // and multi-byte escapes (\d, \w, \s, \b, \p, \x, \u, \U) break the run.
-                let literal_byte = match esc {
-                    b'.' | b'+' | b'*' | b'?' | b'^' | b'$' | b'(' | b')' | b'[' | b']' | b'{'
-                    | b'}' | b'|' | b'\\' | b'/' | b'-' | b':' | b'_' => Some(esc),
-                    _ => None,
-                };
-                if let Some(lit) = literal_byte {
-                    if is_zero_allowing_quantifier(branch, next_pos) {
-                        flush(&mut cur, &mut runs);
-                        i = skip_quantifier(branch, next_pos);
-                    } else if matches!(branch.get(next_pos), Some(b'+' | b'{')) {
-                        cur.push(lit);
-                        flush(&mut cur, &mut runs);
-                        i = skip_quantifier(branch, next_pos);
-                    } else {
-                        cur.push(lit);
-                        i = next_pos;
-                    }
-                } else {
-                    flush(&mut cur, &mut runs);
-                    i = skip_quantifier(branch, next_pos);
-                }
+fn collect_hir_mandatory_runs(
+    hir: &Hir,
+    cur: &mut Vec<u8>,
+    runs: &mut Vec<Vec<u8>>,
+    case_sensitive: bool,
+) {
+    match hir.kind() {
+        HirKind::Empty => {}
+        HirKind::Literal(lit) => {
+            if case_sensitive || lit.0.is_ascii() {
+                cur.extend_from_slice(&lit.0);
+            } else {
+                flush_run(cur, runs);
             }
-            b'[' => {
-                flush(&mut cur, &mut runs);
-                let after_class = skip_char_class(branch, i)?;
-                i = skip_quantifier(branch, after_class);
+        }
+        HirKind::Class(cls) => {
+            if let Some(b) = single_ascii_folded_byte(cls) {
+                cur.push(b);
+            } else {
+                flush_run(cur, runs);
             }
-            b'(' => {
-                flush(&mut cur, &mut runs);
-                let mut depth = 1usize;
-                let group_start = i;
-                i += 1;
-                while i < branch.len() && depth > 0 {
-                    match branch[i] {
-                        b'\\' => {
-                            i = skip_regex_escape(branch, i)?;
-                            continue;
-                        }
-                        b'[' => {
-                            i = skip_char_class(branch, i)?;
-                            continue;
-                        }
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                if depth != 0 {
-                    return None;
-                }
-                let group_end = i;
-                let optional_group = is_zero_allowing_quantifier(branch, group_end);
-                // If this is a mandatory non-alternating group like `(?:foo)` or `(foo)`,
-                // we can safely harvest guaranteed runs from inside it.
-                if !optional_group && group_end > group_start + 2 {
-                    let mut inner_start = group_start + 1;
-                    if branch.get(inner_start..inner_start + 2) == Some(b"?:") {
-                        inner_start += 2;
-                    }
-                    let inner = &branch[inner_start..group_end - 1];
-                    if let Some(sub_branches) = split_top_level_alternations(inner)
-                        && sub_branches.len() == 1
-                        && let Some(sub_runs) =
-                            extract_mandatory_runs(sub_branches[0], case_sensitive)
-                    {
-                        runs.extend(sub_runs);
-                    }
-                }
-                i = skip_quantifier(branch, group_end);
+        }
+        HirKind::Capture(cap) => {
+            collect_hir_mandatory_runs(&cap.sub, cur, runs, case_sensitive);
+        }
+        HirKind::Concat(subs) => {
+            for sub in subs {
+                collect_hir_mandatory_runs(sub, cur, runs, case_sensitive);
             }
-            b'.' | b'^' | b'$' | b'|' | b')' => {
-                flush(&mut cur, &mut runs);
-                i = skip_quantifier(branch, i + 1);
-            }
-            b'?' | b'*' | b'+' | b'{' => {
-                // Standalone quantifier should already have been consumed by its atom.
-                flush(&mut cur, &mut runs);
-                i = skip_quantifier(branch, i);
-            }
-            _ => {
-                // Multi-byte UTF-8 sequence: handle as a whole char so quantifiers attach to the full char.
-                let char_len = utf8_char_len(b);
-                let next_pos = (i + char_len).min(branch.len());
-                if !case_sensitive && b >= 0x80 {
-                    return None;
-                }
-                if is_zero_allowing_quantifier(branch, next_pos) {
-                    flush(&mut cur, &mut runs);
-                    i = skip_quantifier(branch, next_pos);
-                } else if matches!(branch.get(next_pos), Some(b'+' | b'{')) {
-                    cur.extend_from_slice(&branch[i..next_pos]);
-                    flush(&mut cur, &mut runs);
-                    i = skip_quantifier(branch, next_pos);
-                } else {
-                    cur.extend_from_slice(&branch[i..next_pos]);
-                    i = next_pos;
+        }
+        HirKind::Repetition(rep) => {
+            if rep.min == 0 {
+                flush_run(cur, runs);
+            } else {
+                collect_hir_mandatory_runs(&rep.sub, cur, runs, case_sensitive);
+                if rep.min != 1 || rep.max != Some(1) {
+                    flush_run(cur, runs);
                 }
             }
         }
-    }
-    flush(&mut cur, &mut runs);
-    Some(runs)
-}
-
-#[inline]
-fn utf8_char_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first < 0xE0 {
-        2
-    } else if first < 0xF0 {
-        3
-    } else {
-        4
+        HirKind::Look(_) | HirKind::Alternation(_) => {
+            flush_run(cur, runs);
+        }
     }
 }
 

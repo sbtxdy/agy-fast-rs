@@ -152,7 +152,7 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 - **网络路径免缓存**：`detect_bash_with_snapshot` 与 `detect_native_with_snapshot` 使用 `!is_network_path(...)` 判定可缓存的本地可执行文件路径，避免缓存易断连的网络共享路径。
 - **`WindowsApps` Python 别名与超时区分**：`detect_native_with_snapshot`（`src/env/detect/native.rs`）先排除 `WindowsApps` 查找常规 `python.exe`，未命中时再逐个调用 `inspect_windowsapps_python_alias` 静态解析重解析点（避免触发微软商店弹窗）；遍历前后均检查 `deadline` 置位 `timed_out = true`，确保预算耗尽时准确返回 `DetectError::Timeout`（`PYTHON_DETECTION_TIMEOUT`）而非误报 `DetectError::NotFound`。
 
-### 3.6 MCP 帧大小上限（`src/mcp/protocol/mod.rs`）
+### 3.6 MCP 帧大小上限（`agyrs-core/src/mcp_proto/mod.rs`）
 
 - 单条入站 NDJSON 帧硬上限为 `MAX_MCP_FRAME_BYTES = 16 * 1024 * 1024`（16 MiB，与 `MAX_CLI_REQUEST_BYTES` 一致）。
 - 读循环必须使用 `read_bounded_line`（不可退回无界 `AsyncBufReadExt::read_line`）：超限帧立即清空 `buf` 并持续消耗字节直到 `\n`，返回 `BoundedLine::TooLarge`（回发 JSON-RPC `-32600` 错误），下一行自动无缝恢复解析。

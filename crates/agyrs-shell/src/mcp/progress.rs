@@ -2,13 +2,11 @@
 
 use crate::exec::Heartbeat;
 use crate::shared::limits::MIN_HEARTBEAT_INTERVAL_MS;
+use agyrs_core::mcp_proto::NotificationSink;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-
-/// Callback emitting a single JSON-RPC notification frame (`method`, `params`).
-pub type NotificationSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 struct HeartbeatState {
     counter: u64,
@@ -134,6 +132,7 @@ fn map_phase_label(phase: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn accepts_string_and_number_tokens_only() {

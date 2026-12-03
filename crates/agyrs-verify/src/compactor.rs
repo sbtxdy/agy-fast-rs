@@ -385,17 +385,7 @@ pub fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String 
     }
 }
 
-pub fn describe_fatal_exit_code(exit_code: Option<i32>) -> Option<&'static str> {
-    match exit_code {
-        Some(137) => Some("exit 137 / SIGKILL - possible OOM"),
-        Some(139) => Some("exit 139 / SIGSEGV - segmentation fault"),
-        Some(134) => Some("exit 134 / SIGABRT - process aborted"),
-        Some(-1073741819) => Some("exit 0xC0000005 / STATUS_ACCESS_VIOLATION"),
-        Some(-1073741571) => Some("exit 0xC00000FD / STATUS_STACK_OVERFLOW"),
-        Some(-1073740791) => Some("exit 0xC0000409 / STATUS_STACK_BUFFER_OVERRUN"),
-        _ => None,
-    }
-}
+pub use agyrs_core::process::describe_fatal_exit_code;
 
 pub fn format_exit_failure_label(exit_code: Option<i32>) -> String {
     if let Some(fatal) = describe_fatal_exit_code(exit_code) {

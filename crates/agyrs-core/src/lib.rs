@@ -7,6 +7,7 @@ pub mod git;
 pub mod lang;
 pub mod lex;
 pub mod limits;
+pub mod mcp_proto;
 pub mod paths;
 pub mod process;
 pub mod rayon_bridge;

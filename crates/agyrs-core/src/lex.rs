@@ -40,23 +40,6 @@ pub fn lang_has_angle_generics(lang: Option<FileLang>) -> bool {
     )
 }
 
-/// Skips a single- or multi-character quoted literal starting at `bytes[start] == quote`,
-/// honoring `\` escapes. Returns the byte index immediately after the closing quote (or `bytes.len()`).
-pub fn skip_quoted_bytes(bytes: &[u8], start: usize, quote: u8) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
 /// Matches a char literal (`'a'`, `''`, `'\n'`, `'\''`, `'\x7f'`, `'\u{1234}'`, `'\u0041'`,
 /// `'\U00000041'`, `'\0'`) at UTF-8 byte index `i` in `s`, returning the byte index immediately
 /// after the closing `'`. Never mistakes a Rust lifetime `'a` for a char literal.

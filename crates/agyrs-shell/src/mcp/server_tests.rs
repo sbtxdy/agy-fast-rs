@@ -1,7 +1,7 @@
 use super::*;
 use crate::jobs::{AuditTarget, JobRegistry, RegistryLimits};
-use crate::mcp::protocol::create_peer;
 use crate::shared::tools::TOOL_NAMES;
+use agyrs_core::mcp_proto::create_peer;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
 struct TestClient {
@@ -1206,7 +1206,7 @@ async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_er
 
 #[tokio::test]
 async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
-    use crate::mcp::protocol::{
+    use agyrs_core::mcp_proto::{
         DEFAULT_CACHE_TTL_MS, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION_2026,
     };
 

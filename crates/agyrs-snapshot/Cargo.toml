@@ -13,9 +13,6 @@ workspace = true
 
 [dependencies]
 agyrs-core.workspace = true
-gix-hash.workspace = true
-gix-object.workspace = true
-gix-odb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

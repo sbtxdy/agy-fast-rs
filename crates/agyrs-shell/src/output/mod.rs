@@ -38,21 +38,7 @@ pub use spill::{
 pub(crate) use window_read::ansi_state_at_with_fallback;
 pub use window_read::{ansi_state_at, preview_head_and_tail, read_retained_tail_text, read_window};
 
-/// Human-readable description for well-known fatal POSIX / Windows crash exit codes.
-pub fn describe_fatal_exit_code(exit_code: Option<i32>) -> Option<&'static str> {
-    match exit_code {
-        Some(137) => Some("exit 137 / SIGKILL - possible OOM"),
-        Some(139) => Some("exit 139 / SIGSEGV - segmentation fault"),
-        Some(134) => Some("exit 134 / SIGABRT - process aborted"),
-        Some(-1073741819) => Some("exit 0xC0000005 / STATUS_ACCESS_VIOLATION"),
-        Some(-1073741571) => Some("exit 0xC00000FD / STATUS_STACK_OVERFLOW"),
-        Some(-1073740791) => Some("exit 0xC0000409 / STATUS_STACK_BUFFER_OVERRUN"),
-        Some(-1073741502) => {
-            Some("exit 0xC0000142 / STATUS_DLL_INIT_FAILED - DLL or MSYS initialization failed")
-        }
-        _ => None,
-    }
-}
+pub use agyrs_core::process::describe_fatal_exit_code;
 
 #[cfg(test)]
 mod tests {

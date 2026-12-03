@@ -56,6 +56,20 @@ fn estimate_file_index_bytes(text_len: usize, trigram_count: Option<usize>) -> u
     text_len.saturating_add(tri_est)
 }
 
+type LoadTarget = (usize, PathBuf, String, u64);
+
+fn load_targets_on_sync_pool(targets: Vec<LoadTarget>) -> Vec<(usize, LoadedFileContent)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    run_on_sync_pool(move || {
+        targets
+            .par_iter()
+            .map(|(idx, abs, rel, len)| (*idx, read_and_decode_for_index(abs, rel, *len)))
+            .collect()
+    })
+}
+
 enum TrigramPlan {
     None,
     Built(TrigramIndex),
@@ -215,18 +229,7 @@ impl RepoHandle {
                         )
                     })
                     .collect();
-                let loaded: Vec<(usize, LoadedFileContent)> = if load_targets.is_empty() {
-                    Vec::new()
-                } else {
-                    run_on_sync_pool(move || {
-                        load_targets
-                            .par_iter()
-                            .map(|(idx, abs, rel, len)| {
-                                (*idx, read_and_decode_for_index(abs, rel, *len))
-                            })
-                            .collect()
-                    })
-                };
+                let loaded = load_targets_on_sync_pool(load_targets);
 
                 let mut fresh_tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::new();
                 for (idx, item) in loaded {
@@ -394,35 +397,29 @@ impl RepoHandle {
     /// Performs all disk reads and `TrigramIndex::build_from_files` outside `state.write()`,
     /// then commits texts, `content_bytes`, flags, and `trigrams` atomically in one write lock.
     pub(super) fn populate_content_and_trigrams(&self) {
-        let targets: Vec<(usize, u32, PathBuf, String, u64)> = {
+        let (targets, ids_by_idx): (Vec<LoadTarget>, Vec<u32>) = {
             let state = self.state.read();
             if state.content_loaded || state.content_partial {
                 return;
             }
-            state
+            let targets = state
                 .files
                 .iter()
                 .enumerate()
                 .map(|(idx, f)| {
                     (
                         idx,
-                        f.id,
                         f.abs_path.clone(),
                         f.rel_posix.clone(),
                         f.fingerprint.len,
                     )
                 })
-                .collect()
+                .collect();
+            let ids = state.files.iter().map(|f| f.id).collect();
+            (targets, ids)
         };
 
-        let loaded: Vec<(usize, u32, LoadedFileContent)> = run_on_sync_pool(move || {
-            targets
-                .par_iter()
-                .map(|(idx, id, abs, rel, len)| {
-                    (*idx, *id, read_and_decode_for_index(abs, rel, *len))
-                })
-                .collect()
-        });
+        let loaded = load_targets_on_sync_pool(targets);
 
         let mut total_bytes = 0usize;
         let mut estimated_budget_bytes = 0usize;
@@ -431,7 +428,8 @@ impl RepoHandle {
             Vec::with_capacity(loaded.len());
         let mut tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(loaded.len());
 
-        for (idx, id, item) in loaded {
+        for (idx, item) in loaded {
+            let id = ids_by_idx[idx];
             if item.decode_kind == IndexedDecodeKind::Unreadable {
                 if !partial {
                     loaded_updates.push((idx, id, IndexedDecodeKind::Unreadable, None));
@@ -475,7 +473,7 @@ impl RepoHandle {
 
         let mut state = self.state.write();
         if partial {
-            state.clear_content_for_partial();
+            state.clear_content(true);
             return;
         }
         let mut applied_bytes = 0usize;

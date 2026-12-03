@@ -236,7 +236,7 @@ impl WorkspaceEngine {
                 .filter_map(|(root, handle)| {
                     let hits: Vec<PathBuf> = canon_paths
                         .iter()
-                        .filter(|p| path_is_under_root(p, root))
+                        .filter(|p| repo::path_is_under_dir(p, root))
                         .cloned()
                         .collect();
                     if hits.is_empty() {
@@ -301,22 +301,11 @@ impl WorkspaceEngine {
         let repos = self.registry.repos.read();
         repos
             .iter()
-            .filter(|(root, handle)| !handle.is_root_removed() && path_is_under_root(canon, root))
+            .filter(|(root, handle)| {
+                !handle.is_root_removed() && repo::path_is_under_dir(canon, root)
+            })
             .max_by_key(|(root, _)| root.as_os_str().len())
             .map(|(_, handle)| Arc::clone(handle))
-    }
-}
-
-fn path_is_under_root(path: &Path, root: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let p = path.to_string_lossy().to_ascii_lowercase();
-        let r = root.to_string_lossy().to_ascii_lowercase();
-        p == r || p.starts_with(&format!("{r}\\")) || p.starts_with(&format!("{r}/"))
-    }
-    #[cfg(not(windows))]
-    {
-        path.starts_with(root)
     }
 }
 

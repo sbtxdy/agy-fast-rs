@@ -141,8 +141,8 @@ impl RepoState {
         None
     }
 
-    /// Releases all in-memory file contents and trigrams when the repository exceeds its budget.
-    pub(super) fn clear_content_for_partial(&mut self) {
+    /// Releases all in-memory file contents and trigrams.
+    pub(super) fn clear_content(&mut self, mark_partial: bool) {
         for f in &mut self.files {
             f.text = None;
             f.decode_kind = IndexedDecodeKind::Unloaded;
@@ -150,7 +150,7 @@ impl RepoState {
         self.content_bytes = 0;
         self.trigrams = None;
         self.content_loaded = false;
-        self.content_partial = true;
+        self.content_partial = mark_partial;
     }
 
     pub(super) fn rebuild_lookups(&mut self) {
@@ -315,14 +315,7 @@ impl RepoHandle {
             return 0;
         }
         let before = state.approx_memory_bytes();
-        for f in &mut state.files {
-            f.text = None;
-            f.decode_kind = IndexedDecodeKind::Unloaded;
-        }
-        state.trigrams = None;
-        state.content_bytes = 0;
-        state.content_loaded = false;
-        state.content_partial = false;
+        state.clear_content(false);
         let after = state.approx_memory_bytes();
         before.saturating_sub(after)
     }
@@ -694,14 +687,32 @@ pub(super) fn handle_notify_event(
 }
 
 pub(super) fn abs_lookup_key(path: &Path) -> PathBuf {
-    let lex = normalize_lexical(&strip_windows_verbatim(path.to_path_buf()));
+    platform_path_key(normalize_lexical(&strip_windows_verbatim(
+        path.to_path_buf(),
+    )))
+}
+
+pub(super) fn platform_path_key(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        PathBuf::from(crate::paths::to_posix_path(&lex.to_string_lossy()).to_ascii_lowercase())
+        PathBuf::from(crate::paths::to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
     }
     #[cfg(not(windows))]
     {
-        lex
+        path
+    }
+}
+
+pub(super) fn path_is_under_dir(path: &Path, dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p = path.to_string_lossy().to_ascii_lowercase();
+        let d = dir.to_string_lossy().to_ascii_lowercase();
+        p == d || p.starts_with(&format!("{d}\\")) || p.starts_with(&format!("{d}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(dir)
     }
 }
 
@@ -720,16 +731,7 @@ pub(super) fn normalize_event_path(path: &Path, root: &Path) -> PathBuf {
 fn is_ephemeral_temp_dir(root: &Path) -> bool {
     let temp_root = canonicalize_best_effort(&std::env::temp_dir());
     let norm_root = canonicalize_best_effort(root);
-    #[cfg(windows)]
-    {
-        let r = norm_root.to_string_lossy().to_ascii_lowercase();
-        let t = temp_root.to_string_lossy().to_ascii_lowercase();
-        r == t || r.starts_with(&format!("{t}\\")) || r.starts_with(&format!("{t}/"))
-    }
-    #[cfg(not(windows))]
-    {
-        norm_root.starts_with(&temp_root)
-    }
+    path_is_under_dir(&norm_root, &temp_root)
 }
 
 pub fn is_agy_transient_file(name: &str) -> bool {

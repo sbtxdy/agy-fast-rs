@@ -1,4 +1,5 @@
-//! Bounded NDJSON and Content-Length framing for the same bidirectional peer.
+//! Bounded NDJSON and Content-Length framing for the bidirectional MCP JSON-RPC 2.0 peer.
+
 use super::RpcError;
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
@@ -128,7 +129,7 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
                 BoundedLine::Line
             });
         }
-        let (take, found_nl) = match memchr::memchr(b'\n', avail) {
+        let (take, found_nl) = match avail.iter().position(|&b| b == b'\n') {
             Some(idx) => (idx + 1, true),
             None => (avail.len(), false),
         };

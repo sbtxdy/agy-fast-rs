@@ -5,7 +5,6 @@ use crate::diag::{DiagnosticsTracker, DoctorQuery, build_pid_summary, server_ide
 use crate::exec::Heartbeat;
 use crate::jobs::{JobRegistry, ReadJobRequest, RegistryLimits};
 use crate::mcp::progress::McpHeartbeat;
-use crate::mcp::protocol::{McpHandler, PeerHandle, RequestContext, RpcError};
 use crate::mcp::resources::{list_resource_templates, list_resources, read_resource};
 use crate::mcp::responses::{
     compact_text_budget, tool_error_json, tool_invalid_params, tool_not_found, tool_ok_json,
@@ -28,6 +27,7 @@ use crate::shared::limits::{
 use crate::shared::settings::use_compact;
 use crate::shared::tools::{ReachableExits, ToolFilter, instructions_for, shell_guide_body};
 use crate::shared::win_path::{is_direct_wsl_cwd, is_self_contained_windows_cwd};
+use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext, RpcError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -460,8 +460,12 @@ impl McpHandler for McpSession {
         Some(&self.tools_list_json)
     }
 
-    fn instructions(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.instructions)
+    fn server_name(&self) -> &'static str {
+        crate::shared::PACKAGE_NAME
+    }
+
+    fn instructions(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(&self.instructions))
     }
 
     fn list_prompts(&self) -> Value {

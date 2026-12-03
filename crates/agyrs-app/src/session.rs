@@ -138,19 +138,19 @@ impl McpHandler for UnifiedSession {
     fn list_tools_raw_json(&self) -> Option<&str> {
         Some(&self.tools_json)
     }
-    fn instructions(&self) -> Cow<'_, str> {
+    fn instructions(&self) -> Option<Cow<'_, str>> {
         if !self.has_code() {
             return self.shell.instructions();
         }
         if !self.has_shell() {
-            return Cow::Borrowed(
+            return Some(Cow::Borrowed(
                 "Inspect and edit source in the current workspace. Use the listed tools and embedded guides.",
-            );
+            ));
         }
-        Cow::Owned(format!(
-            "Inspect and edit workspace source. {}",
-            self.shell.instructions()
-        ))
+        let shell_hint = self.shell.instructions().unwrap_or_default();
+        Some(Cow::Owned(format!(
+            "Inspect and edit workspace source. {shell_hint}"
+        )))
     }
 
     fn list_prompts(&self) -> Value {

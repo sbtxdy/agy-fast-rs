@@ -1,10 +1,11 @@
 //! Concurrent, hardened read-only Git summary collection for SessionStart snapshots.
 
-use crate::git_log_fast::try_read_recent_commits_fast;
-use crate::manifest::read_bounded_regular_file;
 use crate::sanitize::sanitize_snapshot_text;
 use agyrs_core::budget::slice_safe_chars;
-use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, hardened_git_env_for_dir};
+use agyrs_core::git::{
+    HARDENED_GIT_BASE_ARGS, hardened_git_env_for_dir, read_bounded_utf8_file,
+    resolve_git_dirs_from_entry,
+};
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
 };
@@ -34,30 +35,8 @@ fn find_git_entry(workspace_dir: &Path) -> Option<PathBuf> {
 }
 
 fn read_branch_from_git_entry(git_entry: &Path) -> Option<String> {
-    let meta = std::fs::metadata(git_entry).ok()?;
-    let git_dir = if meta.is_file() {
-        let ptr = read_bounded_regular_file(git_entry, 8_192)?;
-        let line = ptr.lines().find(|l| {
-            let trimmed = l.trim();
-            trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"gitdir:")
-        })?;
-        let raw_target = line.trim()[7..].trim();
-        if raw_target.is_empty() {
-            return None;
-        }
-        let target_path = Path::new(raw_target);
-        if target_path.is_absolute() {
-            normalize_lexical(target_path)
-        } else {
-            normalize_lexical(&git_entry.parent()?.join(target_path))
-        }
-    } else if meta.is_dir() {
-        git_entry.to_path_buf()
-    } else {
-        return None;
-    };
-
-    let head_raw = read_bounded_regular_file(&git_dir.join("HEAD"), 8_192)?;
+    let dirs = resolve_git_dirs_from_entry(git_entry)?;
+    let head_raw = read_bounded_utf8_file(&dirs.git_dir.join("HEAD"), 8_192)?;
     let trimmed = head_raw.trim();
     if let Some(after_ref) = trimmed.strip_prefix("ref:") {
         let ref_target = after_ref.trim();
@@ -516,24 +495,14 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
         STATUS_MAX_OUTPUT_BYTES,
         git_env_slice,
     );
-    let log_entry_opt = effective_git_entry.clone();
-    let log_fut = async move {
-        if let Some(entry) = log_entry_opt
-            && let Some(fast) = try_read_recent_commits_fast(&entry, 3)
-        {
-            return (Some(fast), None);
-        }
-        let res = exec_binary_async(
-            "git",
-            &log_args,
-            workspace_dir,
-            timeout_ms,
-            LOG_MAX_OUTPUT_BYTES,
-            git_env_slice,
-        )
-        .await;
-        (None, Some(res))
-    };
+    let log_fut = exec_binary_async(
+        "git",
+        &log_args,
+        workspace_dir,
+        timeout_ms,
+        LOG_MAX_OUTPUT_BYTES,
+        git_env_slice,
+    );
     let head_tree_fut = async {
         if is_nested {
             Some(
@@ -552,15 +521,11 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
         }
     };
 
-    let (status_res, (fast_log_lines, log_res_opt), head_tree_res) =
-        tokio::join!(status_fut, log_fut, head_tree_fut);
+    let (status_res, log_res, head_tree_res) = tokio::join!(status_fut, log_fut, head_tree_fut);
 
     let status_ok =
         status_res.error.is_none() && !status_res.timed_out && status_res.exit_code == Some(0);
-    let log_ok = fast_log_lines.is_some()
-        || log_res_opt
-            .as_ref()
-            .is_some_and(|r| r.error.is_none() && !r.timed_out && r.exit_code == Some(0));
+    let log_ok = log_res.error.is_none() && !log_res.timed_out && log_res.exit_code == Some(0);
     let status_truncated = status_res.stdout.len() >= STATUS_MAX_OUTPUT_BYTES;
     let head_confirmed_missing = head_tree_res.as_ref().is_some_and(|r| {
         r.error.is_none() && !r.timed_out && r.exit_code.is_some_and(|code| code != 0)
@@ -605,14 +570,7 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
         )
     };
 
-    let log_lines: Vec<String> = if let Some(fast) = fast_log_lines {
-        fast.into_iter()
-            .map(|l| sanitize_snapshot_text(&l, None))
-            .filter(|l| !l.is_empty())
-            .collect()
-    } else if let Some(ref log_res) = log_res_opt
-        && log_ok
-    {
+    let log_lines: Vec<String> = if log_ok {
         log_res
             .stdout
             .lines()

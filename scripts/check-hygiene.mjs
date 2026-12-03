@@ -643,11 +643,11 @@ function checkCratesAndRustHygiene(members) {
     }
     if (crateName === "agyrs-shell") {
       for (const dep of allWorkspaceDeps) {
-        if (dep !== "agyrs-win32") {
+        if (dep !== "agyrs-win32" && dep !== "agyrs-core") {
           addError(
             "SHELL_REVERSE_DEP",
             `${member}/Cargo.toml depends on ${dep}`,
-            "Keep agyrs-shell isolated from code-engine crates and agyrs-app (only agyrs-win32 is allowed)."
+            "Keep agyrs-shell isolated from downstream code-engine crates and agyrs-app (only agyrs-win32 and agyrs-core are allowed)."
           );
         }
       }

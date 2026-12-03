@@ -107,7 +107,8 @@ pub const NON_INTERACTIVE_GIT_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_PARAMETERS", ""),
 ];
 
-fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<String> {
+/// Reads up to `max_bytes` of a regular file into a lossy UTF-8 string.
+pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -202,6 +203,60 @@ fn find_bare_git_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolved repository `.git` directory and shared `commondir` (for linked worktrees).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGitDirs {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+}
+
+/// Resolves a `.git` entry (directory or `gitdir:` pointer file) into its `git_dir` and `common_dir`.
+pub fn resolve_git_dirs_from_entry(git_entry: &Path) -> Option<ResolvedGitDirs> {
+    let meta = std::fs::metadata(git_entry).ok()?;
+    let git_dir = if meta.is_dir() {
+        git_entry.to_path_buf()
+    } else if meta.is_file() {
+        let ptr = read_bounded_utf8_file(git_entry, MAX_GIT_POINTER_BYTES)?;
+        let line = ptr.lines().find(|l| {
+            let t = l.trim();
+            t.len() >= 7 && t.as_bytes()[..7].eq_ignore_ascii_case(b"gitdir:")
+        })?;
+        let raw_target = line.trim()[7..].trim();
+        if raw_target.is_empty() {
+            return None;
+        }
+        let target = Path::new(raw_target);
+        if target.is_absolute() {
+            normalize_lexical(target)
+        } else {
+            normalize_lexical(&git_entry.parent()?.join(target))
+        }
+    } else {
+        return None;
+    };
+
+    let common_dir = read_bounded_utf8_file(&git_dir.join("commondir"), MAX_GIT_POINTER_BYTES)
+        .and_then(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|first| {
+                    let common_path = Path::new(first);
+                    if common_path.is_absolute() {
+                        normalize_lexical(common_path)
+                    } else {
+                        normalize_lexical(&git_dir.join(common_path))
+                    }
+                })
+        })
+        .unwrap_or_else(|| git_dir.clone());
+
+    Some(ResolvedGitDirs {
+        git_dir,
+        common_dir,
+    })
+}
+
 fn resolve_git_config_files(cwd: &Path) -> Vec<PathBuf> {
     let norm_cwd = normalize_lexical(cwd);
     let git_entry = if let Some(explicit_dir) = std::env::var_os("GIT_DIR")
@@ -221,57 +276,18 @@ fn resolve_git_config_files(cwd: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
 
-    let Ok(meta) = std::fs::metadata(&git_entry) else {
-        return Vec::new();
-    };
-    let git_dir = if meta.is_dir() {
-        git_entry
-    } else if meta.is_file() {
-        let Some(ptr) = read_bounded_utf8_file(&git_entry, MAX_GIT_POINTER_BYTES) else {
-            return Vec::new();
-        };
-        let Some(line) = ptr.lines().find(|l| {
-            let t = l.trim();
-            t.len() >= 7 && t.as_bytes()[..7].eq_ignore_ascii_case(b"gitdir:")
-        }) else {
-            return Vec::new();
-        };
-        let raw_target = line.trim()[7..].trim();
-        if raw_target.is_empty() {
-            return Vec::new();
-        }
-        let target = Path::new(raw_target);
-        if target.is_absolute() {
-            normalize_lexical(target)
-        } else if let Some(parent) = git_entry.parent() {
-            normalize_lexical(&parent.join(target))
-        } else {
-            return Vec::new();
-        }
-    } else {
+    let Some(dirs) = resolve_git_dirs_from_entry(&git_entry) else {
         return Vec::new();
     };
 
-    let mut files = Vec::new();
-    files.push(git_dir.join("config"));
-    files.push(git_dir.join("config.worktree"));
-
-    if let Some(common_raw) =
-        read_bounded_utf8_file(&git_dir.join("commondir"), MAX_GIT_POINTER_BYTES)
-        && let Some(first) = common_raw.lines().map(str::trim).find(|l| !l.is_empty())
-    {
-        let common_path = Path::new(first);
-        let resolved_common = if common_path.is_absolute() {
-            normalize_lexical(common_path)
-        } else {
-            normalize_lexical(&git_dir.join(common_path))
-        };
-        let common_cfg = resolved_common.join("config");
-        if !files.contains(&common_cfg) {
-            files.push(common_cfg);
-        }
+    let mut files = vec![
+        dirs.git_dir.join("config"),
+        dirs.git_dir.join("config.worktree"),
+    ];
+    let common_cfg = dirs.common_dir.join("config");
+    if !files.contains(&common_cfg) {
+        files.push(common_cfg);
     }
-
     files
 }
 

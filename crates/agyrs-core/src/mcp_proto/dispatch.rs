@@ -5,15 +5,13 @@ use super::{
     McpHandler, PROTOCOL_VERSION_2026, PeerHandle, RequestContext, RequestIdKey, RpcError,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
-use crate::mcp::resources::SKILL_RESOURCE_URI;
-use crate::shared::PACKAGE_VERSION;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
-const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
+pub const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+pub const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtocolEra {
@@ -36,7 +34,9 @@ pub(super) fn handle_client_notification<H: McpHandler>(
     params: Option<&Value>,
 ) {
     match method {
-        "notifications/initialized" => {}
+        "notifications/initialized" => {
+            handler.on_initialized();
+        }
         "notifications/roots/list_changed" => {
             handler.on_roots_list_changed();
         }
@@ -57,13 +57,14 @@ pub(super) fn handle_client_notification<H: McpHandler>(
     }
 }
 
-fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+fn negotiate_protocol_version(requested: Option<&str>, allow_2026: bool) -> &'static str {
+    let candidates: &[&str] = if allow_2026 {
+        &ALL_SUPPORTED_PROTOCOL_VERSIONS
+    } else {
+        &SUPPORTED_PROTOCOL_VERSIONS
+    };
     requested
-        .and_then(|v| {
-            ALL_SUPPORTED_PROTOCOL_VERSIONS
-                .into_iter()
-                .find(|&s| s == v)
-        })
+        .and_then(|v| candidates.iter().copied().find(|&s| s == v))
         .unwrap_or(DEFAULT_PROTOCOL_VERSION)
 }
 
@@ -202,8 +203,15 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                 "prompts/get requires an object params.",
             )),
         },
-        "resources/list" => check_optional_object_params(params.as_ref(), "resources/list")
-            .map(|()| decorate_result(handler.list_resources(), era, Some((0, "private")))),
+        "resources/list" => {
+            check_optional_object_params(params.as_ref(), "resources/list").map(|()| {
+                decorate_result(
+                    handler.list_resources(),
+                    era,
+                    handler.list_resources_cache(),
+                )
+            })
+        }
         "resources/templates/list" => {
             check_optional_object_params(params.as_ref(), "resources/templates/list").map(|()| {
                 decorate_result(
@@ -216,7 +224,7 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         "resources/read" => match params.as_ref().and_then(Value::as_object) {
             Some(obj) => match obj.get("uri").and_then(Value::as_str) {
                 Some(uri) if !uri.trim().is_empty() => {
-                    let cache = if uri == SKILL_RESOURCE_URI || uri.starts_with("skill://") {
+                    let cache = if handler.is_public_resource(uri) {
                         Some((DEFAULT_CACHE_TTL_MS, "public"))
                     } else {
                         Some((0, "private"))
@@ -264,42 +272,49 @@ fn handle_server_discover<H: McpHandler>(
     handler.on_protocol_era(true);
     handler.on_initialize(false, false);
 
-    Ok(json!({
+    let mut result = json!({
         "resultType": "complete",
         "supportedVersions": [PROTOCOL_VERSION_2026],
-        "capabilities": {
-            "tools": { "listChanged": false },
-            "prompts": { "listChanged": false },
-            "resources": { "subscribe": false, "listChanged": false },
-        },
+        "capabilities": handler.discover_capabilities(),
         "_meta": {
             META_SERVER_INFO_KEY: {
                 "name": handler.server_name(),
-                "version": PACKAGE_VERSION,
+                "version": handler.server_version(),
             }
         },
-        "instructions": handler.instructions(),
         "ttlMs": DEFAULT_CACHE_TTL_MS,
         "cacheScope": "public",
-    }))
+    });
+    if let Some(instructions) = handler.instructions()
+        && let Value::Object(ref mut map) = result
+    {
+        map.insert("instructions".to_string(), json!(instructions));
+    }
+    Ok(result)
 }
 
 fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Result<Value, RpcError> {
-    let Some(obj) = params.as_ref().and_then(Value::as_object) else {
-        return Err(RpcError::invalid_params(
-            "initialize requires an object params.",
-        ));
-    };
-    let requested_version = match obj.get("protocolVersion") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => {
+    let obj = match params.as_ref().and_then(Value::as_object) {
+        Some(obj) => Some(obj),
+        None if handler.require_initialize_object_params() => {
             return Err(RpcError::invalid_params(
-                "initialize params.protocolVersion must be a string.",
+                "initialize requires an object params.",
             ));
         }
         None => None,
     };
-    let roots_cap = obj.get("capabilities").and_then(|c| c.get("roots"));
+    let requested_version = match obj.and_then(|o| o.get("protocolVersion")) {
+        Some(Value::String(s)) => Some(s.as_str().trim()),
+        Some(_) if handler.require_initialize_object_params() => {
+            return Err(RpcError::invalid_params(
+                "initialize params.protocolVersion must be a string.",
+            ));
+        }
+        Some(_) | None => None,
+    };
+    let roots_cap = obj
+        .and_then(|o| o.get("capabilities"))
+        .and_then(|c| c.get("roots"));
     let supports_roots = roots_cap.is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
     let roots_list_changed = supports_roots
         && roots_cap
@@ -307,24 +322,26 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-    let negotiated = negotiate_protocol_version(requested_version);
+    let negotiated =
+        negotiate_protocol_version(requested_version, handler.supports_2026_on_initialize());
     let modern = negotiated == PROTOCOL_VERSION_2026;
     handler.on_protocol_era(modern);
     handler.on_initialize(supports_roots && !modern, roots_list_changed && !modern);
 
-    Ok(json!({
+    let mut result = json!({
         "protocolVersion": negotiated,
-        "capabilities": {
-            "tools": { "listChanged": false },
-            "prompts": { "listChanged": false },
-            "resources": { "subscribe": false, "listChanged": false },
-        },
+        "capabilities": handler.initialize_capabilities(),
         "serverInfo": {
             "name": handler.server_name(),
-            "version": PACKAGE_VERSION,
+            "version": handler.server_version(),
         },
-        "instructions": handler.instructions(),
-    }))
+    });
+    if let Some(instructions) = handler.instructions()
+        && let Value::Object(ref mut map) = result
+    {
+        map.insert("instructions".to_string(), json!(instructions));
+    }
+    Ok(result)
 }
 
 fn parse_tool_call_params(

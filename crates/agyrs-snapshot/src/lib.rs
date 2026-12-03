@@ -1,6 +1,5 @@
 //! SessionStart workspace snapshot builder.
 
-mod git_log_fast;
 mod git_summary;
 mod manifest;
 mod manifest_parsers;
@@ -9,7 +8,7 @@ mod sanitize;
 mod tree;
 mod workspace;
 
-use agyrs_core::budget::{slice_utf8_bytes, truncate_with_byte_notice};
+use agyrs_core::budget::{slice_utf8_bytes, truncate_with_byte_marker, truncate_with_byte_notice};
 use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
 use serde::Serialize;
 use serde_json::Value;
@@ -34,31 +33,6 @@ struct InjectStep {
 struct SystemMessagePayload {
     #[serde(rename = "systemMessage")]
     system_message: String,
-}
-
-fn fit_section_to_bytes(section: &str, budget_bytes: usize, marker: &str) -> String {
-    if budget_bytes == 0 || section.is_empty() {
-        return String::new();
-    }
-    if section.len() <= budget_bytes {
-        return section.to_string();
-    }
-    if budget_bytes <= marker.len().saturating_add(1) {
-        return slice_utf8_bytes(section, budget_bytes).to_string();
-    }
-    let cutoff = budget_bytes - marker.len() - 1;
-    let mut trimmed = slice_utf8_bytes(section, cutoff);
-    if let Some(last_nl) = trimmed.rfind('\n')
-        && last_nl > 0
-    {
-        trimmed = &trimmed[..last_nl];
-    }
-    let result = format!("{trimmed}\n{marker}");
-    if result.len() <= budget_bytes {
-        result
-    } else {
-        slice_utf8_bytes(&result, budget_bytes).to_string()
-    }
 }
 
 async fn collect_project_and_tree(
@@ -183,7 +157,7 @@ pub async fn build_workspace_snapshot(
         } else {
             budget_left
         };
-        warn_part = fit_section_to_bytes(warn, budget_left.min(warn_cap), "...");
+        warn_part = truncate_with_byte_marker(warn, budget_left.min(warn_cap), "...");
         budget_left = budget_left.saturating_sub(warn_part.len());
     }
 
@@ -196,7 +170,7 @@ pub async fn build_workspace_snapshot(
         } else {
             budget_left
         };
-        project_part = fit_section_to_bytes(
+        project_part = truncate_with_byte_marker(
             project,
             budget_left.min(project_cap),
             "  ... [project capped]",
@@ -212,14 +186,14 @@ pub async fn build_workspace_snapshot(
         } else {
             budget_left
         };
-        git_part = fit_section_to_bytes(git, budget_left.min(git_cap), "  ... [git capped]");
+        git_part = truncate_with_byte_marker(git, budget_left.min(git_cap), "  ... [git capped]");
         budget_left = budget_left.saturating_sub(git_part.len());
     }
 
     if let Some(ref layout) = tree_summary
         && budget_left > 0
     {
-        tree_part = fit_section_to_bytes(layout, budget_left, suffix);
+        tree_part = truncate_with_byte_marker(layout, budget_left, suffix);
     }
 
     let mut assembled_parts: Vec<&str> = vec![header.as_str()];
@@ -238,7 +212,7 @@ pub async fn build_workspace_snapshot(
 
     let mut assembled = assembled_parts.join("\n");
     if assembled.len() > max_bytes {
-        assembled = fit_section_to_bytes(&assembled, max_bytes, suffix);
+        assembled = truncate_with_byte_marker(&assembled, max_bytes, suffix);
     }
     if assembled.len() > max_bytes {
         assembled = slice_utf8_bytes(&assembled, max_bytes).to_string();

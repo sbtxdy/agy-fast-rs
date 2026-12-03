@@ -198,6 +198,33 @@ pub fn truncate_with_byte_notice(text: &str, max_bytes: usize) -> String {
     truncate_with_notice(text, max_bytes, BudgetUnit::Bytes)
 }
 
+/// Truncates `text` to `<= max_bytes` UTF-8 bytes, breaking at a newline when possible
+/// and appending `\n{marker}`.
+pub fn truncate_with_byte_marker(text: &str, max_bytes: usize, marker: &str) -> String {
+    if max_bytes == 0 || text.is_empty() {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= marker.len().saturating_add(1) {
+        return slice_utf8_bytes(text, max_bytes).to_string();
+    }
+    let cutoff = max_bytes - marker.len() - 1;
+    let mut trimmed = slice_utf8_bytes(text, cutoff);
+    if let Some(last_nl) = trimmed.rfind('\n')
+        && last_nl > 0
+    {
+        trimmed = &trimmed[..last_nl];
+    }
+    let result = format!("{trimmed}\n{marker}");
+    if result.len() <= max_bytes {
+        result
+    } else {
+        slice_utf8_bytes(&result, max_bytes).to_string()
+    }
+}
+
 pub fn truncate_head_tail_with_byte_notice(text: &str, max_bytes: usize) -> String {
     truncate_head_tail_with_notice(text, max_bytes, BudgetUnit::Bytes)
 }
@@ -272,6 +299,39 @@ pub fn compute_floored_water_fill_budgets(
         .collect()
 }
 
+fn fit_sections_by_unit(
+    sections: &[String],
+    limit: usize,
+    separator: &str,
+    mode: TruncateMode,
+    unit: BudgetUnit,
+) -> (Vec<String>, String) {
+    let trunc = |s: &str, cap: usize| match mode {
+        TruncateMode::Head => truncate_with_notice(s, cap, unit),
+        TruncateMode::HeadTail => truncate_head_tail_with_notice(s, cap, unit),
+    };
+    let sep_total = unit.len(separator) * sections.len().saturating_sub(1);
+    if sep_total >= limit {
+        let joined = sections.join(separator);
+        let fitted = trunc(&joined, limit);
+        return (Vec::new(), fitted);
+    }
+    let lens: Vec<usize> = sections.iter().map(|s| unit.len(s)).collect();
+    let budgets = compute_water_fill_budgets(&lens, limit - sep_total);
+    let fitted_sections: Vec<String> = sections
+        .iter()
+        .zip(budgets)
+        .map(|(sec, b)| trunc(sec, b))
+        .collect();
+    let joined = fitted_sections.join(separator);
+    let final_str = if unit.len(&joined) <= limit {
+        joined
+    } else {
+        trunc(&joined, limit)
+    };
+    (fitted_sections, final_str)
+}
+
 pub fn fit_sections_to_budget(
     sections: &[String],
     max_chars: usize,
@@ -281,31 +341,11 @@ pub fn fit_sections_to_budget(
     if sections.is_empty() || max_chars == 0 {
         return String::new();
     }
-    let trunc = |s: &str, limit: usize| match mode {
-        TruncateMode::Head => truncate_with_char_notice(s, limit),
-        TruncateMode::HeadTail => truncate_head_tail_with_char_notice(s, limit),
-    };
     let joined = sections.join(separator);
     if joined.chars().count() <= max_chars {
         return joined;
     }
-    let sep_total = separator.chars().count() * sections.len().saturating_sub(1);
-    if sep_total >= max_chars {
-        return trunc(&joined, max_chars);
-    }
-    let char_lens: Vec<usize> = sections.iter().map(|s| s.chars().count()).collect();
-    let budgets = compute_water_fill_budgets(&char_lens, max_chars - sep_total);
-    let fitted = sections
-        .iter()
-        .zip(budgets)
-        .map(|(sec, b)| trunc(sec, b))
-        .collect::<Vec<_>>()
-        .join(separator);
-    if fitted.chars().count() <= max_chars {
-        fitted
-    } else {
-        trunc(&fitted, max_chars)
-    }
+    fit_sections_by_unit(sections, max_chars, separator, mode, BudgetUnit::Chars).1
 }
 
 pub fn fit_sections_to_byte_budget(
@@ -318,33 +358,22 @@ pub fn fit_sections_to_byte_budget(
     if sections.is_empty() || max_chars == 0 || max_bytes == 0 {
         return String::new();
     }
-    let trunc_bytes = |s: &str, limit: usize| match mode {
-        TruncateMode::Head => truncate_with_byte_notice(s, limit),
-        TruncateMode::HeadTail => truncate_head_tail_with_byte_notice(s, limit),
-    };
     let char_fitted = fit_sections_to_budget(sections, max_chars, separator, mode);
     if char_fitted.len() <= max_bytes {
         return char_fitted;
     }
-    let sep_bytes = separator.len() * sections.len().saturating_sub(1);
-    if sep_bytes >= max_bytes {
-        return trunc_bytes(&char_fitted, max_bytes);
-    }
-    let byte_lens: Vec<usize> = sections.iter().map(String::len).collect();
-    let byte_budgets = compute_water_fill_budgets(&byte_lens, max_bytes - sep_bytes);
-    let byte_fitted_sections: Vec<String> = sections
-        .iter()
-        .zip(byte_budgets)
-        .map(|(sec, b)| trunc_bytes(sec, b))
-        .collect();
-    let mut fitted = byte_fitted_sections.join(separator);
-    if fitted.chars().count() > max_chars {
-        fitted = fit_sections_to_budget(&byte_fitted_sections, max_chars, separator, mode);
+    let (byte_sections, mut fitted) =
+        fit_sections_by_unit(sections, max_bytes, separator, mode, BudgetUnit::Bytes);
+    if !byte_sections.is_empty() && fitted.chars().count() > max_chars {
+        fitted = fit_sections_to_budget(&byte_sections, max_chars, separator, mode);
     }
     if fitted.len() <= max_bytes {
         fitted
     } else {
-        trunc_bytes(&fitted, max_bytes)
+        match mode {
+            TruncateMode::Head => truncate_with_byte_notice(&fitted, max_bytes),
+            TruncateMode::HeadTail => truncate_head_tail_with_byte_notice(&fitted, max_bytes),
+        }
     }
 }
 

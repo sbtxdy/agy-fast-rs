@@ -1,10 +1,10 @@
 //! MCP `resources/list`, `resources/templates/list`, and `resources/read` handlers exposing
 //! the embedded `agyrs-shell` skill document and bounded session job/log streams.
 
-use crate::mcp::protocol::RpcError;
 use crate::session::{ExecutionService, StreamSelection};
 use crate::shared::limits::MAX_RESOURCE_LOG_BYTES;
 use crate::shared::tools::EMBEDDED_SKILL_MD;
+use agyrs_core::mcp_proto::RpcError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -245,7 +245,7 @@ pub(crate) fn read_resource(execution: &ExecutionService, uri: &str) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::protocol::{JSONRPC_INVALID_PARAMS, JSONRPC_RESOURCE_NOT_FOUND};
+    use agyrs_core::mcp_proto::{JSONRPC_INVALID_PARAMS, JSONRPC_RESOURCE_NOT_FOUND};
 
     #[test]
     fn parses_valid_and_invalid_log_queries_and_validates_ids() {
