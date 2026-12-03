@@ -97,7 +97,22 @@ fn can_use_direct_pwsh_wrapper(command: &str) -> bool {
                 in_double = true;
                 i += 1;
             }
-            b'#' => {
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b';'
+                        | b'('
+                        | b'{'
+                        | b'}'
+                        | b'|'
+                        | b'&'
+                        | b')'
+                        | b','
+                ) =>
+            {
                 if bytes[i + 1..]
                     .get(..8)
                     .is_some_and(|s| s.eq_ignore_ascii_case(b"requires"))
@@ -127,9 +142,10 @@ fn can_use_direct_pwsh_wrapper(command: &str) -> bool {
                 {
                     i += 1;
                 }
-                if brace_depth == 0
-                    && !matches!(prev, Some(b'$' | b'.' | b':' | b'-'))
-                    && is_pwsh_ast_only_keyword(&command[start..i])
+                let word = &command[start..i];
+                if !matches!(prev, Some(b'$' | b'.' | b':' | b'-'))
+                    && (is_pwsh_control_flow_keyword(word)
+                        || (brace_depth == 0 && is_pwsh_ast_only_keyword(word)))
                 {
                     return false;
                 }
@@ -141,8 +157,14 @@ fn can_use_direct_pwsh_wrapper(command: &str) -> bool {
     !in_single && !in_double && brace_depth == 0
 }
 
+fn is_pwsh_control_flow_keyword(word: &str) -> bool {
+    word.eq_ignore_ascii_case("return")
+        || word.eq_ignore_ascii_case("break")
+        || word.eq_ignore_ascii_case("continue")
+}
+
 fn is_pwsh_ast_only_keyword(word: &str) -> bool {
-    const KEYWORDS: [&str; 15] = [
+    const KEYWORDS: [&str; 12] = [
         "param",
         "begin",
         "process",
@@ -151,9 +173,6 @@ fn is_pwsh_ast_only_keyword(word: &str) -> bool {
         "dynamicparam",
         "using",
         "trap",
-        "return",
-        "break",
-        "continue",
         "class",
         "enum",
         "cmdletbinding",
@@ -440,6 +459,19 @@ mod tests {
         assert!(!can_use_direct_pwsh_wrapper("Write-Output `\"hi`\""));
         assert!(!can_use_direct_pwsh_wrapper("} finally {"));
         assert!(!can_use_direct_pwsh_wrapper("@'\nhere\n'@"));
+        assert!(!can_use_direct_pwsh_wrapper(
+            "if ($true) { cmd /c exit 7; return }"
+        ));
+        assert!(!can_use_direct_pwsh_wrapper(
+            "try { cmd /c exit 7; return } finally {}"
+        ));
+        assert!(!can_use_direct_pwsh_wrapper(
+            "if ($true) { cmd /c exit 7; break }"
+        ));
+        assert!(!can_use_direct_pwsh_wrapper("echo foo#bar; param($x)"));
+        assert!(!can_use_direct_pwsh_wrapper(
+            "curl https://example.com/#frag; return"
+        ));
 
         // Long command spills to .ps1
         let long_cmd = format!("Write-Output '{}'", "x".repeat(9_000));

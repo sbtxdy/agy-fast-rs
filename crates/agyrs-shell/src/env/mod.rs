@@ -118,6 +118,7 @@ where
                     key: Some(key),
                 };
                 let result = run(rem, cancel.clone()).await;
+                drop(_guard);
                 let _ = tx.send(Some(result.clone()));
                 return result;
             }

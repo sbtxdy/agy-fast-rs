@@ -384,7 +384,7 @@ pub fn visible_line_with_byte_map(input: &str, state: &mut AnsiState) -> Visible
     }
 }
 
-/// Fast raw-byte check for 7-bit ESC (`0x1B`) ANSI introducers.
+/// Fast raw-byte check for 7-bit ESC (`0x1B`) and 8-bit C1 CSI/OSC (`U+009B`/`U+009D`) introducers.
 pub fn has_ansi_start_bytes(bytes: &[u8], encoding: StreamEncoding, offset: u64) -> bool {
     if bytes.is_empty() {
         return false;
@@ -393,7 +393,7 @@ pub fn has_ansi_start_bytes(bytes: &[u8], encoding: StreamEncoding, offset: u64)
         let parity = (offset % 2) as usize;
         let mut scan = parity;
         while scan + 1 < bytes.len() {
-            let Some(rel) = memchr::memchr(0x1B, &bytes[scan..]) else {
+            let Some(rel) = memchr::memchr3(0x1B, 0x9B, 0x9D, &bytes[scan..]) else {
                 break;
             };
             let idx = scan + rel;
@@ -402,10 +402,25 @@ pub fn has_ansi_start_bytes(bytes: &[u8], encoding: StreamEncoding, offset: u64)
             }
             scan = idx + 1;
         }
-        // Conservative check on trailing odd byte in case `0x1B` landed at a chunk boundary.
-        return bytes.last() == Some(&0x1B);
+        // Conservative check on trailing odd byte in case an introducer landed at a chunk boundary.
+        return matches!(bytes.last(), Some(0x1B | 0x9B | 0x9D));
     }
-    memchr::memchr(0x1B, bytes).is_some()
+    let mut scan = 0usize;
+    while scan < bytes.len() {
+        let Some(rel) = memchr::memchr2(0x1B, 0xC2, &bytes[scan..]) else {
+            return false;
+        };
+        let idx = scan + rel;
+        if bytes[idx] == 0x1B {
+            return true;
+        }
+        // UTF-8 C1 CSI (`0xC2 0x9B`), C1 OSC (`0xC2 0x9D`), or trailing split `0xC2` at chunk end.
+        match bytes.get(idx + 1) {
+            None | Some(0x9B | 0x9D) => return true,
+            Some(_) => scan = idx + 1,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -415,6 +430,26 @@ mod tests {
     #[test]
     fn strips_csi_osc_and_single_char_escapes() {
         assert_eq!(strip_ansi("\x1b[31merror\x1b[0m"), "error");
+        assert!(has_ansi_start_bytes(
+            "\u{009B}31mERROR\u{009B}0m".as_bytes(),
+            StreamEncoding::Auto,
+            0
+        ));
+        assert!(has_ansi_start_bytes(
+            "\u{009D}0;title\u{009C}done".as_bytes(),
+            StreamEncoding::Auto,
+            0
+        ));
+        assert!(has_ansi_start_bytes(
+            &[0x9B, 0x00, b'0', 0x00],
+            StreamEncoding::Utf16Le,
+            0
+        ));
+        assert!(!has_ansi_start_bytes(
+            "plain utf8 café".as_bytes(),
+            StreamEncoding::Auto,
+            0
+        ));
         assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
         assert_eq!(
             strip_ansi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),

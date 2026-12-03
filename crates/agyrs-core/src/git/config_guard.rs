@@ -33,6 +33,7 @@ const MAX_CONFIG_FILES: usize = 8;
 const MAX_VISITED_CONFIG_PATHS: usize = 64;
 const MAX_DYNAMIC_OVERRIDE_KEYS: usize = 128;
 const MAX_CONFIG_CACHE_ENTRIES: usize = 64;
+const GIT_CONFIG_CACHE_SAFETY_WINDOW_NANOS: u128 = 2_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileStamp {
@@ -179,16 +180,20 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<String> {
 /// effective-content byte cap (`MAX_GIT_CONFIG_BYTES`), bounded overall by `MAX_GIT_CONFIG_RAW_BYTES`
 /// so leading comment padding cannot push malicious sections past the read cutoff.
 fn read_bounded_git_config_with_stamp(path: &Path) -> (FileStamp, Option<String>) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (FileStamp::Missing, None);
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (FileStamp::Missing, None);
+        }
+        Err(_) => return (FileStamp::Uncacheable, None),
+    };
+    let Ok(meta) = file.metadata() else {
+        return (FileStamp::Uncacheable, None);
     };
     let stamp = stamp_from_metadata(&meta);
     if !meta.is_file() {
         return (stamp, None);
     }
-    let Ok(file) = File::open(path) else {
-        return (FileStamp::Uncacheable, None);
-    };
     let mut reader = BufReader::new(file.take(MAX_GIT_CONFIG_RAW_BYTES as u64));
     let mut out = String::new();
     let mut line_buf = Vec::new();
@@ -592,7 +597,15 @@ fn scan_config_content(
                 let resolved = if inc_path.is_absolute() {
                     normalize_lexical(inc_path)
                 } else if let Some(dir) = base_dir {
-                    normalize_lexical(&dir.join(inc_path))
+                    let has_parent = inc_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                    if has_parent {
+                        let real_dir = crate::paths::canonicalize_best_effort(dir);
+                        normalize_lexical(&real_dir.join(inc_path))
+                    } else {
+                        normalize_lexical(&dir.join(inc_path))
+                    }
                 } else {
                     continue;
                 };
@@ -644,8 +657,18 @@ fn lookup_cached_config_keys(root_configs: &[PathBuf]) -> Option<Vec<String>> {
         entry.last_used = now;
         (entry.fingerprints.clone(), entry.dangerous_keys.clone())
     };
-    let all_fresh = candidate.0.iter().all(|(path, expected)| {
-        *expected != FileStamp::Uncacheable && stat_file_stamp(path) == *expected
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos());
+    let all_fresh = candidate.0.iter().all(|(path, expected)| match *expected {
+        FileStamp::Uncacheable => false,
+        FileStamp::Missing => stat_file_stamp(path) == FileStamp::Missing,
+        FileStamp::Regular { mtime_nanos, .. } => {
+            now_nanos.is_some_and(|now| {
+                now >= mtime_nanos.saturating_add(GIT_CONFIG_CACHE_SAFETY_WINDOW_NANOS)
+            }) && stat_file_stamp(path) == *expected
+        }
     });
     all_fresh.then_some(candidate.1)
 }

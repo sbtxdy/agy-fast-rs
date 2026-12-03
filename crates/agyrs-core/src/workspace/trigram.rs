@@ -313,7 +313,25 @@ impl TrigramIndex {
             remove_from_overflow(fid, &mut self.overflow_files);
         }
 
+        // Defensively deduplicate `upserts` (last wins) and suppress ids also in `remove_ids`
+        // so shard additions can never leave orphan postings behind.
+        let remove_set: std::collections::HashSet<u32> = remove_ids.iter().copied().collect();
+        let mut dedup_upserts: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(upserts.len());
+        let mut upsert_pos: FastU32Map<usize> =
+            FastU32Map::with_capacity_and_hasher(upserts.len(), FastU32BuildHasher);
         for (fid, maybe_tris) in upserts {
+            if remove_set.contains(&fid) {
+                continue;
+            }
+            if let Some(&pos) = upsert_pos.get(&fid) {
+                dedup_upserts[pos].1 = maybe_tris;
+            } else {
+                upsert_pos.insert(fid, dedup_upserts.len());
+                dedup_upserts.push((fid, maybe_tris));
+            }
+        }
+
+        for (fid, maybe_tris) in dedup_upserts {
             if let Some(old_tris) = self.file_trigrams.remove(&fid) {
                 delta -= vec_entry_bytes(&old_tris) as isize;
                 for tri in old_tris {

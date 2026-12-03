@@ -25,6 +25,7 @@ pub(crate) fn cas_meta_from_fs(meta: &Metadata) -> CasMetadata {
     CasMetadata {
         len: meta.len(),
         modified: meta.modified().ok(),
+        captured_at: std::time::SystemTime::now(),
         permissions: Some(meta.permissions()),
     }
 }

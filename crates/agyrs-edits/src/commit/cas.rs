@@ -50,6 +50,10 @@ fn verify_regular_file_unchanged(
             return Ok(false);
         }
         if let Some(mtime) = current_modified
+            && meta
+                .captured_at
+                .duration_since(mtime)
+                .is_ok_and(|age| age >= CAS_MTIME_FAST_WINDOW)
             && now
                 .duration_since(mtime)
                 .is_ok_and(|age| age >= CAS_MTIME_FAST_WINDOW)

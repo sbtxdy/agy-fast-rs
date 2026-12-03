@@ -53,7 +53,11 @@ pub(crate) fn source_may_have_imports(lang: FileLang, clean: &str) -> bool {
         FileLang::Java => clean.contains("import"),
         FileLang::CSharp => clean.contains("using"),
         FileLang::Php => {
-            clean.contains("use") || clean.contains("require") || clean.contains("include")
+            let b = clean.as_bytes();
+            b.windows(3).any(|w| w.eq_ignore_ascii_case(b"use"))
+                || b.windows(7).any(|w| {
+                    w.eq_ignore_ascii_case(b"require") || w.eq_ignore_ascii_case(b"include")
+                })
         }
         FileLang::Ruby => clean.contains("require"),
         _ => false,

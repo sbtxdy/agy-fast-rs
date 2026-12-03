@@ -73,10 +73,14 @@ impl RepoHandle {
         let has_symlinks;
 
         // Pass 1: classify under a shared read lock without mutating `state.files`.
+        // Deduplicate by `file_id` (not just lexical path) so 8.3 short paths or symlink aliases
+        // targeting the same file never emit duplicate/conflicting trigram updates.
         {
             let state = self.state.read();
             content_loaded = state.content_loaded;
             has_symlinks = state.has_symlinks;
+            let mut seen_update_ids: HashSet<u32> = HashSet::with_capacity(stat_results.len());
+            let mut seen_remove_ids: HashSet<u32> = HashSet::new();
 
             for (norm, norm_key, maybe_meta) in stat_results {
                 if has_symlinks {
@@ -93,13 +97,18 @@ impl RepoHandle {
                             return true;
                         };
                         let f = &state.files[idx];
-                        updates.push(PendingUpdate {
-                            idx,
-                            file_id: f.id,
-                            rel_posix: f.rel_posix.clone(),
-                            abs_path: f.abs_path.clone(),
-                            new_fp: FileFingerprint::from_metadata(&meta),
-                        });
+                        if seen_remove_ids.contains(&f.id) {
+                            return true;
+                        }
+                        if seen_update_ids.insert(f.id) {
+                            updates.push(PendingUpdate {
+                                idx,
+                                file_id: f.id,
+                                rel_posix: f.rel_posix.clone(),
+                                abs_path: f.abs_path.clone(),
+                                new_fp: FileFingerprint::from_metadata(&meta),
+                            });
+                        }
                     }
                     Some(meta) if meta.is_dir() => {
                         if norm_key != root_key
@@ -114,10 +123,15 @@ impl RepoHandle {
                     _ => {
                         if let Some(idx) = maybe_idx {
                             let f = &state.files[idx];
-                            removals.push(PendingRemove {
-                                file_id: f.id,
-                                rel_posix: f.rel_posix.clone(),
-                            });
+                            if seen_update_ids.contains(&f.id) {
+                                return true;
+                            }
+                            if seen_remove_ids.insert(f.id) {
+                                removals.push(PendingRemove {
+                                    file_id: f.id,
+                                    rel_posix: f.rel_posix.clone(),
+                                });
+                            }
                         } else if state
                             .dirs
                             .iter()

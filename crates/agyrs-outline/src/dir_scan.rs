@@ -104,8 +104,18 @@ fn try_walk_dir_from_workspace(
     }
 
     let dir_rel = rel_posix_under(repo.root(), canon_dir)?;
-    // Hidden subdirectories are excluded from the default catalog; fall back to disk walk.
-    if !dir_rel.is_empty() && dir_rel.split('/').any(|seg| seg.starts_with('.')) {
+    // Hidden or default-ignored subdirectories are excluded from the default catalog,
+    // and external symlinked roots require disk walk semantics; fall back to disk walk.
+    if !dir_rel.is_empty()
+        && dir_rel
+            .split('/')
+            .any(|seg| seg.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&seg))
+    {
+        return None;
+    }
+    if dir_abs != canon_dir
+        && std::fs::symlink_metadata(dir_abs).is_ok_and(|m| m.file_type().is_symlink())
+    {
         return None;
     }
     let dir_prefix = if dir_rel.is_empty() {

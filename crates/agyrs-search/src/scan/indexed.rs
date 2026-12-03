@@ -586,6 +586,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         materialize_into(&state, &filtered_indices, &mut eager_targets);
     }
     let expected_generation = state.catalog_generation;
+    let expected_content_gen = state.content_generation;
 
     // Release the write-preferring `RwLockReadGuard` BEFORE any `rayon::par_iter()`
     // so work-stealing on the global Rayon pool can never deadlock with a waiting writer.
@@ -733,7 +734,14 @@ pub(crate) fn try_run_indexed_text_or_regex(
             &eager_targets[cursor..end]
         } else {
             let state_guard = repo.read_state();
-            if state_guard.catalog_generation != expected_generation {
+            if state_guard.catalog_generation != expected_generation
+                || !state_guard.content_loaded
+                || state_guard.content_partial
+                || state_guard.has_symlinks
+                || state_guard.catalog_truncated
+                || (query.sort_by == SortBy::Mtime
+                    && state_guard.content_generation != expected_content_gen)
+            {
                 drop(state_guard);
                 return None;
             }
@@ -790,7 +798,14 @@ pub(crate) fn try_run_indexed_text_or_regex(
                     &eager_targets[acc.next_unscanned_offset..acc.next_unscanned_offset + probe_end]
                 } else {
                     let state_guard = repo.read_state();
-                    if state_guard.catalog_generation != expected_generation {
+                    if state_guard.catalog_generation != expected_generation
+                        || !state_guard.content_loaded
+                        || state_guard.content_partial
+                        || state_guard.has_symlinks
+                        || state_guard.catalog_truncated
+                        || (query.sort_by == SortBy::Mtime
+                            && state_guard.content_generation != expected_content_gen)
+                    {
                         drop(state_guard);
                         acc.probe_incomplete = true;
                         &[]

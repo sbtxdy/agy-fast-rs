@@ -158,7 +158,13 @@ impl SessionRootsState {
             return;
         }
         let mut merged = Vec::new();
-        let formatted_server = format_existing_roots(&self.server_roots);
+        let server_roots = self.server_roots.clone();
+        let mut formatted_server = Vec::with_capacity(server_roots.len());
+        for path in &server_roots {
+            if let Some(root) = self.format_safe_root(path) {
+                formatted_server.push(root);
+            }
+        }
         if let Some(explicit) = self.explicit_initial_roots.as_deref() {
             for root in explicit {
                 push_unique_root(&mut merged, root.clone());
@@ -275,10 +281,10 @@ fn is_safe_initial_root(dir: &Path, plugin_root: Option<&Path>) -> bool {
     dir.is_dir() && crate::resources::unsafe_workspace_reason(dir, plugin_root).is_none()
 }
 
-fn format_existing_roots(roots: &[PathBuf]) -> Vec<String> {
+fn format_safe_roots(roots: &[PathBuf], plugin_root: Option<&Path>) -> Vec<String> {
     roots
         .iter()
-        .filter(|p| p.is_dir())
+        .filter(|p| is_safe_initial_root(p, plugin_root))
         .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
         .collect()
 }
@@ -312,7 +318,7 @@ fn merge_discovery_roots(
     plugin_root: Option<&Path>,
 ) -> Vec<String> {
     let mut merged = Vec::new();
-    let formatted_server = format_existing_roots(server_roots);
+    let formatted_server = format_safe_roots(server_roots, plugin_root);
     if let Some(explicit) = explicit_initial_roots {
         for root in explicit {
             push_unique_root(&mut merged, root.clone());
@@ -380,7 +386,10 @@ pub async fn start_ipc_server_for_tools(
     let discovery_path = runtime_dir.join(format!("session-{pid}.json"));
     let created_at_ms = now_unix_ms();
     let active_roots_rx = server.subscribe_active_roots();
-    let explicit_initial_roots = options.initial_roots.as_deref().map(format_existing_roots);
+    let explicit_initial_roots = options
+        .initial_roots
+        .as_deref()
+        .map(|roots| format_safe_roots(roots, options.plugin_root.as_deref()));
     let fallback_initial_roots = if explicit_initial_roots.is_none() {
         std::env::current_dir()
             .ok()
@@ -519,10 +528,8 @@ fn update_server_discovery_roots(ctx: &mut AcceptLoopContext) {
 }
 
 fn update_active_discovery_roots(ctx: &mut AcceptLoopContext) {
-    let active_roots = ctx.active_roots_rx.borrow_and_update().clone();
-    let tracked_roots = ctx.server.tracked_workspace_roots();
-    ctx.roots_sync
-        .sync_active_and_tracked_roots(&active_roots, &tracked_roots);
+    let _ = ctx.active_roots_rx.borrow_and_update();
+    ctx.server.sync_ipc_roots();
 }
 
 fn spawn_connection_handler<S>(

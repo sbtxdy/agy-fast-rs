@@ -203,6 +203,7 @@ pub struct CodeTools {
     seen_active_inputs: std::sync::Mutex<HashSet<PathBuf>>,
     active_roots_tx: watch::Sender<Vec<PathBuf>>,
     ipc_roots_sync: std::sync::RwLock<Option<RootsSyncHook>>,
+    ipc_sync_gate: std::sync::Mutex<()>,
 }
 
 impl CodeTools {
@@ -217,6 +218,7 @@ impl CodeTools {
             seen_active_inputs: std::sync::Mutex::new(HashSet::new()),
             active_roots_tx,
             ipc_roots_sync: std::sync::RwLock::new(None),
+            ipc_sync_gate: std::sync::Mutex::new(()),
         }
     }
 
@@ -260,6 +262,10 @@ impl CodeTools {
     }
 
     pub fn sync_ipc_roots(&self) {
+        let _gate = self
+            .ipc_sync_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sync = self
             .ipc_roots_sync
             .read()

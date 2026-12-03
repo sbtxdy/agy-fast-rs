@@ -105,7 +105,6 @@ fn compute_plan_sig_deltas(
     plan: &PlannedWrite,
     analyzer: &dyn AstAnalyzer,
     cached_old_syms: Option<&Vec<OutlineSymbol>>,
-    warm_ast_cache: Option<&FileAstCache>,
 ) -> Vec<ExportedSigDelta> {
     let (Some(old_text), Some(new_text)) =
         (plan.diff_old_text.as_deref(), plan.diff_new_text.as_deref())
@@ -134,19 +133,6 @@ fn compute_plan_sig_deltas(
 
     let new_syms = analyzer.extract_symbols_from_str(target_path, new_text);
     let new_map = collect_exported_map(&new_syms, new_text);
-
-    // Warm FileAstCache with the freshly parsed post-edit symbols so subsequent
-    // `apply_edits`, `quick_outline`, `batch_search`, and `diff_impact` avoid re-parsing.
-    if let Some(cache) = warm_ast_cache
-        && plan.kind == PlanKind::Write
-        && plan.original_symlink_target.is_none()
-        && !new_text.contains('\r')
-        && let Ok(meta) = std::fs::metadata(target_path)
-        && meta.len() == plan.new_bytes.len() as u64
-    {
-        let new_fp = FileFingerprint::from_metadata(&meta);
-        cache.put_outline_canonical(target_path, new_fp, Arc::from(new_text), Arc::new(new_syms));
-    }
 
     let display_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
     let mut deltas = Vec::new();
@@ -177,7 +163,6 @@ pub(crate) fn collect_exported_sig_deltas(
     plans: &[PlannedWrite],
     analyzer: &dyn AstAnalyzer,
     cached_old_syms: &[Option<Arc<Vec<OutlineSymbol>>>],
-    warm_ast_cache: Option<&FileAstCache>,
 ) -> Vec<ExportedSigDelta> {
     let candidates: Vec<(usize, &PlannedWrite)> = plans
         .iter()
@@ -191,7 +176,7 @@ pub(crate) fn collect_exported_sig_deltas(
 
     let inspect_one = |(idx, plan): &(usize, &PlannedWrite)| -> Vec<ExportedSigDelta> {
         let cached_old = cached_old_syms.get(*idx).and_then(|opt| opt.as_deref());
-        compute_plan_sig_deltas(plan, analyzer, cached_old, warm_ast_cache)
+        compute_plan_sig_deltas(plan, analyzer, cached_old)
     };
 
     let per_file: Vec<Vec<ExportedSigDelta>> = if candidates.len() >= 4 {

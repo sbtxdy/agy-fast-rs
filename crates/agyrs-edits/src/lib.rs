@@ -478,12 +478,7 @@ async fn run_transaction(
     let sig_deltas = if !batch.dry_run
         && let Some(analyzer) = ast_analyzer.as_ref()
     {
-        collect_exported_sig_deltas(
-            &active_plans,
-            analyzer.as_ref(),
-            &cached_old_syms,
-            workspace_engine.map(|e| e.ast_cache()),
-        )
+        collect_exported_sig_deltas(&active_plans, analyzer.as_ref(), &cached_old_syms)
     } else {
         Vec::new()
     };

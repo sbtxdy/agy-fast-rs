@@ -275,7 +275,8 @@ fn read_snippet_bounded(path: &Path, display_path: &str, target_line: usize) -> 
     if head.contains(&0) {
         return StreamSnippet::Unreadable;
     }
-    if probe_len == 0 {
+    let skip_bom = usize::from(head.starts_with(&[0xEF, 0xBB, 0xBF]));
+    if probe_len == skip_bom {
         return if target_line == 1 {
             StreamSnippet::Snippet(format_snippet_window(display_path, 1, 1, &[String::new()]))
         } else {
@@ -283,7 +284,6 @@ fn read_snippet_bounded(path: &Path, display_path: &str, target_line: usize) -> 
         };
     }
 
-    let skip_bom = usize::from(head.starts_with(&[0xEF, 0xBB, 0xBF]));
     let chained = Cursor::new(&head[skip_bom..])
         .chain(file.take((MAX_CONTEXT_FILE_BYTES + 1).saturating_sub(probe_len as u64)));
     let mut reader = BufReader::with_capacity(16 * 1024, chained);

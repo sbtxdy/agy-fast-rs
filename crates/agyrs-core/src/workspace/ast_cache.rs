@@ -509,7 +509,7 @@ impl FileAstCache {
         if self.total_bytes.load(Ordering::Relaxed) <= self.max_bytes {
             return;
         }
-        let target_bytes = (self.max_bytes * 3) / 4;
+        let target_bytes = self.max_bytes.saturating_mul(3) / 4;
         let mut keys_by_age: Vec<(u64, usize, PathBuf)> = Vec::new();
         for (shard_idx, shard) in self.shards.iter().enumerate() {
             let guard = shard.lock();

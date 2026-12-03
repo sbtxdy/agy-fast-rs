@@ -334,15 +334,21 @@ pub(crate) fn match_root_specificity_canon(
     }
     let mut best: Option<usize> = None;
     for raw_root in roots {
-        let lex_root = normalize_lexical(&strip_windows_verbatim(PathBuf::from(raw_root)));
-        if rel_posix_under(&lex_root, canon_cwd).is_some() {
-            let depth = lex_root.components().count();
-            best = Some(best.map_or(depth, |cur| cur.max(depth)));
-            continue;
+        let raw_path = Path::new(raw_root);
+        let has_parent_dir = raw_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !has_parent_dir {
+            let lex_root = normalize_lexical(&strip_windows_verbatim(PathBuf::from(raw_root)));
+            if rel_posix_under(&lex_root, canon_cwd).is_some() {
+                let depth = lex_root.components().count();
+                best = Some(best.map_or(depth, |cur| cur.max(depth)));
+                continue;
+            }
         }
         let canon_root = canon_cache
             .entry(raw_root.clone())
-            .or_insert_with(|| canonicalize_best_effort(Path::new(raw_root)));
+            .or_insert_with(|| canonicalize_best_effort(raw_path));
         if rel_posix_under(canon_root, canon_cwd).is_some() {
             let depth = canon_root.components().count();
             best = Some(best.map_or(depth, |cur| cur.max(depth)));
