@@ -9,7 +9,7 @@ use crate::commit::fs_ops::{
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use rayon::prelude::*;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -70,24 +70,58 @@ fn ensure_parent_dir_tracked(dir: &Path, tx: &mut TxState) -> io::Result<()> {
     }
 }
 
-fn stage_temp_file(target: &Path, bytes: &[u8], meta: Option<&CasMetadata>) -> io::Result<PathBuf> {
-    let tmp = make_sibling_temp_path(target, "agy-tmp");
-    let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        if !cfg!(windows)
-            && let Some(perms) = meta.and_then(|m| m.permissions.as_ref())
-        {
-            let _ = fs::set_permissions(&tmp, perms.clone());
+fn write_exclusive_sibling_file(
+    target: &Path,
+    tag: &str,
+    bytes: &[u8],
+    meta: Option<&CasMetadata>,
+) -> io::Result<PathBuf> {
+    const MAX_COLLISION_RETRIES: usize = 8;
+    let mut last_err = None;
+    for _ in 0..MAX_COLLISION_RETRIES {
+        let path = make_sibling_temp_path(target, tag);
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let write_res = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.flush()?;
+            if !cfg!(windows)
+                && let Some(perms) = meta.and_then(|m| m.permissions.as_ref())
+            {
+                let _ = fs::set_permissions(&path, perms.clone());
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = remove_file_ignore_not_found(&path);
+            return Err(err);
         }
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = remove_file_ignore_not_found(&tmp);
-        return Err(err);
+        return Ok(path);
     }
-    Ok(tmp)
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("failed to allocate unique sibling {tag} file"),
+        )
+    }))
+}
+
+fn stage_temp_file(target: &Path, bytes: &[u8], meta: Option<&CasMetadata>) -> io::Result<PathBuf> {
+    write_exclusive_sibling_file(target, "agy-tmp", bytes, meta)
+}
+
+pub(super) fn preserve_recovery_backup(
+    target: &Path,
+    bytes: &[u8],
+    meta: Option<&CasMetadata>,
+) -> Option<PathBuf> {
+    write_exclusive_sibling_file(target, "agy-bak", bytes, meta).ok()
 }
 
 pub(crate) fn restore_regular_file_bytes(
@@ -95,7 +129,7 @@ pub(crate) fn restore_regular_file_bytes(
     bytes: &[u8],
     meta: Option<&CasMetadata>,
 ) -> io::Result<()> {
-    let target_exists = match fs::symlink_metadata(target) {
+    let (target_exists, target_is_symlink) = match fs::symlink_metadata(target) {
         Ok(disk_meta) => {
             if disk_meta.is_dir() {
                 return Err(io::Error::new(
@@ -106,13 +140,14 @@ pub(crate) fn restore_regular_file_bytes(
                     ),
                 ));
             }
-            true
+            (true, disk_meta.file_type().is_symlink())
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (false, false),
         Err(err) => return Err(err),
     };
     let already_matches = || {
         target_exists
+            && !target_is_symlink
             && read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
     };
     let tmp = match stage_temp_file(target, bytes, meta) {
@@ -121,7 +156,9 @@ pub(crate) fn restore_regular_file_bytes(
         Err(err) => return Err(err),
     };
 
-    if cfg!(windows) && target_exists {
+    // Only replacing an existing Windows symlink needs a two-step swap; regular files use
+    // single-step atomic rename to avoid exposing a transient ENOENT window to concurrent readers.
+    if cfg!(windows) && target_exists && target_is_symlink {
         let old_bak = make_sibling_temp_path(target, "agy-rb-old");
         if let Err(err) = rename_with_retry(target, &old_bak) {
             let _ = remove_file_ignore_not_found(&tmp);
@@ -291,29 +328,37 @@ fn undo_rename_or_record(
     }
 }
 
+struct AtomicSwapTarget<'a> {
+    target: &'a Path,
+    restore_target: &'a Path,
+    label: &'a str,
+    existed_on_disk: bool,
+    is_symlink: bool,
+}
+
 fn swap_staged_temp_into_target(
-    target: &Path,
-    restore_target: &Path,
-    label: &str,
+    dst: &AtomicSwapTarget<'_>,
     tmp: &Path,
-    target_existed_on_disk: bool,
 ) -> Result<Option<PathBuf>, (io::Error, Vec<RollbackFailure>)> {
-    if target_existed_on_disk {
-        let bak = make_sibling_temp_path(target, "agy-bak");
-        if let Err(err) = rename_with_retry(target, &bak) {
+    // Use two-step `.agy-bak` swap only when replacing a symlink entry or a case-differing
+    // Windows destination. Regular same-path replacements use a single atomic rename so
+    // concurrent readers never observe a transient ENOENT gap.
+    if dst.existed_on_disk && (dst.is_symlink || dst.target != dst.restore_target) {
+        let bak = make_sibling_temp_path(dst.target, "agy-bak");
+        if let Err(err) = rename_with_retry(dst.target, &bak) {
             let _ = remove_file_ignore_not_found(tmp);
             return Err((err, Vec::new()));
         }
-        if let Err(err) = rename_with_retry(tmp, target) {
+        if let Err(err) = rename_with_retry(tmp, dst.target) {
             let _ = remove_file_ignore_not_found(tmp);
             let mut inline_failures = Vec::new();
-            undo_rename_or_record(&bak, restore_target, label, &mut inline_failures);
+            undo_rename_or_record(&bak, dst.restore_target, dst.label, &mut inline_failures);
             return Err((err, inline_failures));
         }
         return Ok(Some(bak));
     }
 
-    if let Err(err) = rename_with_retry(tmp, target) {
+    if let Err(err) = rename_with_retry(tmp, dst.target) {
         let _ = remove_file_ignore_not_found(tmp);
         return Err((err, Vec::new()));
     }
@@ -321,26 +366,22 @@ fn swap_staged_temp_into_target(
 }
 
 fn write_atomic_with_backup(
-    target: &Path,
-    restore_target: &Path,
-    label: &str,
+    dst: &AtomicSwapTarget<'_>,
     bytes: &[u8],
     meta: Option<&CasMetadata>,
-    target_existed_on_disk: bool,
     tx: &mut TxState,
 ) -> io::Result<Option<PathBuf>> {
-    if target_existed_on_disk {
-        reject_if_readonly_file(target)?;
+    if dst.existed_on_disk {
+        reject_if_readonly_file(dst.target)?;
     }
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = dst.target.parent() {
         ensure_parent_dir_tracked(parent, tx)?;
     }
-    let tmp = stage_temp_file(target, bytes, meta)?;
-    swap_staged_temp_into_target(target, restore_target, label, &tmp, target_existed_on_disk)
-        .map_err(|(err, inline_failures)| {
-            tx.inline_rollback_failures.extend(inline_failures);
-            err
-        })
+    let tmp = stage_temp_file(dst.target, bytes, meta)?;
+    swap_staged_temp_into_target(dst, &tmp).map_err(|(err, inline_failures)| {
+        tx.inline_rollback_failures.extend(inline_failures);
+        err
+    })
 }
 
 fn vacate_to_backup(
@@ -427,13 +468,14 @@ fn commit_parallel_writes<'a>(
         .map(|(idx, tmp)| {
             let plan = &plans[*idx];
             let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
-            let res = swap_staged_temp_into_target(
-                &plan.write_target_path,
-                &plan.write_target_path,
-                &plan.rel_path,
-                tmp,
-                target_occupied,
-            );
+            let dst = AtomicSwapTarget {
+                target: &plan.write_target_path,
+                restore_target: &plan.write_target_path,
+                label: &plan.rel_path,
+                existed_on_disk: target_occupied,
+                is_symlink: plan.original_symlink_target.is_some(),
+            };
+            let res = swap_staged_temp_into_target(&dst, tmp);
             (*idx, res)
         })
         .collect();
@@ -520,13 +562,17 @@ where
             rename_with_retry(src, &hop)?;
             failed_path = Some(dest);
             if plan.hunk_count > 0 {
+                let dst = AtomicSwapTarget {
+                    target: dest,
+                    restore_target: dest,
+                    label: &plan.rel_path,
+                    existed_on_disk: false,
+                    is_symlink: false,
+                };
                 if let Err(err) = write_atomic_with_backup(
-                    dest,
-                    dest,
-                    &plan.rel_path,
+                    &dst,
                     &plan.new_bytes,
                     plan.original_meta.as_ref(),
-                    false,
                     &mut tx,
                 ) {
                     let _ = remove_file_ignore_not_found(dest);
@@ -607,13 +653,17 @@ where
                 }
                 bak
             } else {
+                let dst = AtomicSwapTarget {
+                    target: dest,
+                    restore_target: restore_dest,
+                    label: dest_label,
+                    existed_on_disk: dest_occupied,
+                    is_symlink: plan.dest_original_symlink_target.is_some(),
+                };
                 write_atomic_with_backup(
-                    dest,
-                    restore_dest,
-                    dest_label,
+                    &dst,
                     &plan.new_bytes,
                     plan.original_meta.as_ref(),
-                    dest_occupied,
                     &mut tx,
                 )?
             };
@@ -641,13 +691,17 @@ where
                 failed_path = Some(plan.write_target_path.as_path());
                 before_step(&plan.write_target_path)?;
                 let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
+                let dst = AtomicSwapTarget {
+                    target: &plan.write_target_path,
+                    restore_target: &plan.write_target_path,
+                    label: &plan.rel_path,
+                    existed_on_disk: target_occupied,
+                    is_symlink: plan.original_symlink_target.is_some(),
+                };
                 let bak = write_atomic_with_backup(
-                    &plan.write_target_path,
-                    &plan.write_target_path,
-                    &plan.rel_path,
+                    &dst,
                     &plan.new_bytes,
                     plan.original_meta.as_ref(),
-                    target_occupied,
                     &mut tx,
                 )?;
                 if let Some(ref b) = bak {

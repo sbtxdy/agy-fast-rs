@@ -84,6 +84,37 @@ pub(crate) enum CappedReadError {
     Io(io::Error),
 }
 
+fn find_orphan_backup_hint(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_string_lossy();
+    let prefix = format!(".{name}.agy-bak-");
+    let prefix_lower = cfg!(windows).then(|| prefix.to_lowercase());
+    let mut matches: Vec<String> = Vec::new();
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.take(256).flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let matched = match prefix_lower.as_deref() {
+            Some(p) => fname.to_lowercase().starts_with(p),
+            None => fname.starts_with(&prefix),
+        };
+        if matched {
+            matches.push(fname);
+            if matches.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if matches.is_empty() {
+        None
+    } else {
+        matches.sort();
+        Some(format!(
+            " (found orphaned backup file(s): {} — a previous interrupted edit may be recoverable)",
+            matches.join(", ")
+        ))
+    }
+}
+
 pub(crate) fn format_capped_read_error(
     rel_path: &str,
     path: &Path,
@@ -99,7 +130,14 @@ pub(crate) fn format_capped_read_error(
                 "{rel_path}: {size_subject} exceeds maximum size ({actual} bytes > {limit} bytes)"
             )
         }
-        CappedReadError::Io(e) => format!("{rel_path}: {}", conflicts.format(path, &e)),
+        CappedReadError::Io(e) => {
+            let orphan_hint = if e.kind() == io::ErrorKind::NotFound {
+                find_orphan_backup_hint(path).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            format!("{rel_path}: {}{orphan_hint}", conflicts.format(path, &e))
+        }
     }
 }
 

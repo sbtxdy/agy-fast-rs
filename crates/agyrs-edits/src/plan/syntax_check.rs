@@ -3,7 +3,7 @@
 
 use crate::commit::fs_ops::normalize_path_key;
 use crate::types::{PlanKind, PlannedWrite, SyntaxCheckMode};
-use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer};
+use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer_with_gb_fallback};
 use agyrs_core::{AstAnalyzer, SyntaxIssue};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -93,9 +93,12 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
     let new_text: Cow<'_, str> = if let Some(ref pre) = plan.diff_new_text {
         Cow::Borrowed(pre.as_str())
     } else {
-        let Ok(new_decoded) =
-            decode_text_buffer(&plan.new_bytes, display_path, RequestedEncoding::Auto, true)
-        else {
+        let Ok(new_decoded) = decode_text_buffer_with_gb_fallback(
+            &plan.new_bytes,
+            display_path,
+            RequestedEncoding::Auto,
+            true,
+        ) else {
             return Vec::new();
         };
         Cow::Owned(new_decoded.raw_content)
@@ -109,9 +112,14 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
         let old_text: Option<Cow<'_, str>> = if let Some(ref pre) = plan.diff_old_text {
             Some(Cow::Borrowed(pre.as_str()))
         } else if let Some(ref orig_bytes) = plan.original_bytes {
-            decode_text_buffer(orig_bytes, &plan.rel_path, RequestedEncoding::Auto, true)
-                .ok()
-                .map(|d| Cow::Owned(d.raw_content))
+            decode_text_buffer_with_gb_fallback(
+                orig_bytes,
+                &plan.rel_path,
+                RequestedEncoding::Auto,
+                true,
+            )
+            .ok()
+            .map(|d| Cow::Owned(d.raw_content))
         } else {
             None
         };

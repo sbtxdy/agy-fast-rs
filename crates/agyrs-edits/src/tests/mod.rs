@@ -2,6 +2,7 @@
 
 mod audit_regressions;
 mod diagnostics_and_regex;
+mod hardening;
 mod planning;
 mod regressions;
 mod transactions;

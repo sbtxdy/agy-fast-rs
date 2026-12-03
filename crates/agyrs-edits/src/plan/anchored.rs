@@ -1,7 +1,10 @@
 //! Anchored range replacement (`endTarget`) and line insertion (`insert: before | after`).
 
 use crate::plan::closest_region::find_closest_region_snippet;
-use crate::plan::diagnostics::{clip_chars_with_ellipsis, get_content_line_count, offset_to_line};
+use crate::plan::diagnostics::{
+    clip_chars_with_ellipsis, format_ambiguous_match_snippets, get_content_line_count,
+    offset_to_line,
+};
 use crate::plan::matcher::{
     HunkMatchContext, SingleHunkOutcome, disambiguate_by_start_line_only, get_line_info,
 };
@@ -344,8 +347,10 @@ pub(crate) fn match_anchored_range_hunk(
             start_matches[chosen_idx]
         } else {
             let lines = format_anchor_hit_lines(&start_matches, s_len, "", 10);
+            let snippets =
+                format_ambiguous_match_snippets(doc.content, doc.line_starts, &start_matches);
             return SingleHunkOutcome::Error(format!(
-                "{label}: start target matched {} times (lines: {lines}). Provide startLine/endLine or a more specific target.",
+                "{label}: start target matched {} times (lines: {lines}). Provide startLine/endLine or a more specific target.{snippets}",
                 start_matches.len()
             ));
         }
@@ -383,8 +388,9 @@ pub(crate) fn match_anchored_range_hunk(
 
     if end_matches.len() > 1 {
         let lines = format_anchor_hit_lines(&end_matches, e_len, "", 10);
+        let snippets = format_ambiguous_match_snippets(doc.content, doc.line_starts, &end_matches);
         return SingleHunkOutcome::Error(format!(
-            "{label}: endTarget matched {} times after line {start_end_line} (lines: {lines}). Provide endLine or a more specific endTarget to disambiguate.",
+            "{label}: endTarget matched {} times after line {start_end_line} (lines: {lines}). Provide endLine or a more specific endTarget to disambiguate.{snippets}",
             end_matches.len()
         ));
     }

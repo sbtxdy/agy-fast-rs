@@ -11,8 +11,8 @@ use crate::plan::hunk_plan::{
 use crate::plan::rename_plan::plan_rename_batch;
 use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, MergedEditEntry, PlanKind, PlannedWrite};
 use agyrs_core::encoding::{
-    DetectedEncoding, RequestedEncoding, Utf16BomKind, decode_text_buffer, detect_eol_info,
-    detect_utf16_bom, encode_text_buffer, has_utf8_bom, is_likely_binary,
+    DetectedEncoding, RequestedEncoding, decode_text_buffer_with_gb_fallback, detect_eol_info,
+    encode_text_buffer, encode_text_buffer_strict,
 };
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -68,7 +68,7 @@ pub(crate) fn read_and_plan_text_hunks(
             )]
         })?;
 
-    let decoded = match decode_text_buffer(
+    let decoded = match decode_text_buffer_with_gb_fallback(
         &raw_bytes,
         &item.rel_path,
         RequestedEncoding::Auto,
@@ -79,12 +79,12 @@ pub(crate) fn read_and_plan_text_hunks(
             let msg = err.to_string();
             if msg.contains("not valid UTF-8") {
                 let detail = if is_rename {
-                    "hunk edits would corrupt non-UTF-8 bytes"
+                    "hunk edits would corrupt non-UTF-8/GB18030 bytes"
                 } else {
-                    "hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true"
+                    "hunk edits would corrupt non-UTF-8/GB18030 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true"
                 };
                 return Err(vec![format!(
-                    "{}: file is not valid UTF-8 ({detail})",
+                    "{}: file is not valid UTF-8 or GB18030 ({detail})",
                     item.rel_path
                 )]);
             }
@@ -113,7 +113,15 @@ pub(crate) fn read_and_plan_text_hunks(
         } else {
             planned.new_normalized.clone()
         };
-        let encoded = encode_text_buffer(&final_text, decoded.encoding, decoded.has_bom);
+        let encoded = match encode_text_buffer_strict(
+            &final_text,
+            decoded.encoding,
+            decoded.has_bom,
+            &item.rel_path,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => return Err(vec![format!("{}: {err}", item.rel_path)]),
+        };
         let unchanged = encoded == raw_bytes;
         (encoded, unchanged)
     } else {
@@ -162,16 +170,9 @@ pub(crate) fn build_write_plan_from_hunks(
 }
 
 fn decode_optional_diff_text(raw: &[u8], path_label: &str) -> Option<String> {
-    if detect_utf16_bom(raw).is_some() {
-        decode_text_buffer(raw, path_label, RequestedEncoding::Auto, true)
-            .ok()
-            .map(|d| d.raw_content)
-    } else if !is_likely_binary(raw) {
-        let slice = if has_utf8_bom(raw) { &raw[3..] } else { raw };
-        std::str::from_utf8(slice).ok().map(ToString::to_string)
-    } else {
-        None
-    }
+    decode_text_buffer_with_gb_fallback(raw, path_label, RequestedEncoding::Auto, true)
+        .ok()
+        .map(|d| d.raw_content)
 }
 
 pub(crate) fn plan_delete_entry(
@@ -393,20 +394,24 @@ pub(crate) fn plan_create_entry(
         }
     };
 
-    let orig_utf16_bom = info.original_bytes.as_deref().and_then(detect_utf16_bom);
-    let orig_utf8_bom =
-        orig_utf16_bom.is_none() && info.original_bytes.as_deref().is_some_and(has_utf8_bom);
-    let old_text = info
-        .original_bytes
-        .as_deref()
-        .and_then(|buf| decode_optional_diff_text(buf, &item.rel_path));
+    let orig_decoded = info.original_bytes.as_deref().and_then(|buf| {
+        decode_text_buffer_with_gb_fallback(buf, &item.rel_path, RequestedEncoding::Auto, true).ok()
+    });
+    let old_text = orig_decoded.as_ref().map(|d| d.raw_content.clone());
     let old_lines = old_text.as_deref().map_or(0, count_lines) as isize;
 
     let create_body = create_text.strip_prefix('\u{FEFF}').unwrap_or(create_text);
-    let new_bytes = match orig_utf16_bom {
-        Some(Utf16BomKind::Le) => encode_text_buffer(create_body, DetectedEncoding::Utf16Le, true),
-        Some(Utf16BomKind::Be) => encode_text_buffer(create_body, DetectedEncoding::Utf16Be, true),
-        None => encode_text_buffer(create_body, DetectedEncoding::Utf8, orig_utf8_bom),
+    let new_bytes = match orig_decoded.as_ref() {
+        Some(d) => {
+            match encode_text_buffer_strict(create_body, d.encoding, d.has_bom, &item.rel_path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", item.rel_path));
+                    return;
+                }
+            }
+        }
+        None => encode_text_buffer(create_body, DetectedEncoding::Utf8, false),
     };
 
     let mut plan = PlannedWrite::new(PlanKind::Write, write_target_path, item.rel_path.clone());

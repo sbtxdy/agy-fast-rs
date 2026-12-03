@@ -1,0 +1,500 @@
+//! Hardening tests for GB18030 full-pipeline fidelity, single-step atomic swap zero-ENOENT
+//! concurrent reader safety, orphan backup hints, and ambiguous multi-match snippets.
+
+use super::{TestDir, default_cfg, run_with_syntax};
+use crate::run_apply_edits;
+use agyrs_core::encoding::{
+    DetectedEncoding, RequestedEncoding, decode_text_buffer_with_gb_fallback, encode_text_buffer,
+};
+use serde_json::json;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn assert_no_temp_residue(dir: &Path) {
+    for entry in fs::read_dir(dir).expect("read dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".agy-tmp") && !name.contains(".agy-bak") && !name.contains(".agy-rb"),
+            "unexpected temp/backup residue: {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gb18030_hunk_edit_preserves_encoding_and_crlf_and_rejects_unmappable_atomically() {
+    let dir = TestDir::new("gb18030-hunks");
+    let file = dir.path().join("legacy.txt");
+    let orig_text = "标题 = 旧版本\r\n作者 = 张三\r\n";
+    let orig_bytes = encode_text_buffer(orig_text, DetectedEncoding::Gb18030, false);
+    assert!(
+        std::str::from_utf8(&orig_bytes).is_err(),
+        "fixture must be non-UTF-8 GB18030"
+    );
+    fs::write(&file, &orig_bytes).expect("write gb18030 fixture");
+
+    // 1. Valid hunk edit preserves GB18030 encoding and CRLF line endings.
+    let ok = run_apply_edits(
+        json!({
+            "showDiff": true,
+            "edits": [{
+                "path": "legacy.txt",
+                "hunks": [{ "target": "旧版本", "replacement": "新版本" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !ok.is_error,
+        "expected GB18030 edit to succeed: {}",
+        ok.text
+    );
+    assert!(ok.text.contains("-标题 = 旧版本"), "{}", ok.text);
+    assert!(ok.text.contains("+标题 = 新版本"), "{}", ok.text);
+
+    let updated_raw = fs::read(&file).expect("read updated gb18030");
+    assert!(
+        std::str::from_utf8(&updated_raw).is_err(),
+        "updated file must remain GB18030 rather than silently converting to UTF-8"
+    );
+    let expected_raw = encode_text_buffer(
+        "标题 = 新版本\r\n作者 = 张三\r\n",
+        DetectedEncoding::Gb18030,
+        false,
+    );
+    assert_eq!(updated_raw, expected_raw);
+    assert_no_temp_residue(dir.path());
+
+    // 2. Inserting a scalar unmappable in WHATWG GB18030 (U+E5E5) fails closed atomically.
+    let bad = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "legacy.txt",
+                "hunks": [{ "target": "张三", "replacement": "张三\u{E5E5}" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        bad.is_error,
+        "unmappable GB18030 scalar must fail closed: {}",
+        bad.text
+    );
+    assert!(
+        bad.text.contains("without data loss"),
+        "expected data-loss encoding diagnostic: {}",
+        bad.text
+    );
+    assert_eq!(
+        fs::read(&file).expect("read untouched gb18030"),
+        expected_raw,
+        "failed strict encode must leave disk bytes untouched"
+    );
+    assert_no_temp_residue(dir.path());
+}
+
+#[tokio::test]
+async fn gb18030_create_overwrite_preserves_encoding_while_corrupt_bytes_allow_utf8_recovery() {
+    let dir = TestDir::new("gb18030-overwrite");
+    let gb_file = dir.path().join("cfg.ini");
+    let orig_gb = encode_text_buffer("名称=旧值\n", DetectedEncoding::Gb18030, false);
+    fs::write(&gb_file, &orig_gb).expect("write gb18030 ini");
+
+    // 1. Overwriting an existing GB18030 file preserves GB18030 bytes.
+    let ok = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "cfg.ini",
+                "create": "名称=新值\n",
+                "overwrite": true
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !ok.is_error,
+        "GB18030 create+overwrite should succeed: {}",
+        ok.text
+    );
+    let after = fs::read(&gb_file).expect("read overwritten gb18030");
+    assert_eq!(
+        after,
+        encode_text_buffer("名称=新值\n", DetectedEncoding::Gb18030, false)
+    );
+
+    // 2. Overwriting a GB18030 file with unmappable U+E5E5 fails closed without touching disk.
+    let rejected = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "cfg.ini",
+                "create": "名称=\u{E5E5}\n",
+                "overwrite": true
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        rejected.is_error,
+        "expected strict rejection: {}",
+        rejected.text
+    );
+    assert_eq!(fs::read(&gb_file).expect("unchanged"), after);
+
+    // 3. A genuinely invalid non-UTF-8/non-GB18030 file still refuses hunk edits but allows
+    //    explicit full recovery via create + overwrite: true into UTF-8.
+    let corrupt_file = dir.path().join("corrupt.txt");
+    fs::write(&corrupt_file, [b'a', 0xFF, 0x80, b'b']).expect("write corrupt");
+    let hunk_err = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "corrupt.txt",
+                "hunks": [{ "target": "a", "replacement": "z" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(hunk_err.is_error);
+    assert!(
+        hunk_err.text.contains("not valid UTF-8 or GB18030"),
+        "{}",
+        hunk_err.text
+    );
+
+    let recover = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "corrupt.txt",
+                "create": "recovered utf-8\n",
+                "overwrite": true
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !recover.is_error,
+        "recovery overwrite failed: {}",
+        recover.text
+    );
+    assert_eq!(
+        fs::read_to_string(&corrupt_file).expect("read recovered"),
+        "recovered utf-8\n"
+    );
+    assert_no_temp_residue(dir.path());
+}
+
+#[tokio::test]
+async fn gb18030_delete_and_strict_syntax_check_work_end_to_end() {
+    let dir = TestDir::new("gb18030-syntax-delete");
+    let rs_file = dir.path().join("mod_gb.rs");
+    let gb_rs = encode_text_buffer(
+        "// 中文注释\nfn answer() -> i32 {\n    42\n}\n",
+        DetectedEncoding::Gb18030,
+        false,
+    );
+    fs::write(&rs_file, &gb_rs).expect("write gb18030 rust file");
+
+    // Strict syntax check catches net-new error inside a GB18030 Rust file.
+    let broken = run_with_syntax(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "mod_gb.rs",
+                "hunks": [{ "target": "    42", "replacement": "    SYNTAX_ERR" }]
+            }]
+        }),
+        &dir,
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        broken.is_error,
+        "strict syntaxCheck must block GB18030 syntax error: {}",
+        broken.text
+    );
+    assert_eq!(fs::read(&rs_file).expect("unchanged"), gb_rs);
+
+    // Valid edit passes strict syntaxCheck and stays GB18030.
+    let valid = run_with_syntax(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "mod_gb.rs",
+                "hunks": [{ "target": "    42", "replacement": "    99" }]
+            }]
+        }),
+        &dir,
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !valid.is_error,
+        "valid GB18030 edit should pass strict syntaxCheck: {}",
+        valid.text
+    );
+    let decoded = decode_text_buffer_with_gb_fallback(
+        &fs::read(&rs_file).expect("read gb rs"),
+        "mod_gb.rs",
+        RequestedEncoding::Auto,
+        true,
+    )
+    .expect("decode updated gb18030");
+    assert_eq!(decoded.encoding, DetectedEncoding::Gb18030);
+    assert!(decoded.raw_content.contains("99"));
+
+    // Delete on GB18030 file reports readable diff lines and accurate line_delta.
+    let deleted = run_apply_edits(
+        json!({
+            "showDiff": true,
+            "edits": [{ "path": "mod_gb.rs", "delete": true }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!deleted.is_error, "GB18030 delete failed: {}", deleted.text);
+    assert!(deleted.text.contains("-// 中文注释"), "{}", deleted.text);
+    assert!(!rs_file.exists());
+    assert_no_temp_residue(dir.path());
+}
+
+#[tokio::test]
+async fn concurrent_reader_observes_zero_enoent_and_no_torn_reads_across_atomic_commits() {
+    let dir = TestDir::new("zero-enoent-concurrent");
+    let target = dir.path().join("live.txt");
+    fs::write(&target, "version = 0000\n").expect("seed target");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads_ok = Arc::new(AtomicUsize::new(0));
+    let enoent_hits = Arc::new(AtomicUsize::new(0));
+    let torn_hits = Arc::new(AtomicUsize::new(0));
+
+    let reader_path = target.clone();
+    let reader_stop = Arc::clone(&stop);
+    let reader_ok = Arc::clone(&reads_ok);
+    let reader_enoent = Arc::clone(&enoent_hits);
+    let reader_torn = Arc::clone(&torn_hits);
+
+    let reader = std::thread::spawn(move || {
+        while !reader_stop.load(Ordering::Relaxed) {
+            match fs::read_to_string(&reader_path) {
+                Ok(content) => {
+                    reader_ok.fetch_add(1, Ordering::Relaxed);
+                    let valid = content.len() == "version = 0000\n".len()
+                        && content.starts_with("version = ")
+                        && content.ends_with('\n')
+                        && content[10..14].bytes().all(|b| b.is_ascii_digit());
+                    if !valid {
+                        reader_torn.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    reader_enoent.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    // Transient Windows sharing errors are tolerated by reader retry; only ENOENT
+                    // or torn bytes would violate single-step atomic visibility.
+                }
+            }
+        }
+    });
+
+    const ITERATIONS: usize = 60;
+    for i in 0..ITERATIONS {
+        let prev = format!("version = {i:04}");
+        let next = format!("version = {:04}", i + 1);
+        let out = run_apply_edits(
+            json!({
+                "edits": [{
+                    "path": "live.txt",
+                    "hunks": [{ "target": prev, "replacement": next }]
+                }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            !out.is_error,
+            "commit iteration {i} unexpectedly failed: {}",
+            out.text
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    reader.join().expect("reader thread panicked");
+
+    let ok_count = reads_ok.load(Ordering::Relaxed);
+    let enoent = enoent_hits.load(Ordering::Relaxed);
+    let torn = torn_hits.load(Ordering::Relaxed);
+    assert!(
+        ok_count >= 50,
+        "expected concurrent reader to observe many reads (got {ok_count})"
+    );
+    assert_eq!(
+        enoent, 0,
+        "single-step atomic rename must never expose ENOENT gap to concurrent readers (observed {enoent} ENOENTs across {ok_count} reads)"
+    );
+    assert_eq!(torn, 0, "reader must never observe partial/torn writes");
+    assert_eq!(
+        fs::read_to_string(&target).expect("final read"),
+        format!("version = {ITERATIONS:04}\n")
+    );
+    assert_no_temp_residue(dir.path());
+}
+
+#[tokio::test]
+async fn orphan_backup_hint_surfaces_on_missing_target_and_ambiguous_errors_show_snippets() {
+    let dir = TestDir::new("orphan-and-ambiguous");
+
+    // 1. Missing file with a stranded sibling `.missing.rs.agy-bak-*` surfaces recovery hint.
+    let orphan = dir.path().join(".missing.rs.agy-bak-99999-1");
+    fs::write(&orphan, "fn recovered() {}\n").expect("write orphan backup");
+    let missing_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "missing.rs",
+                "hunks": [{ "target": "old", "replacement": "new" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(missing_out.is_error);
+    assert!(
+        missing_out.text.contains(".missing.rs.agy-bak-99999-1"),
+        "expected orphaned backup recovery hint: {}",
+        missing_out.text
+    );
+    let _ = fs::remove_file(&orphan);
+
+    // 2. Ambiguous multi-match diagnostics include per-line code snippets across all modes.
+    let multi = dir.path().join("multi.rs");
+    fs::write(
+        &multi,
+        "fn first() {\n\tlet value = 1; // alpha\n}\nfn second() {\n\tlet value = 1; // beta\n}\n",
+    )
+    .expect("write multi");
+
+    let lit_err = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "multi.rs",
+                "hunks": [{ "target": "let value = 1;", "replacement": "let value = 2;" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(lit_err.is_error);
+    assert!(
+        lit_err.text.contains("L2: →let value = 1; // alpha"),
+        "{}",
+        lit_err.text
+    );
+    assert!(
+        lit_err.text.contains("L5: →let value = 1; // beta"),
+        "{}",
+        lit_err.text
+    );
+
+    let indent_err = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "multi.rs",
+                "hunks": [{
+                    "target": "let value = 1; // alpha",
+                    "replacement": "let value = 2;"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!indent_err.is_error, "unique line should succeed");
+
+    // Re-seed identical lines for ignoreIndentation, regex, and anchored multi-match checks.
+    fs::write(
+        &multi,
+        "section_a:\n  item = 1\nend_mark\nsection_b:\n    item = 1\nend_mark\n",
+    )
+    .expect("reseed multi");
+
+    let ign_err = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "multi.rs",
+                "hunks": [{
+                    "target": "item = 1",
+                    "replacement": "item = 2",
+                    "ignoreIndentation": true
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(ign_err.is_error);
+    assert!(ign_err.text.contains("L2:   item = 1"), "{}", ign_err.text);
+    assert!(
+        ign_err.text.contains("L5:     item = 1"),
+        "{}",
+        ign_err.text
+    );
+
+    let re_err = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "multi.rs",
+                "hunks": [{
+                    "target": "item = \\d+",
+                    "replacement": "item = 2",
+                    "regex": true
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(re_err.is_error);
+    assert!(re_err.text.contains("L2:   item = 1"), "{}", re_err.text);
+    assert!(re_err.text.contains("L5:     item = 1"), "{}", re_err.text);
+
+    let anc_err = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "multi.rs",
+                "hunks": [{
+                    "target": "section_a:",
+                    "endTarget": "end_mark",
+                    "replacement": "replaced"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(anc_err.is_error);
+    assert!(anc_err.text.contains("L3: end_mark"), "{}", anc_err.text);
+    assert!(anc_err.text.contains("L6: end_mark"), "{}", anc_err.text);
+    assert_no_temp_residue(dir.path());
+}
