@@ -4,6 +4,7 @@ pub use super::AstCaches;
 use super::enclosing::{
     annotate_enclosing_matches, build_query_line_regex, classify_matched_line, has_word_boundary,
 };
+use super::line_noise_slice;
 use crate::parse::types::{
     EnclosingRole, FileMatches, OutputMode, SearchLine, SearchQuery, SearchQueryType,
     TextSearchResult,
@@ -123,6 +124,16 @@ fn keep_match_line_after_noise(
     query: &SearchQuery,
     scanner: &LineMatchScanner,
 ) -> bool {
+    // Fast path: if the primary recorded match span is already valid and outside excluded noise
+    // (the common case for real code matches on lines with trailing comments), skip re-running regex.
+    if let (Some(s), Some(e)) = (line.match_start, line.match_end)
+        && s <= e
+        && e <= line.text.len()
+        && !is_span_covered_by_noise(s, e, line_noise, query)
+    {
+        return true;
+    }
+
     let matches = scanner.find_all_spans(&line.text);
     if !matches.is_empty() {
         for (m_start, m_end) in matches {
@@ -245,15 +256,16 @@ impl<'a> AstBatchFilter<'a> {
         }
         let mut f_noise = 0usize;
         if let Some(ref sc) = self.scanner {
-            let noise_by_line = entry.noise_spans(abs_path, self.query.encoding, self.analyzer);
-            if !noise_by_line.is_empty() {
+            let noise_spans = entry.noise_spans(abs_path, self.query.encoding, self.analyzer);
+            if !noise_spans.is_empty() {
                 lines.retain_mut(|line| {
                     if !line.is_match {
                         return true;
                     }
-                    let Some(spans) = noise_by_line.get(&line.line_number) else {
+                    let spans = line_noise_slice(&noise_spans, line.line_number);
+                    if spans.is_empty() {
                         return true;
-                    };
+                    }
                     if keep_match_line_after_noise(line, spans, self.query, sc) {
                         true
                     } else {

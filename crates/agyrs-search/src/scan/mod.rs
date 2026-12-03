@@ -7,6 +7,7 @@ pub mod git;
 pub mod glob;
 pub mod glob_filter;
 pub mod indexed;
+pub mod indexed_fused;
 pub mod matcher;
 pub mod stats;
 pub mod walk;

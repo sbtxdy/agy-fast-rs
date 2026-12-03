@@ -302,6 +302,28 @@ impl FileAstCache {
         cached
     }
 
+    /// Looks up ONLY cached bundle slices without parsing on miss (lexical-first fast path).
+    pub fn get_cached_bundle(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+        want: AstBundleRequest,
+    ) -> Option<CachedAstBundle> {
+        let lex_key = lexical_ast_cache_key(abs_path);
+        let (cached, missing, hit) = self.lookup_bundle_by_key(&lex_key, fingerprint, want);
+        if hit && !missing.symbols && !missing.noise_spans && !missing.imports {
+            return Some(cached);
+        }
+        let canon_key = normalize_ast_cache_key(abs_path);
+        if canon_key != lex_key {
+            let (c2, m2, h2) = self.lookup_bundle_by_key(&canon_key, fingerprint, want);
+            if h2 && !m2.symbols && !m2.noise_spans && !m2.imports {
+                return Some(c2);
+            }
+        }
+        None
+    }
+
     /// Looks up ONLY cached bundle slices without parsing on miss (zero syscalls for canonical paths).
     pub fn get_cached_bundle_canonical(
         &self,

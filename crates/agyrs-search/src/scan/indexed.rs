@@ -8,7 +8,8 @@
 use super::discover::{TargetFile, map_walked_display_path, matches_text_file};
 use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
-    QueryAccumulator, SCAN_BATCH_SIZE, ScanContext, scan_decoded_content, with_pooled_searcher,
+    QueryAccumulator, SCAN_BATCH_SIZE, ScanContext, scan_decoded_content_with_seed,
+    with_pooled_searcher,
 };
 use super::glob::{GlobFinalizeParams, finalize_glob_walk_output};
 use super::glob_filter::{
@@ -25,13 +26,17 @@ use crate::parse::types::{
 };
 use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
-use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, canonicalize_best_effort, rel_posix_under};
+use agyrs_core::paths::{
+    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, normalize_lexical, rel_posix_under,
+    strip_windows_verbatim,
+};
 use agyrs_core::workspace::{
     FileFingerprint, IndexedDecodeKind, RepoHandle, RepoState, TrigramQueryResult, WorkspaceEngine,
     cmp_dfs_posix,
 };
+use grep_matcher::Matcher;
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,8 +45,30 @@ use std::time::{Duration, Instant};
 /// Returns `None` if `search_root` lies outside `repo_root` or traverses any hidden (`.foo`) or
 /// `DEFAULT_IGNORE_DIRS` segment excluded from `WorkspaceEngine`'s catalog.
 pub(crate) fn eligible_repo_sub_prefix(repo_root: &Path, search_root: &Path) -> Option<String> {
-    let canon_search = canonicalize_best_effort(search_root);
-    let sub_prefix = rel_posix_under(repo_root, &canon_search)?;
+    eligible_repo_sub_prefix_opt_canon(repo_root, search_root, false)
+}
+
+pub(crate) fn eligible_repo_sub_prefix_fast(
+    repo_root: &Path,
+    search_root: &Path,
+    no_symlinks: bool,
+) -> Option<String> {
+    eligible_repo_sub_prefix_opt_canon(repo_root, search_root, no_symlinks)
+}
+
+fn eligible_repo_sub_prefix_opt_canon(
+    repo_root: &Path,
+    search_root: &Path,
+    no_symlinks: bool,
+) -> Option<String> {
+    let sub_prefix = if no_symlinks {
+        let lex = normalize_lexical(&strip_windows_verbatim(search_root.to_path_buf()));
+        rel_posix_under(repo_root, &lex)
+            .or_else(|| rel_posix_under(repo_root, &canonicalize_best_effort(search_root)))?
+    } else {
+        let canon_search = canonicalize_best_effort(search_root);
+        rel_posix_under(repo_root, &canon_search)?
+    };
     let clean = sub_prefix.trim_matches('/');
     if clean
         .split('/')
@@ -55,7 +82,7 @@ pub(crate) fn eligible_repo_sub_prefix(repo_root: &Path, search_root: &Path) -> 
 
 /// Checks whether a directory query can be served from `WorkspaceEngine` without changing semantics,
 /// returning the validated repo-relative POSIX prefix (`""` for repo root) when eligible.
-fn can_use_repo_index(
+pub(crate) fn can_use_repo_index(
     query: &SearchQuery,
     search_root: &Path,
     base_cwd: &Path,
@@ -80,15 +107,49 @@ fn can_use_repo_index(
     eligible_repo_sub_prefix(repo_root, search_root)
 }
 
+pub(crate) fn can_use_pre_resolved_index(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    filters: &[Option<&ParsedGlobFilter>],
+) -> bool {
+    if query.include_ignored {
+        return false;
+    }
+    if filters
+        .iter()
+        .any(|f| f.is_some_and(|gf| gf.targets_hidden))
+    {
+        return false;
+    }
+    if !resolve_unignored_dirs(false, filters).is_empty() {
+        return false;
+    }
+    if query.path.is_some() && explicit_path_penetrates_ignored(search_root, base_cwd) {
+        return false;
+    }
+    true
+}
+
 fn resolve_indexed_repo(
     query: &SearchQuery,
     search_root: &Path,
     base_cwd: &Path,
     filters: &[Option<&ParsedGlobFilter>],
     engine: &WorkspaceEngine,
-    pre_synced_repo: Option<&Arc<RepoHandle>>,
+    pre_resolved: Option<(&Arc<RepoHandle>, Option<&str>)>,
     want_content: bool,
 ) -> Option<(Arc<RepoHandle>, String)> {
+    let (pre_synced_repo, pre_sub_prefix) = match pre_resolved {
+        Some((r, sub)) => (Some(r), sub),
+        None => (None, None),
+    };
+    if let (Some(repo), Some(sub)) = (pre_synced_repo, pre_sub_prefix) {
+        if !can_use_pre_resolved_index(query, search_root, base_cwd, filters) {
+            return None;
+        }
+        return Some((Arc::clone(repo), sub.to_string()));
+    }
     let tracked_root = match pre_synced_repo {
         Some(r) => r.root().to_path_buf(),
         None => engine.resolve_tracked_root(search_root),
@@ -112,7 +173,7 @@ fn resolve_indexed_repo(
 
 /// Checks whether a non-empty `sub_prefix` is tracked in `state.dirs` (sorted by `cmp_dfs_posix`).
 /// Subdirectories omitted from `state.dirs` (e.g. ignored by root `.gitignore`) fall back to disk.
-fn is_indexed_subdir_tracked(state: &RepoState, sub_prefix: &str) -> bool {
+pub(crate) fn is_indexed_subdir_tracked(state: &RepoState, sub_prefix: &str) -> bool {
     sub_prefix.is_empty()
         || state
             .dirs
@@ -122,7 +183,7 @@ fn is_indexed_subdir_tracked(state: &RepoState, sub_prefix: &str) -> bool {
 
 /// Strips `sub_prefix` from a repo-relative POSIX path, returning `None` if outside `search_root`.
 #[inline]
-fn strip_sub_prefix<'a>(rel_posix: &'a str, sub_prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_sub_prefix<'a>(rel_posix: &'a str, sub_prefix: &str) -> Option<&'a str> {
     if sub_prefix.is_empty() {
         Some(rel_posix)
     } else {
@@ -133,7 +194,7 @@ fn strip_sub_prefix<'a>(rel_posix: &'a str, sub_prefix: &str) -> Option<&'a str>
 }
 
 #[inline]
-fn within_max_depth(rel_from_search: &str, max_depth: Option<usize>) -> bool {
+pub(crate) fn within_max_depth(rel_from_search: &str, max_depth: Option<usize>) -> bool {
     let Some(max_d) = max_depth else {
         return true;
     };
@@ -150,6 +211,7 @@ pub(crate) fn try_run_indexed_glob(
     budget: &QueryBudget,
     engine: &WorkspaceEngine,
     pre_synced_repo: Option<&Arc<RepoHandle>>,
+    pre_sub_prefix: Option<&str>,
 ) -> Option<Result<String, String>> {
     let trimmed_pattern = query.pattern.trim();
     let pattern = if trimmed_pattern.is_empty() {
@@ -179,7 +241,7 @@ pub(crate) fn try_run_indexed_glob(
         base_cwd,
         &[Some(&pattern_filter), extra_glob_filter.as_ref()],
         engine,
-        pre_synced_repo,
+        pre_synced_repo.map(|r| (r, pre_sub_prefix)),
         false,
     )?;
     let state = repo.read_state();
@@ -193,6 +255,7 @@ pub(crate) fn try_run_indexed_glob(
 
     let rel_prefix = relative_prefix(base_cwd, search_root).filter(|p| !p.is_empty());
     let scan_limit = (query.max_results + 1).max(2_000);
+    let track_mtimes = query.sort_by == SortBy::Mtime;
 
     let matches_entry = |rel_from_search: &str, is_dir: bool| -> bool {
         if !within_max_depth(rel_from_search, query.max_depth) {
@@ -209,6 +272,7 @@ pub(crate) fn try_run_indexed_glob(
     };
 
     let mut matched: Vec<String> = Vec::new();
+    let mut pre_mtimes: Option<HashMap<String, i128>> = track_mtimes.then(HashMap::new);
     let mut truncated = false;
     let include_files = matches!(query.kind, GlobKind::File | GlobKind::All);
     let include_dirs = matches!(query.kind, GlobKind::Directory | GlobKind::All);
@@ -226,14 +290,14 @@ pub(crate) fn try_run_indexed_glob(
             (Some(_), None) => false,
             (None, None) => break,
         };
-        let (raw_rel, is_dir) = if take_dir {
+        let (raw_rel, is_dir, mtime_ns) = if take_dir {
             let d = &state.dirs[di];
             di += 1;
-            (d.rel_posix.as_str(), true)
+            (d.rel_posix.as_str(), true, d.mtime_ns)
         } else {
             let f = &state.files[fi];
             fi += 1;
-            (f.rel_posix.as_str(), false)
+            (f.rel_posix.as_str(), false, f.fingerprint.mtime_ns)
         };
         let Some(rel_sub) = strip_sub_prefix(raw_rel, &sub_prefix) else {
             continue;
@@ -243,11 +307,15 @@ pub(crate) fn try_run_indexed_glob(
                 truncated = true;
                 break;
             }
-            matched.push(if is_dir {
+            let entry_str = if is_dir {
                 format!("{rel_sub}/")
             } else {
                 rel_sub.to_string()
-            });
+            };
+            if let Some(ref mut map) = pre_mtimes {
+                map.insert(entry_str.clone(), mtime_ns);
+            }
+            matched.push(entry_str);
         }
     }
 
@@ -273,6 +341,7 @@ pub(crate) fn try_run_indexed_glob(
             base_cwd,
             rel_prefix: rel_prefix.as_deref(),
             budget,
+            pre_mtimes: pre_mtimes.as_ref(),
         },
     )))
 }
@@ -282,7 +351,7 @@ struct CandidateTarget {
     decode_kind: IndexedDecodeKind,
     fingerprint: FileFingerprint,
     text: Option<Arc<str>>,
-    target: TargetFile,
+    rel_sub: String,
 }
 
 pub(crate) struct IndexedTextSearchParams<'a> {
@@ -294,6 +363,7 @@ pub(crate) struct IndexedTextSearchParams<'a> {
     pub(crate) ast_caches: &'a AstCaches,
     pub(crate) engine: &'a WorkspaceEngine,
     pub(crate) pre_synced_repo: Option<&'a Arc<RepoHandle>>,
+    pub(crate) pre_sub_prefix: Option<&'a str>,
 }
 
 /// Attempts to execute a directory `text` / `regex` query from the live trigram-indexed RAM store.
@@ -309,6 +379,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         ast_caches,
         engine,
         pre_synced_repo,
+        pre_sub_prefix,
     } = *p;
     if !matches!(
         query.encoding,
@@ -336,7 +407,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         base_cwd,
         &[glob_filter.as_ref()],
         engine,
-        pre_synced_repo,
+        pre_synced_repo.map(|r| (r, pre_sub_prefix)),
         true,
     )?;
     let state = repo.read_state();
@@ -374,37 +445,73 @@ pub(crate) fn try_run_indexed_text_or_regex(
         _ => return None,
     };
 
-    let mut candidate_indices: Vec<usize> = match tri_res {
-        TrigramQueryResult::All => (0..state.files.len()).collect(),
+    let already_lex_sorted: bool;
+    let candidate_indices: Vec<usize> = match tri_res {
+        TrigramQueryResult::All => {
+            already_lex_sorted = query.sort_by == SortBy::Path;
+            if already_lex_sorted {
+                // Directly stream pre-sorted `lex_order_indices` with zero sorting.
+                state.lex_order_indices.clone()
+            } else {
+                (0..state.files.len()).collect()
+            }
+        }
         TrigramQueryResult::Candidates(ids) => {
             let mut idxs: Vec<usize> = ids
                 .into_iter()
                 .filter_map(|id| state.id_to_idx.get(&id).copied())
                 .collect();
-            // Include any non-standard files (oversized/unreadable, or non-UTF8 under strict UTF-8)
-            // so SkipTracker diagnostics remain 100% identical to full disk scans.
+            // Include only precomputed non-standard files (oversized/unreadable, or non-UTF8
+            // under strict UTF-8) in O(special_files) rather than scanning all `state.files`.
             let strict_utf8 = query.encoding == RequestedEncoding::Utf8;
-            let mut extra_set: Option<HashSet<usize>> = None;
-            for (idx, f) in state.files.iter().enumerate() {
-                let needs_skip_check = matches!(
-                    f.decode_kind,
-                    IndexedDecodeKind::TooLarge | IndexedDecodeKind::Unreadable
-                ) || f.fingerprint.len > DIR_SEARCH_MAX_FILE_BYTES as u64
-                    || (strict_utf8 && f.decode_kind == IndexedDecodeKind::NonUtf8Auto);
-                if needs_skip_check {
-                    let set = extra_set.get_or_insert_with(|| idxs.iter().copied().collect());
-                    if set.insert(idx) {
+            let has_special = !state.special_skip_indices.is_empty()
+                || (strict_utf8 && !state.non_utf8_auto_indices.is_empty());
+            if has_special {
+                let mut extra_set: HashSet<usize> = idxs.iter().copied().collect();
+                for &idx in &state.special_skip_indices {
+                    if extra_set.insert(idx) {
                         idxs.push(idx);
                     }
                 }
+                if strict_utf8 {
+                    for &idx in &state.non_utf8_auto_indices {
+                        if extra_set.insert(idx) {
+                            idxs.push(idx);
+                        }
+                    }
+                }
             }
-            idxs.sort_unstable();
+            if query.sort_by == SortBy::Path {
+                // O(1) integer rank comparison matches `rel.cmp` order with zero string compares.
+                idxs.sort_unstable_by_key(|&idx| state.lex_rank[idx]);
+                already_lex_sorted = true;
+            } else {
+                idxs.sort_unstable_by(|&a, &b| {
+                    state.files[b]
+                        .fingerprint
+                        .mtime_ns
+                        .cmp(&state.files[a].fingerprint.mtime_ns)
+                        .then_with(|| state.lex_rank[a].cmp(&state.lex_rank[b]))
+                });
+                already_lex_sorted = true;
+            }
             idxs
         }
     };
 
-    let mut targets: Vec<CandidateTarget> = Vec::with_capacity(candidate_indices.len());
-    for idx in candidate_indices.drain(..) {
+    let mut ordered_indices = candidate_indices;
+    if !already_lex_sorted && ordered_indices.len() > 1 {
+        ordered_indices.sort_unstable_by(|&a, &b| {
+            state.files[b]
+                .fingerprint
+                .mtime_ns
+                .cmp(&state.files[a].fingerprint.mtime_ns)
+                .then_with(|| state.lex_rank[a].cmp(&state.lex_rank[b]))
+        });
+    }
+
+    let mut targets: Vec<CandidateTarget> = Vec::with_capacity(ordered_indices.len());
+    for idx in ordered_indices {
         let f = &state.files[idx];
         let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
             continue;
@@ -412,13 +519,12 @@ pub(crate) fn try_run_indexed_text_or_regex(
         if !matches_path_filters(rel_sub) {
             continue;
         }
-        let (display, abs) = map_walked_display_path(search_root, rel_prefix.as_deref(), rel_sub);
         targets.push(CandidateTarget {
             repo_idx: idx,
             decode_kind: f.decode_kind,
             fingerprint: f.fingerprint,
             text: f.text.clone(),
-            target: TargetFile { rel: display, abs },
+            rel_sub: rel_sub.to_string(),
         });
     }
 
@@ -454,23 +560,9 @@ pub(crate) fn try_run_indexed_text_or_regex(
         )));
     }
 
-    // Release the write-preferring `RwLockReadGuard` BEFORE any sorting or `rayon::par_iter()`
+    // Release the write-preferring `RwLockReadGuard` BEFORE any `rayon::par_iter()`
     // so work-stealing on the global Rayon pool can never deadlock with a waiting writer.
     drop(state);
-
-    if targets.len() > 1 {
-        if query.sort_by == SortBy::Mtime {
-            targets.sort_by(|a, b| {
-                b.fingerprint
-                    .mtime_ns
-                    .cmp(&a.fingerprint.mtime_ns)
-                    .then_with(|| a.target.rel.cmp(&b.target.rel))
-            });
-        } else {
-            // Match `discover.rs` / `fused.rs` lexicographical `rel.cmp` ordering for `sortBy: "path"`.
-            targets.sort_by(|a, b| a.target.rel.cmp(&b.target.rel));
-        }
-    }
 
     let has_ast_filters = query.has_ast_filters();
     let summary_like = query.output_mode.is_summary_like();
@@ -509,21 +601,23 @@ pub(crate) fn try_run_indexed_text_or_regex(
         budget,
     };
 
+    let rel_prefix_ref = rel_prefix.as_deref();
     let scan_one = |cand: &CandidateTarget, scan_ctx: &ScanContext<'_>| -> FileScanOutcome {
         if Instant::now() >= scan_ctx.budget.deadline {
             return FileScanOutcome::TimedOut;
         }
+        let make_display = || map_walked_display_path(search_root, rel_prefix_ref, &cand.rel_sub).0;
         match cand.decode_kind {
-            IndexedDecodeKind::TooLarge => FileScanOutcome::Oversized(cand.target.rel.clone()),
+            IndexedDecodeKind::TooLarge => FileScanOutcome::Oversized(make_display()),
             _ if cand.fingerprint.len > scan_ctx.max_file_bytes as u64 => {
-                FileScanOutcome::Oversized(cand.target.rel.clone())
+                FileScanOutcome::Oversized(make_display())
             }
             IndexedDecodeKind::Binary => FileScanOutcome::NoMatch,
             IndexedDecodeKind::Unreadable | IndexedDecodeKind::Unloaded => {
-                FileScanOutcome::Unreadable(cand.target.rel.clone())
+                FileScanOutcome::Unreadable(make_display())
             }
             IndexedDecodeKind::NonUtf8Auto if query.encoding == RequestedEncoding::Utf8 => {
-                FileScanOutcome::EncodingSkip(cand.target.rel.clone())
+                FileScanOutcome::EncodingSkip(make_display())
             }
             IndexedDecodeKind::Utf8
             | IndexedDecodeKind::Utf16Bom
@@ -531,20 +625,24 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 let Some(ref text) = cand.text else {
                     return FileScanOutcome::NoMatch;
                 };
-                if scan_ctx.ast_filter.is_some() || query.enclosing {
-                    scan_ctx.ast_caches.seed_fingerprint(
-                        &cand.target.abs,
-                        query.encoding,
-                        cand.fingerprint,
-                    );
-                    scan_ctx.ast_caches.seed_source_arc(
-                        &cand.target.abs,
-                        query.encoding,
-                        Arc::clone(text),
-                    );
+                // Fast pre-check before allocating `TargetFile { rel, abs }` or touching `ast_caches`.
+                if let super::matcher::CompiledMatcher::SingleLine { matcher, .. } =
+                    scan_ctx.compiled
+                    && let Ok(false) = matcher.is_match(text.as_bytes())
+                {
+                    return FileScanOutcome::NoMatch;
                 }
+                let (rel, abs) =
+                    map_walked_display_path(search_root, rel_prefix_ref, &cand.rel_sub);
+                let target = TargetFile { rel, abs };
                 with_pooled_searcher(query.context_lines, query.output_mode, |searcher| {
-                    scan_decoded_content(&cand.target, text, scan_ctx, searcher)
+                    scan_decoded_content_with_seed(
+                        &target,
+                        text,
+                        Some((cand.fingerprint, text)),
+                        scan_ctx,
+                        searcher,
+                    )
                 })
             }
         }
@@ -724,6 +822,7 @@ mod tests {
             ast_caches: &caches,
             engine: &engine,
             pre_synced_repo: None,
+            pre_sub_prefix: None,
         })
         .expect("indexed hit")
         .expect("ok");
@@ -743,6 +842,7 @@ mod tests {
             ast_caches: &caches,
             engine: &engine,
             pre_synced_repo: None,
+            pre_sub_prefix: None,
         })
         .expect("indexed hit")
         .expect("ok");
@@ -753,7 +853,7 @@ mod tests {
         let mut q_all = base_text_query("**/*");
         q_all.query_type = SearchQueryType::Glob;
         q_all.kind = GlobKind::All;
-        let glob_out = try_run_indexed_glob(&q_all, &root, &root, &budget, &engine, None)
+        let glob_out = try_run_indexed_glob(&q_all, &root, &root, &budget, &engine, None, None)
             .expect("indexed glob hit")
             .expect("ok");
         assert!(glob_out.contains("aaa_dir/"), "got: {glob_out}");
@@ -773,6 +873,7 @@ mod tests {
                     ast_caches: &caches,
                     engine: &engine,
                     pre_synced_repo: Some(&repo),
+                    pre_sub_prefix: None,
                 });
                 assert!(res.is_some());
             }

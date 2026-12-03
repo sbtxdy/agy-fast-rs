@@ -86,6 +86,14 @@ pub struct RepoState {
     pub path_to_idx: HashMap<String, usize>,
     pub abs_to_idx: HashMap<PathBuf, usize>,
     pub id_to_idx: HashMap<u32, usize>,
+    /// File indices sorted by `rel_posix.cmp` (lexicographical order matching `batch_search`).
+    pub lex_order_indices: Vec<usize>,
+    /// `lex_rank[idx]` is the lexicographical rank of `files[idx].rel_posix`.
+    pub lex_rank: Vec<usize>,
+    /// Indices of oversized (`> MAX_INDEXED_FILE_BYTES`) or unreadable files (usually empty).
+    pub special_skip_indices: Vec<usize>,
+    /// Indices of files with `IndexedDecodeKind::NonUtf8Auto` (usually empty in UTF-8 repos).
+    pub non_utf8_auto_indices: Vec<usize>,
     pub content_loaded: bool,
     /// True when the repo exceeded the engine's memory budget so RAM content is incomplete.
     pub content_partial: bool,
@@ -113,6 +121,10 @@ impl RepoState {
             path_to_idx: HashMap::new(),
             abs_to_idx: HashMap::new(),
             id_to_idx: HashMap::new(),
+            lex_order_indices: Vec::new(),
+            lex_rank: Vec::new(),
+            special_skip_indices: Vec::new(),
+            non_utf8_auto_indices: Vec::new(),
             content_loaded: false,
             content_partial: false,
             content_bytes: 0,
@@ -151,21 +163,51 @@ impl RepoState {
         self.trigrams = None;
         self.content_loaded = false;
         self.content_partial = mark_partial;
+        self.refresh_decode_skip_indices();
     }
 
-    /// Rebuilds the 3 lookup maps assuming `files` and `dirs` are already in DFS order.
+    /// Recomputes `special_skip_indices` and `non_utf8_auto_indices` in one linear pass over
+    /// `files` so trigram-pruned searches stay O(hits) instead of O(total_files).
+    pub(super) fn refresh_decode_skip_indices(&mut self) {
+        self.special_skip_indices.clear();
+        self.non_utf8_auto_indices.clear();
+        for (idx, f) in self.files.iter().enumerate() {
+            if matches!(
+                f.decode_kind,
+                IndexedDecodeKind::TooLarge | IndexedDecodeKind::Unreadable
+            ) || f.fingerprint.len > MAX_INDEXED_FILE_BYTES
+            {
+                self.special_skip_indices.push(idx);
+            } else if f.decode_kind == IndexedDecodeKind::NonUtf8Auto {
+                self.non_utf8_auto_indices.push(idx);
+            }
+        }
+    }
+
+    /// Rebuilds the 3 lookup maps and precomputed lexical order assuming `files` and `dirs`
+    /// are already in DFS order.
     pub(super) fn rebuild_lookups_sorted(&mut self) {
         self.path_to_idx.clear();
         self.abs_to_idx.clear();
         self.id_to_idx.clear();
-        self.path_to_idx.reserve(self.files.len());
-        self.abs_to_idx.reserve(self.files.len());
-        self.id_to_idx.reserve(self.files.len());
+        let n = self.files.len();
+        self.path_to_idx.reserve(n);
+        self.abs_to_idx.reserve(n);
+        self.id_to_idx.reserve(n);
         for (idx, f) in self.files.iter().enumerate() {
             self.path_to_idx.insert(f.rel_posix.clone(), idx);
             self.abs_to_idx.insert(abs_lookup_key(&f.abs_path), idx);
             self.id_to_idx.insert(f.id, idx);
         }
+        self.lex_order_indices.clear();
+        self.lex_order_indices.extend(0..n);
+        self.lex_order_indices
+            .sort_unstable_by(|&a, &b| self.files[a].rel_posix.cmp(&self.files[b].rel_posix));
+        self.lex_rank.resize(n, 0);
+        for (rank, &idx) in self.lex_order_indices.iter().enumerate() {
+            self.lex_rank[idx] = rank;
+        }
+        self.refresh_decode_skip_indices();
     }
 }
 

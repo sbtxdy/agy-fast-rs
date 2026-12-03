@@ -273,6 +273,9 @@ impl RepoHandle {
             }
         }
 
+        if content_changed && !removed_any {
+            state.refresh_decode_skip_indices();
+        }
         if removed_any {
             state.catalog_generation += 1;
         }

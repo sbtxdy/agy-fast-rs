@@ -303,38 +303,13 @@ pub(crate) fn run_fused_text_group(
         .is_none()
         .then(|| abs_posix_display(&group_key.search_root));
 
-    let mut master_entries: Vec<(String, TargetFile)> = walked
-        .files
-        .iter()
-        .map(|rel| {
-            let (display_rel, abs) =
-                map_walked_display_path(&group_key.search_root, rel_prefix.as_deref(), rel);
-            (
-                rel.clone(),
-                TargetFile {
-                    abs,
-                    rel: display_rel,
-                },
-            )
-        })
-        .collect();
-
-    if group_key.sort_by == SortBy::Mtime {
-        sort_by_mtime_desc(
-            &mut master_entries,
-            |(_, t)| t.abs.clone(),
-            |(_, t)| t.rel.as_str(),
-        );
-    } else {
-        master_entries.sort_by(|a, b| a.1.rel.cmp(&b.1.rel));
-    }
-
+    // Filter against every query's glob/fileType BEFORE building TargetFile or statting for Mtime,
+    // avoiding unnecessary allocations and `fs::metadata` syscalls on excluded files.
     let query_count = active_items.len();
     let mut per_query_totals = vec![0usize; query_count];
-    let mut file_masks: Vec<u32> = Vec::with_capacity(master_entries.len());
-    let mut target_files: Vec<TargetFile> = Vec::with_capacity(master_entries.len());
+    let mut filtered_entries: Vec<(u32, TargetFile)> = Vec::with_capacity(walked.files.len());
 
-    for (raw_rel, target) in master_entries {
+    for raw_rel in &walked.files {
         let mut mask = 0u32;
         for (q_idx, item) in active_items.iter().enumerate() {
             if !matches_text_file(
@@ -342,7 +317,7 @@ pub(crate) fn run_fused_text_group(
                 &item.type_matcher,
                 item.glob_filter.as_ref(),
                 display_prefix,
-                &raw_rel,
+                raw_rel,
                 false,
             ) {
                 continue;
@@ -351,9 +326,33 @@ pub(crate) fn run_fused_text_group(
             per_query_totals[q_idx] += 1;
         }
         if mask != 0 {
-            file_masks.push(mask);
-            target_files.push(target);
+            let (display_rel, abs) =
+                map_walked_display_path(&group_key.search_root, rel_prefix.as_deref(), raw_rel);
+            filtered_entries.push((
+                mask,
+                TargetFile {
+                    abs,
+                    rel: display_rel,
+                },
+            ));
         }
+    }
+
+    if group_key.sort_by == SortBy::Mtime {
+        sort_by_mtime_desc(
+            &mut filtered_entries,
+            |(_, t)| t.abs.clone(),
+            |(_, t)| t.rel.as_str(),
+        );
+    } else {
+        filtered_entries.sort_by(|a, b| a.1.rel.cmp(&b.1.rel));
+    }
+
+    let mut file_masks: Vec<u32> = Vec::with_capacity(filtered_entries.len());
+    let mut target_files: Vec<TargetFile> = Vec::with_capacity(filtered_entries.len());
+    for (mask, target) in filtered_entries {
+        file_masks.push(mask);
+        target_files.push(target);
     }
 
     let ast_filters: Vec<Option<AstBatchFilter<'_>>> = active_items

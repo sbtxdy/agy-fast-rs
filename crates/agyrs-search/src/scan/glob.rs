@@ -14,6 +14,7 @@ use crate::render::summary::{
     SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_skip_notes, resolve_base_display,
     summarize_omitted_dirs_for_base,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 fn glob_empty_message(pattern: &str, is_single_positive: bool, noun: &str) -> String {
@@ -56,17 +57,26 @@ fn format_glob_walk_result(
     base_cwd: &Path,
     query: &SearchQuery,
     budget: &QueryBudget,
+    pre_mtimes: Option<&HashMap<String, i128>>,
 ) -> String {
     let rel_prefix = relative_prefix(base_cwd, search_root);
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
     let mut sorted_files = walked.files.clone();
     sorted_files.sort();
     if query.sort_by == SortBy::Mtime {
-        sort_by_mtime_desc(
-            &mut sorted_files,
-            |f| search_root.join(f.trim_end_matches('/')),
-            String::as_str,
-        );
+        if let Some(mtimes) = pre_mtimes {
+            sorted_files.sort_by(|a, b| {
+                let ma = mtimes.get(a).copied().unwrap_or(0);
+                let mb = mtimes.get(b).copied().unwrap_or(0);
+                mb.cmp(&ma).then_with(|| a.cmp(b))
+            });
+        } else {
+            sort_by_mtime_desc(
+                &mut sorted_files,
+                |f| search_root.join(f.trim_end_matches('/')),
+                String::as_str,
+            );
+        }
     }
 
     let shown_count = sorted_files.len().min(query.max_results);
@@ -152,6 +162,7 @@ pub(crate) struct GlobFinalizeParams<'a> {
     pub(crate) base_cwd: &'a Path,
     pub(crate) rel_prefix: Option<&'a str>,
     pub(crate) budget: &'a QueryBudget,
+    pub(crate) pre_mtimes: Option<&'a HashMap<String, i128>>,
 }
 
 pub(crate) fn finalize_glob_walk_output(
@@ -167,6 +178,7 @@ pub(crate) fn finalize_glob_walk_output(
         base_cwd,
         rel_prefix,
         budget,
+        pre_mtimes,
     } = *params;
     let is_single_positive =
         pattern_filter.positives.len() == 1 && pattern_filter.negatives.is_empty();
@@ -177,7 +189,7 @@ pub(crate) fn finalize_glob_walk_output(
     };
 
     if !walked.files.is_empty() {
-        return format_glob_walk_result(walked, search_root, base_cwd, query, budget);
+        return format_glob_walk_result(walked, search_root, base_cwd, query, budget, pre_mtimes);
     }
 
     if walked.timed_out || walked.dirs_truncated {
@@ -318,6 +330,7 @@ pub(crate) fn run_glob_query(
             base_cwd,
             rel_prefix: rel_prefix.as_deref(),
             budget,
+            pre_mtimes: None,
         },
     ))
 }

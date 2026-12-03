@@ -4,7 +4,6 @@ pub mod ast_filter;
 pub mod enclosing;
 
 use crate::decode::decode_bytes_for_search;
-use crate::parse::types::encoding_cache_key;
 use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, NoiseSpan};
@@ -15,19 +14,30 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub(crate) type NoiseByLine = HashMap<usize, Vec<NoiseSpan>>;
+/// Returns the sorted slice of noise spans belonging to 1-based `line_num` in O(log S) time.
+#[inline]
+pub(crate) fn line_noise_slice(spans: &[NoiseSpan], line_num: usize) -> &[NoiseSpan] {
+    if spans.is_empty() {
+        return &[];
+    }
+    let start = spans.partition_point(|s| s.line < line_num);
+    if start >= spans.len() || spans[start].line != line_num {
+        return &[];
+    }
+    let mut end = start + 1;
+    while end < spans.len() && spans[end].line == line_num {
+        end += 1;
+    }
+    &spans[start..end]
+}
 
-fn noise_spans_to_by_line(spans: &[NoiseSpan]) -> NoiseByLine {
-    let mut by_line: NoiseByLine = HashMap::new();
-    for span in spans {
-        if span.start_byte < span.end_byte {
-            by_line.entry(span.line).or_default().push(*span);
-        }
-    }
-    for line_spans in by_line.values_mut() {
-        line_spans.sort_by_key(|s| (s.start_byte, s.end_byte));
-    }
-    by_line
+fn filter_non_empty_noise(spans: Vec<NoiseSpan>) -> Vec<NoiseSpan> {
+    let mut out: Vec<NoiseSpan> = spans
+        .into_iter()
+        .filter(|s| s.start_byte < s.end_byte)
+        .collect();
+    out.sort_unstable_by_key(|s| (s.line, s.start_byte, s.end_byte));
+    out
 }
 
 /// Per-file lazy AST cache sharing a single disk read & text decode across noise filtering and enclosing symbols.
@@ -36,7 +46,7 @@ pub(crate) struct AstFileEntry {
     workspace_engine: Option<&'static WorkspaceEngine>,
     fingerprint: OnceLock<Option<FileFingerprint>>,
     source: OnceLock<Option<Arc<str>>>,
-    noise: OnceLock<Arc<NoiseByLine>>,
+    noise: OnceLock<Arc<Vec<NoiseSpan>>>,
     symbols: OnceLock<Option<Arc<Vec<IndexedOutlineSymbol>>>>,
 }
 
@@ -113,9 +123,38 @@ impl AstFileEntry {
         if !need_noise && !need_symbols {
             return;
         }
+        // Fast path: hit persistent `FileAstCache` BEFORE loading or CRLF-normalizing source text.
+        if self.use_persistent_ast_cache(encoding)
+            && let Some(engine) = self.workspace_engine
+            && let Some(fp) = self.resolve_fingerprint(abs_path)
+            && let Some(cached) = engine.ast_cache().get_cached_bundle(
+                abs_path,
+                fp,
+                AstBundleRequest {
+                    symbols: need_symbols,
+                    noise_spans: need_noise,
+                    imports: false,
+                },
+            )
+        {
+            if need_noise && let Some(spans) = cached.noise_spans {
+                let _ = self.noise.set(spans);
+                need_noise = false;
+            }
+            if need_symbols && let Some(syms) = cached.symbols.as_deref() {
+                let _ = self
+                    .symbols
+                    .set(Some(Arc::new(flatten_outline_symbols(syms))));
+                need_symbols = false;
+            }
+            if !need_noise && !need_symbols {
+                return;
+            }
+        }
+
         let Some(src) = self.source(abs_path, encoding, analyzer) else {
             if need_noise {
-                let _ = self.noise.set(Arc::new(HashMap::new()));
+                let _ = self.noise.set(Arc::new(Vec::new()));
             }
             if need_symbols {
                 let _ = self.symbols.set(None);
@@ -139,8 +178,8 @@ impl AstFileEntry {
                     imports: false,
                 },
             );
-            if need_noise && let Some(spans) = cached.noise_spans.as_deref() {
-                let _ = self.noise.set(Arc::new(noise_spans_to_by_line(spans)));
+            if need_noise && let Some(spans) = cached.noise_spans {
+                let _ = self.noise.set(spans);
                 need_noise = false;
             }
             if need_symbols && let Some(syms) = cached.symbols.as_deref() {
@@ -164,14 +203,14 @@ impl AstFileEntry {
                 );
                 let _ = self
                     .noise
-                    .set(Arc::new(noise_spans_to_by_line(&bundle.noise_spans)));
+                    .set(Arc::new(filter_non_empty_noise(bundle.noise_spans)));
                 let _ = self
                     .symbols
                     .set(Some(Arc::new(flatten_outline_symbols(&bundle.symbols))));
             }
             (true, false) => {
                 let spans = analyzer.extract_noise_spans(abs_path, src);
-                let _ = self.noise.set(Arc::new(noise_spans_to_by_line(&spans)));
+                let _ = self.noise.set(Arc::new(filter_non_empty_noise(spans)));
             }
             (false, true) => {
                 let indexed = extract_indexed_symbols_from_source(abs_path, src, analyzer);
@@ -195,12 +234,12 @@ impl AstFileEntry {
         abs_path: &Path,
         encoding: RequestedEncoding,
         analyzer: &dyn AstAnalyzer,
-    ) -> Arc<NoiseByLine> {
+    ) -> Arc<Vec<NoiseSpan>> {
         self.load_artifacts(abs_path, encoding, analyzer, true, false);
         self.noise
             .get()
             .map(Arc::clone)
-            .unwrap_or_else(|| Arc::new(HashMap::new()))
+            .unwrap_or_else(|| Arc::new(Vec::new()))
     }
 
     pub(crate) fn symbols(
@@ -214,7 +253,7 @@ impl AstFileEntry {
     }
 }
 
-type AstFileMap = HashMap<(PathBuf, String), Arc<AstFileEntry>>;
+type AstFileMap = HashMap<(PathBuf, RequestedEncoding), Arc<AstFileEntry>>;
 
 #[derive(Clone, Default)]
 pub struct AstCaches {
@@ -236,32 +275,24 @@ impl AstCaches {
     }
 
     pub(crate) fn seed_source(&self, abs_path: &Path, encoding: RequestedEncoding, source: &str) {
-        self.seed_source_arc(abs_path, encoding, Arc::from(source));
+        self.entry(abs_path, encoding)
+            .seed_source_arc(Arc::from(source));
     }
 
-    pub(crate) fn seed_source_arc(
-        &self,
-        abs_path: &Path,
-        encoding: RequestedEncoding,
-        source: Arc<str>,
-    ) {
-        self.entry(abs_path, encoding).seed_source_arc(source);
-    }
-
-    pub(crate) fn seed_fingerprint(
+    pub(crate) fn seed_arc_and_fingerprint(
         &self,
         abs_path: &Path,
         encoding: RequestedEncoding,
         fp: FileFingerprint,
+        source: Arc<str>,
     ) {
-        self.entry(abs_path, encoding).seed_fingerprint(fp);
+        let entry = self.entry(abs_path, encoding);
+        entry.seed_fingerprint(fp);
+        entry.seed_source_arc(source);
     }
 
     pub(crate) fn entry(&self, abs_path: &Path, encoding: RequestedEncoding) -> Arc<AstFileEntry> {
-        let key = (
-            abs_path.to_path_buf(),
-            encoding_cache_key(encoding).to_string(),
-        );
+        let key = (abs_path.to_path_buf(), encoding);
         let mut guard = self
             .files
             .lock()

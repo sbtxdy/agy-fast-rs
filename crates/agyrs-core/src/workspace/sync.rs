@@ -402,6 +402,8 @@ impl RepoHandle {
         if !can_keep_lookups {
             // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.
             state.rebuild_lookups_sorted();
+        } else {
+            state.refresh_decode_skip_indices();
         }
         state.content_loaded = load_content && !content_partial;
         state.content_partial = content_partial;
