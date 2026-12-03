@@ -22,7 +22,7 @@
 - **Rust 结构红线**：生产代码零 `#[allow(clippy::...)]`、零裸 `.unwrap()`、零 `pub use *` 及非 prelude `use *`、严禁 `utils`/`helpers`/`common`/`misc` 垃圾桶命名、单 crate `src/` 深度 ≤3 层、生产文件严禁 >1000 行（`agyrs-shell`、`agyrs-win32`、`agyrs-app` 由 `tests/architecture.rs` 强锁 ≤700 行）；严禁作弊凑绿灯、套壳糊弄、机械拆碎或顺手扩范围。
 - **双引擎不可变契约**（完整细则见 [`docs/maintenance.md`](docs/maintenance.md)）：
   - **代码引擎（8 crate）**：零 `unsafe`；`agyrs-core` 禁引入 Tree-sitter；`search`/`edits`/`analyze` 禁直接依赖 `agyrs-outline`（统一经 `Arc<dyn AstAnalyzer>`）；`apply_edits` 默认拒绝逃逸 `cwd` 且保留提交后 `rollbackOnVerifyFail == false` 返回 `is_error == false` 语义；输出 `<= inline_max_bytes`；`agyrs-mcp` 退出前刷新 stdio 并 `std::process::exit(...)`。
-  - **终端引擎（`agyrs-shell`）**：7 层无环 DAG 与仅独立 `agyrs-win32/src/win32/` FFI 模块允许 `unsafe` 由 `tests/architecture.rs` 强守卫；命令干净冷启；审计走 `audit::redaction` + `spawn_audit_append`；11 工具手写内联 Schema 守住 `8,500 B / 16,500 B` 预算；禁 `#[serde(flatten)]` 叠加 `#[serde(deny_unknown_fields)]`。
+  - **终端引擎（`agyrs-shell`）**：7 层无环 DAG 与仅独立 `agyrs-win32/src/win32/` FFI 模块允许 `unsafe` 由 `tests/architecture.rs` 强守卫；命令干净冷启；审计走 `audit::redaction` + `spawn_audit_append`；11 工具手写内联 Schema 守住 `9,200 B / 18,000 B` 预算；禁 `#[serde(flatten)]` 叠加 `#[serde(deny_unknown_fields)]`。
 - **分支与熔断**：大改在独立分支分步提交，合回本地 `main` 前打 `backup/...` tag、正常合并、**绝不自动推送远端**。常规排错 **3 次熔断**（第 2 次失败转只读归因，第 3 次停手给 2 个止损选项）；大重构 **2 轮熔断**（连续 2 轮修不好立刻退回上个存档）。
 
 ---

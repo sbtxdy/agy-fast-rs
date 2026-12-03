@@ -19,7 +19,8 @@ use crate::mcp::schemas::{
 };
 use crate::mcp::workspace::{McpWorkspaceResolver, RootsFetcher};
 use crate::session::{
-    BatchRequest, ExecuteRequest, ExecutionService, ExecutionServiceConfig, WorkspaceError,
+    BatchRequest, BuildOutputCompactor, ExecuteRequest, ExecutionService, ExecutionServiceConfig,
+    WorkspaceError,
 };
 use crate::shared::limits::{
     ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
@@ -62,6 +63,7 @@ pub struct McpSessionConfig {
     pub workspace_list_changed_ttl: Duration,
     pub workspace_timeout: Duration,
     pub roots_fetcher: Option<RootsFetcher>,
+    pub output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
 }
 
 impl Default for McpSessionConfig {
@@ -74,6 +76,7 @@ impl Default for McpSessionConfig {
             workspace_list_changed_ttl: Duration::from_millis(ROOTS_LIST_CHANGED_CACHE_TTL_MS),
             workspace_timeout: Duration::from_millis(ROOTS_TIMEOUT_MS),
             roots_fetcher: None,
+            output_compactor: None,
         }
     }
 }
@@ -127,6 +130,9 @@ impl McpSession {
         });
         if exec_cfg.reachable_exits.is_none() {
             exec_cfg.reachable_exits = Some(reachable_exits);
+        }
+        if exec_cfg.output_compactor.is_none() {
+            exec_cfg.output_compactor = cfg.output_compactor;
         }
         exec_cfg.workspace = Arc::new(workspace.clone());
         let execution = ExecutionService::with_config(exec_cfg);

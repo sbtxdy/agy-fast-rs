@@ -33,8 +33,8 @@ use crate::render::names::{assemble_names_sections, format_names_section};
 use crate::render::signatures::format_signature_item;
 
 pub use crate::parse::{
-    EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, OutlineRenderMode, QuickOutlineRequest,
-    parse_quick_outline_from_json,
+    EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode,
+    QuickOutlineRequest, parse_quick_outline_from_json,
 };
 
 struct OutlineExecutionOpts {
@@ -692,6 +692,13 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         let mut matched_dir_files = 0usize;
         let mut omitted_dir_files = 0usize;
         let mut omitted_dir_kinds: BTreeSet<String> = BTreeSet::new();
+        let fold_empty_explicit = effective_mode == OutlineRenderMode::IncludeBody
+            && opts.raw_filter.is_some()
+            && loaded.len() >= 2
+            && filtered
+                .iter()
+                .any(|f| f.as_ref().is_some_and(|v| !v.is_empty()));
+        let mut folded_explicit: Vec<String> = Vec::new();
 
         for (idx, (item, flat_opt)) in loaded.into_iter().zip(filtered).enumerate() {
             match item {
@@ -718,6 +725,10 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                         }
                         continue;
                     }
+                    if !p.from_dir && fold_empty_explicit && flat.is_empty() {
+                        folded_explicit.push(display.to_string());
+                        continue;
+                    }
                     if p.from_dir && !flat.is_empty() {
                         matched_dir_files += 1;
                     }
@@ -732,6 +743,14 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     ));
                 }
             }
+        }
+        if !folded_explicit.is_empty() {
+            let note = format!(
+                "({} other file(s) had 0 matching symbols: {})",
+                folded_explicit.len(),
+                folded_explicit.join(", ")
+            );
+            sections.push(RenderedSection::Static { full_text: note });
         }
 
         if omitted_dir_files > 0 {
@@ -793,14 +812,11 @@ async fn run_quick_outline_request_inner(
         .map(|v| v.clamp(min_chars, max_bytes))
         .unwrap_or(default_chars);
 
-    let raw_filter = request
-        .filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let filter_matcher = match SymbolFilter::compile(raw_filter.as_deref()) {
-        Ok(matcher) => matcher,
+    let (raw_filter, filter_matcher) = match SymbolFilter::compile_request(
+        request.filter.as_deref(),
+        request.symbols.as_deref(),
+    ) {
+        Ok(pair) => pair,
         Err(err) => return ToolOutput::err(format!("Error: {err}")),
     };
 
@@ -869,116 +885,4 @@ pub async fn run_quick_outline(
         Err(err) => return err,
     };
     run_quick_outline_request_inner(request, base_cwd, config, None).await
-}
-
-#[cfg(test)]
-mod strict_arg_tests {
-    use super::{OutlineRenderMode, parse_quick_outline_from_json};
-    use serde_json::json;
-
-    #[test]
-    fn quick_outline_rejects_unknown_keys_and_bad_types_but_allows_aliases_and_tool_summary() {
-        let ok = parse_quick_outline_from_json(&json!({
-            "files": ["a.rs"],
-            "toolSummary": "Outline a.rs",
-            "signatures": true
-        }));
-        assert!(ok.is_ok(), "legacy alias + toolSummary should pass");
-
-        let typo = parse_quick_outline_from_json(&json!({
-            "paths": ["a.rs"],
-            "exported_only": true
-        }))
-        .unwrap_err();
-        assert!(
-            typo.text.contains("did you mean 'exportedOnly'"),
-            "{}",
-            typo.text
-        );
-
-        let bad_type = parse_quick_outline_from_json(&json!({
-            "paths": ["a.rs"],
-            "maxChars": "not-a-number"
-        }))
-        .unwrap_err();
-        assert!(bad_type.text.contains("'maxChars'"), "{}", bad_type.text);
-    }
-
-    #[test]
-    fn quick_outline_validates_view_and_kinds_parameters() {
-        let csv = parse_quick_outline_from_json(&json!({
-            "paths": ["src"],
-            "view": "names",
-            "kinds": "struct, enum, fn"
-        }))
-        .expect("csv kinds + view names");
-        assert_eq!(csv.mode, OutlineRenderMode::Names);
-        assert_eq!(
-            csv.kinds,
-            Some(vec![
-                "struct".to_string(),
-                "enum".to_string(),
-                "fn".to_string()
-            ])
-        );
-        assert_eq!(csv.exported_only, None);
-
-        let arr = parse_quick_outline_from_json(&json!({
-            "paths": ["src"],
-            "view": "STANDARD",
-            "kinds": ["interface", "function"],
-            "exportedOnly": false
-        }))
-        .expect("array kinds + standard view");
-        assert_eq!(arr.mode, OutlineRenderMode::Standard);
-        assert_eq!(arr.exported_only, Some(false));
-        assert_eq!(
-            arr.kinds,
-            Some(vec!["interface".to_string(), "function".to_string()])
-        );
-
-        let bad_view = parse_quick_outline_from_json(&json!({
-            "paths": ["src"],
-            "view": "compact"
-        }))
-        .unwrap_err();
-        assert!(
-            bad_view.text.contains("unsupported view"),
-            "{}",
-            bad_view.text
-        );
-
-        let bad_kinds_empty = parse_quick_outline_from_json(&json!({
-            "paths": ["src"],
-            "kinds": " , "
-        }))
-        .unwrap_err();
-        assert!(
-            bad_kinds_empty.text.contains("at least one symbol kind"),
-            "{}",
-            bad_kinds_empty.text
-        );
-
-        let bad_kinds_type = parse_quick_outline_from_json(&json!({
-            "paths": ["src"],
-            "kinds": 42
-        }))
-        .unwrap_err();
-        assert!(
-            bad_kinds_type.text.contains("'kinds' must be"),
-            "{}",
-            bad_kinds_type.text
-        );
-
-        let kind_alias_hint = parse_quick_outline_from_json(&json!({
-            "paths": ["src"],
-            "type": "struct"
-        }))
-        .unwrap_err();
-        assert!(
-            kind_alias_hint.text.contains("did you mean 'kinds'"),
-            "{}",
-            kind_alias_hint.text
-        );
-    }
 }

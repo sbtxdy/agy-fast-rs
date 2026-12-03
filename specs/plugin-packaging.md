@@ -26,7 +26,8 @@
   - 默认安装目录为 `~/.gemini/config/plugins/agyrs`。源码安装构建 `agyrs-app`。发行目录自动采用同级 `agyrs.exe`。`-BinaryPath` 可以指定产物，复制前核验其版本与所选工具。支持 `-SkipChecks`、`-DryRun`、相对安装目录及带空格、方括号、美元符号的路径。
   - 迁移合并旧 `code` 和 `shell` 条目，保留第三方注册、工具过滤、附加参数、用户环境及工具元数据。`AGYRS_BASH` 为首选变量，旧 `AGYRS_SHELL_BASH` 作为兼容别名。旧服务显式指定不同工作区时，在替换前报告冲突。
   - 默认 eager 为 `batch_search`、`apply_edits`、`exec`。四个诊断默认走 CLI，也可通过 `-ShellTools` 开启。显式 `-ShellEagerTools`、`-ShellBashPath` 或 `-SkipShell` 可以更新已有配置。
-  - 热替换通过在目标目录改名保留旧映像，复制失败恢复原程序。配置采用同目录临时文件原子替换，配置更新失败恢复原程序。迁移后移除旧 `agyrs-shell.exe`；占用中的旧映像暂存为 `*.old.*`，下次同步清理。
+  - 热替换通过在目标目录改名保留旧映像，复制失败恢复原程序。配置采用同目录临时文件原子替换，配置更新失败恢复原程序。迁移后移除旧 `agyrs-shell.exe`；占用中的旧映像暂存为 `*.old.*`，下次同步或 Windows `agyrs mcp` 启动时静默 best-effort 清理已解锁残留（挂钩测试 `agyrs-app::windows::tests::startup_cleanup_removes_only_unlocked_old_agyrs_binaries`）。
+  - 插件默认配置模板（`plugin/mcp_config.template.json` 与 `plugin/mcp_config.unix.template.json`）默认启用 `--ipc`（由 `sync-plugin.ps1` 在全新安装及 `-ForceTemplates` 时继承，不覆盖用户既有定制配置）。
   - 原地同步技能与资源，保留自定义规则与 hooks。内容清单记录版本、构建指纹、单二进制字节 SHA-256 和 LF 归一化的托管文件指纹。已安装产物需通过 `--version`、`--build-info` 和 `snapshot`。
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，覆盖旧配置迁移、受限工具名单、代码 profile、路径转义、锁定映像热替换、内容指纹与失败恢复）。Windows 实测见[单二进制验收记录](../docs/unified-single-binary.md)。
 - **macOS / Linux 原子安装与同步（`scripts/install-plugin.sh`）**：

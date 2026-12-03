@@ -229,6 +229,10 @@ fn exec_options_schema(compact_override: bool) -> Value {
             pick("Head bytes."),
         )
         .bool("merge_stderr", pick(DESC_MERGE_STDERR))
+        .bool(
+            "verify_compact",
+            pick("Compact build/test logs with first-error source context (keeps log_id)."),
+        )
         .encodings(compact_override)
         .build_desc(&desc)
 }
@@ -292,6 +296,10 @@ fn readiness_schema(include_wait_ms: bool, compact: bool, desc: &str) -> Value {
             } else {
                 prop_arr(1, MAX_ABORT_TEXT_ITEMS, abort_item, "Abort markers.")
             },
+        )
+        .bool(
+            "abort_on_error",
+            pick("Abort on first build/test/panic error."),
         )
         .bool("line_end", pick("Match full line."))
         .bool("regex", pick("RE2 mode."))
@@ -359,7 +367,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec",
             "Run foreground command",
-            "Run a foreground command (Git Bash, PowerShell 7, Python or WSL 2) in a fresh process. On handoff continue with job_wait/log_read.",
+            "Run a foreground command (Git Bash, PowerShell 7, Python or WSL 2) in a fresh process. Set options.verify_compact for noisy builds/tests (keeps log_id). On handoff continue with job_wait/log_read.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target(&fg_timeout_desc)

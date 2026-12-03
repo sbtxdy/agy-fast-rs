@@ -5,7 +5,7 @@
 use crate::jobs::registry::JobRecord;
 use crate::jobs::service::StreamSelection;
 use crate::jobs::text_wait::{
-    SearchResume, TextMatch, WaitOptions, drain_buffered_abort_literals, wait_for_abort_literals,
+    SearchResume, TextMatch, WaitOptions, drain_buffered_abort, wait_for_abort,
 };
 use crate::win32::{PortOwnerInfo, lookup_port_owner, probe_loopback_port_owners};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,8 @@ pub struct ReadyPortSpec {
     pub port: u16,
     #[serde(default)]
     pub abort_on_text: Vec<String>,
+    #[serde(default)]
+    pub abort_on_error: bool,
     #[serde(default)]
     pub abort_stream: StreamSelection,
     #[serde(default)]
@@ -62,31 +64,32 @@ impl PortWaitOutcome {
         }
     }
 
-    fn aborted(port: u16, matched: TextMatch) -> Self {
+    fn aborted(port: u16, matched: TextMatch, wait_reason: &'static str) -> Self {
         Self {
             matched: Some(matched),
-            ..Self::status("aborted_on_text", port)
+            ..Self::status(wait_reason, port)
         }
     }
 }
 
 /// Wait until `job` owns a loopback TCP listener on `spec.port` (checking both `127.0.0.1` and `::1`),
-/// while concurrently monitoring `spec.abort_on_text` (when non-empty), process exit, timeout, and cancellation.
+/// while concurrently monitoring `spec.abort_on_text` / `spec.abort_on_error`, process exit, timeout, and cancellation.
 pub async fn wait_for_port(
     job: &JobRecord,
     spec: &ReadyPortSpec,
     opts: &WaitOptions,
     cancel: CancellationToken,
 ) -> PortWaitOutcome {
-    if spec.abort_on_text.is_empty() {
+    if spec.abort_on_text.is_empty() && !spec.abort_on_error {
         return wait_for_port_only(job, spec.port, opts.wait_ms, cancel).await;
     }
 
     let child_cancel = cancel.child_token();
     let port_fut = wait_for_port_only(job, spec.port, opts.wait_ms, child_cancel.clone());
-    let abort_fut = wait_for_abort_literals(
+    let abort_fut = wait_for_abort(
         job,
         &spec.abort_on_text,
+        spec.abort_on_error,
         spec.abort_stream,
         spec.case_insensitive,
         opts,
@@ -110,17 +113,17 @@ pub async fn wait_for_port(
             child_cancel.cancel();
             let abort_out = abort_fut.await;
             if let Some(fail_match) = abort_out.matched {
-                return PortWaitOutcome::aborted(spec.port, fail_match);
+                return PortWaitOutcome::aborted(spec.port, fail_match, abort_out.wait_reason);
             }
             if matches!(port_out.wait_reason, "timeout" | "cancelled") {
                 port_out.search_resume = abort_out.search_resume;
                 return port_out;
             }
             if matches!(port_out.wait_reason, "listening" | "exited")
-                && let Some(fail_match) =
+                && let Some((fail_match, reason)) =
                     drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
             {
-                return PortWaitOutcome::aborted(spec.port, fail_match);
+                return PortWaitOutcome::aborted(spec.port, fail_match, reason);
             }
             port_out
         }
@@ -128,7 +131,7 @@ pub async fn wait_for_port(
             if let Some(fail_match) = abort_out.matched {
                 child_cancel.cancel();
                 let _ = port_fut.await;
-                return PortWaitOutcome::aborted(spec.port, fail_match);
+                return PortWaitOutcome::aborted(spec.port, fail_match, abort_out.wait_reason);
             }
             let mut port_out = port_fut.await;
             if matches!(port_out.wait_reason, "timeout" | "cancelled") {
@@ -136,10 +139,10 @@ pub async fn wait_for_port(
                 return port_out;
             }
             if matches!(port_out.wait_reason, "listening" | "exited")
-                && let Some(fail_match) =
+                && let Some((fail_match, reason)) =
                     drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
             {
-                return PortWaitOutcome::aborted(spec.port, fail_match);
+                return PortWaitOutcome::aborted(spec.port, fail_match, reason);
             }
             port_out
         }
@@ -151,7 +154,7 @@ fn drain_buffered_abort_after(
     spec: &ReadyPortSpec,
     opts: &WaitOptions,
     resume: Option<&SearchResume>,
-) -> Option<TextMatch> {
+) -> Option<(TextMatch, &'static str)> {
     let drain_opts = WaitOptions {
         offset_bytes: resume.and_then(|sr| sr.offset_bytes).or(opts.offset_bytes),
         stderr_offset_bytes: resume
@@ -159,9 +162,10 @@ fn drain_buffered_abort_after(
             .or(opts.stderr_offset_bytes),
         ..*opts
     };
-    drain_buffered_abort_literals(
+    drain_buffered_abort(
         job,
         &spec.abort_on_text,
+        spec.abort_on_error,
         spec.abort_stream,
         spec.case_insensitive,
         &drain_opts,
@@ -513,6 +517,7 @@ mod buffered_abort_tests {
         let spec = ReadyPortSpec {
             port,
             abort_on_text: vec!["FATAL_PORT_ABORT".to_string()],
+            abort_on_error: false,
             abort_stream: StreamSelection::Both,
             case_insensitive: false,
         };
@@ -536,12 +541,13 @@ mod buffered_abort_tests {
         let stderr_spec = ReadyPortSpec {
             port,
             abort_on_text: vec!["FATAL_STDERR_BIND".to_string()],
+            abort_on_error: false,
             abort_stream: StreamSelection::Stderr,
             case_insensitive: false,
         };
         let drain_hit = drain_buffered_abort_after(&job, &stderr_spec, &opts, None);
         assert_eq!(
-            drain_hit.as_ref().map(|m| m.text.as_str()),
+            drain_hit.as_ref().map(|(m, _)| m.text.as_str()),
             Some("FATAL_STDERR_BIND")
         );
         let outcome2 = wait_for_port(&job, &stderr_spec, &opts, CancellationToken::new()).await;

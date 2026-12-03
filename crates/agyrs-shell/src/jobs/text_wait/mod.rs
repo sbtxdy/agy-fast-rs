@@ -2,12 +2,14 @@
 //! matching, inline `abort_on_text` dual-stream arbitration, ANSI stripping with exact raw-byte
 //! cursor mapping, and lossless `search_resume`.
 
+mod error_abort;
 mod scanner;
 
 use crate::jobs::registry::{JobRecord, OutputSnapshot, wait_for_job_event_since};
 use crate::jobs::service::StreamSelection;
 use crate::output::{OutputChannel, compile_log_pattern, legacy_fallback_encoding};
 use encoding_rs::Encoding;
+use error_abort::{AbortEngine, AbortHit, AbortQuery, error_abort_regex};
 use regex::{Regex, RegexBuilder};
 use scanner::{LiteralStreamState, PageCfg, RegexLineState, utf16_len};
 use serde::{Deserialize, Serialize};
@@ -57,6 +59,8 @@ pub struct ReadyTextSpec {
     pub stream: StreamSelection,
     #[serde(default)]
     pub abort_on_text: Vec<String>,
+    #[serde(default)]
+    pub abort_on_error: bool,
 }
 
 /// Matched text observation with exact raw-byte continuation cursor and bounded line context.
@@ -130,14 +134,18 @@ pub async fn wait_for_text(
     };
     let abort_finder = (!spec.abort_on_text.is_empty())
         .then(|| LiteralFinder::new(&spec.abort_on_text, spec.case_insensitive));
+    let abort = AbortQuery {
+        literals: abort_finder.as_ref(),
+        error_regex: spec.abort_on_error.then(error_abort_regex),
+    };
 
     let plan = WaitPlan {
         ready_stream: Some(spec.stream),
-        abort_stream: abort_finder.as_ref().map(|_| StreamSelection::Both),
+        abort_stream: abort.is_active().then_some(StreamSelection::Both),
         query: ScanQuery {
             ready: Some(&ready_matcher),
             ready_line_end: spec.line_end,
-            abort: abort_finder.as_ref(),
+            abort,
             strip_ansi: opts.strip_ansi,
             fallback: legacy_fallback_encoding(),
         },
@@ -145,51 +153,56 @@ pub async fn wait_for_text(
     run_wait_loop(job, &plan, opts, cancel).await
 }
 
-/// Run an abort-only literal scan over `job` (reused by `port_wait.rs`).
-pub(crate) async fn wait_for_abort_literals(
+fn build_abort_plan<'a>(
+    abort_finder: Option<&'a LiteralFinder>,
+    abort_on_error: bool,
+    stream: StreamSelection,
+    opts: &WaitOptions,
+) -> WaitPlan<'a> {
+    let abort = AbortQuery {
+        literals: abort_finder,
+        error_regex: abort_on_error.then(error_abort_regex),
+    };
+    WaitPlan {
+        ready_stream: None,
+        abort_stream: abort.is_active().then_some(stream),
+        query: ScanQuery {
+            ready: None,
+            ready_line_end: Some(false),
+            abort,
+            strip_ansi: opts.strip_ansi,
+            fallback: legacy_fallback_encoding(),
+        },
+    }
+}
+
+/// Run an abort-only scan (`abort_on_text` and/or `abort_on_error`) over `job`.
+pub(crate) async fn wait_for_abort(
     job: &JobRecord,
     needles: &[String],
+    abort_on_error: bool,
     stream: StreamSelection,
     case_insensitive: bool,
     opts: &WaitOptions,
     cancel: CancellationToken,
 ) -> TextWaitOutcome {
-    let abort_finder = LiteralFinder::new(needles, case_insensitive);
-    let plan = WaitPlan {
-        ready_stream: None,
-        abort_stream: Some(stream),
-        query: ScanQuery {
-            ready: None,
-            ready_line_end: Some(false),
-            abort: Some(&abort_finder),
-            strip_ansi: opts.strip_ansi,
-            fallback: legacy_fallback_encoding(),
-        },
-    };
+    let abort_finder = (!needles.is_empty()).then(|| LiteralFinder::new(needles, case_insensitive));
+    let plan = build_abort_plan(abort_finder.as_ref(), abort_on_error, stream, opts);
     run_wait_loop(job, &plan, opts, cancel).await
 }
 
-/// Non-blocking drain of already-buffered bytes on `job` looking for `abort_on_text` literals.
-/// Reused by `port_wait.rs` when `port_fut` finishes with `"listening"` or `"exited"`.
-pub(crate) fn drain_buffered_abort_literals(
+/// Non-blocking drain of already-buffered bytes on `job` looking for abort signals.
+pub(crate) fn drain_buffered_abort(
     job: &JobRecord,
     needles: &[String],
+    abort_on_error: bool,
     stream: StreamSelection,
     case_insensitive: bool,
     opts: &WaitOptions,
-) -> Option<TextMatch> {
-    let abort_finder = LiteralFinder::new(needles, case_insensitive);
-    let plan = WaitPlan {
-        ready_stream: None,
-        abort_stream: Some(stream),
-        query: ScanQuery {
-            ready: None,
-            ready_line_end: Some(false),
-            abort: Some(&abort_finder),
-            strip_ansi: opts.strip_ansi,
-            fallback: legacy_fallback_encoding(),
-        },
-    };
+) -> Option<(TextMatch, &'static str)> {
+    let abort_finder = (!needles.is_empty()).then(|| LiteralFinder::new(needles, case_insensitive));
+    let plan = build_abort_plan(abort_finder.as_ref(), abort_on_error, stream, opts);
+    plan.abort_stream?;
     let page_cfg = PageCfg {
         strip_ansi: plan.query.strip_ansi,
         fallback: plan.query.fallback,
@@ -197,8 +210,8 @@ pub(crate) fn drain_buffered_abort_literals(
     };
     let mut scanners = build_scanners(job, &plan, opts);
     for scanner in &mut scanners {
-        if let Some(m) = scanner.drain_buffered_abort(&plan.query, page_cfg) {
-            return Some(m);
+        if let Some(hit) = scanner.drain_buffered_abort(&plan.query, page_cfg) {
+            return Some((hit.matched, hit.reason));
         }
     }
     None
@@ -327,14 +340,14 @@ enum TextMatcher<'a> {
 struct ScanQuery<'a> {
     ready: Option<&'a TextMatcher<'a>>,
     ready_line_end: Option<bool>,
-    abort: Option<&'a LiteralFinder>,
+    abort: AbortQuery<'a>,
     strip_ansi: bool,
     fallback: &'static Encoding,
 }
 
 enum ScanHit {
     Ready(TextMatch),
-    Abort(TextMatch),
+    Abort(AbortHit),
 }
 
 enum ReadyEngine<'a> {
@@ -378,7 +391,7 @@ impl<'a> ReadyEngine<'a> {
 struct StreamScanner<'a> {
     stream: &'static str,
     ready: Option<ReadyEngine<'a>>,
-    abort: Option<LiteralStreamState<'a>>,
+    abort: Option<AbortEngine<'a>>,
 }
 
 impl<'a> StreamScanner<'a> {
@@ -404,10 +417,11 @@ impl<'a> StreamScanner<'a> {
                     f.max_utf16(),
                 )),
             });
-        let abort = watch_abort
-            .then_some(query.abort)
-            .flatten()
-            .map(|af| LiteralStreamState::new(stream, channel, start, af.max_utf16()));
+        let abort = if watch_abort {
+            AbortEngine::new(stream, channel, start, &query.abort)
+        } else {
+            None
+        };
         Self {
             stream,
             ready,
@@ -417,6 +431,7 @@ impl<'a> StreamScanner<'a> {
 
     fn skipped(&self) -> usize {
         self.ready.as_ref().map_or(0, ReadyEngine::skipped)
+            + self.abort.as_ref().map_or(0, AbortEngine::skipped)
     }
 
     fn resume_offset(&self) -> u64 {
@@ -434,9 +449,10 @@ impl<'a> StreamScanner<'a> {
         query: &ScanQuery<'_>,
         cfg: PageCfg,
     ) -> ScanHit {
-        if let (Some(abort_state), Some(af)) = (&mut self.abort, query.abort)
-            && let Some(a) = abort_state.drain_buffered(af, cfg.with_limit(ready_match.next_offset))
-            && a.next_offset <= ready_match.next_offset
+        if let Some(abort_engine) = &mut self.abort
+            && let Some(a) =
+                abort_engine.drain_buffered(&query.abort, cfg.with_limit(ready_match.next_offset))
+            && a.matched.next_offset <= ready_match.next_offset
         {
             return ScanHit::Abort(a);
         }
@@ -458,11 +474,10 @@ impl<'a> StreamScanner<'a> {
         Some(self.settle_ready_hit(m, query, cfg))
     }
 
-    fn drain_buffered_abort(&mut self, query: &ScanQuery<'_>, cfg: PageCfg) -> Option<TextMatch> {
-        let (Some(abort_state), Some(af)) = (&mut self.abort, query.abort) else {
-            return None;
-        };
-        abort_state.drain_buffered(af, cfg)
+    fn drain_buffered_abort(&mut self, query: &ScanQuery<'_>, cfg: PageCfg) -> Option<AbortHit> {
+        self.abort
+            .as_mut()
+            .and_then(|engine| engine.drain_buffered(&query.abort, cfg))
     }
 
     fn scan_page(&mut self, query: &ScanQuery<'_>, cfg: PageCfg) -> (Option<ScanHit>, bool) {
@@ -471,7 +486,7 @@ impl<'a> StreamScanner<'a> {
             if let Some(m) = ready_hit {
                 return (Some(self.settle_ready_hit(m, query, cfg)), false);
             }
-            if let (Some(abort_state), Some(af)) = (&mut self.abort, query.abort) {
+            if let Some(abort_engine) = &mut self.abort {
                 // Under `line_end == None` grace, a pending ready match at `r_off` already beats
                 // any later same-stream abort, so cap same-stream abort scanning at `r_off`.
                 let mut abort_cap = ready_engine.cursor();
@@ -482,7 +497,7 @@ impl<'a> StreamScanner<'a> {
                     abort_cap = abort_cap.min(r_off);
                 }
                 let (abort_hit, abort_more) =
-                    abort_state.scan_page(af, Some(false), cfg.with_limit(abort_cap));
+                    abort_engine.scan_page(&query.abort, cfg.with_limit(abort_cap));
                 if let Some(a) = abort_hit {
                     return (Some(ScanHit::Abort(a)), false);
                 }
@@ -490,8 +505,8 @@ impl<'a> StreamScanner<'a> {
             }
             return (None, ready_more);
         }
-        if let (Some(abort_state), Some(af)) = (&mut self.abort, query.abort) {
-            let (hit, more) = abort_state.scan_page(af, Some(false), cfg);
+        if let Some(abort_engine) = &mut self.abort {
+            let (hit, more) = abort_engine.scan_page(&query.abort, cfg);
             return (hit.map(ScanHit::Abort), more);
         }
         (None, false)
@@ -562,7 +577,7 @@ async fn run_wait_loop<T: WaitTarget>(
         let before_scan = OutputSnapshot::capture(target.stdout(), target.stderr());
         let mut backlog = false;
         let mut ready_hit: Option<(usize, TextMatch)> = None;
-        let mut abort_hit: Option<TextMatch> = None;
+        let mut abort_hit: Option<AbortHit> = None;
 
         for (idx, scanner) in scanners.iter_mut().enumerate() {
             let (hit, has_more) = scanner.scan_page(&plan.query, page_cfg);
@@ -616,9 +631,9 @@ async fn run_wait_loop<T: WaitTarget>(
             }
         }
 
-        if let Some(m) = abort_hit {
-            found = Some(m);
-            reason = "aborted_on_text";
+        if let Some(hit) = abort_hit {
+            found = Some(hit.matched);
+            reason = hit.reason;
             break;
         }
         if let Some((_, m)) = ready_hit {

@@ -577,7 +577,11 @@ function Render-McpConfigJson {
     if ($ExplicitShellEager) { $shellChoice.Eager = $ShellEagerList }
     if ($SkipShell) { $shellChoice.Enabled = @() }
     $enabled = @(@($codeChoice.Enabled) + @($shellChoice.Enabled) | Where-Object { $_ } | Select-Object -Unique)
-    $extras = @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs)
+    $extras = @()
+    if (-not $Existing -or $ReplaceTemplates) {
+        $extras += @($defaultCode.OtherArgs)
+    }
+    $extras = @($extras + @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs) | Where-Object { $_ } | Select-Object -Unique)
     if ($readOnlyMerged) {
         $enabled = @($enabled | Where-Object { $_ -notin $ReadOnlyDeniedTools })
         if ($extras -notcontains "--read-only") { $extras += "--read-only" }

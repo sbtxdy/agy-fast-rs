@@ -123,6 +123,7 @@ fn directory_scan_enforces_file_cap_with_incomplete_banner() {
         QuickOutlineRequest {
             paths: vec!["pkg".to_string()],
             filter: None,
+            symbols: None,
             kinds: None,
             start_line: None,
             end_line: None,
@@ -482,6 +483,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
                 "empty_sibling".to_string(),
             ],
             filter: None,
+            symbols: None,
             kinds: None,
             start_line: None,
             end_line: None,

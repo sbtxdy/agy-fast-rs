@@ -367,6 +367,7 @@ impl ExecutionService {
                 registry: &self.jobs,
                 shutdown_cancelled: self.shutdown.is_cancelled(),
                 allow_screen_retention: true,
+                compactor: self.output_compactor.as_deref(),
             },
         );
         self.emit_foreground_finish_audit(admitted, req, &handle, &snapshot, &assembly.payload);
@@ -502,6 +503,7 @@ impl ExecutionService {
                     registry: &self.jobs,
                     shutdown_cancelled: self.shutdown.is_cancelled(),
                     allow_screen_retention: false,
+                    compactor: self.output_compactor.as_deref(),
                 },
             );
             self.emit_foreground_finish_audit(admitted, req, &handle, &snap, &assembly.payload);

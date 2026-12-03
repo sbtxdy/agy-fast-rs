@@ -10,6 +10,7 @@ use agyrs_core::args::{
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::Value;
 
+pub use crate::render::filter::MAX_SYMBOLS_FILTER;
 pub const MAX_OUTLINES: usize = 40;
 pub const EXAMPLE_QUICK_OUTLINE: &str = r#"{"cwd":"C:\\path\\to\\repo","paths":["src/index.ts"]}"#;
 
@@ -28,6 +29,7 @@ pub enum OutlineRenderMode {
 pub struct QuickOutlineRequest {
     pub paths: Vec<String>,
     pub filter: Option<String>,
+    pub symbols: Option<Vec<String>>,
     pub kinds: Option<Vec<String>>,
     pub start_line: Option<usize>,
     pub end_line: Option<usize>,
@@ -93,6 +95,40 @@ pub(crate) fn missing_paths_error() -> ToolOutput {
         "Error: provide at least one file or directory path in 'paths'.",
         EXAMPLE_QUICK_OUTLINE,
     ))
+}
+
+fn parse_symbols_from_json(raw: Option<&Value>) -> Result<Option<Vec<String>>, ToolOutput> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() || arr.len() > MAX_SYMBOLS_FILTER {
+                return Err(ToolOutput::err(format!(
+                    "Error: 'symbols' must contain 1 to {MAX_SYMBOLS_FILTER} non-empty symbol names."
+                )));
+            }
+            let mut items = Vec::with_capacity(arr.len());
+            for elem in arr {
+                let Some(s) = elem.as_str() else {
+                    return Err(ToolOutput::err(format!(
+                        "Error: 'symbols' entries must be strings (got {}).",
+                        describe_value_type(Some(elem))
+                    )));
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(ToolOutput::err(
+                        "Error: 'symbols' entries must be non-empty symbol names.",
+                    ));
+                }
+                items.push(trimmed.to_string());
+            }
+            Ok(Some(items))
+        }
+        Some(other) => Err(ToolOutput::err(format!(
+            "Error: 'symbols' must be an array of symbol name strings (got {}).",
+            describe_value_type(Some(other))
+        ))),
+    }
 }
 
 fn parse_kinds_from_json(raw: Option<&Value>) -> Result<Option<Vec<String>>, ToolOutput> {
@@ -187,6 +223,7 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         "cwd",
         "paths",
         "filter",
+        "symbols",
         "kinds",
         "startLine",
         "endLine",
@@ -201,6 +238,7 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
     const ALIAS_HINTS: &[(&str, &str)] = &[
         ("outlines", "paths"),
         ("files", "paths"),
+        ("symbol", "symbols"),
         ("kind", "kinds"),
         ("type", "kinds"),
         ("types", "kinds"),
@@ -296,9 +334,17 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         }
     };
 
+    let symbols = parse_symbols_from_json(obj.get("symbols"))?;
+    if filter.is_some() && symbols.is_some() {
+        return Err(ToolOutput::err(
+            "Error: do not combine 'symbols' with 'filter'; use 'symbols' for exact multi-symbol selection or 'filter' for substring/regex matching.",
+        ));
+    }
+
     Ok(QuickOutlineRequest {
         paths,
         filter,
+        symbols,
         kinds,
         start_line,
         end_line,
@@ -308,4 +354,116 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         encoding,
         max_chars,
     })
+}
+
+#[cfg(test)]
+mod strict_arg_tests {
+    use super::{OutlineRenderMode, parse_quick_outline_from_json};
+    use serde_json::json;
+
+    #[test]
+    fn quick_outline_rejects_unknown_keys_and_bad_types_but_allows_aliases_and_tool_summary() {
+        let ok = parse_quick_outline_from_json(&json!({
+            "files": ["a.rs"],
+            "toolSummary": "Outline a.rs",
+            "signatures": true
+        }));
+        assert!(ok.is_ok(), "legacy alias + toolSummary should pass");
+
+        let typo = parse_quick_outline_from_json(&json!({
+            "paths": ["a.rs"],
+            "exported_only": true
+        }))
+        .unwrap_err();
+        assert!(
+            typo.text.contains("did you mean 'exportedOnly'"),
+            "{}",
+            typo.text
+        );
+
+        let bad_type = parse_quick_outline_from_json(&json!({
+            "paths": ["a.rs"],
+            "maxChars": "not-a-number"
+        }))
+        .unwrap_err();
+        assert!(bad_type.text.contains("'maxChars'"), "{}", bad_type.text);
+    }
+
+    #[test]
+    fn quick_outline_validates_view_and_kinds_parameters() {
+        let csv = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "view": "names",
+            "kinds": "struct, enum, fn"
+        }))
+        .expect("csv kinds + view names");
+        assert_eq!(csv.mode, OutlineRenderMode::Names);
+        assert_eq!(
+            csv.kinds,
+            Some(vec![
+                "struct".to_string(),
+                "enum".to_string(),
+                "fn".to_string()
+            ])
+        );
+        assert_eq!(csv.exported_only, None);
+
+        let arr = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "view": "STANDARD",
+            "kinds": ["interface", "function"],
+            "exportedOnly": false
+        }))
+        .expect("array kinds + standard view");
+        assert_eq!(arr.mode, OutlineRenderMode::Standard);
+        assert_eq!(arr.exported_only, Some(false));
+        assert_eq!(
+            arr.kinds,
+            Some(vec!["interface".to_string(), "function".to_string()])
+        );
+
+        let bad_view = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "view": "compact"
+        }))
+        .unwrap_err();
+        assert!(
+            bad_view.text.contains("unsupported view"),
+            "{}",
+            bad_view.text
+        );
+
+        let bad_kinds_empty = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "kinds": " , "
+        }))
+        .unwrap_err();
+        assert!(
+            bad_kinds_empty.text.contains("at least one symbol kind"),
+            "{}",
+            bad_kinds_empty.text
+        );
+
+        let bad_kinds_type = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "kinds": 42
+        }))
+        .unwrap_err();
+        assert!(
+            bad_kinds_type.text.contains("'kinds' must be"),
+            "{}",
+            bad_kinds_type.text
+        );
+
+        let kind_alias_hint = parse_quick_outline_from_json(&json!({
+            "paths": ["src"],
+            "type": "struct"
+        }))
+        .unwrap_err();
+        assert!(
+            kind_alias_hint.text.contains("did you mean 'kinds'"),
+            "{}",
+            kind_alias_hint.text
+        );
+    }
 }

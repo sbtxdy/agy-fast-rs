@@ -146,6 +146,10 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
 
     let outline = registered_schema_by_name("quick_outline");
     assert_eq!(outline["properties"]["paths"]["maxItems"], MAX_OUTLINES);
+    assert_eq!(
+        outline["properties"]["symbols"]["maxItems"],
+        agyrs_outline::MAX_SYMBOLS_FILTER
+    );
 
     let diff_impact = registered_schema_by_name("diff_impact");
     assert_eq!(
@@ -288,6 +292,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("view", "--view"),
             ("kinds", "--kinds"),
             ("filter", "--filter"),
+            ("symbols", "--symbol"),
             ("startLine", "--start-line"),
             ("endLine", "--end-line"),
             ("exportedOnly", "--exported"),
@@ -415,13 +420,12 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    // Compact JSON UTF-8 byte ceilings (~6-8% headroom over verified baselines including 4-hint
-    // MCP ToolAnnotations: batch_search≈1532B, apply_edits≈1664B, quick_outline≈900B,
-    // diff_impact≈686B, dep_graph≈761B) to catch accidental schema bloat.
+    // Compact JSON UTF-8 byte ceilings (bounded headroom over verified baselines including 4-hint
+    // MCP ToolAnnotations and flat single-hunk shorthand fields on apply_edits) to catch accidental schema bloat.
     let expected_ceilings: &[(&str, usize)] = &[
         ("batch_search", 1_680),
-        ("apply_edits", 1_770),
-        ("quick_outline", 990),
+        ("apply_edits", 2_350),
+        ("quick_outline", 1_200),
         ("diff_impact", 760),
         ("dep_graph", 840),
     ];
@@ -448,12 +452,12 @@ fn mcp_schema_byte_budgets_stay_bounded() {
     }
 
     assert!(
-        eager_total <= 3_450,
-        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 3450B)"
+        eager_total <= 4_100,
+        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 4100B)"
     );
     assert!(
-        lazy_total <= 2_550,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 2550B)"
+        lazy_total <= 2_800,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 2800B)"
     );
 }
 
@@ -777,6 +781,21 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     assert_eq!(
         tools_csv, expected_csv,
         "plugin/mcp_config.unix.template.json --tools list drifted from TOOL_SPECS"
+    );
+    assert!(
+        args.iter().any(|v| v.as_str() == Some("--ipc")),
+        "plugin/mcp_config.unix.template.json must enable --ipc by default"
+    );
+
+    let (win_mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.template.json");
+    let win_mcp_tpl: Value =
+        serde_json::from_str(&win_mcp_tpl_raw).expect("plugin/mcp_config.template.json valid JSON");
+    let win_args = win_mcp_tpl["mcpServers"]["agyrs"]["args"]
+        .as_array()
+        .expect("mcp_config.template.json args array");
+    assert!(
+        win_args.iter().any(|v| v.as_str() == Some("--ipc")),
+        "plugin/mcp_config.template.json must enable --ipc by default"
     );
 
     let spec_names: BTreeSet<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();

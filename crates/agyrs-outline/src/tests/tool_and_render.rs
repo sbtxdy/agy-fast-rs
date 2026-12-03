@@ -308,6 +308,7 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
         QuickOutlineRequest {
             paths: vec!["api.rs".to_string()],
             filter: Some("greet".to_string()),
+            symbols: None,
             kinds: None,
             start_line: None,
             end_line: None,
@@ -329,6 +330,7 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
         QuickOutlineRequest {
             paths: Vec::new(),
             filter: None,
+            symbols: None,
             kinds: None,
             start_line: None,
             end_line: None,
@@ -347,6 +349,7 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
         QuickOutlineRequest {
             paths: (0..=MAX_OUTLINES).map(|i| format!("f{i}.rs")).collect(),
             filter: None,
+            symbols: None,
             kinds: None,
             start_line: None,
             end_line: None,
@@ -406,6 +409,7 @@ fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
             QuickOutlineRequest {
                 paths: vec!["CON".to_string()],
                 filter: None,
+                symbols: None,
                 kinds: None,
                 start_line: None,
                 end_line: None,
@@ -811,4 +815,105 @@ export function 计算总价(单价: number, 数量: number): number {
     );
 
     engine.ast_cache().invalidate_path(&abs_path);
+}
+
+#[test]
+fn quick_outline_symbols_array_fetches_exact_multi_symbol_bodies_and_rejects_filter_mix() {
+    let ws = TempWorkspace::new("symbols_exact_body");
+    ws.write(
+        "service.rs",
+        concat!(
+            "pub struct Session;\n",
+            "impl Session {\n",
+            "    pub fn dispatch(&self) -> usize { 42 }\n",
+            "    pub fn dispatch_all(&self) -> usize { 99 }\n",
+            "}\n",
+            "pub fn helper() -> &'static str { \"ok\" }\n",
+            "pub fn helper_extra() -> &'static str { \"skip\" }\n",
+        ),
+    );
+    let cfg = OutlineRuntimeConfig::default();
+
+    let out = block_on(run_quick_outline(
+        json!({
+            "paths": ["service.rs"],
+            "symbols": ["Session::dispatch", "helper"],
+            "includeBody": true
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("pub fn dispatch(&self) -> usize { 42 }"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("pub fn helper() -> &'static str { \"ok\" }"),
+        "{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("dispatch_all"),
+        "exact symbols[] must not pull substring sibling dispatch_all: {}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("helper_extra"),
+        "exact symbols[] must not pull substring sibling helper_extra: {}",
+        out.text
+    );
+
+    // Multi-file symbols[] + includeBody folds 0-match files into a single compact footer line.
+    ws.write("other.rs", "pub fn unrelated() -> i32 { 1 }\n");
+    let multi = block_on(run_quick_outline(
+        json!({
+            "paths": ["service.rs", "other.rs"],
+            "symbols": ["helper"],
+            "includeBody": true
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!multi.is_error, "{}", multi.text);
+    assert!(multi.text.contains("pub fn helper()"), "{}", multi.text);
+    assert!(
+        multi
+            .text
+            .contains("(1 other file(s) had 0 matching symbols: other.rs)")
+            && !multi.text.contains("## Outline: other.rs"),
+        "expected compact 0-match footer: {}",
+        multi.text
+    );
+
+    let mix_err = block_on(run_quick_outline(
+        json!({
+            "paths": ["service.rs"],
+            "filter": "dispatch",
+            "symbols": ["helper"]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        mix_err.is_error
+            && mix_err
+                .text
+                .contains("do not combine 'symbols' with 'filter'"),
+        "{}",
+        mix_err.text
+    );
+
+    let typo_err = parse_quick_outline_from_json(&json!({
+        "paths": ["service.rs"],
+        "symbol": ["helper"]
+    }))
+    .unwrap_err();
+    assert!(
+        typo_err.text.contains("did you mean 'symbols'"),
+        "{}",
+        typo_err.text
+    );
 }

@@ -71,13 +71,17 @@ async fn run_on_channels(
     };
     let abort_finder = (!spec.abort_on_text.is_empty())
         .then(|| LiteralFinder::new(&spec.abort_on_text, spec.case_insensitive));
+    let abort = AbortQuery {
+        literals: abort_finder.as_ref(),
+        error_regex: spec.abort_on_error.then(error_abort_regex),
+    };
     let plan = WaitPlan {
         ready_stream: Some(spec.stream),
-        abort_stream: abort_finder.as_ref().map(|_| StreamSelection::Both),
+        abort_stream: abort.is_active().then_some(StreamSelection::Both),
         query: ScanQuery {
             ready: Some(&ready_matcher),
             ready_line_end: spec.line_end,
-            abort: abort_finder.as_ref(),
+            abort,
             strip_ansi: opts.strip_ansi,
             fallback: legacy_fallback_encoding(),
         },
@@ -118,6 +122,7 @@ async fn literal_line_end_modes_and_case_insensitive_preserve_spelling() {
         line_end: Some(true),
         stream: StreamSelection::Stdout,
         abort_on_text: Vec::new(),
+        abort_on_error: false,
     };
     let res = run_on_channels(
         &out,
@@ -156,6 +161,7 @@ async fn literal_line_end_modes_and_case_insensitive_preserve_spelling() {
             line_end: None,
             stream: StreamSelection::Stdout,
             abort_on_text: Vec::new(),
+            abort_on_error: false,
         },
         &WaitOptions {
             wait_ms: 2_000,
@@ -185,6 +191,7 @@ async fn literal_line_end_modes_and_case_insensitive_preserve_spelling() {
             line_end: None,
             stream: StreamSelection::Stdout,
             abort_on_text: Vec::new(),
+            abort_on_error: false,
         },
         &WaitOptions {
             wait_ms: 2_000,
@@ -221,6 +228,7 @@ async fn literal_line_end_modes_and_case_insensitive_preserve_spelling() {
             line_end: None,
             stream: StreamSelection::Stdout,
             abort_on_text: vec!["FATAL_DURING_GRACE".to_string()],
+            abort_on_error: false,
         },
         &WaitOptions {
             wait_ms: 2_000,
@@ -247,6 +255,7 @@ async fn literal_line_end_modes_and_case_insensitive_preserve_spelling() {
             line_end: Some(false),
             stream: StreamSelection::Stdout,
             abort_on_text: Vec::new(),
+            abort_on_error: false,
         },
         &WaitOptions {
             wait_ms: 2_000,
@@ -279,6 +288,7 @@ async fn literal_line_end_modes_and_case_insensitive_preserve_spelling() {
             line_end: Some(true),
             stream: StreamSelection::Stdout,
             abort_on_text: Vec::new(),
+            abort_on_error: false,
         },
         &WaitOptions {
             wait_ms: 500,
@@ -306,6 +316,7 @@ async fn literal_timeout_search_resume_finds_split_marker_across_calls() {
         line_end: Some(false),
         stream: StreamSelection::Stdout,
         abort_on_text: Vec::new(),
+        abort_on_error: false,
     };
 
     let first = run_on_channels(
@@ -390,6 +401,7 @@ async fn utf16le_odd_chunk_split_and_gb18030_map_exact_next_offsets() {
             line_end: Some(true),
             stream: StreamSelection::Stdout,
             abort_on_text: Vec::new(),
+            abort_on_error: false,
         },
         &WaitOptions {
             wait_ms: 2_000,
@@ -422,6 +434,7 @@ async fn utf16le_odd_chunk_split_and_gb18030_map_exact_next_offsets() {
             line_end: None,
             stream: StreamSelection::Stdout,
             abort_on_text: Vec::new(),
+            abort_on_error: false,
         },
         &WaitOptions {
             wait_ms: 500,
@@ -460,6 +473,7 @@ async fn regex_skips_overlong_lines_handles_zero_width_and_clips_context() {
         line_end: Some(false),
         stream: StreamSelection::Stdout,
         abort_on_text: Vec::new(),
+        abort_on_error: false,
     };
     let res = run_on_channels(
         &out,
@@ -493,6 +507,7 @@ async fn regex_skips_overlong_lines_handles_zero_width_and_clips_context() {
         line_end: None,
         stream: StreamSelection::Stdout,
         abort_on_text: Vec::new(),
+        abort_on_error: false,
     };
     let zw1 = run_on_channels(
         &zw_out,
@@ -540,6 +555,7 @@ async fn ready_and_abort_arbitration_same_stream_and_cross_stream() {
         line_end: None,
         stream: StreamSelection::Stdout,
         abort_on_text: vec!["ERR".to_string()],
+        abort_on_error: false,
     };
     let res = run_on_channels(&out, &err, &spec, &WaitOptions::default()).await;
     assert_eq!(res.wait_reason, "matched");
@@ -599,6 +615,7 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
                 line_end: None,
                 stream: StreamSelection::Stdout,
                 abort_on_text: Vec::new(),
+                abort_on_error: false,
             },
             &WaitOptions {
                 wait_ms: 2_000,
@@ -633,6 +650,7 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
                 line_end: None,
                 stream: StreamSelection::Stdout,
                 abort_on_text: Vec::new(),
+                abort_on_error: false,
             },
             &WaitOptions {
                 wait_ms: 2_000,
@@ -663,6 +681,7 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
                 line_end: None,
                 stream: StreamSelection::Stdout,
                 abort_on_text: vec!["END_READY".to_string()],
+                abort_on_error: false,
             },
             &WaitOptions {
                 wait_ms: 2_000,
@@ -688,6 +707,7 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
                 line_end: None,
                 stream: StreamSelection::Stdout,
                 abort_on_text: vec!["END_READY".to_string()],
+                abort_on_error: false,
             },
             &WaitOptions {
                 wait_ms: 2_000,
@@ -718,6 +738,7 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
                 line_end: None,
                 stream: StreamSelection::Stdout,
                 abort_on_text: Vec::new(),
+                abort_on_error: false,
             },
             &WaitOptions {
                 wait_ms: 2_000,
@@ -805,6 +826,7 @@ async fn abort_on_text_aborts_live_job_wait() {
         line_end: None,
         stream: StreamSelection::Stdout,
         abort_on_text: vec!["FATAL:".to_string()],
+        abort_on_error: false,
     };
     let outcome = wait_for_text(
         &job,
@@ -823,4 +845,42 @@ async fn abort_on_text_aborts_live_job_wait() {
     assert_eq!(m.text, "FATAL:");
 
     reg.kill_all_jobs().await;
+}
+
+#[tokio::test]
+async fn abort_on_error_wakes_immediately_on_first_error_and_ignores_green_lines() {
+    let (out, err) = make_channels();
+    let out_w = out.clone();
+    let err_w = err.clone();
+    tokio::spawn(async move {
+        out_w.push(b"Compiling demo v0.1.0\n");
+        out_w.push(b"Found 0 errors. 0 failed.\n");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        err_w.push(b"error[E0308]: mismatched types\n  --> src/lib.rs:4:5\n");
+        // Keep channels open to prove early abort wakes without waiting for exit.
+        tokio::time::sleep(Duration::from_millis(4_000)).await;
+        out_w.finish();
+        err_w.finish();
+    });
+
+    let opts = WaitOptions {
+        wait_ms: 2_500,
+        ..WaitOptions::default()
+    };
+    let plan = build_abort_plan(None, true, StreamSelection::Both, &opts);
+    let target = TestChannels {
+        stdout: &out,
+        stderr: &err,
+        merge_stderr: false,
+    };
+    let started = Instant::now();
+    let outcome = run_wait_loop(&target, &plan, &opts, CancellationToken::new()).await;
+    assert_eq!(outcome.wait_reason, "aborted_on_error");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_000),
+        "abort_on_error must wake early before process exit"
+    );
+    let m = outcome.matched.expect("error match");
+    assert_eq!(m.stream, "stderr");
+    assert!(m.line.contains("error[E0308]: mismatched types"));
 }

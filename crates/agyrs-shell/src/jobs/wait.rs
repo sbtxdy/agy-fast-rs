@@ -6,7 +6,7 @@ use crate::jobs::outcomes::to_json_map;
 use crate::jobs::port_wait::{ReadyPortSpec, wait_for_port};
 use crate::jobs::registry::{JobRecord, OutputSnapshot, wait_for_job_event_since};
 use crate::jobs::service::{ReadySpec, StreamSelection};
-use crate::jobs::text_wait::{ReadyTextSpec, WaitOptions, wait_for_text};
+use crate::jobs::text_wait::{ReadyTextSpec, WaitOptions, wait_for_abort, wait_for_text};
 use crate::output::{compile_log_pattern, read_window};
 use crate::shared::limits::{HEARTBEAT_MS, MAX_ABORT_TEXT_ITEMS, MAX_PATTERN_LENGTH};
 use regex::Regex;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn validate_merged_readiness(ready: &ReadySpec) -> Result<(), String> {
-    if (ready.text.is_some() || ready.abort_on_text.is_some())
+    if (ready.text.is_some() || ready.abort_on_text.is_some() || ready.abort_on_error)
         && ready.stream == Some(StreamSelection::Stderr)
     {
         return Err(
@@ -26,11 +26,18 @@ pub(crate) fn validate_merged_readiness(ready: &ReadySpec) -> Result<(), String>
     Ok(())
 }
 
-/// Validate a [`ReadySpec`] (text vs port XOR, pattern lengths, abort markers, merged stderr,
-/// and RE2 regex compilation).
+/// Validate a [`ReadySpec`] (text/port exclusivity, pure abort-only mode, pattern lengths,
+/// abort markers, merged stderr, and RE2 regex compilation).
 pub fn validate_readiness(ready: &ReadySpec, merged: bool) -> Result<Option<Regex>, String> {
-    if ready.text.is_some() == ready.port.is_some() {
-        return Err("Choose ready.text or ready.port.".to_string());
+    if ready.text.is_some() && ready.port.is_some() {
+        return Err("Choose either ready.text or ready.port, not both.".to_string());
+    }
+    let has_abort = ready.abort_on_text.is_some() || ready.abort_on_error;
+    if ready.text.is_none() && ready.port.is_none() && !has_abort {
+        return Err(
+            "Choose ready.text, ready.port, ready.abort_on_text, or ready.abort_on_error."
+                .to_string(),
+        );
     }
     if ready.text.is_none() && (ready.regex || ready.line_end.is_some()) {
         return Err("ready.regex and ready.line_end require ready.text.".to_string());
@@ -91,6 +98,7 @@ pub(crate) async fn observe_readiness(
             line_end: ready.line_end,
             stream: ready.stream.unwrap_or(StreamSelection::Both),
             abort_on_text: ready.abort_on_text.clone().unwrap_or_default(),
+            abort_on_error: ready.abort_on_error,
         };
         let out = wait_for_text(job, &spec, ready_pattern, opts, cancel).await;
         return to_json_map(&out);
@@ -100,10 +108,25 @@ pub(crate) async fn observe_readiness(
         let spec = ReadyPortSpec {
             port,
             abort_on_text: ready.abort_on_text.clone().unwrap_or_default(),
+            abort_on_error: ready.abort_on_error,
             abort_stream: ready.stream.unwrap_or(StreamSelection::Both),
             case_insensitive: ready.case_insensitive,
         };
         let out = wait_for_port(job, &spec, opts, cancel).await;
+        return to_json_map(&out);
+    }
+
+    if ready.abort_on_text.is_some() || ready.abort_on_error {
+        let out = wait_for_abort(
+            job,
+            ready.abort_on_text.as_deref().unwrap_or(&[]),
+            ready.abort_on_error,
+            ready.stream.unwrap_or(StreamSelection::Both),
+            ready.case_insensitive,
+            opts,
+            cancel,
+        )
+        .await;
         return to_json_map(&out);
     }
 

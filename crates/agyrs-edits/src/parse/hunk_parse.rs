@@ -1,7 +1,7 @@
 //! Edit array parsing, host-corruption detection, hunk alias normalization, and line parsing.
 
 use crate::parse::diagnostics::{
-    EDIT_ENTRY_KEYS, collect_unknown_hunk_key_errors, collect_unknown_key_errors,
+    collect_unknown_edit_entry_key_errors, collect_unknown_hunk_key_errors, is_flat_hunk_key,
 };
 use crate::parse::validation::{example_error_result, parse_bool_field};
 use crate::render::format::corrupted_edits_error;
@@ -256,8 +256,11 @@ pub(crate) fn parse_and_normalize_input_edits(
             continue;
         };
 
-        let mut entry_errors = collect_unknown_key_errors(entry_obj, EDIT_ENTRY_KEYS, &[], &[], "");
+        let mut entry_errors = collect_unknown_edit_entry_key_errors(entry_obj);
         let mut normalized_hunks = Vec::new();
+        let has_flat_hunk = entry_obj
+            .iter()
+            .any(|(k, v)| is_flat_hunk_key(k) && !v.is_null());
 
         let path = match entry_obj.get("path") {
             Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.clone()),
@@ -282,9 +285,36 @@ pub(crate) fn parse_and_normalize_input_edits(
             }
         };
 
-        let has_other_op = create.is_some() || delete || rename_to.is_some();
+        let has_other_op = create.is_some() || delete || rename_to.is_some() || has_flat_hunk;
+        let has_non_null_hunks = entry_obj.get("hunks").is_some_and(|v| !v.is_null());
+        if has_flat_hunk {
+            if has_non_null_hunks {
+                entry_errors.push(
+                    "cannot combine flat hunk fields ('target'/'replacement') with 'hunks'"
+                        .to_string(),
+                );
+            } else if create.is_some() || delete {
+                entry_errors.push(
+                    "cannot combine flat hunk fields ('target'/'replacement') with 'create' or 'delete'"
+                        .to_string(),
+                );
+            } else {
+                let flat_hunk_map: Map<String, Value> = entry_obj
+                    .iter()
+                    .filter(|(k, v)| is_flat_hunk_key(k) && !v.is_null())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                match normalize_edit_hunk(&flat_hunk_map) {
+                    Ok(hunk) => normalized_hunks.push(hunk),
+                    Err(errs) => {
+                        entry_errors.extend(errs.into_iter().map(|m| format!("hunk #1: {m}")));
+                    }
+                }
+            }
+        }
         if let Some(raw_hunks) = entry_obj.get("hunks")
             && !(raw_hunks.is_null() && has_other_op)
+            && !has_flat_hunk
         {
             match decode_json_array_or_corrupt(Some(raw_hunks)) {
                 Err(JsonArrayDecodeError::Corrupted(value)) => {

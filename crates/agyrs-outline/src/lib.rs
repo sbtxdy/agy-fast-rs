@@ -21,8 +21,9 @@ use std::path::Path;
 
 pub use dir_scan::MAX_DIR_OUTLINE_FILES;
 pub use tool::{
-    EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, OutlineRenderMode, QuickOutlineRequest,
-    parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
+    EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode,
+    QuickOutlineRequest, parse_quick_outline_from_json, run_quick_outline,
+    run_quick_outline_request,
 };
 
 pub type OutlineRuntimeConfig = ToolRuntimeConfig;

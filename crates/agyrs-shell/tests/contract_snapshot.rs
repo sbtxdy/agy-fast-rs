@@ -10,8 +10,8 @@ use agyrs_shell::shared::tools::{
 };
 use serde_json::Value;
 
-const MAX_EAGER_SCHEMA_BYTES: usize = 8_500;
-const MAX_ALL_TOOLS_SCHEMA_BYTES: usize = 16_500;
+const MAX_EAGER_SCHEMA_BYTES: usize = 9_200;
+const MAX_ALL_TOOLS_SCHEMA_BYTES: usize = 18_000;
 
 fn walk_schema_invariants(tool: &str, path: &str, schema: &Value, violations: &mut Vec<String>) {
     let Some(obj) = schema.as_object() else {

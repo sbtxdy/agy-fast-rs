@@ -17,7 +17,8 @@ use agyrs_core::paths::{normalize_abs_target, resolve_tool_cwd};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::MAX_EDITS_PER_CALL;
 use agyrs_outline::{
-    MAX_DIR_OUTLINE_FILES, MAX_OUTLINES, TreeSitterAstAnalyzer, run_quick_outline,
+    MAX_DIR_OUTLINE_FILES, MAX_OUTLINES, MAX_SYMBOLS_FILTER, TreeSitterAstAnalyzer,
+    run_quick_outline,
 };
 use agyrs_search::{
     DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS,
@@ -282,10 +283,44 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     let max_verify_chars_upper = compute_max_verify_chars_upper(inline_max_bytes);
     let min_verify_chars = MIN_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let default_verify_chars = DEFAULT_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
+    let hunk_props = || {
+        json!({
+            "target": { "type": "string" },
+            "endTarget": { "type": "string" },
+            "replacement": { "type": "string" },
+            "insert": { "type": "string", "enum": ["before", "after"] },
+            "startLine": { "type": "integer", "minimum": 1 },
+            "endLine": { "type": "integer", "minimum": 1 },
+            "replaceAll": { "type": "boolean" },
+            "ignoreIndentation": { "type": "boolean" },
+            "regex": { "type": "boolean" },
+            "regexFlags": { "type": "string" }
+        })
+    };
+    let mut edit_item_props = hunk_props()
+        .as_object()
+        .cloned()
+        .expect("hunk properties object");
+    edit_item_props.insert("path".to_string(), json!({ "type": "string" }));
+    edit_item_props.insert(
+        "hunks".to_string(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": hunk_props(),
+                "required": ["target", "replacement"]
+            }
+        }),
+    );
+    edit_item_props.insert("create".to_string(), json!({ "type": "string" }));
+    edit_item_props.insert("overwrite".to_string(), json!({ "type": "boolean" }));
+    edit_item_props.insert("delete".to_string(), json!({ "type": "boolean" }));
+    edit_item_props.insert("renameTo".to_string(), json!({ "type": "string" }));
     json!({
         "name": "apply_edits",
         "description": format!(
-            "Atomic CAS edits (UTF-16 BOM, 1-based). Hunks match original text; regex refs use $1/\\1. endTarget=whole-line range; insert=before|after (whole-line); syntaxCheck=off|warn|strict; rollbackOnVerifyFail. verify/verifyCwd ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
+            "Atomic CAS edits (UTF-16 BOM, 1-based). Single-hunk shorthand: {{path,target,replacement,...}} or multi-hunk hunks[]. Hunks match original text; regex refs use $1/\\1. endTarget=whole-line range; insert=before|after (whole-line); syntaxCheck=off|warn|strict; rollbackOnVerifyFail. verify/verifyCwd ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
         ),
         "annotations": mutating_annotations(),
         "inputSchema": {
@@ -298,32 +333,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     "maxItems": MAX_EDITS_PER_CALL,
                     "items": {
                         "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "hunks": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "target": { "type": "string" },
-                                        "endTarget": { "type": "string" },
-                                        "replacement": { "type": "string" },
-                                        "insert": { "type": "string", "enum": ["before", "after"] },
-                                        "startLine": { "type": "integer", "minimum": 1 },
-                                        "endLine": { "type": "integer", "minimum": 1 },
-                                        "replaceAll": { "type": "boolean" },
-                                        "ignoreIndentation": { "type": "boolean" },
-                                        "regex": { "type": "boolean" },
-                                        "regexFlags": { "type": "string" }
-                                    },
-                                    "required": ["target", "replacement"]
-                                }
-                            },
-                            "create": { "type": "string" },
-                            "overwrite": { "type": "boolean" },
-                            "delete": { "type": "boolean" },
-                            "renameTo": { "type": "string" }
-                        },
+                        "properties": Value::Object(edit_item_props),
                         "required": ["path"]
                     }
                 },
@@ -356,7 +366,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "quick_outline",
         "description": format!(
-            "AST outlines for files (>800L; 30 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter (Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
+            "AST outlines for files (>800L; 30 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter or symbols[] (exact Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": read_only_annotations(),
         "inputSchema": {
@@ -372,6 +382,12 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
                 "view": { "type": "string", "enum": ["auto", "names", "standard"] },
                 "kinds": { "type": "string" },
                 "filter": { "type": "string" },
+                "symbols": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_SYMBOLS_FILTER,
+                    "items": { "type": "string" }
+                },
                 "startLine": { "type": "integer", "minimum": 1 },
                 "endLine": { "type": "integer", "minimum": 1 },
                 "exportedOnly": { "type": "boolean" },
@@ -560,4 +576,82 @@ pub fn register_tools_with_services(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod api_impact_tests {
+    use super::*;
+    use agyrs_core::ToolRuntimeConfig;
+    use agyrs_edits::run_apply_edits_with_provider;
+
+    #[tokio::test]
+    async fn apply_edits_reports_exported_signature_changes_without_false_positives_on_body_edits()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "agyrs-api-impact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        std::fs::write(
+            &file,
+            "pub fn calc(a: i32) -> i32 {\n    a + 1\n}\npub fn legacy() -> i32 { 0 }\n",
+        )
+        .unwrap();
+
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+        let cfg = ToolRuntimeConfig::default();
+
+        // 1. Body-only edit via flat single-hunk shorthand must NOT emit [api-impact: ...].
+        let body_out = run_apply_edits_with_provider(
+            json!({
+                "edits": [{
+                    "path": "lib.rs",
+                    "target": "a + 1",
+                    "replacement": "a + 2"
+                }]
+            }),
+            &dir,
+            cfg,
+            Some(Arc::clone(&analyzer)),
+        )
+        .await;
+        assert!(!body_out.is_error, "{}", body_out.text);
+        assert!(
+            !body_out.text.contains("[api-impact:"),
+            "body-only edit should not emit api-impact hint: {}",
+            body_out.text
+        );
+
+        // 2. Signature change + exported symbol removal must emit compact [api-impact: ...] hint.
+        let sig_out = run_apply_edits_with_provider(
+            json!({
+                "edits": [{
+                    "path": "lib.rs",
+                    "target": "pub fn calc(a: i32) -> i32 {\n    a + 2\n}\npub fn legacy() -> i32 { 0 }",
+                    "replacement": "pub fn calc(a: i32, b: i32) -> i32 {\n    a + b\n}"
+                }]
+            }),
+            &dir,
+            cfg,
+            Some(Arc::clone(&analyzer)),
+        )
+        .await;
+        assert!(!sig_out.is_error, "{}", sig_out.text);
+        assert!(
+            sig_out
+                .text
+                .contains("[api-impact: 2 exported symbol(s) changed/removed:")
+                && sig_out.text.contains("lib.rs:calc [sig changed]")
+                && sig_out.text.contains("lib.rs:legacy [removed]")
+                && sig_out.text.contains("diff_impact"),
+            "unexpected api-impact output: {}",
+            sig_out.text
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

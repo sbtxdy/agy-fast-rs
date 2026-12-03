@@ -91,12 +91,11 @@ fn validate_read_options(opts: &ReadOptions) -> Result<(), String> {
 pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<PreparedRead, String> {
     let readiness = req.ready.is_some();
     let text_wait = req.ready.as_ref().is_some_and(|r| r.text.is_some());
-    let search = text_wait
-        || req
-            .ready
-            .as_ref()
-            .and_then(|r| r.abort_on_text.as_ref())
-            .is_some();
+    let has_abort = req
+        .ready
+        .as_ref()
+        .is_some_and(|r| r.abort_on_text.is_some() || r.abort_on_error);
+    let search = text_wait || has_abort;
 
     let ready_pattern = match req.ready.as_ref() {
         Some(ready) => validate_readiness(ready, false)?,
@@ -118,13 +117,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     }
 
     let include_output = req.include_output.unwrap_or(!readiness);
-    let searched = if text_wait
-        && req
-            .ready
-            .as_ref()
-            .and_then(|r| r.abort_on_text.as_ref())
-            .is_some()
-    {
+    let searched = if text_wait && has_abort {
         StreamSelection::Both
     } else {
         req.ready
@@ -392,7 +385,7 @@ async fn read_target_body(
             let is_early_failure = obs
                 .get("wait_reason")
                 .and_then(Value::as_str)
-                .is_some_and(|r| matches!(r, "exited" | "aborted_on_text"));
+                .is_some_and(|r| matches!(r, "exited" | "aborted_on_text" | "aborted_on_error"));
             observation = obs;
             if is_early_failure && req.include_output.is_none() {
                 let diag_tail = req
@@ -525,7 +518,7 @@ fn attach_job_read_hint(
         && result
             .get("wait_reason")
             .and_then(Value::as_str)
-            .is_some_and(|r| matches!(r, "exited" | "aborted_on_text"));
+            .is_some_and(|r| matches!(r, "exited" | "aborted_on_text" | "aborted_on_error"));
     let paging = !diagnostic_tail
         && (req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some());
 

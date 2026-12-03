@@ -14,6 +14,7 @@ mod outcomes;
 mod semaphore;
 mod service;
 mod validate;
+mod verify_compact;
 
 pub use crate::jobs::{ResourceLogHandle, ResourceLogReadResult, StreamSelection};
 pub use admission::{
@@ -34,3 +35,4 @@ pub use service::{
     ExecuteRequest, ExecutionService, ExecutionServiceConfig, JobStartReady, OneShotExecInput,
     ValidatedExec, validate_execute_request,
 };
+pub use verify_compact::{BuildOutputCompactor, CompactCommandInput};

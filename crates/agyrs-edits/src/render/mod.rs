@@ -4,6 +4,7 @@ pub(crate) mod diff;
 pub(crate) mod format;
 pub(crate) mod inline_verify;
 
+use crate::plan::sig_impact::{ExportedSigDelta, format_sig_impact_hint};
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
@@ -23,6 +24,7 @@ pub(crate) struct SuccessFormatParams<'a> {
     pub(crate) summary_lines: &'a [String],
     pub(crate) no_op_count: usize,
     pub(crate) syntax_warnings: &'a [SyntaxWarningEntry],
+    pub(crate) sig_deltas: &'a [ExportedSigDelta],
     pub(crate) cleanup_warnings: &'a [String],
     pub(crate) max_bytes: usize,
 }
@@ -60,10 +62,13 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     if !params.show_diff {
         if params.syntax_warnings.is_empty() {
             let applied = truncate_with_byte_notice(params.applied_full, body_budget);
-            return clamp_output_to_bytes(
-                ToolOutput::ok(format!("{applied}{cleanup_section}")),
-                params.max_bytes,
+            let mut text = format!("{applied}{cleanup_section}");
+            let sig_hint = format_sig_impact_hint(
+                params.sig_deltas,
+                params.max_bytes.saturating_sub(text.len()),
             );
+            text.push_str(&sig_hint);
+            return clamp_output_to_bytes(ToolOutput::ok(text), params.max_bytes);
         }
         let header_floor = params.header.len().min(body_budget / 2) + 32;
         let warnings_upper = body_budget.saturating_sub(header_floor);
@@ -87,7 +92,12 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
                 SummaryOmitReason::SyntaxWarnings,
             )
         };
-        let full_text = format!("{applied_section}{warnings_section}{cleanup_section}");
+        let mut full_text = format!("{applied_section}{warnings_section}{cleanup_section}");
+        let sig_hint = format_sig_impact_hint(
+            params.sig_deltas,
+            params.max_bytes.saturating_sub(full_text.len()),
+        );
+        full_text.push_str(&sig_hint);
         return clamp_output_to_bytes(ToolOutput::ok(full_text), params.max_bytes);
     }
 
@@ -122,6 +132,11 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     } else {
         String::new()
     };
-    let full_text = format!("{chosen_applied}{fitted_diff}{warnings_section}{cleanup_section}");
+    let mut full_text = format!("{chosen_applied}{fitted_diff}{warnings_section}{cleanup_section}");
+    let sig_hint = format_sig_impact_hint(
+        params.sig_deltas,
+        params.max_bytes.saturating_sub(full_text.len()),
+    );
+    full_text.push_str(&sig_hint);
     clamp_output_to_bytes(ToolOutput::ok(full_text), params.max_bytes)
 }

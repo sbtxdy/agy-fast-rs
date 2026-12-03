@@ -61,6 +61,8 @@ struct JobStartReadyInput {
     text: Option<String>,
     port: Option<u16>,
     abort_on_text: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    abort_on_error: bool,
     line_end: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     regex: bool,
@@ -232,6 +234,7 @@ pub fn parse_job_start_args(args: Value) -> Result<(ExecuteRequest, Option<bool>
             port: r.port,
             stream: r.stream,
             abort_on_text: r.abort_on_text,
+            abort_on_error: r.abort_on_error,
         },
         wait_ms: r.wait_ms,
     });

@@ -855,3 +855,148 @@ async fn default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint() {
     );
     assert!(snap_two["read_hint"].as_str().is_some());
 }
+
+#[test]
+fn validate_readiness_supports_pure_abort_only_and_rejects_empty_or_both() {
+    use crate::jobs::wait::validate_readiness;
+
+    assert!(validate_readiness(&ReadySpec::default(), false).is_err());
+    assert!(
+        validate_readiness(
+            &ReadySpec {
+                text: Some("READY".to_string()),
+                port: Some(8080),
+                ..ReadySpec::default()
+            },
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_readiness(
+            &ReadySpec {
+                abort_on_error: true,
+                ..ReadySpec::default()
+            },
+            false,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_readiness(
+            &ReadySpec {
+                abort_on_text: Some(vec!["BOOM".to_string()]),
+                ..ReadySpec::default()
+            },
+            false,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_readiness(
+            &ReadySpec {
+                abort_on_error: true,
+                stream: Some(StreamSelection::Stderr),
+                ..ReadySpec::default()
+            },
+            true,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
+    use crate::exec::{ProcessHandle, ProcessHandleArgs};
+    use crate::jobs::registry::JobRegistration;
+    use crate::jobs::service::test_support::system_exe;
+    use crate::win32::{SpawnSpec, spawn_process};
+
+    let cmd_exe = system_exe("cmd.exe");
+    if !cmd_exe.is_file() {
+        return;
+    }
+
+    let reg = test_registry();
+    let spawned = spawn_process(&SpawnSpec {
+        executable: cmd_exe,
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "echo Found 0 errors& echo error[E0308]: mismatched types 1>&2& ping -n 8 127.0.0.1 >nul"
+                .to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .expect("spawn abort_on_error test job");
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Pwsh,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+        wsl: None,
+    })
+    .unwrap();
+    let job = reg
+        .register_job(JobRegistration {
+            audit_id: Some("a-abort-err".to_string()),
+            mode: crate::jobs::JobMode::Background,
+            runtime: Runtime::Pwsh,
+            distro: None,
+            command: "abort_on_error test".to_string(),
+            cwd: std::env::temp_dir().display().to_string(),
+            handle,
+            requested_timeout_ms: 15_000,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .unwrap();
+
+    let out = read_job(
+        &ReadJobRequest {
+            job_id: Some(job.job_id.clone()),
+            wait_ms: Some(10_000),
+            ready: Some(ReadySpec {
+                abort_on_error: true,
+                ..ReadySpec::default()
+            }),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out["wait_reason"], "aborted_on_error");
+    assert_eq!(out["match"]["stream"], "stderr");
+    assert!(
+        out["match"]["line"]
+            .as_str()
+            .unwrap_or("")
+            .contains("error[E0308]: mismatched types")
+    );
+    assert!(
+        out["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("error[E0308]: mismatched types"),
+        "aborted_on_error should include diagnostic tail by default: {out}"
+    );
+    reg.kill_all_jobs().await;
+}

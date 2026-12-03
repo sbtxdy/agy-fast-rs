@@ -1,5 +1,5 @@
 //! Unified connection lifetime. Both engines use the shell peer and its workspace resolver.
-use crate::edit_backend::windows_edit_services;
+use crate::edit_backend::{windows_edit_services, windows_output_compactor};
 use crate::registry::{Engine, Registry};
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
@@ -35,6 +35,7 @@ impl UnifiedSession {
             McpSessionConfig {
                 tool_filter: registry.shell_filter(),
                 default_workspace: workspace.clone(),
+                output_compactor: Some(windows_output_compactor()),
                 ..McpSessionConfig::default()
             },
         );
