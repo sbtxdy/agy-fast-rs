@@ -25,7 +25,7 @@
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 
-- Windows 插件入口 `agyrs mcp` 将 5 个代码工具与 7 个终端工具列在同一服务，显式 `--tools` 可启用其余 4 个诊断。默认按 eager 加载 `batch_search`、`apply_edits`、`exec`，`--profile code|shell` 可独立运行各引擎。原服务前缀仅为已启用工具转发。工具定义与原引擎保持一致，发布时记录默认 `tools/list` 实测字节数。
+- Windows 插件入口 `agyrs mcp` 将 5 个代码工具与 7 个终端工具列在同一服务，显式 `--tools` 可启用其余 4 个诊断。默认按 eager 加载 `batch_search`、`apply_edits`、`exec`，`--profile code|shell` 可独立运行各引擎。统一前缀 `agyrs_agyrs_` 与原服务前缀仅为已启用工具转发。工具定义与原引擎保持一致，发布时记录默认 `tools/list` 实测字节数。
   - 挂钩测试：`agyrs-app::registry::tests::unified_catalog_preserves_full_schemas_and_filters_aliases`。
 - 默认工作区索引配置为 256 MiB。普通执行和作业最多占 32 个活动名额，已完成作业与独立日志各有 32 个历史名额。每个名额的 stdout、stderr 两路各最多保留 512 KiB 头部与 16 KiB 尾部。独立校验的 1 个名额另有一对普通日志缓冲，每路再留 8 MiB 压噪捕获。普通名额为 99 MiB，校验名额为 17 MiB 加 32 KiB，配置容量总计 372 MiB 加 32 KiB。传递同一输出句柄时共享其缓冲。磁盘转存有独立配额，进程 RSS 还包含解析临时数据及运行时分配。
   - 挂钩测试：`agyrs-app::registry::tests::combined_default_index_and_output_buffers_stay_bounded`。

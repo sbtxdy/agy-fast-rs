@@ -170,17 +170,23 @@ impl Registry {
 
     pub fn find(&self, raw: &str) -> Option<Entry> {
         self.enabled.iter().copied().find(|entry| {
-            // Antigravity exposed these qualified tool names before the service merger.
-            let prefix = match entry.engine {
+            // Antigravity namespaces the unified server as `agyrs_agyrs_<tool>`,
+            // while pre-merger installs exposed `agyrs_code_` / `agyrs_shell_`.
+            let legacy_prefix = match entry.engine {
                 Engine::Code(_) => "agyrs_code_",
                 Engine::Shell => "agyrs_shell_",
             };
-            raw == entry.name || raw.strip_prefix(prefix) == Some(entry.name)
+            raw == entry.name
+                || raw.strip_prefix("agyrs_agyrs_") == Some(entry.name)
+                || raw.strip_prefix(legacy_prefix) == Some(entry.name)
         })
     }
 
     pub fn is_shell_name(raw: &str) -> bool {
-        let name = raw.strip_prefix("agyrs_shell_").unwrap_or(raw);
+        let name = raw
+            .strip_prefix("agyrs_agyrs_")
+            .or_else(|| raw.strip_prefix("agyrs_shell_"))
+            .unwrap_or(raw);
         TOOL_NAMES.contains(&name) || matches!(name, "job_output" | "request_status")
     }
 
@@ -329,8 +335,43 @@ mod tests {
             false,
         )
         .expect("subset");
-        assert!(subset.find("agyrs_code_apply_edits").is_some());
+        assert_eq!(
+            subset.find("apply_edits").map(|e| e.name),
+            Some("apply_edits")
+        );
+        assert_eq!(
+            subset.find("agyrs_agyrs_apply_edits").map(|e| e.name),
+            Some("apply_edits")
+        );
+        assert_eq!(
+            subset.find("agyrs_code_apply_edits").map(|e| e.name),
+            Some("apply_edits")
+        );
+        assert!(subset.find("agyrs_shell_apply_edits").is_none());
+        assert_eq!(subset.find("log_read").map(|e| e.name), Some("log_read"));
+        assert_eq!(
+            subset.find("agyrs_agyrs_log_read").map(|e| e.name),
+            Some("log_read")
+        );
+        assert_eq!(
+            subset.find("agyrs_shell_log_read").map(|e| e.name),
+            Some("log_read")
+        );
+        assert!(subset.find("agyrs_code_log_read").is_none());
+        assert!(subset.find("agyrs_agyrs_exec").is_none());
         assert!(subset.find("agyrs_shell_exec").is_none());
+        assert!(subset.find("agyrs_agyrs_batch_search").is_none());
+        assert!(subset.find("agyrs_agyrs_doctor").is_none());
+        assert!(Registry::is_shell_name("exec"));
+        assert!(Registry::is_shell_name("agyrs_agyrs_exec"));
+        assert!(Registry::is_shell_name("agyrs_shell_exec"));
+        assert!(Registry::is_shell_name("agyrs_agyrs_doctor"));
+        assert!(Registry::is_shell_name("agyrs_agyrs_job_output"));
+        assert!(Registry::is_shell_name("agyrs_agyrs_request_status"));
+        assert!(!Registry::is_shell_name("apply_edits"));
+        assert!(!Registry::is_shell_name("agyrs_agyrs_apply_edits"));
+        assert!(!Registry::is_shell_name("agyrs_code_exec"));
+        assert!(!Registry::is_shell_name("agyrs_agyrs_unknown"));
         assert!(!subset.can_execute());
         assert!(
             !Registry::select(Profile::Code, None, None, false)

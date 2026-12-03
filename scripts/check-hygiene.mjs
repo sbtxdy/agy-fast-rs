@@ -18,6 +18,18 @@ const MAX_PROD_LINES = 1_000;
 const MAX_SRC_DEPTH = 3;
 
 const ALLOWED_PRELUDE_GLOBS = new Set(["rayon::prelude::*"]);
+const CODE_ENGINE_CRATES = [
+  "agyrs-core",
+  "agyrs-verify",
+  "agyrs-search",
+  "agyrs-outline",
+  "agyrs-edits",
+  "agyrs-snapshot",
+  "agyrs-analyze",
+  "agyrs-mcp",
+];
+const CODE_ENGINE_CRATE_SET = new Set(CODE_ENGINE_CRATES);
+const WINDOWS_ONLY_CRATES = new Set(["agyrs-shell", "agyrs-win32", "agyrs-app"]);
 const FORBIDDEN_ROOT_DOCS = ["HANDOFF.md", "TODO.md", "NOTES.md"];
 const FORBIDDEN_BUCKET_NAMES = new Set([
   "utils.rs",
@@ -103,6 +115,65 @@ function parseWorkspaceVersion(cargoToml) {
   if (!sec) return null;
   const vm = sec[1].match(/^\s*version\s*=\s*"([^"]+)"/m);
   return vm ? vm[1] : null;
+}
+
+function isAnyDepSectionHeader(sec) {
+  return (
+    sec === "dependencies" ||
+    sec === "dev-dependencies" ||
+    sec === "build-dependencies" ||
+    /^target\.[^.]+\.(?:dev-|build-)?dependencies$/.test(sec) ||
+    /^target\.['"][^'"]+['"]\.(?:dev-|build-)?dependencies$/.test(sec)
+  );
+}
+
+function parseAllWorkspaceDependencies(cargoToml) {
+  const deps = new Set();
+  const lines = splitFileLines(cargoToml);
+  let inDepSection = false;
+  let inSubtable = false;
+  for (const line of lines) {
+    const code = line.replace(/#.*$/, "").trim();
+    if (!code) continue;
+    const header = code.match(/^\[([^\]]+)\]$/);
+    if (header) {
+      const sec = header[1].trim();
+      const dotIdx = sec.lastIndexOf(".");
+      if (dotIdx > 0 && isAnyDepSectionHeader(sec.slice(0, dotIdx).trim())) {
+        inDepSection = true;
+        inSubtable = true;
+        const dep = sec
+          .slice(dotIdx + 1)
+          .trim()
+          .replace(/^['"]|['"]$/g, "");
+        if (dep.startsWith("agyrs-")) deps.add(dep);
+      } else {
+        inDepSection = isAnyDepSectionHeader(sec);
+        inSubtable = false;
+      }
+      continue;
+    }
+    if (!inDepSection) continue;
+    const eqIdx = code.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = code
+      .slice(0, eqIdx)
+      .trim()
+      .replace(/^['"]|['"]$/g, "");
+    const keyRoot = key.split(".")[0];
+    const rhs = code.slice(eqIdx + 1);
+    if (!inSubtable && keyRoot.startsWith("agyrs-")) {
+      deps.add(keyRoot);
+    }
+    if (key === "package") {
+      const pm = rhs.trim().match(/^['"](agyrs-[a-zA-Z0-9_-]+)['"]/);
+      if (pm) deps.add(pm[1]);
+    }
+    for (const pm of rhs.matchAll(/\bpackage\s*=\s*['"](agyrs-[a-zA-Z0-9_-]+)['"]/g)) {
+      deps.add(pm[1]);
+    }
+  }
+  return [...deps].sort();
 }
 
 function parseCrateDependenciesSection(cargoToml) {
@@ -541,6 +612,43 @@ function checkCratesAndRustHygiene(members) {
     const crateDir = path.join(ROOT, member);
     const cargoText = readUtf8(path.join(crateDir, "Cargo.toml"));
     const deps = parseCrateDependenciesSection(cargoText);
+    const allWorkspaceDeps = parseAllWorkspaceDependencies(cargoText);
+
+    if (crateName === "agyrs-win32" && allWorkspaceDeps.length > 0) {
+      addError(
+        "WIN32_INTERNAL_DEP",
+        `${member}/Cargo.toml depends on workspace crate(s): ${allWorkspaceDeps.join(", ")}`,
+        "Keep agyrs-win32 completely free of workspace agyrs-* dependencies."
+      );
+    }
+    if (crateName === "agyrs-shell") {
+      for (const dep of allWorkspaceDeps) {
+        if (dep !== "agyrs-win32") {
+          addError(
+            "SHELL_REVERSE_DEP",
+            `${member}/Cargo.toml depends on ${dep}`,
+            "Keep agyrs-shell isolated from code-engine crates and agyrs-app (only agyrs-win32 is allowed)."
+          );
+        }
+      }
+    }
+    if (CODE_ENGINE_CRATE_SET.has(crateName)) {
+      for (const dep of allWorkspaceDeps) {
+        if (WINDOWS_ONLY_CRATES.has(dep)) {
+          addError(
+            "CROSS_ENGINE_REVERSE_DEP",
+            `${member}/Cargo.toml reverse-depends on Windows-only crate ${dep}`,
+            "Remove Windows-only dependencies from cross-platform code-engine crates; wire Windows integrations in agyrs-app."
+          );
+        }
+      }
+    } else if (!WINDOWS_ONLY_CRATES.has(crateName)) {
+      addError(
+        "UNCLASSIFIED_WORKSPACE_CRATE",
+        `${member}/Cargo.toml is not registered in CODE_ENGINE_CRATES or WINDOWS_ONLY_CRATES`,
+        "Classify the crate in scripts/check-hygiene.mjs so reverse-dependency boundaries stay enforced."
+      );
+    }
 
     if (crateName === "agyrs-core" && deps.some((d) => d.startsWith("tree-sitter"))) {
       addError(
@@ -921,19 +1029,9 @@ function checkReachableExitsAndProvenance() {
   }
 
   // 5b. Code engine production string literals must never point at MCP diagnostic tools hidden by default.
-  const codeEngineCrates = [
-    "agyrs-core",
-    "agyrs-search",
-    "agyrs-outline",
-    "agyrs-edits",
-    "agyrs-analyze",
-    "agyrs-mcp",
-    "agyrs-verify",
-    "agyrs-snapshot",
-  ];
   const hiddenDiagHintRe =
     /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:file_locks|port_listeners|wsl_doctor)`?\b[^"\n]*"/i;
-  for (const crateName of codeEngineCrates) {
+  for (const crateName of CODE_ENGINE_CRATES) {
     const srcDir = path.join(ROOT, "crates", crateName, "src");
     for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
       if (isTestOnlyRs(rs, srcDir)) continue;

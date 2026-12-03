@@ -6,6 +6,7 @@
 //! 5. Production file size ratchet keeping every production `.rs` file within a single-read window.
 //! 6. Every `*_tests.rs` file must be mounted via `#[cfg(test)]` + `#[path = "..."]`.
 //! 7. `docs/REPO_MAP.md` stays in exact 1:1 sync with all production `src/**/*.rs` files.
+//! 8. Workspace reverse-dependency boundaries across all `crates/agyrs-*` manifests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -366,6 +367,17 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
                         rest = after;
                     }
                 }
+                if trimmed.contains("agyrs_win32::") {
+                    check_crate_ref(
+                        &rel_posix,
+                        idx + 1,
+                        top_mod,
+                        from_tier,
+                        "win32",
+                        &domain_submods,
+                        &mut violations,
+                    );
+                }
             }
         }
     }
@@ -440,6 +452,108 @@ fn has_unsafe_token(tokens: proc_macro2::TokenStream) -> bool {
     })
 }
 
+const CODE_ENGINE_CRATES: &[&str] = &[
+    "agyrs-core",
+    "agyrs-verify",
+    "agyrs-search",
+    "agyrs-outline",
+    "agyrs-edits",
+    "agyrs-snapshot",
+    "agyrs-analyze",
+    "agyrs-mcp",
+];
+const WINDOWS_ONLY_CRATES: &[&str] = &["agyrs-shell", "agyrs-win32", "agyrs-app"];
+
+fn is_dependency_section(header: &str) -> bool {
+    matches!(
+        header,
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    ) || (header.starts_with("target.")
+        && (header.ends_with(".dependencies")
+            || header.ends_with(".dev-dependencies")
+            || header.ends_with(".build-dependencies")))
+}
+
+fn extract_quoted_string(value: &str) -> Option<&str> {
+    let trimmed = value.trim_start();
+    let (quote, rest) = if let Some(rest) = trimmed.strip_prefix('"') {
+        ('"', rest)
+    } else {
+        ('\'', trimmed.strip_prefix('\'')?)
+    };
+    let end = rest.find(quote)?;
+    Some(&rest[..end])
+}
+
+/// Extract all workspace `agyrs-*` dependency crate names from Cargo dependency tables
+/// (including `dev-dependencies`, `build-dependencies`, target tables, sub-tables and `package = "..."` aliases).
+fn extract_internal_crate_deps(manifest: &str) -> Vec<String> {
+    let mut deps = Vec::new();
+    let mut in_dep_section = false;
+    let mut in_subtable = false;
+
+    for line in manifest.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if let Some(section) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let section = section.trim();
+            if let Some((parent, child)) = section.rsplit_once('.')
+                && is_dependency_section(parent.trim())
+            {
+                in_dep_section = true;
+                in_subtable = true;
+                let dep = child.trim().trim_matches('"').trim_matches('\'');
+                if dep.starts_with("agyrs-") {
+                    deps.push(dep.to_string());
+                }
+                continue;
+            }
+            in_dep_section = is_dependency_section(section);
+            in_subtable = false;
+            continue;
+        }
+        if !in_dep_section {
+            continue;
+        }
+        if let Some((lhs, rhs)) = code.split_once('=') {
+            let key = lhs.trim().trim_matches('"').trim_matches('\'');
+            let key_root = key.split('.').next().unwrap_or(key);
+            if !in_subtable && key_root.starts_with("agyrs-") {
+                deps.push(key_root.to_string());
+            }
+            if key == "package"
+                && let Some(pkg) = extract_quoted_string(rhs)
+                && pkg.starts_with("agyrs-")
+            {
+                deps.push(pkg.to_string());
+            }
+            let mut scan = rhs;
+            while let Some(pos) = scan.find("package") {
+                let before_ok = pos == 0
+                    || !scan[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                let after = &scan[pos + "package".len()..];
+                if before_ok
+                    && let Some(after_eq) = after.trim_start().strip_prefix('=')
+                    && let Some(pkg) = extract_quoted_string(after_eq)
+                    && pkg.starts_with("agyrs-")
+                {
+                    deps.push(pkg.to_string());
+                }
+                scan = after;
+            }
+        }
+    }
+
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
 #[test]
 fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -447,11 +561,15 @@ fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
         .expect("crates");
     let allowed = crates.join("agyrs-win32/src/win32");
     let mut violations = Vec::new();
+    let mut checked_manifests = BTreeSet::new();
     for entry in fs::read_dir(crates)
         .expect("list workspace crates")
         .flatten()
     {
         let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
         let mut files = Vec::new();
         collect_rs_files(&dir, &mut files);
         for path in files {
@@ -480,10 +598,94 @@ fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
                 }
             }
         }
+
+        let manifest_path = dir.join("Cargo.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let Some(crate_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        checked_manifests.insert(crate_name.to_string());
+        let manifest = fs::read_to_string(&manifest_path).expect("read crate Cargo.toml");
+        let internal_deps = extract_internal_crate_deps(&manifest);
+
+        if crate_name == "agyrs-win32" {
+            if !internal_deps.is_empty() {
+                violations.push(format!(
+                    "agyrs-win32/Cargo.toml must not depend on any workspace agyrs-* crate (found: {})",
+                    internal_deps.join(", ")
+                ));
+            }
+            if !manifest.contains("unsafe_code = \"deny\"") {
+                violations
+                    .push("agyrs-win32/Cargo.toml must set `unsafe_code = \"deny\"`".to_string());
+            }
+        } else if crate_name == "agyrs-shell" {
+            for dep in &internal_deps {
+                if dep != "agyrs-win32" {
+                    violations.push(format!(
+                        "agyrs-shell/Cargo.toml must not depend on `{dep}` (only `agyrs-win32` is permitted)"
+                    ));
+                }
+            }
+        } else if CODE_ENGINE_CRATES.contains(&crate_name) {
+            for dep in &internal_deps {
+                if WINDOWS_ONLY_CRATES.contains(&dep.as_str()) {
+                    violations.push(format!(
+                        "{crate_name}/Cargo.toml must not reverse-depend on Windows-only crate `{dep}`"
+                    ));
+                }
+            }
+        } else if crate_name == "agyrs-app" {
+            if internal_deps.iter().any(|dep| dep == "agyrs-app") {
+                violations.push("agyrs-app/Cargo.toml must not depend on itself".to_string());
+            }
+        } else {
+            violations.push(format!(
+                "unclassified workspace crate `{crate_name}` — register its reverse-dependency boundary in architecture.rs"
+            ));
+        }
     }
-    let native_manifest =
-        fs::read_to_string(crates.join("agyrs-win32/Cargo.toml")).expect("FFI manifest");
-    assert!(!native_manifest.contains("agyrs-shell") && !native_manifest.contains("agyrs-app"));
-    assert!(native_manifest.contains("unsafe_code = \"deny\""));
+
+    for expected in CODE_ENGINE_CRATES.iter().chain(WINDOWS_ONLY_CRATES.iter()) {
+        if !checked_manifests.contains(*expected) {
+            violations.push(format!(
+                "expected workspace crate `{expected}/Cargo.toml` was not inspected"
+            ));
+        }
+    }
     assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+#[test]
+fn internal_dep_extractor_catches_direct_target_subtable_and_renamed_deps() {
+    let manifest = r#"
+[package]
+name = "agyrs-mcp"
+description = "never confuses agyrs-shell or agyrs-win32 in metadata"
+
+[dependencies]
+# agyrs-app = { path = "../agyrs-app" }
+agyrs-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+shell_alias = { package = "agyrs-shell", path = "../agyrs-shell" }
+
+[dev-dependencies.agyrs-win32]
+path = "../agyrs-win32"
+
+[build-dependencies.custom_app]
+package = 'agyrs-app'
+path = "../agyrs-app"
+"#;
+    assert_eq!(
+        extract_internal_crate_deps(manifest),
+        vec![
+            "agyrs-app".to_string(),
+            "agyrs-core".to_string(),
+            "agyrs-shell".to_string(),
+            "agyrs-win32".to_string(),
+        ]
+    );
 }

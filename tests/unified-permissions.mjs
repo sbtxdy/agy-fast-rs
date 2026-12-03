@@ -42,15 +42,31 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     await client.init();
     const names = (await client.request("tools/list")).result.tools.map((tool) => tool.name);
     assert.deepEqual(names, ["apply_edits", "log_read"]);
-    for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verifyCwd: "." }]) {
-      const out = await client.callTool("apply_edits", { ...base, ...options });
-      assert.equal(out.isError, true);
-      assert.match(out.text, /\[effects: none\]/);
+    for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
+      for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verifyCwd: "." }]) {
+        const out = await client.callTool(toolName, { ...base, ...options });
+        assert.equal(out.isError, true);
+        assert.match(out.text, /\[effects: none\]/);
+        assert.equal(fs.existsSync(proof), false);
+      }
+    }
+    for (const toolName of ["agyrs_agyrs_apply_edits", "agyrs_code_apply_edits"]) {
+      const dry = await client.callTool(toolName, { ...base, dryRun: true, verify: "echo checked" });
+      assert.equal(dry.isError, false, dry.text);
       assert.equal(fs.existsSync(proof), false);
     }
-    const dry = await client.callTool("agyrs_code_apply_edits", { ...base, dryRun: true, verify: "echo checked" });
-    assert.equal(dry.isError, false, dry.text);
-    assert.equal(fs.existsSync(proof), false);
+    for (const shellTool of ["agyrs_agyrs_log_read", "agyrs_shell_log_read"]) {
+      const logRead = await client.callTool(shellTool, { log_id: "log-missing" });
+      assert.equal(logRead.isError, false, logRead.text);
+      const payload = JSON.parse(logRead.text);
+      assert.equal(payload.error_code, "LOG_NOT_FOUND");
+      assert.equal(payload.log_id, "log-missing");
+    }
+    for (const disabledShell of ["agyrs_agyrs_exec", "agyrs_shell_exec", "agyrs_agyrs_doctor", "agyrs_agyrs_job_output"]) {
+      const denied = await client.callTool(disabledShell, {});
+      assert.equal(denied.isError, true, denied.text);
+      assert.match(denied.text, /MCP error -32602: Tool .* not found/);
+    }
 
     const input = JSON.stringify(base);
     for (const flags of [["--profile", "code"], ["--tools", "apply_edits"]]) {
@@ -61,6 +77,9 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     }
     const preview = runBin(["--profile", "code", "apply", "--json-stdin", "--dry-run", "--verify", "echo checked"], { cwd, input });
     assert.equal(preview.status, 0, preview.stderr);
+    const verifyCli = runBin(["--profile", "code", "verify", "--", "echo checked"], { cwd });
+    assert.equal(verifyCli.status, 1);
+    assert.match(verifyCli.stderr + verifyCli.stdout, /\[effects: none\]/);
     const record = await findSession(ipcDir);
     const ipc = await callLegacyIpc(record, { ...base, verify: "echo checked" }, cwd);
     assert.equal(ipc.is_error, true);
