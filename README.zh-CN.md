@@ -116,9 +116,9 @@ printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 
 ## Workspace 结构与 SDD 规范
 
-9-crate 统一 Cargo 工作区，全部模块行为契约与安全红线由 [`AGENTS.md`](AGENTS.md) 与 [`specs/`](specs/) 统一维护：
+11-crate 统一 Cargo 工作区，全部模块行为契约与安全红线由 [`AGENTS.md`](AGENTS.md) 与 [`specs/`](specs/) 统一维护：
 
-- **代码引擎（8 crate，`unsafe_code = "forbid"`，生产零 `#[allow(...)]`）**：`crates/agyrs-core`（L0）、`crates/agyrs-verify`（L1）、`crates/agyrs-search`、`crates/agyrs-outline`、`crates/agyrs-edits`、`crates/agyrs-analyze`、`crates/agyrs-snapshot`、`crates/agyrs-mcp`（跨平台入口 `agyrs-code`）。
+- **代码引擎（8 crate，`unsafe_code = "forbid"`，生产零 `#[allow(...)]`）**：`crates/agyrs-core`（L0）、`crates/agyrs-verify`（L1）、`crates/agyrs-search`、`crates/agyrs-outline`、`crates/agyrs-edits`、`crates/agyrs-analyze`、`crates/agyrs-snapshot`、`crates/agyrs-mcp`（跨平台入口 `agyrs-code`；Linux/macOS 本地构建请使用 `target/release/agyrs-code`，`target/release/agyrs` 为 Windows 专用空桩）。
 - Windows 装配入口 `agyrs-app` 组合代码引擎和 `agyrs-shell`。全仓 Win32 不安全代码集中在 `agyrs-win32/src/win32/`。
 - **插件、技能与 SDD**：`plugin/`（清单、模板、Unix/Windows 路由规则）、`skills/`（`agyrs-recon`、`agyrs-atomic-refactor`、`agyrs-cli`、`agyrs-shell`）、`scripts/`（安装与热替换脚本）、`specs/`（`code/`、`shell/`、`plugin-packaging.md`）、`tests/`（代码 S1–S12 与终端 17 项端到端黑盒套件）。
 

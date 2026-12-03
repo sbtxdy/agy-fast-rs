@@ -116,9 +116,9 @@ printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 
 ## Workspace Architecture
 
-9-crate Cargo workspace with strict safety boundaries (see [`AGENTS.md`](AGENTS.md) and [`specs/`](specs/)):
+11-crate Cargo workspace with strict safety boundaries (see [`AGENTS.md`](AGENTS.md) and [`specs/`](specs/)):
 
-- **Code engine (`unsafe_code = "forbid"`, zero `#[allow(...)]`)**: `crates/agyrs-core` (L0), `crates/agyrs-verify` (L1), `crates/agyrs-search`, `crates/agyrs-outline`, `crates/agyrs-edits`, `crates/agyrs-analyze`, `crates/agyrs-snapshot`, `crates/agyrs-mcp` (portable binary `agyrs-code`).
+- **Code engine (`unsafe_code = "forbid"`, zero `#[allow(...)]`)**: `crates/agyrs-core` (L0), `crates/agyrs-verify` (L1), `crates/agyrs-search`, `crates/agyrs-outline`, `crates/agyrs-edits`, `crates/agyrs-analyze`, `crates/agyrs-snapshot`, `crates/agyrs-mcp` (portable binary `agyrs-code`; on Linux/macOS use `target/release/agyrs-code`, since `target/release/agyrs` is the Windows-only host stub).
 - The Windows host `agyrs-app` combines the code engine with `agyrs-shell`. Win32 FFI is isolated in `agyrs-win32/src/win32/`.
 - **Distribution & SDD**: `plugin/` (manifest, templates, OS routing rules), `skills/` (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`), `scripts/` (Windows/Unix installers), `specs/` (`code/`, `shell/`, `plugin-packaging.md`), `tests/` (code S1–S12 + shell 17-case black-box suites).
 

@@ -24,7 +24,7 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 - Commit all coordinated files in **one** transaction so two-phase CAS + reverse rollback prevents half-applied states:
   - Default (`bestEffort: false`): all-or-nothing atomicity for tightly coupled edits.
   - Set `bestEffort: true` only when editing `>=3` largely independent files where preserving valid progress outweighs all-or-nothing rollback.
-- Attach inline `verify` (string command, with optional `verifyCwd` / `--verify-cwd` and `verifyTimeoutSec`) **only** for a single deterministic `<15s` check (e.g. `cargo test -p <crate>`, `tsc --noEmit`, or one test file). Add `rollbackOnVerifyFail: true` (`--rollback-on-verify-fail`) on speculative/high-risk edits to automatically restore pre-edit disk state if `verify` fails. Use the returned `log_id` with `agyrs_log_read` to read an abbreviated verify. On Windows, run a slower pipeline directly with `agyrs_exec` or `agyrs_job_start`. The standalone CLI also supports `agyrs verify`.
+- Attach inline `verify` (string command, with optional `verifyCwd` / `--verify-cwd` and `verifyTimeoutSec`) **only** for a single deterministic `<15s` check (e.g. `cargo test -p <crate>`, `tsc --noEmit`, or one test file). Add `rollbackOnVerifyFail: true` (`--rollback-on-verify-fail`) on speculative/high-risk edits to automatically restore pre-edit disk state if `verify` fails. Use the returned `log_id` with `log_read` to read an abbreviated verify. On Windows, run a slower pipeline directly with `exec` or `job_start`. The standalone CLI also supports `agyrs verify`.
 
 ### 4. Noise-Compacted Red-Green Verification & Semantic Self-Check
 - Run the narrowest failing test first, fix exact `file:line`, and re-run until green:

@@ -38,7 +38,7 @@
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`）
 - **配置模板、工具名单、出口可达性与配套规则防漂移**：
   - Windows 模板 `plugin/mcp_config.template.json` 的公开工具与 `agyrs-app` 注册表一致。Unix 使用 `plugin/mcp_config.unix.template.json`；快照钩子命令为 `__AGYRS_BIN_CMD__ session-start`。
-  - 根规则与技能保留 24,000 B 上限。Windows 路由使用 `agyrs_` 前缀，诊断 CLI 为 `agyrs file-locks`、`agyrs port-listeners` 等。默认代码/终端单域 Schema 的既有约束仍通过自动测试。
+  - 根规则与技能保留 24,000 B 上限。Windows 路由对接统一插件服务 `mcpServers.agyrs`（Antigravity 运行时按 `<plugin>_<server>` 展开为 `agyrs_agyrs`），诊断 CLI 为 `agyrs file-locks`、`agyrs port-listeners` 等。默认代码/终端单域 Schema 的既有约束仍通过自动测试。
   - Windows 配置挂钩测试：`agyrs-app::registry::tests::windows_plugin_template_matches_the_public_default_surface`。
   - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`、`node --test scripts/delivery-gate-hook.test.mjs`
 

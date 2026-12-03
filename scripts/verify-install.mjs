@@ -239,12 +239,17 @@ function runBinaryCapture(binPath, args) {
   }
 }
 
+function normalizeComparePath(p) {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 // Force the MCP command and issue only initialize/tools-list. A bad registration fails
 // verification without accidentally running an arbitrary CLI subcommand.
-function verifyToolRegistration(binary, server, errors) {
+function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
   const args = server.args ?? [];
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
-    errors.push("mcpServers.agyrs.args must be an array of strings");
+    errors.push(`mcpServers.${serverName}.args must be an array of strings`);
     return;
   }
   const flags = (args[0] === "mcp" ? args.slice(1) : args).filter((arg) => arg !== "--ipc");
@@ -532,10 +537,10 @@ function main() {
     const serverName = process.platform === "win32" ? "agyrs" : "code";
     const registration = servers[serverName];
     if (typeof registration?.command !== "string" ||
-        path.resolve(registration.command) !== expectedBin || !fs.existsSync(expectedBin)) {
+        normalizeComparePath(registration.command) !== normalizeComparePath(expectedBin) || !fs.existsSync(expectedBin)) {
       errors.push(`mcp_config.json must register mcpServers.${serverName} with the installed binary`);
     } else {
-      verifyToolRegistration(expectedBin, registration, errors);
+      verifyToolRegistration(expectedBin, registration, errors, serverName);
     }
     if ("shell" in servers || (process.platform === "win32" && "code" in servers)) {
       errors.push("mcp_config.json still contains a legacy Windows code or shell registration");

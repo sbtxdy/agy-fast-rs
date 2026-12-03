@@ -822,6 +822,44 @@ export async function s11PluginPackagingAndSync({
         const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
         assert.deepEqual(codeOnlyTools.slice(0, 4), ["--profile", "code", "--tools", "batch_search,apply_edits"]);
 
+        // Legacy code-only install (without mcpServers.shell) upgrades cleanly without injecting shell env vars.
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: {
+          code: { command: unifiedCodeBin, args: ["--tools", "batch_search,apply_edits,quick_outline"],
+                  env: { AGYRS_MAX_INLINE_BYTES: "9800" } }
+        }}));
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const { parsed: legacyCodeOnly } = readJsonNoBom(unifiedMcpPath);
+        assert.deepEqual(Object.keys(legacyCodeOnly.mcpServers), ["agyrs"]);
+        assert.equal(legacyCodeOnly.mcpServers.agyrs.args[legacyCodeOnly.mcpServers.agyrs.args.indexOf("--profile") + 1], "code");
+        assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_SHELL_COMPACT_DEFAULT, undefined);
+        assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_BASH, undefined);
+        assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
+
+        // Legacy --read-only migration and subsequent --read-only resync strip mutating tools and eager entries.
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: {
+          code: { command: unifiedCodeBin, args: ["--read-only"],
+                  tools: { batch_search: { eager: true }, apply_edits: { eager: true } } },
+          shell: { command: unifiedShellBin, args: ["--tools", "exec,log_read", "--eager-tools", "exec"],
+                   tools: { exec: { eager: true } } }
+        }}));
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const { parsed: migratedRo } = readJsonNoBom(unifiedMcpPath);
+        const roArgs = migratedRo.mcpServers.agyrs.args;
+        assert.ok(roArgs.includes("--read-only"), "Migrated config must retain --read-only");
+        const roTools = roArgs[roArgs.indexOf("--tools") + 1].split(",");
+        assert.equal(roTools.includes("apply_edits"), false);
+        assert.equal(roTools.includes("exec"), false);
+        assert.ok(roTools.includes("log_read"));
+        assert.deepEqual(Object.keys(migratedRo.mcpServers.agyrs.tools || {}), ["batch_search"]);
+        // Resync with --read-only and explicit -ShellTools containing a write tool still succeeds.
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, shellTools: "exec,log_read" });
+        const { parsed: resyncedRo } = readJsonNoBom(unifiedMcpPath);
+        assert.ok(resyncedRo.mcpServers.agyrs.args.includes("--read-only"));
+        assert.equal(
+          resyncedRo.mcpServers.agyrs.args[resyncedRo.mcpServers.agyrs.args.indexOf("--tools") + 1].includes("exec"),
+          false,
+        );
+
         windowsUnifiedTested = true;
       } finally {
         await stopChild(shellLockHolder);

@@ -285,10 +285,15 @@ fi
 
 mkdir -p "${PLUGIN_BIN_DIR}"
 
-echo "==> Installing binary -> ${TARGET_BIN}"
+echo "==> Staging and verifying candidate binary -> ${TARGET_BIN}"
 TMP_BIN="${TARGET_BIN}.tmp.$$"
 cp "${RELEASE_BIN}" "${TMP_BIN}"
 chmod +x "${TMP_BIN}"
+if ! "${TMP_BIN}" --version > /dev/null || ! "${TMP_BIN}" snapshot "${REPO_ROOT}" --max-bytes 1200 > /dev/null; then
+  rm -f "${TMP_BIN}"
+  echo "Error: candidate binary failed preflight checks (--version / snapshot): ${RELEASE_BIN}" >&2
+  exit 1
+fi
 mv -f "${TMP_BIN}" "${TARGET_BIN}"
 
 [[ -f "${SOURCE_MANIFEST}" ]] && cp "${SOURCE_MANIFEST}" "${PLUGIN_DIR}/plugin.json"

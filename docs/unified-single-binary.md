@@ -2,13 +2,13 @@
 
 ## 范围与平台
 
-Windows 插件使用一个 `agyrs.exe` 和一个 `agyrs` MCP 服务。版本标签仅构建 Windows 插件包，代码引擎继续在 Linux 和 macOS 构建、测试和使用。原有 CLI 子命令、编辑事务回滚和日志分页沿用基准规格。
+Windows 插件使用一个 `agyrs.exe` 和一个 `mcpServers.agyrs` 配置项（Antigravity 运行时按 `<plugin>_<server>` 命名空间将其展开为 `agyrs_agyrs`）。版本标签仅构建 Windows 插件包，代码引擎继续在 Linux 和 macOS 构建、测试和使用。原有 CLI 子命令、编辑事务回滚和日志分页沿用基准规格。
 
-| 旧 MCP 名 | 新 MCP 名 | 工具名 |
+| 旧宿主 MCP 名 | 新宿主 MCP 名（`mcpServers.agyrs`） | 工具名 |
 | --- | --- | --- |
-| `agyrs_code_<工具名>` | `agyrs_<工具名>` | `batch_search`、`apply_edits`、`quick_outline`、`diff_impact`、`dep_graph` |
-| `agyrs_shell_<工具名>` | `agyrs_<工具名>` | `exec`、`exec_batch`、`log_read`、`job_start`、`job_wait`、`job_list`、`job_kill` |
-| `agyrs_shell_<诊断名>` | `agyrs_<诊断名>` | `doctor`、`wsl_doctor`、`port_listeners`、`file_locks`（显式启用） |
+| `agyrs_code_<工具名>` | `agyrs_agyrs_<工具名>` | `batch_search`、`apply_edits`、`quick_outline`、`diff_impact`、`dep_graph` |
+| `agyrs_shell_<工具名>` | `agyrs_agyrs_<工具名>` | `exec`、`exec_batch`、`log_read`、`job_start`、`job_wait`、`job_list`、`job_kill` |
+| `agyrs_shell_<诊断名>` | `agyrs_agyrs_<诊断名>` | `doctor`、`wsl_doctor`、`port_listeners`、`file_locks`（显式启用） |
 
 ## 融合前基线
 

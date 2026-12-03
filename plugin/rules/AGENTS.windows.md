@@ -1,6 +1,6 @@
 # agyrs Tool Routing Rules (Windows Unified Bundle)
 
-Use the single `agyrs` MCP service. Eager tools are `batch_search`, `apply_edits` and `exec`. Lazy tools are `quick_outline`, `diff_impact`, `dep_graph`, `exec_batch`, `log_read`, `job_start`, `job_wait`, `job_list` and `job_kill`. Host-qualified names use the `agyrs_` prefix (for example, `agyrs_batch_search` and `agyrs_exec`).
+Use the single `agyrs` MCP service (`mcpServers.agyrs`; Antigravity namespaces plugin servers as `<plugin>_<server>`, i.e., `agyrs_agyrs`). Eager tools are `batch_search`, `apply_edits` and `exec`. Lazy tools are `quick_outline`, `diff_impact`, `dep_graph`, `exec_batch`, `log_read`, `job_start`, `job_wait`, `job_list` and `job_kill`.
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |

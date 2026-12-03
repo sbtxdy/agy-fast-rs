@@ -36,10 +36,10 @@ Run all gates before opening a pull request:
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p agyrs-shell --test architecture --test contract_snapshot
 cargo test --workspace
-cargo build --release
+cargo build --release   # Windows: target/release/agyrs.exe; Linux/macOS: target/release/agyrs-code
 node tests/run-blackbox-stress.mjs
 # On Windows:
-AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
+AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
 ```
 
 ## License

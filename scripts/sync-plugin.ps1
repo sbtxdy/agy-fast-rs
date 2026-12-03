@@ -465,10 +465,14 @@ function Get-ConfigField {
     }
 }
 
+$ReadOnlyDeniedTools = @("apply_edits", "exec", "exec_batch", "job_start", "job_kill")
+
 function Read-ToolSelection {
     param($Server, [string[]]$DefaultTools, [string[]]$DefaultEager)
-    $enabled = $DefaultTools
-    $eager = $DefaultEager
+    $enabled = @($DefaultTools)
+    $eager = @($DefaultEager)
+    $hasExplicitTools = $false
+    $hasExplicitEager = $false
     $toolSettings = Get-ConfigField $Server tools
     if ($null -ne $toolSettings) {
         $eager = @($toolSettings.PSObject.Properties | Where-Object { (Get-ConfigField $_.Value eager) -eq $true } | ForEach-Object { $_.Name })
@@ -488,9 +492,13 @@ function Read-ToolSelection {
             }
             if ($option -eq "--workspace") { $workspace = $value }
             if ($option -eq "--profile") { $profile = $value }
-            if ($option -eq "--tools") { $enabled = [string[]](Split-UniqueCsv $value) }
+            if ($option -eq "--tools") {
+                $enabled = [string[]](Split-UniqueCsv $value)
+                $hasExplicitTools = $true
+            }
             if ($option -eq "--eager-tools") {
                 $eager = if ($value -ne "none") { Split-UniqueCsv $value } else { @() }
+                $hasExplicitEager = $true
             }
         } elseif ($option -eq "--read-only") {
             $readOnly = $true
@@ -498,10 +506,28 @@ function Read-ToolSelection {
             $remaining += $argv[$i]
         }
     }
-    if ($readOnly) {
-        $enabled = @($enabled | Where-Object { $_ -notin @("apply_edits", "exec", "exec_batch", "job_start", "job_kill") })
+    if ($profile -eq "code") {
+        $enabled = @($enabled | Where-Object { $_ -notin $ValidShellTools })
+    } elseif ($profile -eq "shell") {
+        $enabled = @($enabled | Where-Object { $_ -in $ValidShellTools })
     }
-    return @{ Enabled = $enabled; Eager = $eager; OtherArgs = $remaining; Profile = $profile; ReadOnly = $readOnly; Workspace = $workspace }
+    if ($readOnly) {
+        $enabled = @($enabled | Where-Object { $_ -notin $ReadOnlyDeniedTools })
+        $eager = @($eager | Where-Object { $_ -notin $ReadOnlyDeniedTools })
+    }
+    if ($hasExplicitTools -or $enabled.Count -gt 0) {
+        $eager = @($eager | Where-Object { $_ -in $enabled })
+    }
+    return @{
+        Enabled = $enabled
+        Eager = $eager
+        OtherArgs = $remaining
+        Profile = $profile
+        ReadOnly = $readOnly
+        Workspace = $workspace
+        HasExplicitTools = $hasExplicitTools
+        HasExplicitEager = $hasExplicitEager
+    }
 }
 
 function Render-McpConfigJson {
@@ -529,6 +555,7 @@ function Render-McpConfigJson {
     $codeChoice = Read-ToolSelection $code $defaultCode.Enabled $defaultCode.Eager
     $shellChoice = Read-ToolSelection $shell $ShellToolList $ShellEagerList
     $sourceEntries = @($code, $shell)
+    $readOnlyMerged = $false
     if ($Existing -and $unified -and -not $ReplaceTemplates) {
         $current = Read-ToolSelection $unified (@($defaultCode.Enabled) + $ShellToolList) (@($defaultCode.Eager) + $ShellEagerList)
         $codeChoice.Enabled = @($current.Enabled | Where-Object { $_ -in $defaultCode.Enabled -and $current.Profile -ne "shell" })
@@ -537,29 +564,37 @@ function Render-McpConfigJson {
         $shellChoice.Eager = @($current.Eager | Where-Object { $_ -in $ValidShellTools })
         $codeChoice.OtherArgs = @($current.OtherArgs)
         $codeChoice.Workspace = $current.Workspace
-        if ($current.ReadOnly) { $codeChoice.OtherArgs += "--read-only" }
+        $readOnlyMerged = $current.ReadOnly
         $shellChoice.OtherArgs = @()
         $sourceEntries = @($unified)
         if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy) { return $null }
+    } elseif ($legacy -and -not $ReplaceTemplates) {
+        $readOnlyMerged = $codeChoice.ReadOnly -or $shellChoice.ReadOnly
     }
     if ($legacy -and -not $code -and -not $ReplaceTemplates -and -not $unified) { $codeChoice.Enabled = @() }
     if ($legacy -and -not $shell -and -not $ReplaceTemplates -and -not $unified) { $shellChoice.Enabled = @() }
     if ($ExplicitShellTools) { $shellChoice.Enabled = $ShellToolList }
     if ($ExplicitShellEager) { $shellChoice.Eager = $ShellEagerList }
     if ($SkipShell) { $shellChoice.Enabled = @() }
-    $enabled = @($codeChoice.Enabled) + @($shellChoice.Enabled) | Where-Object { $_ } | Select-Object -Unique
+    $enabled = @(@($codeChoice.Enabled) + @($shellChoice.Enabled) | Where-Object { $_ } | Select-Object -Unique)
+    $extras = @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs)
+    if ($readOnlyMerged) {
+        $enabled = @($enabled | Where-Object { $_ -notin $ReadOnlyDeniedTools })
+        if ($extras -notcontains "--read-only") { $extras += "--read-only" }
+    }
     if (-not $enabled) { throw "Migrated tool filter has no enabled tools." }
     $eager = @(@($codeChoice.Eager) + @($shellChoice.Eager) | Where-Object { $_ -in $enabled } | Select-Object -Unique)
-    $extras = @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs)
     $roots = @(@($codeChoice.Workspace, $shellChoice.Workspace) | Where-Object { $_ } | Select-Object -Unique)
     if ($roots.Count -gt 1) { throw "The two legacy MCP entries set different --workspace roots ($($roots -join ', ')). Select a shared workspace in mcp_config.json before migrating." }
     if ($roots.Count) { $extras += @("--workspace", $roots[0]) }
-    $profile = if ($SkipShell -or -not $shellChoice.Enabled) { "code" } elseif (-not $codeChoice.Enabled) { "shell" } else { "all" }
+    $hasEnabledShell = @($enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0
+    $hasEnabledCode = @($enabled | Where-Object { $_ -notin $ValidShellTools }).Count -gt 0
+    $profile = if ($SkipShell -or -not $hasEnabledShell) { "code" } elseif (-not $hasEnabledCode) { "shell" } else { "all" }
     $eagerValue = if ($eager.Count) { $eager -join "," } else { "none" }
     $argsList = @("--profile", $profile, "--tools", ($enabled -join ","), "--eager-tools", $eagerValue) + $extras
 
     $envMap = [ordered]@{}
-    if (-not $SkipShell) {
+    if ($profile -ne "code") {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
@@ -575,7 +610,7 @@ function Render-McpConfigJson {
         $envMap.Remove("AGYRS_SHELL_BASH")
     }
     if ($ShellBashPath) { $envMap["AGYRS_BASH"] = $ShellBashPath }
-    elseif (-not $SkipShell -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
+    elseif ($profile -ne "code" -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
         $envMap["AGYRS_BASH"] = $DefaultGitBash
     }
 
@@ -616,7 +651,11 @@ function Retire-ShellBinary {
     # Windows permits renaming a mapped executable while its previous MCP session drains.
     if (Test-Path -LiteralPath $TargetShellExe -PathType Leaf) {
         $retired = "$TargetShellExe.old.$(Get-Date -Format yyyyMMddHHmmssfff)-$PID"
-        Move-Item -LiteralPath $TargetShellExe -Destination $retired
+        try {
+            Move-Item -LiteralPath $TargetShellExe -Destination $retired
+        } catch {
+            Write-Warning "Could not retire legacy $TargetShellExe`: $_"
+        }
     }
     Get-ChildItem -LiteralPath $PluginBinDir -Filter "agyrs-shell.exe.old.*" -File | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
@@ -633,8 +672,9 @@ $existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
 }
 $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
 $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
-$candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs @() @()
-$HasShell = $candidateSelection.Profile -ne "code"
+$templateDefaults = Read-ToolSelection $template.mcpServers.agyrs @() @($template.mcpServers.agyrs.tools.PSObject.Properties.Name)
+$candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
+$HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
 
 Push-Location -LiteralPath $RepoRoot
 try {
@@ -761,7 +801,11 @@ try {
     # The profile flag is specific to the unified host. An older code-only image must fail here.
     $probeArgs = @("--profile", $candidateSelection.Profile)
     if ($candidateSelection.Enabled) { $probeArgs += @("--tools", ($candidateSelection.Enabled -join ",")) }
-    if ($candidateSelection.Eager) { $probeArgs += @("--eager-tools", ($candidateSelection.Eager -join ",")) }
+    if ($candidateSelection.Eager) {
+        $probeArgs += @("--eager-tools", ($candidateSelection.Eager -join ","))
+    } elseif ($candidateSelection.HasExplicitEager) {
+        $probeArgs += @("--eager-tools", "none")
+    }
     if ($candidateSelection.ReadOnly) { $probeArgs += "--read-only" }
     $probeArgs += "schema"
     $candidateSchema = (& $ReleaseExe @probeArgs) -join ""
