@@ -73,7 +73,7 @@
 
 ## 5. 明确不做什么（Non-Goals）
 
-- **不内置构建/测试压噪或 JSON 结构摘要**：已移除 `compact_mode: "verify"` / `"json"`（避免与插件内其他验证/压噪工具重叠）；只做通用原始流解码、过滤、分页与动态紧凑首屏拟合。
+- **不内置构建/测试压噪或 JSON 结构摘要**：已移除 `compact_mode: "verify"` / `"json"`（避免与插件内其他验证/压噪工具重叠）；`agyrs-shell` 本身只做通用原始流解码、过滤、分页与动态紧凑首屏拟合（Windows 统一入口的 `options.verify_compact` 由外部 `agyrs-app` 经依赖反转 trait `BuildOutputCompactor` 注入 `agyrs-verify` 压噪器，不向 `agyrs-shell` 引入构建压噪实现）。
 - **不做 O(N) 全文件从头重扫**：随机偏移分页严禁为了恢复 ANSI 状态或编码边界从第 `0` 字节重扫整份大日志。
 
 ## 6. 技术约束（Constraints）

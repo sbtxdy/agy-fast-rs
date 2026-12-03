@@ -1,14 +1,15 @@
 # 仓库地图（REPO_MAP）
 
-本文件按 7 层无环 DAG（由 `tests/architecture.rs` 强制守卫）索引本仓库全部生产源码模块、内嵌资产、架构守卫与高频改动剧本，便于改动前快速定位文件和定向回归命令。核心设计意图与高频暗礁详见 [设计意图与防踩坑](DESIGN_NOTES.md)，公开契约详见 [契约规范](CONTRACT.md)。
+本文件按 7 层无环 DAG（由 `tests/architecture.rs` 强制守卫）索引 `agyrs-shell` 全部生产源码模块、内嵌资产、架构守卫与高频改动剧本，便于改动前快速定位文件和定向回归命令。核心设计意图与高频暗礁详见 [设计意图与防踩坑](DESIGN_NOTES.md)，公开契约详见 [契约规范](CONTRACT.md)。
 
 > **架构与代码组织约定（由 `tests/architecture.rs` 强制守卫）**：
 > 1. **7 层严格单向无环 DAG**：覆盖 `src/` 下全部模块及 `src/main.rs`（含花括号聚合导入），禁止同层互依与反向依赖。
 > 2. **`unsafe` 隔离**：`agyrs-shell` 继承工作区的 `forbid`，仅 `../agyrs-win32/src/win32/` 允许 `#![allow(unsafe_code)]` 且所有 Win32 句柄均以 RAII 确定性释放。
 > 3. **零 `clippy` 绕过**：生产代码中禁止 `allow(clippy::...)`。
 > 4. **Tier 1–6 严格私密子模块门面**：各顶层域模块 `mod.rs` 仅使用私密 `mod` 声明并通过 `pub use` 统一重导出公共 API，禁止 `pub`/`pub(...) mod` 及跨模块深层路径导入（例如外部须经 `crate::output::RawByteTap` 而非内部子模块路径访问）。
-> 5. **生产代码行数上限**：所有生产 `.rs` 文件生产代码（`mod tests` 之前）严格上限 `MAX_PROD_LINES = 700`（`PROD_LINE_RATCHET` 已清零）。
+> 5. **生产代码行数上限**：`agyrs-shell`、`agyrs-win32`、`agyrs-app` 的生产 `.rs` 文件（`mod tests` 之前）严格上限 `MAX_PROD_LINES = 700`（`PROD_LINE_RATCHET` 已清零）。
 > 6. **外置单元测试文件**：大模块的单元测试外置为同级 `*_tests.rs`（不计入生产文件清单），须通过 `#[cfg(test)]` + `#[path = "..."]` 挂载，否则被 `tests/architecture.rs` 拦截。
+> 7. **精确 1:1 模块索引与工作区反向依赖守卫**：本文件所列模块与 `agyrs-shell` 生产源码文件严格 1:1 对应；同时守卫全工作区单向依赖边界（`agyrs-win32` 零工作区依赖、`agyrs-shell` 仅依赖 `agyrs-win32`、代码引擎禁止反向依赖 Windows 专属 crate）。
 
 ## 1. 入口与内嵌资产
 
@@ -215,11 +216,11 @@
 
 | 改动领域 | 定向命令 |
 | :--- | :--- |
-| 7 层 DAG、`unsafe` 隔离、零 `clippy` 绕过、Tier 1–6 门面边界、行数棘轮与 `*_tests.rs` 挂载（`tests/architecture.rs`） | `cargo test --test architecture` |
-| 11 工具公开 MCP 契约、`ToolFilter`、Schema 不变量与字节预算守卫（`tests/contract_snapshot.rs`） | `cargo test --test contract_snapshot` |
-| 按模块跑单测（自动包含外置 `*_tests.rs`） | `cargo test shared::` / `win32::` / `env::` / `output::` / `audit::` / `exec::` / `jobs::` / `diag::` / `session::` / `mcp::` / `cli::` |
-| 全量静态门禁 + 单测 | `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` |
-| 零外部依赖 17 项端到端 MCP 黑盒测试（`tests/shell-blackbox/run.mjs`） | `AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs`（亦兼容独立 `agyrs-shell.exe`） |
+| 8 项架构守卫：7 层 DAG、`unsafe` 隔离、零 `clippy` 绕过、Tier 1–6 门面、700 行上限、`*_tests.rs` 挂载、1:1 索引与工作区反向依赖边界（`tests/architecture.rs`） | `cargo test -p agyrs-shell --test architecture` |
+| 11 工具公开 MCP 契约、`ToolFilter`、Schema 不变量与字节预算守卫（`tests/contract_snapshot.rs`） | `cargo test -p agyrs-shell --test contract_snapshot` |
+| 按模块跑单测（自动包含外置 `*_tests.rs`） | `cargo test -p agyrs-shell shared::` / `env::` / `output::` / `audit::` / `exec::` / `jobs::` / `diag::` / `session::` / `mcp::` / `cli::`；Win32 FFI：`cargo test -p agyrs-win32` |
+| 全量静态门禁 + 单测 | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |
+| 跨引擎统一与 17 项端到端 MCP 黑盒测试（`tests/unified-blackbox.mjs`、`tests/shell-blackbox/run.mjs`） | `node --test tests/unified-blackbox.mjs && AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs`（亦兼容独立 `agyrs-shell.exe`） |
 
 ## 4. 高频改动剧本（Common Change Playbooks）
 
@@ -229,7 +230,7 @@
 2. **环境与启动透传（按需，Tier 2–5）**：若选项影响子进程环境或启动行为，同步 `src/env/child_env.rs`、`src/session/admission/mod.rs` 与 `src/exec/runner.rs`。
 3. **前置校验与消费（Tier 4–5）**：在 `src/session/validate.rs` 完成前置校验，并在 `src/session/foreground_result/mod.rs`、`src/session/batch.rs` 及 `src/jobs/read.rs` / `src/jobs/read_pages.rs` 接入渲染。
 4. **MCP Schema 与参数解析（Tier 0 + Tier 6）**：更新 `src/shared/schemas.rs`（11 工具内联 Schema 唯一真源，确保仍无 `$ref`/`anyOf`/`oneOf` 且保持 `additionalProperties: false`；`src/mcp/schemas/mod.rs` 负责具名重导出）与 `src/mcp/schemas/parse.rs`（严格参数解析）。
-5. **定向回归**：`cargo test exec::`、`cargo test jobs::`、`cargo test session::`、`cargo test mcp::` + `cargo test --test architecture --test contract_snapshot`。
+5. **定向回归**：`cargo test -p agyrs-shell exec::`、`cargo test -p agyrs-shell jobs::`、`cargo test -p agyrs-shell session::`、`cargo test -p agyrs-shell mcp::` + `cargo test -p agyrs-shell --test architecture --test contract_snapshot`。
 
 ### (b) 新增或修改诊断工具或检查项
 
@@ -242,7 +243,7 @@
 3. **错误码与紧凑呈现（按需，Tier 0）**：新增错误码加进 `src/shared/error_code.rs`；若影响健康态 `doctor` 裁剪或诊断键排序，更新 `src/shared/present.rs`。
 4. **MCP 暴露与取消追踪（Tier 0 + Tier 6）**：若新增工具须先同步 `src/shared/tools.rs`、`src/shared/schemas.rs` 与 `tests/contract_snapshot.rs`；参数解析在 `src/mcp/schemas/parse.rs`（经 `src/mcp/schemas/mod.rs` 导出），调度与 `DiagnosticsTracker` 取消追踪及 `pid_summary`/超时封装在 `src/mcp/server.rs` 与 `src/mcp/responses.rs`。
 5. **CLI 入口（按需，Tier 6）**：子命令与参数在 `src/cli/mod.rs`，本地执行与 `--json` 输出在 `src/cli/doctor_cmd.rs`。
-6. **定向回归**：`cargo test diag::`、`cargo test mcp::`、`cargo test cli::` + `cargo test --test architecture --test contract_snapshot`。
+6. **定向回归**：`cargo test -p agyrs-shell diag::`、`cargo test -p agyrs-shell mcp::`、`cargo test -p agyrs-shell cli::` + `cargo test -p agyrs-shell --test architecture --test contract_snapshot`。
 
 ### (c) 调整 MCP 响应呈现与动态紧凑首屏压缩规则
 
@@ -252,4 +253,4 @@
    - 作业/日志：`src/jobs/outcomes.rs`、`src/jobs/read.rs`（超屏 `read_hint`）、`src/jobs/list.rs`（紧凑首屏列表分页与超屏最小作业摘要回退）；
    - 会话执行：`src/session/outcomes.rs`、`src/session/foreground_result/mod.rs`、`src/session/foreground_result/screen_fit.rs`（单条紧凑首屏二分拟合与 `DeferredScreenLog` 留档）、`src/session/batch.rs` 与 `src/session/batch_fit.rs`（批次超屏留档、紧凑收口与 `omit_passing_output` 摘要）。
 4. **MCP 信封与顶层字段提升（Tier 6）**：`src/mcp/responses.rs`（`compact_text_budget`、`tool_ok_json`、`tool_ok_json_with_pid_summary`、`tool_read_ok_json`、`tool_error_json`）与调用点 `src/mcp/server.rs`。
-5. **定向回归**：`cargo test shared::present`、`cargo test output::read_hint`、`cargo test jobs::`、`cargo test session::`、`cargo test mcp::responses` + `cargo test --test architecture`。
+5. **定向回归**：`cargo test -p agyrs-shell shared::present`、`cargo test -p agyrs-shell output::read_hint`、`cargo test -p agyrs-shell jobs::`、`cargo test -p agyrs-shell session::`、`cargo test -p agyrs-shell mcp::responses` + `cargo test -p agyrs-shell --test architecture`。

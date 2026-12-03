@@ -19,9 +19,9 @@ Before making structural changes, read [`AGENTS.md`](AGENTS.md) and the relevant
    - `agyrs-core` must have zero Tree-sitter dependencies and zero upper-layer tool schemas.
    - `agyrs-search`, `agyrs-edits`, and `agyrs-analyze` must not depend on `agyrs-outline` in `[dependencies]`; consume AST exclusively via `Arc<dyn agyrs_core::AstAnalyzer>`.
    - Keep `crates/agyrs-mcp/src/tools.rs`, `cli/`, `cli/help.rs`, and `contract_tests.rs` in strict sync.
-2. **Windows Shell Engine (`crates/agyrs-shell`)**:
-   - Strict 7-tier acyclic DAG, `unsafe` quarantined strictly inside `src/win32/`, zero `#[allow(clippy::...)]`, `MAX_PROD_LINES = 700`, and 1:1 `docs/REPO_MAP.md` sync (enforced by `cargo test -p agyrs-shell --test architecture`).
-   - Hand-authored inline MCP schemas within byte budgets (`cargo test -p agyrs-shell --test contract_snapshot`).
+2. **Windows Shell & Unified Host (`crates/agyrs-shell`, `crates/agyrs-win32`, `crates/agyrs-app`)**:
+   - Strict 7-tier acyclic DAG, `unsafe` quarantined strictly inside `crates/agyrs-win32/src/win32/`, zero `#[allow(clippy::...)]`, `MAX_PROD_LINES = 700` across `agyrs-shell`/`agyrs-win32`/`agyrs-app`, 1:1 `crates/agyrs-shell/docs/REPO_MAP.md` sync, and workspace reverse-dependency boundaries (enforced by `cargo test -p agyrs-shell --test architecture`).
+   - Hand-authored inline MCP schemas within byte budgets (`cargo test -p agyrs-shell --test contract_snapshot` and `agyrs-app` unified registry tests).
    - Keep `#[cfg(windows)]` module gating clean so Linux/macOS workspace builds pass with zero Windows dependencies.
 3. **Version Alignment & Formatting**:
    - Keep `Cargo.toml` `[workspace.package].version` aligned with `plugin/plugin.json`.
@@ -39,6 +39,7 @@ cargo test --workspace
 cargo build --release   # Windows: target/release/agyrs.exe; Linux/macOS: target/release/agyrs-code
 node tests/run-blackbox-stress.mjs
 # On Windows:
+node --test tests/unified-blackbox.mjs
 AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
 ```
 

@@ -1,13 +1,13 @@
 # 公开契约与架构不变量（CONTRACT）
 
-本文件是本仓库（`agyrs-shell` Rust 原生精简版）独立生效的权威契约，明确公开 MCP / CLI 接口、运行时与系统不变量，以及为单插件集成所做的刻意精简边界。
+本文件是 `agyrs-shell`（Windows 原生终端与诊断引擎 crate）的权威契约，明确公开 MCP / CLI 接口、运行时与系统不变量，以及为单插件集成所做的刻意精简边界。
 
 ---
 
 ## 1. 安全边界
 
 - 服务运行在宿主客户端沙箱之外，拥有启动进程的全部本机用户权限，**不存在文件系统沙箱**。
-- MCP 工具调用是否需要人工确认由宿主客户端自身权限机制决定；一次性 CLI（`agyrs-shell exec --stdin-json`）直接由终端执行，无 MCP 客户端代为确认。
+- MCP 工具调用是否需要人工确认由宿主客户端自身权限机制决定；一次性 CLI（`agyrs exec --stdin-json`，亦兼容独立 `agyrs-shell exec --stdin-json`）直接由终端执行，无 MCP 客户端代为确认。
 - shell 使用工作区的 `unsafe_code = "forbid"`，仅 `agyrs-win32/src/win32/` 允许 Win32 FFI 使用 `unsafe`；所有 Win32 内核句柄必须经 RAII（`OwnedHandle` / `OwnedHkey` / `ServerJob` / `CommandJob` / `ScopedAttrList<'a>`）在 `Drop` 时确定性关闭。
 
 ---
@@ -78,4 +78,4 @@
 1. **移除外部运行依赖与常驻预热池**：无 Node.js / Bun / C# `csc.exe` 依赖，不维护常驻预热 shell 池（零空闲子进程内存开销）。
 2. **移除与上层插件/验证工具重叠的功能**：移除 `options.compact_mode`（`verify`/`json`）、`request_status`/`request_id` 幂等存储、第三方四客户端配置写入（`init`/`uninstall`/`doctor --target --probe`）与内置自升级（`update`/`scripts/install.ps1`/`AGYRS_SHELL_UPDATE_*`），并卸载 `jsonc-parser` 与 `toml_edit`。
 3. **移除已退役配置与审计迁移**：不做 v4 `job_output` 继承迁移，不处理 v5 `approval*`/`policy`/`AGYRS_SHELL_RISKY`，`audit` 不含 `--tier` 及 v5 历史字段。
-4. **统一布尔与诊断行为**：13 个公开 `AGYRS_SHELL_*` 环境变量（`SETTING_DESCRIPTIONS`）中的 7 个布尔开关统一使用 `parse_bool_str`（`1|true` vs `0|false`）。全部 11 工具统一支持对称 `compact`；`wsl_doctor` 目录解析超时与 `doctor` 统一返回结构化 `{ ok: false, hint }`。
+4. **统一布尔与诊断行为**：14 个公开环境变量（`SETTING_DESCRIPTIONS`：规范名 `AGYRS_BASH` 与 13 个 `AGYRS_SHELL_*`）中的 7 个布尔开关统一使用 `parse_bool_str`（`1|true` vs `0|false`）。全部 11 工具统一支持对称 `compact`；`wsl_doctor` 目录解析超时与 `doctor` 统一返回结构化 `{ ok: false, hint }`。

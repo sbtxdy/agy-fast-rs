@@ -10,7 +10,7 @@
 面向 AI 编程代理的高性能原生 Rust **双引擎（MCP 服务 + CLI）** 开发工作台，零外部 `rg` / LSP / Node.js / 脚本运行时依赖，在一个统一仓库内同时交付两套核心引擎：
 
 - **`agyrs`**（Windows / macOS / Linux）：跨平台工作区代码引擎——常驻内存实时三元组与 AST 索引、18 种 Tree-sitter + 12 种轻量格式大纲、多文件原子 CAS 事务编辑、`diff_impact` 调用影响面、`dep_graph` 静态依赖图、`verify` 噪声压缩校验与毫秒级 `SessionStart` 启动快照。
-- **`agyrs-shell`**（Windows）：原生 Windows 终端与系统诊断引擎——统一驱动 Git Bash（MSYS2）、PowerShell 7、Python 与 WSL 2，提供 FIFO 并发排队、批量命令门禁、前台超时/取消无损转后台、4 KiB 紧凑首屏拟合、64 MiB 转存分页、自动凭据脱敏审计与进程内 `port_listeners` / `file_locks` 诊断。
+- **`agyrs-shell`**（Windows）：原生 Windows 终端与系统诊断引擎——统一驱动 Git Bash（MSYS2）、PowerShell 7、Python 与 WSL 2，提供 FIFO 并发排队、批量命令门禁、前台超时/取消无损转后台、动态紧凑首屏拟合（最高 `9,800 B`；统一插件默认 `9 KiB`）、64 MiB 转存分页、自动凭据脱敏审计与进程内 `port_listeners` / `file_locks` 诊断。
 
 > **项目起源**：代码引擎最初基于开源插件 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）使用 Rust 从零重构并持续演进；自 v1.0.0 起与原生 Windows Rust 终端及诊断引擎合并为统一的 **`agyrs`** 工作台。
 
@@ -19,7 +19,7 @@
 - **常驻内存实时工作区引擎（`agyrs`）**：OS 文件监听（`notify`）+ 16 分片并行 Trigram 倒排索引 + 256 MiB LRU 内容缓存 + 64 MiB `FileAstCache` + 编辑提交/回滚同步写穿标脏。
 - **零 LSP 结构化代码理解（`agyrs`）**：内置 18 种 Tree-sitter 语法与 12 类轻量扫描器，无需启动重型语言服务器即可提供符号大纲、API 签名骨架、注释/字符串 AST 去噪、`diff_impact` 调用影响面与 `dep_graph` 静态模块依赖/环检测。
 - **多文件原子事务编辑（`agyrs`）**：1–50 文件两阶段 CAS 事务、256 槽跨进程写锁、落盘前 Tree-sitter 净新增语法门禁、逆序回滚、UTF-16 BOM / CRLF 无损保真、默认工作区 `cwd` 写入隔离（`AGYRS_ALLOW_OUTSIDE_CWD=1` 放行），以及校验失败自动回滚。
-- **原生 Windows 终端与诊断（`agyrs-shell`）**：`bash` / `pwsh` / `python` / `wsl` 四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 杜绝管道泄露、单命令与服务端双层 Job Object 清理孤儿树、64 MiB 转存日志与 4 KiB 紧凑首屏、自动凭据脱敏审计，以及进程内原生 `port_listeners` / `file_locks`。
+- **原生 Windows 终端与诊断（`agyrs-shell`）**：`bash` / `pwsh` / `python` / `wsl` 四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 杜绝管道泄露、单命令与服务端双层 Job Object 清理孤儿树、64 MiB 转存日志与动态紧凑首屏拟合（最高 `9,800 B`；统一插件默认 `9 KiB`）、自动凭据脱敏审计，以及进程内原生 `port_listeners` / `file_locks`。
 
 ## 工具能力一览
 
@@ -28,8 +28,8 @@
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | 文本、正则、Glob 与只读 Git 并行检索 | 进程内 ripgrep、MCP 内存 Trigram 剪枝、CLI 单遍融合扫描、AST `enclosing`（`def`/`ref` 与注释/字符串去噪）、`kind: directory`、`maxDepth`、中英混编码自动回退 |
-| `quick_outline` / `agyrs outline` | 符号大纲、API 签名骨架与单方法抽取 | 18 Tree-sitter + 12 轻量格式、`Parent.member`/`Parent::member` 过滤、`--signatures`（含紧凑字段预览）、`--body` |
-| `apply_edits` / `agyrs apply` | 1–50 文件原子批改、重命名、新建与删除 | Rayon 并行规划/CAS/staging、整行 `endTarget` 与 `insert`、正则 `$1`/`\1`、`syntaxCheck: off\|warn\|strict`、`verify` + `rollbackOnVerifyFail` |
+| `quick_outline` / `agyrs outline` | 符号大纲、API 签名骨架与单方法抽取 | 18 Tree-sitter + 12 轻量格式、`Parent.member`/`Parent::member` `filter` 与精确多符号 `symbols[]`、`--signatures`（含紧凑字段预览）、`--body` |
+| `apply_edits` / `agyrs apply` | 1–50 文件原子批改、重命名、新建与删除 | Rayon 并行规划/CAS/staging、扁平单 hunk 简写或 `hunks[]`、整行 `endTarget` 与 `insert`、正则 `$1`/`\1`、`syntaxCheck: off\|warn\|strict`、`verify` + `rollbackOnVerifyFail`、改后 `[api-impact]` 预警 |
 | `diff_impact` / `agyrs diff-impact` | AST 级 Git Diff 摘要与跨文件调用影响面 | 纯 Rust `gix-odb` 直读（自动回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪代码文件与构造函数调用方 |
 | `dep_graph` / `agyrs dep-graph` | 零 LSP 静态模块依赖图与循环依赖检测 | MCP 增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC 环检测 |
 | `agyrs verify` | 压缩噪声的构建/测试校验器 | 8 MiB 日志捕获（`CI=1 NO_COLOR=1`）、短通过原样保留、聚合 Cargo 多目标测试数、提取失败根因行 |
@@ -39,10 +39,10 @@
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、1 MiB stdin、前台超时/取消无损转后台；CLI 支持具名参数、位置 JSON 与 `--stdin-json` |
-| `exec_batch` | 1–8 路并行或串行命令门禁 | 最多 4 路并发，或 `concurrency: 1` + `fail_fast: true` + `omit_passing_output: true` 串行门禁 |
-| `log_read` | 日志快照、分页续读与正则筛选 | 64 MiB 磁盘转存、4 KiB 首屏拟合、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
-| `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
+| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、1 MiB stdin、`options.verify_compact` 构建测试压噪、前台超时/取消无损转后台；CLI 支持具名参数、位置 JSON 与 `--stdin-json` |
+| `exec_batch` | 1–8 路并行或串行命令门禁 | 最多 4 路并发，或 `concurrency: 1` + `fail_fast: true` + `omit_passing_output: true` + `options.verify_compact` 串行门禁 |
+| `log_read` | 日志快照、分页续读与正则筛选 | 64 MiB 磁盘转存、动态紧凑首屏拟合（插件默认 `9 KiB`，兼容 `4 KiB`）、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
+| `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
 | `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | 原生只读体检与故障排查 | 同内核暴露独立 CLI（`doctor`、`wsl-doctor`、`port-listeners`、`file-locks`、`audit`、`schema`） |
 
 ## 安装方式
@@ -120,7 +120,7 @@ printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 
 - **代码引擎（8 crate，`unsafe_code = "forbid"`，生产零 `#[allow(...)]`）**：`crates/agyrs-core`（L0）、`crates/agyrs-verify`（L1）、`crates/agyrs-search`、`crates/agyrs-outline`、`crates/agyrs-edits`、`crates/agyrs-analyze`、`crates/agyrs-snapshot`、`crates/agyrs-mcp`（跨平台入口 `agyrs-code`；Linux/macOS 本地构建请使用 `target/release/agyrs-code`，`target/release/agyrs` 为 Windows 专用空桩）。
 - Windows 装配入口 `agyrs-app` 组合代码引擎和 `agyrs-shell`。全仓 Win32 不安全代码集中在 `agyrs-win32/src/win32/`。
-- **插件、技能与 SDD**：`plugin/`（清单、模板、Unix/Windows 路由规则）、`skills/`（`agyrs-recon`、`agyrs-atomic-refactor`、`agyrs-cli`、`agyrs-shell`）、`scripts/`（安装与热替换脚本）、`specs/`（`code/`、`shell/`、`plugin-packaging.md`）、`tests/`（代码 S1–S12 与终端 17 项端到端黑盒套件）。
+- **插件、技能与 SDD**：`plugin/`（清单、模板、Unix/Windows 路由规则）、`skills/`（`agyrs-recon`、`agyrs-atomic-refactor`、`agyrs-cli`、`agyrs-shell`）、`scripts/`（安装与热替换脚本）、`specs/`（`code/`、`shell/`、`plugin-packaging.md`）、`tests/`（代码 S1–S12、终端 17 项与跨引擎统一黑盒套件）。
 
 ## 开发与校验命令
 
@@ -130,7 +130,8 @@ cargo test -p agyrs-shell --test architecture --test contract_snapshot
 cargo test --workspace
 cargo build --release
 node tests/run-blackbox-stress.mjs
-# Windows 终端端到端黑盒测试：
+# Windows 统一跨引擎与终端端到端黑盒测试：
+node --test tests/unified-blackbox.mjs
 AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
 ```
 

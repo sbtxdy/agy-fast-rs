@@ -12,9 +12,9 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 | Goal | Command | Notes |
 | :--- | :--- | :--- |
 | Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR]` | Git branch/dirty/commits + manifests + docs + 2-level tree (`2800 B` cap) |
-| Map symbols / dirs / signatures / bodies | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 12 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--start-line`/`--end-line` (files only), `--signatures` skeleton (+ compact type fields), `--body` symbol read, `-f Parent.member`/`Parent::member` |
+| Map symbols / dirs / signatures / bodies | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 12 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--start-line`/`--end-line` (files only), `--signatures` skeleton (+ compact type fields), `--body` symbol read, `-f` filter or exact `-s/--symbol Parent::member` |
 | Fast search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query via flags (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 parallel queries via JSON |
-| Atomic multi-file edits (1–50 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | Two-phase CAS + reverse rollback + whole-line `endTarget`/`insert` + `--syntax-check strict\|warn` + `--rollback-on-verify-fail` |
+| Atomic multi-file edits (1–50 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | Two-phase CAS + reverse rollback + flat single-hunk shorthand or `hunks[]` + whole-line `endTarget`/`insert` + `--syntax-check strict\|warn` + `--rollback-on-verify-fail` + `[api-impact]` hint |
 | AST git diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | Symbol-level `+`/`-`/`[SIG CHANGED]` diff summary + cross-file caller scan (`--base ref\|a..b\|a...b\|main...WORKTREE`) |
 | Static module dependency graph | `agyrs dep-graph [FLAGS] <PATHS...>` | Zero-LSP deps/rdeps & focus-scoped cycles (TS/JS workspaces + tsconfig refs/extends, Rust, Py, Go, C/C++, Vue/Svelte; `-d deps` parses reachable subgraph only) |
 | Noise-compacted build/test check | `agyrs verify [FLAGS] [--] <COMMAND...>` | Captures up to 8 MiB, folds green noise, extracts failure lines (`CI=1 NO_COLOR=1`) |
@@ -31,6 +31,7 @@ agyrs outline crates/agyrs-outline/src --kinds struct,enum,fn         # dir auto
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
 agyrs outline src/huge.rs --start-line 1500 --end-line 3000           # slice/page dense large files (files only)
 agyrs outline src/a.ts src/b.ts -f "Service.handle" --include-body    # also supports Parent::member & path literals like /api/users
+agyrs outline src/a.ts src/b.ts -s "Service::handle,parseConfig" --include-body  # exact multi-symbol lookup (mutually exclusive with -f)
 
 # 3. Single search with whole-word, depth caps, glob filters, count+enclosing & read-only git
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates/agyrs-core

@@ -19,7 +19,7 @@
 
 ## 2. Rust 代码与体积卫生细则
 
-- **文件粒度与命名**：生产代码（`#[cfg(test)]` 之前）以 400–600 行为参考甜区，严禁新增 >1000 行的上帝文件（`agyrs-shell` 保持由 `tests/architecture.rs` 强守卫的 ≤700 行红线）；单 crate `src/` 深度 ≤3 层；严禁 `utils.rs`、`helpers.rs`、`common.rs`、`misc.rs` 垃圾桶命名。
+- **文件粒度与命名**：生产代码（`#[cfg(test)]` 之前）以 400–600 行为参考甜区，严禁新增 >1000 行的上帝文件（`agyrs-shell`、`agyrs-win32`、`agyrs-app` 保持由 `tests/architecture.rs` 强守卫的 ≤700 行红线）；单 crate `src/` 深度 ≤3 层；严禁 `utils.rs`、`helpers.rs`、`common.rs`、`misc.rs` 垃圾桶命名。
 - **物理边界与显式导入**：用 crate 边界与 `pub(crate)` 锁死内部实现，对外契约由 `lib.rs` 显式具名导出；严禁 `pub use xxx::*;` 及非标准 prelude（如 `rayon::prelude::*`）的 `use xxx::*;`。
 - **反过度工程**：不自造复杂 `macro_rules!`/过程宏，不为单实现套空壳 `Trait + Adapter`，严控 `#[cfg(feature = "...")]` 扩散；业务路径禁用裸 `.unwrap()` 与静默吞错。
 - **磁盘与忽略防爆**：`.gitignore` 与 `.ignore` 共同隔离 `target/` 与大二进制；严禁整目录拷贝仓库备份，也严禁随意开多个独立 `target/` 的 worktree（确需多 worktree 时复用共享 `CARGO_TARGET_DIR` / `sccache`）。
@@ -41,7 +41,7 @@
 - 7 层严格单向无环 DAG（`shared(T0) 与外部 agyrs-win32(T1) ← env/output/audit(T2) ← exec(T3) ← jobs/diag(T4) ← session(T5) ← mcp/cli(T6) ← main`）、仅独立 `agyrs-win32/src/win32/` FFI 模块允许 `unsafe`、生产文件 ≤700 行与 `crates/agyrs-shell/docs/REPO_MAP.md` 1:1 映射，均由 `crates/agyrs-shell/tests/architecture.rs` 强守卫。
 - 所有 Win32 句柄必须 RAII 封装，`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 经 `ScopedAttrList<'a>` 守护；命令一律干净冷启（零常驻 shell 池）；`ServerJob` 存进程全局 `OUTER_SERVER_JOB`；主进程严禁 `FreeConsole`/`AttachConsole`（优雅中断走 `__win32-console-break`）；关闭移交竞态由单锁 `TrackedHandles` 保护。
 - 审计与诊断命令行经 `audit::redaction` 脱敏，所有异步审计必须经 `audit::spawn_audit_append` 先登记刷盘屏障再 spawn。
-- 11 工具手写内联 Schema（SSOT 在 `src/shared/schemas.rs`，零 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`，强制 `additionalProperties: false`，守住 `12,000 B / 24,000 B` 预算），支持 `--tools`/`--eager-tools`/`--read-only`/`--workspace`（默认统一插件包注册 5 个代码工具及 7 个执行/作业工具，4 个无状态诊断走 CLI）并在 `tools/call` 拦截隐藏工具；全部 13 个 `AGYRS_SHELL_*` 设置对称解析，严禁在 `#[serde(flatten)]` 上叠加 `#[serde(deny_unknown_fields)]`。
+- 11 工具手写内联 Schema（SSOT 在 `src/shared/schemas.rs`，零 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`，强制 `additionalProperties: false`，守住 `12,000 B / 24,000 B` 预算），支持 `--tools`/`--eager-tools`/`--read-only`/`--workspace`（默认统一插件包注册 5 个代码工具及 7 个执行/作业工具，4 个无状态诊断走 CLI）并在 `tools/call` 拦截隐藏工具；规范名 `AGYRS_BASH` 与 13 个 `AGYRS_SHELL_*` 设置（`SETTING_DESCRIPTIONS` 共 14 项）对称解析，严禁在 `#[serde(flatten)]` 上叠加 `#[serde(deny_unknown_fields)]`。
 
 ---
 

@@ -11,7 +11,7 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 
 ### 1. Lock Scope & Read Exact Context
 - Read every target region in full before drafting hunks so `target` snippets match exact lines and indentation.
-- Prefer exact `target` + `startLine`/`endLine` bounds over broad `regex` / `replaceAll`. For anchored edits, note that `endTarget` replaces a **whole-line** range (pass `endLine` or a more specific `endTarget` if multiple matches exist after `target`) and `insert: "before"|"after"` performs **whole-line** insertion.
+- Prefer exact `target` + `startLine`/`endLine` bounds over broad `regex` / `replaceAll`. For single-hunk edits, you can use the flat shorthand `{ path, target, replacement, ... }` directly instead of `hunks[]` (mutually exclusive with `hunks`/`create`/`delete`). For anchored edits, note that `endTarget` replaces a **whole-line** range (pass `endLine` or a more specific `endTarget` if multiple matches exist after `target`) and `insert: "before"|"after"` performs **whole-line** insertion.
 - Keep changes minimal: touch only the files locked in your plan/recon scope.
 
 ### 2. Dry-Run Diff Gate & Pre-Commit Syntax Check (Mandatory for High-Risk Batches)
@@ -31,7 +31,7 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
   ```bash
   agyrs verify --timeout 120 cargo test -p <crate> <test_name>
   ```
-- Before final handoff on multi-file refactors, run `diff_impact` (lazy MCP or `agyrs diff-impact`, e.g. `base: "main...WORKTREE"` on feature branches) to confirm no unintended signature breaks or un-updated callers remain, then run **one** full regression pass and stop.
+- Watch for the post-edit `[api-impact: ... — run diff_impact to check callers]` hint emitted automatically when a non-dry-run edit changes or removes exported API signatures (zero noise on body-only edits). Before final handoff on multi-file refactors, run `diff_impact` (lazy MCP or `agyrs diff-impact`, e.g. `base: "main...WORKTREE"` on feature branches) to confirm no unintended signature breaks or un-updated callers remain, then run **one** full regression pass and stop.
 
 ## End-to-End Refactor Trajectory
 

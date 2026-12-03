@@ -13,7 +13,7 @@ L0 核心底座 crate：跨平台工作区实时索引引擎、路径与编码�
 
 ## 依赖关系
 - Workspace 内部依赖：**无**（唯一 L0 底座）。
-- 被依赖方：所有其余 7 个代码引擎 crate。
+- 被依赖方：所有其余 7 个代码引擎 crate 及 Windows 统一入口 `agyrs-app`。
 
 ## 规格与校验
 - 基准规格：[`specs/code/workspace-engine.md`](../../specs/code/workspace-engine.md)

@@ -7,8 +7,8 @@ body:
     attributes:
       label: Execution mode
       options:
-        - Code MCP server (agyrs)
-        - Windows Shell MCP server (agyrs-shell)
+        - Unified Windows MCP server (agyrs)
+        - Cross-platform Code MCP server (agyrs-code)
         - Standalone CLI
         - SessionStart hook
         - Plugin install script
@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: agyrs version & OS
-      placeholder: "e.g. agyrs 1.0.0 on Windows 11 / macOS 15 / Ubuntu 24.04"
+      placeholder: "e.g. agyrs 1.1.0 on Windows 11 / macOS 15 / Ubuntu 24.04"
     validations:
       required: true
 

@@ -29,7 +29,7 @@
   - 热替换通过在目标目录改名保留旧映像，复制失败恢复原程序。配置采用同目录临时文件原子替换，配置更新失败恢复原程序。迁移后移除旧 `agyrs-shell.exe`；占用中的旧映像暂存为 `*.old.*`，下次同步或 Windows `agyrs mcp` 启动时静默 best-effort 清理已解锁残留（挂钩测试 `agyrs-app::windows::tests::startup_cleanup_removes_only_unlocked_old_agyrs_binaries`）。
   - 插件默认配置模板（`plugin/mcp_config.template.json` 与 `plugin/mcp_config.unix.template.json`）默认启用 `--ipc`（由 `sync-plugin.ps1` 在全新安装及 `-ForceTemplates` 时继承，不覆盖用户既有定制配置）。
   - 原地同步技能与资源，保留自定义规则与 hooks。内容清单记录版本、构建指纹、单二进制字节 SHA-256 和 LF 归一化的托管文件指纹。已安装产物需通过 `--version`、`--build-info` 和 `snapshot`。
-  - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，覆盖旧配置迁移、受限工具名单、代码 profile、路径转义、锁定映像热替换、内容指纹与失败恢复）。Windows 实测见[单二进制验收记录](../docs/unified-single-binary.md)。
+  - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，覆盖旧配置迁移、受限工具名单、代码 profile、路径转义、锁定映像热替换、内容指纹与失败恢复）。
 - **macOS / Linux 原子安装与同步（`scripts/install-plugin.sh`）**：
   - 支持 `--plugin-dir`（默认 `~/.gemini/config/plugins/agyrs`，相对路径转绝对路径）、`--binary`（无 `Cargo.toml` 时自动探测同级 `agyrs`）、`--skip-checks`、`--skip-skills`、`--skip-rules`、`--force-templates`、`--force-rules`、`--dry-run`、`--verify` 及缺失选项值返回退出码 `2`；通过临时文件 + `chmod +x` + `mv -f` 原子替换二进制。
   - 首次渲染 `mcp_config.json` 与 `hooks.json` 正确转义空格/反斜杠/引号；同步 `skills/` 时自动排除 Windows 专属 `agyrs-shell`；安装 `plugin/rules/AGENTS.unix.md` 至 `rules/AGENTS.md` 并受 `.rules-sha256` 保护；完成后跑 `--version`/`--build-info` 与 `snapshot` 冒烟检查并写入同构 `.install-manifest.json`。
@@ -41,7 +41,7 @@
   - Windows 模板 `plugin/mcp_config.template.json` 的公开工具与 `agyrs-app` 注册表一致。Unix 使用 `plugin/mcp_config.unix.template.json`；快照钩子命令为 `__AGYRS_BIN_CMD__ session-start`。
   - 根规则与技能保留 24,000 B 上限。Windows 路由对接统一插件服务 `mcpServers.agyrs`（Antigravity 运行时按 `<plugin>_<server>` 展开为 `agyrs_agyrs`），诊断 CLI 为 `agyrs file-locks`、`agyrs port-listeners` 等。默认代码/终端单域 Schema 的既有约束仍通过自动测试。
   - Windows 配置挂钩测试：`agyrs-app::registry::tests::windows_plugin_template_matches_the_public_default_surface`。
-  - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`、`node --test scripts/delivery-gate-hook.test.mjs`
+  - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`
 
 ## 5. 明确不做什么（Non-Goals）
 

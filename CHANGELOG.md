@@ -4,6 +4,13 @@ All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Unified Windows Single-Binary Host (`agyrs-app`, `agyrs-win32`, `plugin/`, `scripts/`)**: Merged the Windows code and shell MCP services into a single `agyrs.exe` binary (`mcpServers.agyrs`, default 12 tools with 3 eager), extracted Win32 FFI into standalone `crates/agyrs-win32`, unified inline `verify` execution/log paging and Windows file-lock attribution onto the shared session `ExecutionService`, and migrated legacy `code`/`shell` plugin installs automatically (including startup best-effort cleanup of unlocked `*.old.*` binaries).
+- **Cross-Engine Ergonomics & Verification Improvements (`agyrs-edits`, `agyrs-outline`, `agyrs-verify`, `agyrs-mcp`, `agyrs-shell`, `agyrs-app`)**: Added flat single-hunk shorthand `{path, target, replacement}` and post-edit `[api-impact: ...]` exported-signature hints in `apply_edits`, exact multi-symbol `symbols[]` (`-s`/`--symbol`) filtering in `quick_outline`, workspace-bounded first-error source context snippets in `agyrs-verify`, `options.verify_compact` build/test compaction in `exec`/`exec_batch` via inverted-dependency injection, pure `ready.abort_on_error` early-abort waits in `job_start`/`job_wait`, and `--ipc` enabled by default in plugin templates.
+- **Dynamic Compact Screen Budgets & Enriched Inline Schemas (`agyrs-shell`, `agyrs-mcp`, `agyrs-app`, `scripts/`)**: Expanded compact text-only screen fitting from fixed 4 KiB to dynamic `1,024..=9,800 B` (defaulting unified Windows plugin installs to `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216` while keeping `4096` 100% compatible) and expanded inline MCP schema budgets with richer per-field guidance.
+
 ## [1.1.0] - 2026-12-02
 
 MCP `2026-07-28` dual-era protocol, security hardening, CLI/resources/IPC extensibility, and `-53%` always-loaded plugin context slimming release.

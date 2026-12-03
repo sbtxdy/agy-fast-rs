@@ -515,8 +515,13 @@ function checkMarkdownLinksAndSpecs(members) {
     path.join(ROOT, "AGENTS.md"),
     path.join(ROOT, "README.md"),
     path.join(ROOT, "README.zh-CN.md"),
+    path.join(ROOT, "CONTRIBUTING.md"),
+    path.join(ROOT, "SECURITY.md"),
+    path.join(ROOT, "CHANGELOG.md"),
     ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "crates", "agyrs-shell", "docs"), (_, n) => n.endsWith(".md")),
     ...members
       .map((m) => path.join(ROOT, m, "README.md"))

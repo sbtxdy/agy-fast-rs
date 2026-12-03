@@ -23,7 +23,7 @@
 
 ## 4. 验收标准（Acceptance Criteria）
 
-- Windows 统一入口由 `agyrs-app` 构建。跨平台独立代码程序由 `agyrs-mcp` 构建为 `agyrs-code`。Windows 的 `--version`、`schema` 与控制台中断助手直接返回，`session-start` 使用单线程运行时。统一 stdio 与 IPC 共享一套代码处理函数、工具权限和工作区。受限工具面遇带校验的编辑时在写入前终止；IPC 认证后禁用的编辑返回明确拒绝，CLI 保留终态。
+- Windows 统一入口由 `agyrs-app` 构建。跨平台独立代码程序由 `agyrs-mcp` 构建为 `agyrs-code`。Windows 的 `--version`、`schema` 与控制台中断助手直接返回，`session-start` 使用单线程运行时。统一 stdio 与 IPC 共享一套代码处理函数、工具权限和工作区，统一服务的 `resources/list` 合并暴露 4 份内嵌 `skill://`（代码 3 份 + `skill://agyrs-shell/SKILL.md`）、`agyrs://snapshot` 与 `agyrs-shell://logs/{id}` 模板。受限工具面遇带校验的编辑时在写入前终止；IPC 认证后禁用的编辑返回明确拒绝，CLI 保留终态。
   - 默认工作区索引、活动作业、两类历史记录与独立内联校验的双流缓冲容量合计为 372 MiB 加 32 KiB。各项口径见[终端协议规格](../shell/mcp-and-cli.md)。
   - 挂钩测试：`agyrs-app::options::tests::preserves_subcommand_arguments_that_resemble_host_switches`、`agyrs-app::registry::tests::combined_default_index_and_output_buffers_stay_bounded`、`agyrs-app::registry::tests::unified_catalog_preserves_full_schemas_and_filters_aliases`、`agyrs-app::registry::tests::unified_default_schema_byte_budgets_stay_bounded`、`agyrs-shell::mcp::protocol::tests::dual_framing_batch_and_tool_panic_preserve_connection`。
 

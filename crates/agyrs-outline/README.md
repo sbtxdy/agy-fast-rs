@@ -8,7 +8,7 @@ Tree-sitter 多语言 AST 解析与轻量结构大纲 crate（对应 `quick_outl
 
 ## 对外入口（`src/lib.rs`）
 - AST 提供者：`TreeSitterAstAnalyzer`。
-- 工具入口：`run_quick_outline`、`run_quick_outline_request`、`parse_quick_outline_from_json`、`QuickOutlineRequest`、`OutlineRenderMode`、`OutlineRuntimeConfig`、`MAX_OUTLINES`、`MAX_DIR_OUTLINE_FILES`。
+- 工具入口：`run_quick_outline`、`run_quick_outline_request`、`parse_quick_outline_from_json`、`QuickOutlineRequest`、`OutlineRenderMode`、`OutlineRuntimeConfig`、`MAX_OUTLINES`、`MAX_DIR_OUTLINE_FILES`、`MAX_SYMBOLS_FILTER`。
 
 ## 依赖关系
 - Workspace 内部依赖：`agyrs-core`。

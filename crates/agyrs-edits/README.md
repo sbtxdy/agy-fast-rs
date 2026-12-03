@@ -13,7 +13,7 @@
 
 ## 依赖关系
 - Workspace 内部依赖：`agyrs-core`、`agyrs-verify`。
-- 被依赖方：`agyrs-mcp`。
+- 被依赖方：`agyrs-mcp`、`agyrs-app`。
 
 ## 规格与校验
 - 基准规格：[`specs/code/apply-edits.md`](../../specs/code/apply-edits.md)

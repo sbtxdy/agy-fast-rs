@@ -1,6 +1,6 @@
 # 设计意图与防踩坑手册（DESIGN_NOTES）
 
-本手册面向接手本仓库（`agyrs-shell` Rust 原生精简版）的开发者与 AI Agent，记录经源码核实的端到端数据流、不可随意“简化”的高价值复杂实现、高频并发/编码/架构暗礁，以及本地验证与本机升级注意事项。
+本手册面向维护 `agyrs-shell`（Windows 原生终端与诊断引擎 crate）的开发者与 AI Agent，记录经源码核实的端到端数据流、不可随意“简化”的高价值复杂实现、高频并发/编码/架构暗礁，以及本地验证与本机升级注意事项。
 
 配套文档：[仓库地图](REPO_MAP.md) · [公开契约与不变量](CONTRACT.md)
 
@@ -172,14 +172,15 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 
 ### 3.9 架构守卫与上限约束（`tests/architecture.rs`）
 
-每次结构性改动都受 `tests/architecture.rs` 的 7 项自动化守卫约束：
+每次结构性改动都受 `tests/architecture.rs` 的 8 项自动化守卫约束：
 1. **7 层严格无环 DAG**：覆盖 `src/*` 与 `src/main.rs`（含花括号聚合导入），禁止同层或反向依赖。
 2. **`unsafe` 隔离**：除 `../agyrs-win32/src/win32/` 外禁止任何 `unsafe` 块/函数/impl 或 `allow(unsafe_code)`。
 3. **零 `clippy` 绕过**：生产代码禁止 `#[allow(clippy::...)]`。
 4. **Tier 1–6 私密子模块门面**：`Tier 1..=6` 顶层 `mod.rs` 禁止 `pub`/`pub(...) mod`，外部禁止跨模块深层子模块导入。
-5. **生产代码行数上限**：所有生产 `.rs` 文件 `mod tests` 之前严格上限 **`MAX_PROD_LINES = 700`**；`PROD_LINE_RATCHET` 已清零（`&[]`），不得新增豁免项。
+5. **生产代码行数上限**：所有生产 `.rs` 文件 `mod tests` 之前严格上限 **`MAX_PROD_LINES = 700`**（覆盖 `agyrs-shell`、`agyrs-win32`、`agyrs-app`）；`PROD_LINE_RATCHET` 已清零（`&[]`），不得新增豁免项。
 6. **外置测试挂载校验**：每个 `*_tests.rs` / `tests.rs` 必须由紧邻的 `#[cfg(test)]` + `#[path = "..."]` 挂载。
 7. **`docs/REPO_MAP.md` 精确 1:1 双射**：Guard 7 提取 `docs/REPO_MAP.md` 中所有反引号包裹的 `` `src/...rs` ``（不含 `*`），强制与生产 `src/**/*.rs` 集合完全一致。新增/重命名/删除生产文件必须同步 `docs/REPO_MAP.md`，且切勿在其中写入不存在的 `` `src/...rs` `` 示例路径。
+8. **全工作区 crate 反向依赖与边界守卫**：强制 `agyrs-win32` 零工作区依赖、`agyrs-shell` 仅依赖 `agyrs-win32`、8 个跨平台代码引擎 crate 禁止反向依赖 Windows 专属 crate，且 `agyrs-win32` / `agyrs-app` 同步遵守 700 行与 `unsafe` 隔离约束。
 
 ---
 
@@ -192,7 +193,7 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 - 偶发现象：全量 `cargo test` 高并发冷启大量 MSYS2 `bash.exe` 时，若该进程在首条 `echo before-sleep` 刷出前已耗尽 `1_000 ms` 预算，可能偶发 `stdout` 不含 `before-sleep` 的失败。
 - **处理纪律**：**严禁放宽该测试断言或调大业务默认值**；遇到该偶发失败时，使用定向单测独立重跑确认即可：
   ```bash
-  cargo test session::service::tests::real_git_bash_one_shot_kills_at_timeout_without_handoff -- --nocapture
+  cargo test -p agyrs-shell session::service::tests::real_git_bash_one_shot_kills_at_timeout_without_handoff -- --nocapture
   ```
 
 ### 4.2 本机固定路径 Release 二进制替换流程
@@ -201,13 +202,15 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 
 1. **全量静态门禁、单测与 Release 构建**：
    ```bash
-   cargo fmt --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test -p agyrs-shell --test architecture --test contract_snapshot
+   cargo test --workspace
    cargo build --release
    ```
-2. **用新建 Release 二进制跑完 `tests/shell-blackbox/run.mjs` 全部 17 项端到端 MCP 黑盒测试**：
+2. **用新建 Release 二进制跑完跨引擎统一黑盒与 `tests/shell-blackbox/run.mjs` 全部 17 项端到端 MCP 黑盒测试**：
    ```bash
+   node --test tests/unified-blackbox.mjs
    AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
    ```
 3. **热替换正在运行的固定路径 `.exe`**：
