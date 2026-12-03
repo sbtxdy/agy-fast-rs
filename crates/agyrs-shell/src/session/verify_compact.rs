@@ -78,7 +78,10 @@ pub(crate) fn apply_verify_compact(
     };
     let screen_budget = ctx.compact_screen_budget();
     let initial_cap = match screen_budget {
-        Some(budget) => ((budget * 70) / 100).clamp(MIN_VERIFY_SUMMARY_BYTES, 3_000),
+        Some(budget) => {
+            let upper = budget.saturating_sub(384).max(MIN_VERIFY_SUMMARY_BYTES);
+            ((budget * 70) / 100).clamp(MIN_VERIFY_SUMMARY_BYTES, upper)
+        }
         None => DEFAULT_VERIFY_SUMMARY_BYTES,
     };
 

@@ -1461,3 +1461,152 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
+    use crate::jobs::{ReadJobRequest, ReadOptions, StreamSelection, read_job};
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-9kib-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+    let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+
+    let mut expected = String::new();
+    for i in 1..=360 {
+        expected.push_str(&format!(
+            "line-{i:04} status=ok path=crates/agyrs-shell/src/module_{i:02}.rs\n"
+        ));
+    }
+    assert!(expected.len() > budget * 2);
+    let fixture = dir.join("nine_kib.txt");
+    std::fs::write(&fixture, &expected).unwrap();
+    let fixture_posix = fixture.to_string_lossy().replace('\\', "/");
+
+    let res = svc
+        .execute(
+            ExecuteRequest {
+                command: format!("cat '{fixture_posix}'"),
+                options: ExecOptions {
+                    max_output_bytes: Some(budget),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(budget),
+        )
+        .await
+        .unwrap();
+
+    let (compact, wire) = present_to_json_string(res, PresentOptions::new(true, false, None));
+    assert!(
+        wire.len() <= budget && wire.len() > COMPACT_SCREEN_BYTES,
+        "9 KiB fitted exec response should use expanded budget within {budget} B, got {}",
+        wire.len()
+    );
+
+    let head = compact["stdout"].as_str().unwrap();
+    let tail = compact["stdout_tail"].as_str().unwrap();
+    let rh: Value = serde_json::from_str(
+        compact["read_hint"]
+            .as_str()
+            .expect("9 KiB overflow must emit read_hint")
+            .strip_prefix("log_read ")
+            .unwrap(),
+    )
+    .unwrap();
+    let log_id = rh["log_id"].as_str().unwrap().to_string();
+    let mut cursor = rh["offset_bytes"].as_u64().unwrap();
+    let page_bytes = rh["options"]["tail_bytes"].as_u64().unwrap() as usize;
+    assert!(
+        page_bytes > COMPACT_SCREEN_BYTES && page_bytes <= 8_192,
+        "9 KiB page_bytes should scale beyond 4 KiB, got {page_bytes}"
+    );
+    assert_eq!(cursor, head.len() as u64);
+
+    let tail_start = expected.len() - tail.len();
+    let mut middle = String::new();
+    while (cursor as usize) < tail_start {
+        let page = read_job(
+            &ReadJobRequest {
+                log_id: Some(log_id.clone()),
+                stream: Some(StreamSelection::Stdout),
+                offset_bytes: Some(cursor),
+                options: ReadOptions {
+                    tail_bytes: Some(page_bytes),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            svc.jobs(),
+            CancellationToken::new(),
+            None,
+            Some(budget),
+        )
+        .await
+        .unwrap();
+        let (_, page_wire) = present_to_json_string(
+            page.clone(),
+            PresentOptions::new(true, true, Some("stdout")),
+        );
+        assert!(
+            page_wire.len() <= budget,
+            "9 KiB follow-up page must stay <= {budget} B, got {}",
+            page_wire.len()
+        );
+        let chunk = page["stdout"].as_str().unwrap();
+        let next = page["next_offset"].as_u64().unwrap();
+        assert!(next > cursor);
+        middle.push_str(chunk);
+        cursor = next;
+    }
+    let reconstructed = format!("{head}{}{tail}", &middle[..tail_start - head.len()]);
+    assert_eq!(reconstructed, expected);
+
+    let batch = svc
+        .execute_batch(
+            crate::session::BatchRequest {
+                cwd: Some(dir.display().to_string()),
+                commands: (0..4)
+                    .map(|idx| crate::session::BatchCommandItem {
+                        name: Some(format!("job-{idx}")),
+                        command: if idx == 3 {
+                            format!("cat '{fixture_posix}' >&2; exit 1")
+                        } else {
+                            format!("cat '{fixture_posix}'")
+                        },
+                        ..crate::session::BatchCommandItem::default()
+                    })
+                    .collect(),
+                options: Some(ExecOptions {
+                    max_output_bytes: Some(budget),
+                    ..ExecOptions::default()
+                }),
+                compact: Some(true),
+                ..crate::session::BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(budget),
+        )
+        .await
+        .unwrap();
+    let (_, batch_wire) =
+        present_to_json_string(batch.clone(), PresentOptions::new(true, false, None));
+    assert!(
+        batch_wire.len() <= budget && batch_wire.len() > COMPACT_SCREEN_BYTES,
+        "9 KiB exec_batch should fit <= {budget} B while keeping richer failure output, got {}",
+        batch_wire.len()
+    );
+    assert_eq!(batch["failed"], 1);
+    assert!(batch["results"][3]["log_id"].as_str().is_some());
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
