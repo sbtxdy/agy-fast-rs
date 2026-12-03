@@ -17,15 +17,11 @@ use crate::scan::fused::{
 };
 use crate::scan::git::run_git_query;
 use crate::scan::glob::run_glob_query;
-use crate::scan::glob_filter::{parse_glob_filter, parse_glob_filter_for_kind};
+use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
-    IndexedTextSearchParams, can_use_pre_resolved_index, eligible_repo_sub_prefix_fast,
-    try_run_indexed_glob, try_run_indexed_text_or_regex,
+    IndexedTextSearchParams, eligible_repo_sub_prefix_fast, try_run_indexed_glob,
+    try_run_indexed_text_or_regex,
 };
-use crate::scan::indexed_fused::{
-    FusedIndexedAllParams, PreparedFusedIndexedQuery, run_fused_indexed_all_group,
-};
-use crate::scan::matcher::{FileTypeMatcher, compile_matcher};
 use agyrs_core::args::{
     HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
     parse_clamped_usize, parse_strict_optional_usize, with_validation_example,
@@ -33,7 +29,7 @@ use agyrs_core::args::{
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{resolve_checked_path, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::workspace::{RepoHandle, TrigramQueryResult, WorkspaceEngine};
+use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -293,124 +289,9 @@ fn execute_indexed_batch(
         repo.sync_if_needed(*want_content);
     }
 
-    // Fuse `>= 2` hot `TrigramQueryResult::All` queries (e.g. short `<3B` patterns) over the
-    // same `(search_root, encoding)` into a single cache-friendly memory pass.
-    type FusedAllKey = (PathBuf, RequestedEncoding);
-    let mut fused_all_groups: HashMap<
-        FusedAllKey,
-        Vec<(IndexedCandidate, PreparedFusedIndexedQuery)>,
-    > = HashMap::new();
-    let mut remaining_candidates: Vec<IndexedCandidate> = Vec::with_capacity(candidates.len());
-
-    if candidates.len() >= 2 {
-        for cand in candidates {
-            let (idx, header, query, search_root, target_meta) = cand;
-            let try_fuse = matches!(
-                query.query_type,
-                SearchQueryType::Text | SearchQueryType::Regex
-            ) && matches!(
-                query.encoding,
-                RequestedEncoding::Auto | RequestedEncoding::Utf8
-            ) && query.sort_by == crate::parse::types::SortBy::Path
-                && !query.multiline
-                && !query.has_ast_filters()
-                && !query.include_ignored;
-
-            if try_fuse
-                && let Some(Some(resolved)) = search_root_map.get(&search_root)
-                && let Ok(type_matcher) = FileTypeMatcher::build(query.file_type.as_deref())
-                && let Ok(glob_filter) = parse_glob_filter(query.glob.as_deref(), false)
-                && can_use_pre_resolved_index(
-                    &query,
-                    &search_root,
-                    base_cwd,
-                    &[glob_filter.as_ref()],
-                )
-                && let Ok(compiled) = compile_matcher(&query)
-            {
-                let is_trigram_all = {
-                    let state = resolved.repo.read_state();
-                    state.initialized
-                        && !state.has_symlinks
-                        && !state.catalog_truncated
-                        && state.content_loaded
-                        && !state.content_partial
-                        && state.trigrams.as_ref().is_some_and(|tri| {
-                            let res = match query.query_type {
-                                SearchQueryType::Text => {
-                                    tri.query_literal(&query.pattern, query.case_sensitive)
-                                }
-                                SearchQueryType::Regex => {
-                                    tri.query_regex(&query.pattern, query.case_sensitive)
-                                }
-                                _ => TrigramQueryResult::Candidates(Vec::new()),
-                            };
-                            matches!(res, TrigramQueryResult::All)
-                        })
-                };
-                if is_trigram_all {
-                    let key = (search_root.clone(), query.encoding);
-                    let prep = PreparedFusedIndexedQuery {
-                        slot_idx: idx,
-                        header: header.clone(),
-                        query: query.clone(),
-                        compiled,
-                        type_matcher,
-                        glob_filter,
-                    };
-                    fused_all_groups
-                        .entry(key)
-                        .or_default()
-                        .push(((idx, header, query, search_root, target_meta), prep));
-                    continue;
-                }
-            }
-            remaining_candidates.push((idx, header, query, search_root, target_meta));
-        }
-    } else {
-        remaining_candidates = candidates;
-    }
-
     let mut completed: Vec<(usize, ExecutedQuerySection)> = Vec::new();
     let mut fallbacks: Vec<IndexedCandidate> = Vec::new();
-
-    for ((search_root, encoding), mut group) in fused_all_groups {
-        if group.len() < 2 || group.len() > 32 {
-            for (orig_cand, _) in group {
-                remaining_candidates.push(orig_cand);
-            }
-            continue;
-        }
-        if let Some(Some(resolved)) = search_root_map.get(&search_root) {
-            let mut orig_cands: Vec<IndexedCandidate> = Vec::with_capacity(group.len());
-            let mut prep_items: Vec<PreparedFusedIndexedQuery> = Vec::with_capacity(group.len());
-            for (orig, prep) in group.drain(..) {
-                orig_cands.push(orig);
-                prep_items.push(prep);
-            }
-            if let Some(done_sections) = run_fused_indexed_all_group(
-                &FusedIndexedAllParams {
-                    repo: &resolved.repo,
-                    sub_prefix: &resolved.sub_prefix,
-                    search_root: &search_root,
-                    base_cwd,
-                    encoding,
-                    budget,
-                    ast_analyzer,
-                    ast_caches,
-                },
-                prep_items,
-            ) {
-                completed.extend(done_sections);
-            } else {
-                remaining_candidates.extend(orig_cands);
-            }
-        } else {
-            for (orig_cand, _) in group {
-                remaining_candidates.push(orig_cand);
-            }
-        }
-    }
+    let remaining_candidates = candidates;
 
     enum IndexedOutcome {
         Done(usize, Box<ExecutedQuerySection>),

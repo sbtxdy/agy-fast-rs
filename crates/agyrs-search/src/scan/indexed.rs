@@ -8,8 +8,8 @@
 use super::discover::{TargetFile, map_walked_display_path, matches_text_file};
 use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
-    QueryAccumulator, SCAN_BATCH_SIZE, ScanContext, scan_decoded_content_with_seed,
-    with_pooled_searcher,
+    MatchedFileOutcome, QueryAccumulator, SCAN_BATCH_SIZE, ScanContext,
+    scan_decoded_content_with_seed, with_pooled_searcher,
 };
 use super::glob::{GlobFinalizeParams, finalize_glob_walk_output};
 use super::glob_filter::{
@@ -107,7 +107,7 @@ pub(crate) fn can_use_repo_index(
     eligible_repo_sub_prefix(repo_root, search_root)
 }
 
-pub(crate) fn can_use_pre_resolved_index(
+fn can_use_pre_resolved_index(
     query: &SearchQuery,
     search_root: &Path,
     base_cwd: &Path,
@@ -347,7 +347,6 @@ pub(crate) fn try_run_indexed_glob(
 }
 
 struct CandidateTarget {
-    repo_idx: usize,
     decode_kind: IndexedDecodeKind,
     fingerprint: FileFingerprint,
     text: Option<Arc<str>>,
@@ -510,7 +509,10 @@ pub(crate) fn try_run_indexed_text_or_regex(
         });
     }
 
-    let mut targets: Vec<CandidateTarget> = Vec::with_capacity(ordered_indices.len());
+    // First collect filtered indices without cloning `rel_sub: String` or `Arc<str>`.
+    // On `TrigramQueryResult::All` (e.g. short `<3B` queries hitting on the first 64 files),
+    // lazy batch materialization avoids thousands of wasted heap clones.
+    let mut filtered_indices: Vec<usize> = Vec::with_capacity(ordered_indices.len().min(256));
     for idx in ordered_indices {
         let f = &state.files[idx];
         let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
@@ -519,16 +521,11 @@ pub(crate) fn try_run_indexed_text_or_regex(
         if !matches_path_filters(rel_sub) {
             continue;
         }
-        targets.push(CandidateTarget {
-            repo_idx: idx,
-            decode_kind: f.decode_kind,
-            fingerprint: f.fingerprint,
-            text: f.text.clone(),
-            rel_sub: rel_sub.to_string(),
-        });
+        filtered_indices.push(idx);
     }
 
-    if targets.is_empty() {
+    let total_targets = filtered_indices.len();
+    if total_targets == 0 {
         let empty_hint = if query.glob.is_some() {
             // Check whether any file in the repo under search_root exists before concluding glob mismatch.
             let any_file = state
@@ -559,6 +556,36 @@ pub(crate) fn try_run_indexed_text_or_regex(
             AstPostprocessStats::default(),
         )));
     }
+
+    let materialize_into = |state_guard: &agyrs_core::workspace::RepoState,
+                            idxs: &[usize],
+                            out: &mut Vec<CandidateTarget>| {
+        out.clear();
+        if out.capacity() < idxs.len() {
+            out.reserve(idxs.len() - out.capacity());
+        }
+        for &idx in idxs {
+            let f = &state_guard.files[idx];
+            let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
+                continue;
+            };
+            out.push(CandidateTarget {
+                decode_kind: f.decode_kind,
+                fingerprint: f.fingerprint,
+                text: f.text.clone(),
+                rel_sub: rel_sub.to_string(),
+            });
+        }
+    };
+
+    // For small/medium candidate sets (`<= 256`), materialize everything in one pass and never
+    // re-lock `state`. For large sets (e.g. `All` on 4k+ files), materialize lazily per batch.
+    let eager_all = total_targets <= 256;
+    let mut eager_targets = Vec::new();
+    if eager_all {
+        materialize_into(&state, &filtered_indices, &mut eager_targets);
+    }
+    let expected_generation = state.catalog_generation;
 
     // Release the write-preferring `RwLockReadGuard` BEFORE any `rayon::par_iter()`
     // so work-stealing on the global Rayon pool can never deadlock with a waiting writer.
@@ -628,9 +655,25 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 // Fast pre-check before allocating `TargetFile { rel, abs }` or touching `ast_caches`.
                 if let super::matcher::CompiledMatcher::SingleLine { matcher, .. } =
                     scan_ctx.compiled
-                    && let Ok(false) = matcher.is_match(text.as_bytes())
                 {
-                    return FileScanOutcome::NoMatch;
+                    match matcher.is_match(text.as_bytes()) {
+                        Ok(false) => return FileScanOutcome::NoMatch,
+                        Ok(true) if scan_ctx.probe_files_only => {
+                            return FileScanOutcome::Matched(Box::new(MatchedFileOutcome {
+                                rel_file: make_display(),
+                                abs_path: std::path::PathBuf::new(),
+                                lines: Vec::new(),
+                                count: 1,
+                                file_truncated: false,
+                                filtered_noise: 0,
+                                filtered_defs: 0,
+                                filtered_refs: 0,
+                                kept_defs: 0,
+                                kept_refs: 0,
+                            }));
+                        }
+                        _ => {}
+                    }
                 }
                 let (rel, abs) =
                     map_walked_display_path(search_root, rel_prefix_ref, &cand.rel_sub);
@@ -655,14 +698,15 @@ pub(crate) fn try_run_indexed_text_or_regex(
         run_enclosing,
         SkipTracker::new(query.encoding_label.as_deref()),
     );
-    acc.next_unscanned_offset = targets.len();
+    acc.next_unscanned_offset = total_targets;
 
     // When AST filters are active, align chunk boundaries with the full-repo `SCAN_BATCH_SIZE`
     // bucket (`repo_idx / 64`) so `maxResults` truncation & omitted-file counts match `engine.rs`
     // byte-for-byte without parsing hundreds of extra files past the match cap.
     let bucketed_ast = has_ast_filters && query.sort_by != SortBy::Mtime;
     let mut cursor = 0usize;
-    while cursor < targets.len() {
+    let mut lazy_batch_buf: Vec<CandidateTarget> = Vec::new();
+    while cursor < total_targets {
         if acc.truncated {
             acc.next_unscanned_offset = cursor;
             break;
@@ -674,22 +718,37 @@ pub(crate) fn try_run_indexed_text_or_regex(
             break;
         }
         let end = if bucketed_ast {
-            let bucket = targets[cursor].repo_idx / SCAN_BATCH_SIZE;
+            let bucket = filtered_indices[cursor] / SCAN_BATCH_SIZE;
             let mut e = cursor + 1;
-            while e < targets.len() && targets[e].repo_idx / SCAN_BATCH_SIZE == bucket {
+            while e < total_targets && filtered_indices[e] / SCAN_BATCH_SIZE == bucket {
                 e += 1;
             }
             e
-        } else if targets.len() >= 16 {
-            (cursor + SCAN_BATCH_SIZE).min(targets.len())
+        } else if total_targets >= 16 {
+            (cursor + SCAN_BATCH_SIZE).min(total_targets)
         } else {
-            targets.len()
+            total_targets
         };
-        let chunk = &targets[cursor..end];
+        let chunk: &[CandidateTarget] = if eager_all {
+            &eager_targets[cursor..end]
+        } else {
+            let state_guard = repo.read_state();
+            if state_guard.catalog_generation != expected_generation {
+                drop(state_guard);
+                return None;
+            }
+            materialize_into(
+                &state_guard,
+                &filtered_indices[cursor..end],
+                &mut lazy_batch_buf,
+            );
+            drop(state_guard);
+            &lazy_batch_buf
+        };
         let use_par = if bucketed_ast {
             chunk.len() >= 4
         } else {
-            targets.len() >= 16
+            total_targets >= 16
         };
         let outcomes: Vec<FileScanOutcome> = if use_par {
             chunk.par_iter().map(|c| scan_one(c, &ctx)).collect()
@@ -712,13 +771,13 @@ pub(crate) fn try_run_indexed_text_or_regex(
     // Match `engine.rs` exactly: skip omitted-file probe when `has_ast_filters` is active
     // (avoiding Tree-sitter parsing on omitted files), otherwise probe remaining candidates in RAM.
     if !acc.summary_like && acc.truncated && !acc.scan_timed_out {
-        let remaining = targets.get(acc.next_unscanned_offset..).unwrap_or(&[]);
-        if !remaining.is_empty() {
+        let rem_len = total_targets.saturating_sub(acc.next_unscanned_offset);
+        if rem_len > 0 {
             if acc.has_ast_filters {
                 acc.probe_incomplete = true;
             } else {
-                let probe_end = remaining.len().min(CONTENT_OMITTED_PROBE_MAX_FILES);
-                if probe_end < remaining.len() {
+                let probe_end = rem_len.min(CONTENT_OMITTED_PROBE_MAX_FILES);
+                if probe_end < rem_len {
                     acc.probe_incomplete = true;
                 }
                 let probe_deadline = budget
@@ -727,27 +786,48 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 let mut probe_budget = *budget;
                 probe_budget.deadline = probe_deadline;
                 let probe_ctx = ctx.for_probe(&probe_budget);
-                let probe_slice = &remaining[..probe_end];
-                let probe_outcomes: Vec<FileScanOutcome> = if probe_slice.len() >= 16 {
-                    probe_slice
-                        .par_iter()
-                        .map(|c| scan_one(c, &probe_ctx))
-                        .collect()
+                let probe_slice: &[CandidateTarget] = if eager_all {
+                    &eager_targets[acc.next_unscanned_offset..acc.next_unscanned_offset + probe_end]
                 } else {
-                    probe_slice
-                        .iter()
-                        .map(|c| scan_one(c, &probe_ctx))
-                        .collect()
+                    let state_guard = repo.read_state();
+                    if state_guard.catalog_generation != expected_generation {
+                        drop(state_guard);
+                        acc.probe_incomplete = true;
+                        &[]
+                    } else {
+                        materialize_into(
+                            &state_guard,
+                            &filtered_indices
+                                [acc.next_unscanned_offset..acc.next_unscanned_offset + probe_end],
+                            &mut lazy_batch_buf,
+                        );
+                        drop(state_guard);
+                        &lazy_batch_buf
+                    }
                 };
-                for outcome in probe_outcomes {
-                    acc.fold_probe_outcome(outcome);
+                if !probe_slice.is_empty() {
+                    let probe_outcomes: Vec<FileScanOutcome> = if probe_slice.len() >= 16 {
+                        probe_slice
+                            .par_iter()
+                            .map(|c| scan_one(c, &probe_ctx))
+                            .collect()
+                    } else {
+                        probe_slice
+                            .iter()
+                            .map(|c| scan_one(c, &probe_ctx))
+                            .collect()
+                    };
+                    for outcome in probe_outcomes {
+                        acc.fold_probe_outcome(outcome);
+                    }
                 }
             }
         }
     }
+    drop(eager_targets);
 
     Some(Ok(acc.finish(
-        targets.len(),
+        total_targets,
         false,
         false,
         external_base,
