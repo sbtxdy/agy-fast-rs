@@ -3,7 +3,7 @@
 use crate::audit::AuditRecord;
 use crate::env::{DetectError, build_child_env, detect_bash};
 use crate::exec::{ExecOptions, KillReason, LaunchRequest, Runtime, launch_with_interpreter};
-use crate::jobs::RetainedLogRegistration;
+use crate::jobs::{JobRegistry, RetainedLogRegistration};
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
 use crate::session::admission::{build_exec_audit, spawn_session_audit};
 use crate::session::semaphore::AcquireError;
@@ -23,6 +23,35 @@ pub struct InlineVerifyRequest {
     pub retain_log: bool,
 }
 
+pub struct PendingRetainedLog {
+    jobs: Arc<JobRegistry>,
+    registration: Option<RetainedLogRegistration>,
+}
+
+impl std::fmt::Debug for PendingRetainedLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingRetainedLog")
+    }
+}
+
+impl PendingRetainedLog {
+    pub fn retain(mut self) -> String {
+        let Some(registration) = self.registration.take() else {
+            return String::new();
+        };
+        self.jobs.register_log(registration).log_id.clone()
+    }
+}
+
+impl Drop for PendingRetainedLog {
+    fn drop(&mut self) {
+        if let Some(registration) = self.registration.take() {
+            registration.stdout.remove_spill_file();
+            registration.stderr.remove_spill_file();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct InlineVerifyOutput {
     pub stdout: String,
@@ -30,12 +59,16 @@ pub struct InlineVerifyOutput {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub killed_by: Option<KillReason>,
-    pub log_id: Option<String>,
+    pub pending_log: Option<PendingRetainedLog>,
     pub capture_truncated: bool,
     pub error: Option<String>,
 }
 
 impl InlineVerifyOutput {
+    pub fn retain_log(&mut self) -> Option<String> {
+        self.pending_log.take().map(PendingRetainedLog::retain)
+    }
+
     fn stopped(reason: KillReason) -> Self {
         Self {
             timed_out: reason == KillReason::Timeout,
@@ -310,20 +343,22 @@ impl ExecutionService {
 
         let (stdout, stdout_truncated) = capture_text(&stdout, cap, decode);
         let (stderr, stderr_truncated) = capture_text(&stderr, cap, decode);
-        let log_id = if req.retain_log {
-            let record = self.jobs.register_log(RetainedLogRegistration {
-                audit_id: Some(audit_id),
-                runtime: Runtime::Bash,
-                cwd,
-                merge_stderr: false,
-                stdout: handle.stdout().clone(),
-                stderr: handle.stderr().clone(),
-                exit_code: exit_code.unwrap_or(-1),
-                failed: error.is_some() || killed_by.is_some() || exit_code != Some(0),
-                timed_out,
-                killed_by,
-            });
-            Some(record.log_id.clone())
+        let pending_log = if req.retain_log {
+            Some(PendingRetainedLog {
+                jobs: Arc::clone(&self.jobs),
+                registration: Some(RetainedLogRegistration {
+                    audit_id: Some(audit_id),
+                    runtime: Runtime::Bash,
+                    cwd,
+                    merge_stderr: false,
+                    stdout: handle.stdout().clone(),
+                    stderr: handle.stderr().clone(),
+                    exit_code: exit_code.unwrap_or(-1),
+                    failed: error.is_some() || killed_by.is_some() || exit_code != Some(0),
+                    timed_out,
+                    killed_by,
+                }),
+            })
         } else {
             handle.stdout().remove_spill_file();
             handle.stderr().remove_spill_file();
@@ -335,7 +370,7 @@ impl ExecutionService {
             exit_code,
             timed_out,
             killed_by,
-            log_id,
+            pending_log,
             capture_truncated: stdout_truncated || stderr_truncated,
             error,
         }

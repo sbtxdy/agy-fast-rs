@@ -1,13 +1,14 @@
 //! Unified connection lifetime. Both engines use the shell peer and its workspace resolver.
+use crate::edit_backend::windows_edit_services;
 use crate::registry::{Engine, Registry};
 use agyrs_core::paths::should_request_roots_for_args;
-use agyrs_mcp::edit_services::EditServices;
 use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
 use agyrs_mcp::protocol::{CodeTools, ToolCallOverrides, parse_tool_arguments, tool_result};
 use agyrs_mcp::{detect_plugin_root_from_exe, resources, tools::register_tools_with_services};
 use agyrs_shell::mcp::{
     McpHandler, McpSession, McpSessionConfig, PeerHandle, RequestContext, RpcError, create_peer,
 };
+use agyrs_shell::session::WorkspaceError;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::future::Future;
@@ -15,6 +16,7 @@ use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::BufReader;
 
 struct UnifiedSession {
@@ -38,7 +40,7 @@ impl UnifiedSession {
         );
         let plugin_root = detect_plugin_root_from_exe();
         let allow = registry.can_execute();
-        let edits = EditServices::windows(
+        let edits = windows_edit_services(
             Arc::clone(shell.execution()),
             allow,
             registry.find("log_read").is_some(),
@@ -70,9 +72,20 @@ impl UnifiedSession {
         let resolver = self.shell.workspace();
         let shutdown = ctx.peer.shutdown_token();
         let outcome = if !ctx.modern_2026 && allow_roots {
-            resolver
-                .resolve_for_diagnostic(resolver.roots_timeout(), ctx.cancel.clone(), shutdown)
+            let caller_timeout = resolver
+                .roots_timeout()
+                .saturating_add(Duration::from_millis(500));
+            match resolver
+                .resolve_for_diagnostic(caller_timeout, ctx.cancel.clone(), shutdown.clone())
                 .await
+            {
+                Err(WorkspaceError::Timeout) => {
+                    resolver
+                        .resolve_for_diagnostic_no_roots(ctx.cancel.clone(), shutdown)
+                        .await
+                }
+                other => other,
+            }
         } else {
             resolver
                 .resolve_for_diagnostic_no_roots(ctx.cancel.clone(), shutdown)
@@ -275,7 +288,13 @@ pub async fn serve(registry: Registry, workspace: Option<PathBuf>, ipc: bool) ->
     if let Some(handle) = listener {
         handle.shutdown().await;
     }
-    let _ = cleanup.await;
+    const SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+    if tokio::time::timeout(SHUTDOWN_CLEANUP_TIMEOUT, cleanup)
+        .await
+        .is_err()
+    {
+        eprintln!("Warning: timed out waiting for agyrs session cleanup after 15s.");
+    }
     signal_task.abort();
     result
 }

@@ -24,7 +24,7 @@ pub use batch::{
     BatchCommandItem, BatchRequest, PreparedBatchItem, prepare_batch_items, run_batch,
 };
 pub use foreground_result::{DeferredScreenLog, base_result_map};
-pub use inline_verify::{InlineVerifyOutput, InlineVerifyRequest};
+pub use inline_verify::{InlineVerifyOutput, InlineVerifyRequest, PendingRetainedLog};
 pub use outcomes::{
     BackgroundStartedOutcome, BatchFailureRow, BatchHandoffRow, BatchNotStartedRow, BatchOutcome,
     BatchSuccessLogRow, ExecOutcome, PreviewOverlap,

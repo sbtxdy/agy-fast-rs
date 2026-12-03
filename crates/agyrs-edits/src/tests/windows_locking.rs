@@ -3,7 +3,8 @@
 use super::{TestDir, default_cfg};
 use crate::commit::file_lock::acquire_for_paths_with_timeout;
 use crate::commit::fs_ops::{CappedReadError, read_file_bytes_capped};
-use crate::commit::transaction::{clean_backup_files_collect_warnings, restore_regular_file_bytes};
+use crate::commit::rollback::clean_backup_files_collect_warnings;
+use crate::commit::transaction::restore_regular_file_bytes;
 use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::render::format::{format_cleanup_warnings_section, format_write_failure_text};
 use crate::run_apply_edits;

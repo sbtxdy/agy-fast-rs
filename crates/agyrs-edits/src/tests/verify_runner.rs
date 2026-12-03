@@ -33,6 +33,7 @@ impl VerifyRunner for FixtureRunner {
             VerifyResult {
                 executed: prepare_executed_verify(request.command, output, 17, request.max_bytes),
                 log_id: Some("fixture-log".to_owned()),
+                pending_log: None,
                 capture_truncated: self.capture_truncated,
             }
         })
@@ -213,4 +214,315 @@ async fn sharing_failures_identify_the_locked_file_in_planning_and_parallel_comm
         assert_eq!(data["file_locks"][0]["pid"], std::process::id());
         assert_eq!(std::fs::read_to_string(&other).expect("read"), "a");
     }
+}
+
+#[tokio::test]
+async fn pending_log_is_retained_only_when_exposed_to_caller() {
+    use crate::VerifyLogHandle;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    struct TrackingLog {
+        retained: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl VerifyLogHandle for TrackingLog {
+        fn retain(self: Box<Self>) -> String {
+            self.retained.store(true, Ordering::SeqCst);
+            "lazy-log-1".to_owned()
+        }
+    }
+    impl Drop for TrackingLog {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+    struct LazyRunner {
+        output: String,
+        exit_code: i32,
+        retained: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl VerifyRunner for LazyRunner {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            let output = self.output.clone();
+            let exit_code = self.exit_code;
+            let retained = Arc::clone(&self.retained);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let exec = ExecOutput {
+                    stdout: output,
+                    stderr: String::new(),
+                    exit_code: Some(exit_code),
+                    error: None,
+                    timed_out: false,
+                };
+                VerifyResult {
+                    executed: prepare_executed_verify(request.command, exec, 5, request.max_bytes),
+                    log_id: None,
+                    pending_log: Some(Box::new(TrackingLog { retained, dropped })),
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    let dir = TestDir::new("lazy-log-retain");
+    let file = dir.path().join("ok.txt");
+    for (stdout, exit_code, expect_retained) in [
+        ("short ok".to_owned(), 0, false),
+        ("error line\n".repeat(1000), 1, true),
+    ] {
+        std::fs::write(&file, "a").expect("seed");
+        let retained = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let runner = LazyRunner {
+            output: stdout,
+            exit_code,
+            retained: Arc::clone(&retained),
+            dropped: Arc::clone(&dropped),
+        };
+        let out = run_apply_edits_with_services(
+            json!({"edits":[{"path":"ok.txt","hunks":[{"target":"a","replacement":"b"}]}],
+                "verify":"dummy", "maxVerifyChars":200}),
+            dir.path(),
+            default_cfg(),
+            None,
+            EditServices {
+                verify_runner: Some(&runner),
+                log_read_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(retained.load(Ordering::SeqCst), expect_retained);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(out.text.contains("log_id: lazy-log-1"), expect_retained);
+    }
+}
+
+#[tokio::test]
+async fn call_timeout_secs_bounds_inline_verify_deadline() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct DeadlineRecorder(Mutex<Option<Instant>>);
+    impl VerifyRunner for DeadlineRecorder {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            *self.0.lock().expect("lock") = Some(request.deadline);
+            Box::pin(async move {
+                VerifyResult {
+                    executed: prepare_executed_verify(
+                        request.command,
+                        ExecOutput {
+                            exit_code: Some(0),
+                            stdout: "ok".into(),
+                            stderr: String::new(),
+                            timed_out: false,
+                            error: None,
+                        },
+                        1,
+                        request.max_bytes,
+                    ),
+                    log_id: None,
+                    pending_log: None,
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    let dir = TestDir::new("deadline-bound");
+    let file = dir.path().join("x.txt");
+    std::fs::write(&file, "before").expect("seed");
+    let entered = Instant::now();
+    let recorder = DeadlineRecorder(Mutex::new(None));
+    let mut cfg = default_cfg();
+    cfg.call_timeout_secs = 8;
+    let out = run_apply_edits_with_services(
+        json!({"edits":[{"path":"x.txt","hunks":[{"target":"before","replacement":"after"}]}],
+            "verify":"dummy", "verifyTimeoutSec":60}),
+        dir.path(),
+        cfg,
+        None,
+        EditServices {
+            verify_runner: Some(&recorder),
+            entered_at: Some(entered),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let seen = recorder.0.lock().expect("lock").expect("recorded deadline");
+    assert_eq!(
+        seen.saturating_duration_since(entered),
+        Duration::from_secs(3)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() {
+    use crate::{LockDiagnostics, LockOwner};
+    use std::collections::BTreeSet;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    struct MultiOwners(Arc<Mutex<BTreeSet<String>>>);
+    impl LockDiagnostics for MultiOwners {
+        fn owners<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>> {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            self.0.lock().expect("lock").insert(name);
+            Box::pin(async {
+                vec![LockOwner {
+                    pid: std::process::id(),
+                    process_name: "holder".into(),
+                    job_id: Some("job-lock".into()),
+                }]
+            })
+        }
+    }
+
+    // 1. Parallel commit where TWO files are simultaneously locked (share_mode(1) lets planning read
+    //    succeed but blocks backup-rename during parallel swap).
+    let dir = TestDir::new("multi-lock");
+    let h1 = dir.path().join("held1.txt");
+    let h2 = dir.path().join("held2.txt");
+    std::fs::write(&h1, "a").expect("seed h1");
+    std::fs::write(&h2, "a").expect("seed h2");
+    let _l1 = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&h1)
+        .expect("lock h1");
+    let _l2 = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&h2)
+        .expect("lock h2");
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let owners = MultiOwners(Arc::clone(&seen));
+    let out = run_apply_edits_with_services(
+        json!({"edits":[
+            {"path":"held1.txt","hunks":[{"target":"a","replacement":"b"}]},
+            {"path":"held2.txt","hunks":[{"target":"a","replacement":"b"}]}
+        ]}),
+        dir.path(),
+        default_cfg(),
+        None,
+        EditServices {
+            lock_diagnostics: Some(&owners),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    let recorded = seen.lock().expect("lock").clone();
+    assert!(
+        recorded.contains("held1.txt") && recorded.contains("held2.txt"),
+        "expected both parallel locked files to be diagnosed, saw: {recorded:?}"
+    );
+    let locks = out
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("file_locks"))
+        .and_then(|v| v.as_array())
+        .expect("structured file_locks");
+    assert_eq!(locks.len(), 2);
+    drop(_l1);
+    drop(_l2);
+
+    // 2. Verify fails with rollbackOnVerifyFail: true while the edited file becomes locked before rollback.
+    struct LockDuringVerify {
+        target: std::path::PathBuf,
+        guard: Mutex<Option<std::fs::File>>,
+    }
+    impl VerifyRunner for LockDuringVerify {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&self.target)
+                .expect("lock edited file during verify");
+            *self.guard.lock().expect("lock") = Some(f);
+            Box::pin(async move {
+                VerifyResult {
+                    executed: prepare_executed_verify(
+                        request.command,
+                        ExecOutput {
+                            exit_code: Some(1),
+                            stdout: "error\n".repeat(400),
+                            stderr: "boom".into(),
+                            timed_out: false,
+                            error: None,
+                        },
+                        5,
+                        request.max_bytes,
+                    ),
+                    log_id: Some("rb-log".into()),
+                    pending_log: None,
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    let rb_file = dir.path().join("rb.txt");
+    std::fs::write(&rb_file, "before").expect("seed rb");
+    let rb_seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let rb_owners = MultiOwners(Arc::clone(&rb_seen));
+    let rb_runner = LockDuringVerify {
+        target: rb_file.clone(),
+        guard: Mutex::new(None),
+    };
+    let rb_out = run_apply_edits_with_services(
+        json!({"edits":[{"path":"rb.txt","hunks":[{"target":"before","replacement":"after"}]}],
+            "verify":"fail", "maxVerifyChars":150, "rollbackOnVerifyFail":true}),
+        dir.path(),
+        default_cfg(),
+        None,
+        EditServices {
+            verify_runner: Some(&rb_runner),
+            log_read_enabled: true,
+            lock_diagnostics: Some(&rb_owners),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(rb_out.is_error, "{}", rb_out.text);
+    assert!(
+        rb_out.text.contains("incomplete rollback"),
+        "{}",
+        rb_out.text
+    );
+    assert!(rb_out.text.contains("File lock: holder"), "{}", rb_out.text);
+    assert!(rb_seen.lock().expect("lock").contains("rb.txt"));
+    let rb_data = rb_out
+        .structured_content
+        .expect("merged structured content");
+    assert_eq!(rb_data["log_id"], "rb-log");
+    assert!(
+        rb_data["file_locks"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected file_locks alongside log_id, got: {rb_data}"
+    );
 }

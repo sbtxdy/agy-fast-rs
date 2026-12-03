@@ -12,6 +12,7 @@ fn main() {
     use agyrs_shell::mcp;
     use agyrs_shell::shared::PACKAGE_NAME;
     use agyrs_shell::win32;
+    use std::io::Write;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(win32::CONSOLE_BREAK_HELPER_ARG) {
@@ -25,24 +26,28 @@ fn main() {
         .build()
         .expect("failed to start tokio runtime");
 
-    if args.is_empty() {
+    let exit_code = if args.is_empty() {
         if let Err(err) = rt.block_on(mcp::run_stdio_server()) {
             eprintln!("[{PACKAGE_NAME}] stdio server error: {err}");
-            std::process::exit(1);
+            1
+        } else {
+            0
         }
-        return;
-    }
-
-    match rt.block_on(cli::run_cli(args)) {
-        CliAction::ServeMcp { filter, workspace } => {
-            if let Err(err) = rt.block_on(mcp::run_stdio_server_with_options(filter, workspace)) {
-                eprintln!("[{PACKAGE_NAME}] stdio server error: {err}");
-                std::process::exit(1);
+    } else {
+        match rt.block_on(cli::run_cli(args)) {
+            CliAction::ServeMcp { filter, workspace } => {
+                if let Err(err) = rt.block_on(mcp::run_stdio_server_with_options(filter, workspace))
+                {
+                    eprintln!("[{PACKAGE_NAME}] stdio server error: {err}");
+                    1
+                } else {
+                    0
+                }
             }
+            CliAction::Exit(code) => code,
         }
-        CliAction::Exit(code) if code != 0 => {
-            std::process::exit(code);
-        }
-        CliAction::Exit(_) => {}
-    }
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(exit_code);
 }

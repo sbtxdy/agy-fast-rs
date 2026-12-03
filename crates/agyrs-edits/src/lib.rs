@@ -39,8 +39,8 @@ pub use crate::commit::fs_ops::{ENV_READ_ONLY_DIRS, set_process_read_only_dirs};
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::services::{
-    EditServices, LockDiagnostics, LockOwner, VerifyRequest, VerifyResult, VerifyRunner,
-    check_verify_permission,
+    EditServices, LockDiagnostics, LockOwner, VerifyLogHandle, VerifyRequest, VerifyResult,
+    VerifyRunner, check_verify_permission,
 };
 pub use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,
@@ -341,7 +341,7 @@ async fn run_transaction(
             active_plans = boundary_check.fresh_plans;
         }
 
-        match commit_planned_writes(&active_plans) {
+        match commit_planned_writes(&active_plans, conflicts) {
             Ok(receipt) => commit_receipt = Some(receipt),
             Err(commit_err) => {
                 if let Some(path) = &commit_err.conflicting_path {
@@ -455,8 +455,16 @@ async fn run_transaction(
     if !batch.dry_run
         && let Some(ref verify_spec) = batch.verify
     {
-        let safe_budget_cap = agyrs_core::limits::MCP_CALL_BUDGET_SEC
-            .saturating_sub(INLINE_VERIFY_CLEANUP_HEADROOM_SECS);
+        let effective_call_budget = if config.call_timeout_secs > 0 {
+            config.call_timeout_secs
+        } else {
+            agyrs_core::limits::MCP_CALL_BUDGET_SEC
+        };
+        let safe_budget_cap = if effective_call_budget > INLINE_VERIFY_CLEANUP_HEADROOM_SECS {
+            effective_call_budget - INLINE_VERIFY_CLEANUP_HEADROOM_SECS
+        } else {
+            effective_call_budget.saturating_sub(1).max(1)
+        };
         let deadline = call_started
             + std::time::Duration::from_secs(batch.verify_timeout_sec.min(safe_budget_cap));
         let out = run_inline_verify(InlineVerifyContext {
@@ -477,6 +485,7 @@ async fn run_transaction(
             summary_lines: &summary_lines,
             no_op_count,
             syntax_warnings: &syntax_warnings,
+            conflicts,
             max_bytes,
         })
         .await;

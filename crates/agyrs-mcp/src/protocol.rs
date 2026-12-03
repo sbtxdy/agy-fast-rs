@@ -129,10 +129,23 @@ impl CodeTools {
                 biased;
                 output = &mut future => output,
                 () = tokio::time::sleep(base_budget.saturating_sub(elapsed)) => {
-                    // An edit may already have committed. Signal its runner and drain rollback
-                    // before reporting the actual effects to the calling client.
+                    // An edit may already have committed. Signal its runner and allow a bounded
+                    // grace window for process-tree teardown and rollback before reporting timeout.
                     cancel.cancel();
-                    future.await
+                    match timeout(MUTATING_ROLLBACK_GRACE, &mut future).await {
+                        Ok(output) => output,
+                        Err(_) => {
+                            let budget_label = if base_budget.subsec_nanos() == 0 {
+                                format!("{}s", base_budget.as_secs())
+                            } else {
+                                format!("{}ms", base_budget.as_millis())
+                            };
+                            ToolOutput::err(format!(
+                                "Error: tool '{}' timed out after {budget_label} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]",
+                                tool.name
+                            ))
+                        }
+                    }
                 }
             };
         }
@@ -1444,5 +1457,36 @@ mod tests {
         assert_eq!(stateless["result"], json!({ "resultType": "complete" }));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_apply_edits_timeout_enforces_bounded_cleanup_grace() {
+        let tools = CodeTools::new(
+            vec![RegisteredTool {
+                name: "apply_edits".to_string(),
+                definition: json!({"name": "apply_edits"}),
+                handler: Arc::new(|_, _, _| Box::pin(std::future::pending::<ToolOutput>())),
+            }],
+            true,
+        );
+        let output = tools
+            .call(
+                "apply_edits",
+                Map::new(),
+                None,
+                ToolCallOverrides {
+                    call_timeout_secs: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("apply_edits registered");
+        assert!(output.is_error);
+        assert!(
+            output.text.contains("timed out") && output.text.contains("cleanup grace exceeded"),
+            "unexpected timeout output: {}",
+            output.text
+        );
     }
 }

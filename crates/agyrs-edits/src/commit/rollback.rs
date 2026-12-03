@@ -1,0 +1,274 @@
+//! Reverse-order disk rollback and backup cleanup for committed write transactions.
+
+use super::RollbackFailure;
+use super::transaction::{
+    CommittedStep, make_sibling_temp_path, restore_casing_on_windows, restore_regular_file_bytes,
+};
+use crate::commit::fs_ops::{create_file_symlink, remove_file_ignore_not_found, rename_with_retry};
+use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
+use crate::types::{CasMetadata, PlannedWrite};
+use rayon::prelude::*;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+fn try_restore_backup(backup_path: Option<&Path>, dest: &Path) -> bool {
+    backup_path.is_some_and(|bak| {
+        fs::symlink_metadata(bak).is_ok() && rename_with_retry(bak, dest).is_ok()
+    })
+}
+
+struct RollbackTarget<'a> {
+    dest: &'a Path,
+    restore_dest: &'a Path,
+    backup_path: Option<&'a Path>,
+    existed: bool,
+    vacated_in_batch: bool,
+    orig_symlink: Option<&'a Path>,
+    orig_bytes: Option<&'a [u8]>,
+    orig_meta: Option<&'a CasMetadata>,
+}
+
+fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
+    let nothing_to_restore =
+        t.vacated_in_batch || (t.orig_symlink.is_none() && (!t.existed || t.orig_bytes.is_none()));
+    if t.backup_path.is_none() && nothing_to_restore {
+        remove_file_ignore_not_found(t.dest)?;
+        return Ok(());
+    }
+    if t.backup_path.is_some() {
+        let _ = remove_file_ignore_not_found(t.dest);
+        if try_restore_backup(t.backup_path, t.restore_dest) {
+            return Ok(());
+        }
+    }
+    if !t.vacated_in_batch {
+        if let Some(sym) = t.orig_symlink {
+            let _ = remove_file_ignore_not_found(t.dest);
+            create_file_symlink(sym, t.restore_dest)?;
+        } else if t.existed
+            && let Some(bytes) = t.orig_bytes
+        {
+            // Keep existing target intact on disk until sibling temp staging and atomic swap succeed.
+            restore_regular_file_bytes(t.restore_dest, bytes, t.orig_meta)?;
+            restore_casing_on_windows(t.restore_dest)?;
+        }
+    }
+    Ok(())
+}
+
+fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Result<()> {
+    match step {
+        CommittedStep::DirCreated { path } => {
+            let _ = fs::remove_dir(path);
+            Ok(())
+        }
+        CommittedStep::Deleted {
+            plan_idx,
+            backup_path,
+        }
+        | CommittedStep::RenameVacated {
+            plan_idx,
+            backup_path,
+        } => {
+            let plan = &plans[*plan_idx];
+            let target = &plan.write_target_path;
+            if backup_path.is_some() {
+                let _ = remove_file_ignore_not_found(target);
+                if try_restore_backup(backup_path.as_deref(), target) {
+                    return Ok(());
+                }
+            }
+            if let Some(ref sym) = plan.original_symlink_target {
+                let _ = remove_file_ignore_not_found(target);
+                create_file_symlink(sym, target)?;
+            } else if let Some(ref orig_bytes) = plan.original_bytes {
+                restore_regular_file_bytes(target, orig_bytes, plan.original_meta.as_ref())?;
+                restore_casing_on_windows(target)?;
+            }
+            Ok(())
+        }
+        CommittedStep::CaseRenamed {
+            plan_idx,
+            backup_path,
+        } => {
+            let plan = &plans[*plan_idx];
+            let src = &plan.write_target_path;
+            let dest = plan.rename_target_path.as_deref().unwrap_or(src);
+            if let Some(bak) = backup_path.as_deref() {
+                let _ = remove_file_ignore_not_found(dest);
+                if try_restore_backup(Some(bak), src) {
+                    return Ok(());
+                }
+                if fs::symlink_metadata(bak).is_ok() {
+                    return Err(io::Error::other(format!(
+                        "failed to restore backup {} -> {} (target {} could not be cleared)",
+                        bak.display(),
+                        src.display(),
+                        dest.display()
+                    )));
+                }
+            }
+            let hop = make_sibling_temp_path(src, "agy-rb");
+            let moved_to_hop = match rename_with_retry(dest, &hop) {
+                Ok(()) => true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err),
+            };
+            if moved_to_hop && plan.hunk_count == 0 && rename_with_retry(&hop, src).is_ok() {
+                return Ok(());
+            }
+            if let Some(ref sym) = plan.original_symlink_target {
+                if moved_to_hop {
+                    let _ = remove_file_ignore_not_found(&hop);
+                }
+                let _ = remove_file_ignore_not_found(dest);
+                create_file_symlink(sym, src)?;
+            } else if let Some(ref orig_bytes) = plan.original_bytes {
+                if let Err(err) =
+                    restore_regular_file_bytes(src, orig_bytes, plan.original_meta.as_ref())
+                {
+                    if moved_to_hop && let Err(undo_err) = rename_with_retry(&hop, dest) {
+                        return Err(io::Error::new(
+                            err.kind(),
+                            format!(
+                                "{err} (also failed to restore {} -> {}: {undo_err})",
+                                hop.display(),
+                                dest.display()
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
+                if moved_to_hop {
+                    let _ = remove_file_ignore_not_found(&hop);
+                }
+            } else if moved_to_hop {
+                rename_with_retry(&hop, src)?;
+            }
+            Ok(())
+        }
+        CommittedStep::RenameWritten {
+            plan_idx,
+            backup_path,
+        } => {
+            let p = &plans[*plan_idx];
+            let dest = p
+                .rename_target_path
+                .as_deref()
+                .unwrap_or(&p.write_target_path);
+            rollback_written_target(RollbackTarget {
+                dest,
+                restore_dest: p.dest_original_path.as_deref().unwrap_or(dest),
+                backup_path: backup_path.as_deref(),
+                existed: p.dest_existed,
+                vacated_in_batch: p.dest_was_vacated_in_batch,
+                orig_symlink: p.dest_original_symlink_target.as_deref(),
+                orig_bytes: p.dest_original_bytes.as_deref(),
+                orig_meta: p.dest_original_meta.as_ref(),
+            })
+        }
+        CommittedStep::Written {
+            plan_idx,
+            backup_path,
+        } => {
+            let p = &plans[*plan_idx];
+            rollback_written_target(RollbackTarget {
+                dest: &p.write_target_path,
+                restore_dest: &p.write_target_path,
+                backup_path: backup_path.as_deref(),
+                existed: p.existed,
+                vacated_in_batch: p.dest_was_vacated_in_batch,
+                orig_symlink: p.original_symlink_target.as_deref(),
+                orig_bytes: p.original_bytes.as_deref(),
+                orig_meta: p.original_meta.as_ref(),
+            })
+        }
+    }
+}
+
+pub(crate) fn clean_backup_files_collect_warnings(backups: &[PathBuf]) -> Vec<String> {
+    let format_warn = |bak: &Path, err: io::Error| {
+        format!(
+            "leftover backup {}: {}",
+            bak.display(),
+            format_io_error(&err)
+        )
+    };
+    if backups.len() >= 2 {
+        backups
+            .par_iter()
+            .filter_map(|bak| {
+                remove_file_ignore_not_found(bak)
+                    .err()
+                    .map(|e| format_warn(bak, e))
+            })
+            .collect()
+    } else {
+        backups
+            .iter()
+            .filter_map(|bak| {
+                remove_file_ignore_not_found(bak)
+                    .err()
+                    .map(|e| format_warn(bak, e))
+            })
+            .collect()
+    }
+}
+
+fn record_step_lock_conflict(
+    step: &CommittedStep,
+    plans: &[PlannedWrite],
+    conflicts: &LockConflicts,
+) {
+    match step {
+        CommittedStep::DirCreated { path } => conflicts.record(path),
+        CommittedStep::Deleted { plan_idx, .. }
+        | CommittedStep::RenameVacated { plan_idx, .. }
+        | CommittedStep::Written { plan_idx, .. } => {
+            conflicts.record(&plans[*plan_idx].write_target_path);
+        }
+        CommittedStep::CaseRenamed { plan_idx, .. }
+        | CommittedStep::RenameWritten { plan_idx, .. } => {
+            let p = &plans[*plan_idx];
+            conflicts.record(&p.write_target_path);
+            if let Some(dest) = p.rename_target_path.as_deref() {
+                conflicts.record(dest);
+            }
+        }
+    }
+}
+
+pub(super) fn rollback_committed_steps(
+    committed: &[CommittedStep],
+    plans: &[PlannedWrite],
+    backups_to_clean: &[PathBuf],
+    mut failures: Vec<RollbackFailure>,
+    conflicts: &LockConflicts,
+) -> (Vec<RollbackFailure>, Vec<String>) {
+    for step in committed.iter().rev() {
+        if let Err(err) = rollback_single_step(step, plans) {
+            if is_lock_conflict(&err) {
+                record_step_lock_conflict(step, plans, conflicts);
+            }
+            let reason = match step.backup_path() {
+                Some(bak) if fs::symlink_metadata(bak).is_ok() => format!(
+                    "{} (backup preserved at {})",
+                    format_io_error(&err),
+                    bak.display()
+                ),
+                _ => format_io_error(&err),
+            };
+            failures.push(RollbackFailure {
+                path: step.label(plans),
+                reason,
+            });
+        }
+    }
+    let cleanup_warnings = if failures.is_empty() {
+        clean_backup_files_collect_warnings(backups_to_clean)
+    } else {
+        Vec::new()
+    };
+    (failures, cleanup_warnings)
+}

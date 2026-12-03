@@ -197,7 +197,7 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 
 ### 4.2 本机固定路径 Release 二进制替换流程
 
-本机插件或 MCP 客户端若指向固定路径（例如 `%USERPROFILE%\.local\bin\agyrs-shell.exe`），替换前须按以下顺序收口：
+本机插件或 MCP 客户端若指向固定路径（例如 `~/.gemini/config/plugins/agyrs/bin/agyrs.exe` 或独立 `agyrs-shell.exe`），替换前须按以下顺序收口：
 
 1. **全量静态门禁、单测与 Release 构建**：
    ```bash
@@ -208,8 +208,8 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
    ```
 2. **用新建 Release 二进制跑完 `tests/shell-blackbox/run.mjs` 全部 17 项端到端 MCP 黑盒测试**：
    ```bash
-   AGYRS_SHELL_BIN="./target/release/agyrs-shell.exe" node --test tests/shell-blackbox/run.mjs
+   AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
    ```
 3. **热替换正在运行的固定路径 `.exe`**：
    - Windows 禁止直接覆写运行中进程映射的 `.exe`，但**允许对其重命名**；
-   - 若旧 `agyrs-shell.exe` 正被客户端占用，先将其改名为 `agyrs-shell.exe.old`，再将新的 `target\release\agyrs-shell.exe` 拷贝到目标路径，随后重连或重启客户端生效（旧进程退出后再删除 `.exe.old`）。
+   - 若旧 `agyrs.exe`（或独立 `agyrs-shell.exe`）正被客户端占用，先将其改名为 `*.old`，再将新的 `target\release\agyrs.exe` 拷贝到目标路径，随后重连或重启客户端生效（旧进程退出后再删除 `.old`）。

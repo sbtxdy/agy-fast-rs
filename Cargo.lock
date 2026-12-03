@@ -28,9 +28,11 @@ dependencies = [
  "agyrs-edits",
  "agyrs-mcp",
  "agyrs-shell",
+ "agyrs-verify",
  "agyrs-win32",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -72,10 +74,8 @@ dependencies = [
  "agyrs-edits",
  "agyrs-outline",
  "agyrs-search",
- "agyrs-shell",
  "agyrs-snapshot",
  "agyrs-verify",
- "agyrs-win32",
  "gix-hash",
  "serde_json",
  "tokio",

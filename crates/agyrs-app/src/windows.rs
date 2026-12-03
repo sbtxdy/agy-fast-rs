@@ -1,4 +1,5 @@
 //! Fast-path CLI and protocol startup for the unified Windows executable.
+use crate::edit_backend::windows_edit_services;
 use crate::options::Options;
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
@@ -6,7 +7,6 @@ use agyrs_mcp::cli::{
     CliOutcome, is_cli_subcommand, run_apply_with_services, run_cli_subcommand,
     run_verify_with_services,
 };
-use agyrs_mcp::edit_services::EditServices;
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
 use agyrs_shell::cli::{CliAction, run_cli_as};
 use agyrs_shell::session::ExecutionService;
@@ -100,8 +100,8 @@ pub fn run(args: Vec<String>) -> ! {
         options
             .configure_workspace()
             .unwrap_or_else(|err| usage(err));
-        let result =
-            build_mcp_runtime().block_on(session::serve(registry, options.workspace, options.ipc));
+        let runtime = build_mcp_runtime();
+        let result = runtime.block_on(session::serve(registry, options.workspace, options.ipc));
         if let Err(err) = result {
             emit_cli_outcome_sync(CliOutcome::tool_err(format!("MCP transport: {err}")));
         }
@@ -168,7 +168,7 @@ pub fn run(args: Vec<String>) -> ! {
             // A short-lived CLI cannot return a session log for later MCP requests. When IPC
             // forwards the call, the resident host supplies its own retention settings.
             let services =
-                EditServices::windows(Arc::clone(&execution), registry.can_execute(), false);
+                windows_edit_services(Arc::clone(&execution), registry.can_execute(), false);
             let result = if sub == "apply" {
                 run_apply_with_services(&options.args, None, &services).await
             } else {
@@ -185,7 +185,8 @@ pub fn run(args: Vec<String>) -> ! {
 
 fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     args.insert(0, sub);
-    let outcome = build_cli_runtime().block_on(run_cli_as("agyrs", args));
+    let runtime = build_cli_runtime();
+    let outcome = runtime.block_on(run_cli_as("agyrs", args));
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     match outcome {

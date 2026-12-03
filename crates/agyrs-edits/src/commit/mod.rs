@@ -3,6 +3,7 @@
 pub(crate) mod cas;
 pub(crate) mod file_lock;
 pub(crate) mod fs_ops;
+pub(crate) mod rollback;
 pub(crate) mod transaction;
 
 use std::fmt;

@@ -5,6 +5,7 @@ use crate::commit::file_lock::{
     DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout, collect_plan_lock_paths,
 };
 use crate::commit::transaction::{CommitReceipt, commit_mutex, rollback_committed_receipt};
+use crate::lock_diagnostics::LockConflicts;
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
@@ -36,6 +37,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) summary_lines: &'a [String],
     pub(crate) no_op_count: usize,
     pub(crate) syntax_warnings: &'a [SyntaxWarningEntry],
+    pub(crate) conflicts: &'a LockConflicts,
     pub(crate) max_bytes: usize,
 }
 
@@ -64,7 +66,7 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
         || ctx.base_cwd.to_path_buf(),
         |c| resolve_path(c, ctx.base_cwd),
     );
-    let result = ctx
+    let mut result = ctx
         .runner
         .run(VerifyRequest {
             command: &ctx.spec.command,
@@ -74,21 +76,19 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
             retain_log: ctx.log_read_enabled,
         })
         .await;
-    let executed = &result.executed;
-    let passed = executed.passed;
+    let passed = result.executed.passed;
     let failed = !passed;
     let verify_prefix = if failed && !ctx.rollback_on_verify_fail {
         format!(
             "\n\nVerify [{} in {}ms] `{}` [effects: applied — edits committed; do NOT re-apply, fix forward]:\n",
-            executed.status, executed.duration_ms, executed.display_cmd
+            result.executed.status, result.executed.duration_ms, result.executed.display_cmd
         )
     } else {
         format!(
             "\n\nVerify [{} in {}ms] `{}`:\n",
-            executed.status, executed.duration_ms, executed.display_cmd
+            result.executed.status, result.executed.duration_ms, result.executed.display_cmd
         )
     };
-    let prepared = &executed.prepared;
 
     if failed
         && ctx.rollback_on_verify_fail
@@ -104,7 +104,7 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
             .await
             .unwrap_or_else(|join_err| Err(format!("Failed to join edit lock task: {join_err}")));
             match lock_res {
-                Ok(_file_locks) => rollback_committed_receipt(receipt, ctx.plans),
+                Ok(_file_locks) => rollback_committed_receipt(receipt, ctx.plans, ctx.conflicts),
                 Err(lock_err) => vec![RollbackFailure {
                     path: "edit-lock".to_string(),
                     reason: lock_err,
@@ -122,37 +122,46 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
                 (ctx.max_bytes / 2).max(128),
             )
         };
-        return with_log_reference(&result, ctx.log_read_enabled, ctx.max_bytes, |budget| {
-            let body_budget = budget
-                .saturating_sub(rollback_header.len() + verify_prefix.len())
-                .max(128);
-            let body = render_prepared_to_bytes(prepared, ctx.max_verify_chars, body_budget);
-            let combined = format!("{rollback_header}{verify_prefix}{body}");
-            let clipped = body != prepared.body_text || combined.len() > budget;
-            (
-                clamp_output_to_bytes(ToolOutput::err(combined), budget),
-                clipped,
-            )
-        });
+        return with_log_reference(
+            &mut result,
+            ctx.log_read_enabled,
+            ctx.max_bytes,
+            |executed, budget| {
+                let body_budget = budget
+                    .saturating_sub(rollback_header.len() + verify_prefix.len())
+                    .max(128);
+                let body =
+                    render_prepared_to_bytes(&executed.prepared, ctx.max_verify_chars, body_budget);
+                let combined = format!("{rollback_header}{verify_prefix}{body}");
+                let clipped = body != executed.prepared.body_text || combined.len() > budget;
+                (
+                    clamp_output_to_bytes(ToolOutput::err(combined), budget),
+                    clipped,
+                )
+            },
+        );
     }
 
-    with_log_reference(&result, ctx.log_read_enabled, ctx.max_bytes, |budget| {
-        render_forward_result(&ctx, executed, &verify_prefix, budget)
-    })
+    with_log_reference(
+        &mut result,
+        ctx.log_read_enabled,
+        ctx.max_bytes,
+        |executed, budget| render_forward_result(&ctx, executed, &verify_prefix, budget),
+    )
 }
 
 fn with_log_reference(
-    result: &VerifyResult,
+    result: &mut VerifyResult,
     log_read_enabled: bool,
     max_bytes: usize,
-    render: impl Fn(usize) -> (ToolOutput, bool),
+    render: impl Fn(&ExecutedVerify, usize) -> (ToolOutput, bool),
 ) -> ToolOutput {
-    let (mut output, clipped) = render(max_bytes);
+    let (mut output, clipped) = render(&result.executed, max_bytes);
     let timed_out = result.executed.output.timed_out;
     if !log_read_enabled || !(clipped || result.capture_truncated || timed_out) {
         return output;
     }
-    let Some(log_id) = &result.log_id else {
+    let Some(log_id) = result.take_log_id() else {
         if timed_out {
             output.structured_content = Some(
                 serde_json::json!({"timed_out": true, "exit_code": result.executed.output.exit_code}),
@@ -164,7 +173,7 @@ fn with_log_reference(
     if notice.len() <= max_bytes {
         let remaining = max_bytes - notice.len();
         if output.text.len() > remaining {
-            output = render(remaining).0;
+            output = render(&result.executed, remaining).0;
         }
         output.text.push_str(&notice);
     }

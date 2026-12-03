@@ -361,11 +361,6 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
     let rt = build_mcp_runtime();
     rt.block_on(async {
         let plugin_root = detect_plugin_root_from_exe();
-        #[cfg(windows)]
-        let execution = agyrs_shell::session::ExecutionService::with_config(Default::default());
-        #[cfg(windows)]
-        let services = edit_services::EditServices::windows(Arc::clone(&execution), true, false);
-        #[cfg(not(windows))]
         let services = edit_services::EditServices::default();
         let registered = register_tools_with_services(
             tool_filter.as_ref(),
@@ -393,8 +388,6 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
         if let Some(handle) = ipc_handle {
             handle.shutdown().await;
         }
-        #[cfg(windows)]
-        execution.close().await;
     });
     // All in-flight requests and stdout frames are already flushed; exit immediately so an
     // orphaned grandchild process from a prior `verify` call cannot stall Tokio Runtime::drop.

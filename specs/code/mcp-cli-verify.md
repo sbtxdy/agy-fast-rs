@@ -63,4 +63,4 @@
 - **单次调用超时上限**：MCP 工具单次调用预算上限 `MCP_CALL_BUDGET_SEC = 150`。
 - **单二进制零运行依赖交付**：MCP 服务、全部 CLI 子命令、`session-start` 与 `verify` 编译为单一静态可执行文件交付，无需外部运行时。
 
-Windows 会话验证器与跨平台回退共同使用压噪和字节解码规则；独立 CLI 审计来源为 `verify`，内联为 `apply_edits.verify`。挂钩测试 `agyrs-shell::session::inline_verify::tests::standalone_verify_records_its_own_audit_source_without_retaining_an_unreachable_log`、`agyrs-mcp::edit_services::tests::windows_session_and_portable_verifier_render_the_same_capture`；融合 CLI、宿主 IPC 和旧版直接 IPC 写入的权限见 `node tests/run-blackbox-stress.mjs`（`unifiedExecutionPermissions`）。
+Windows 会话验证器与跨平台回退共同使用压噪和字节解码规则；独立 CLI 审计来源为 `verify`，内联为 `apply_edits.verify`。挂钩测试 `agyrs-shell::session::inline_verify::tests::standalone_verify_records_its_own_audit_source_without_retaining_an_unreachable_log`、`agyrs-app::edit_backend::tests::windows_session_and_portable_verifier_render_the_same_capture`；融合 CLI、宿主 IPC 和旧版直接 IPC 写入的权限见 `node tests/run-blackbox-stress.mjs`（`unifiedExecutionPermissions`）。

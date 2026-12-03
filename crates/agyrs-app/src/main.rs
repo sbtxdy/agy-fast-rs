@@ -1,5 +1,7 @@
 //! Windows single-binary MCP, CLI and Antigravity hook entry point.
 #[cfg(windows)]
+mod edit_backend;
+#[cfg(windows)]
 mod options;
 #[cfg(windows)]
 mod registry;

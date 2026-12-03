@@ -16,10 +16,24 @@ pub struct VerifyRequest<'a> {
     pub retain_log: bool,
 }
 
+pub trait VerifyLogHandle: Send {
+    fn retain(self: Box<Self>) -> String;
+}
+
 pub struct VerifyResult {
     pub executed: ExecutedVerify,
     pub log_id: Option<String>,
+    pub pending_log: Option<Box<dyn VerifyLogHandle>>,
     pub capture_truncated: bool,
+}
+
+impl VerifyResult {
+    pub(crate) fn take_log_id(&mut self) -> Option<String> {
+        if let Some(id) = self.log_id.take() {
+            return Some(id);
+        }
+        self.pending_log.take().map(VerifyLogHandle::retain)
+    }
 }
 
 pub trait VerifyRunner: Send + Sync {
@@ -111,6 +125,7 @@ impl VerifyRunner for LocalVerifyRunner {
             VerifyResult {
                 executed,
                 log_id: None,
+                pending_log: None,
                 capture_truncated: false,
             }
         })

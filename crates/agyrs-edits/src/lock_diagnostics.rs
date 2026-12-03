@@ -79,9 +79,13 @@ impl LockConflicts {
                 let job = owner
                     .job_id
                     .map_or(String::new(), |id| format!(", job_id: {id}"));
+                let proc_label = if owner.process_name.is_empty() {
+                    "unknown process"
+                } else {
+                    &owner.process_name
+                };
                 details.push_str(&format!(
-                    "\nFile lock: {} (PID {}{job}) on {}",
-                    owner.process_name,
+                    "\nFile lock: {proc_label} (PID {}{job}) on {}",
                     owner.pid,
                     path.display()
                 ));
@@ -94,11 +98,25 @@ impl LockConflicts {
             let notice = truncate_with_byte_notice(&details, max_bytes / 2);
             out = clamp_output_to_bytes(out, max_bytes.saturating_sub(notice.len()));
             out.text.push_str(&notice);
-            let mut data = json!({"file_locks": locks});
-            if truncated {
-                data["truncated"] = Value::Bool(true);
+            match out
+                .structured_content
+                .as_mut()
+                .and_then(Value::as_object_mut)
+            {
+                Some(existing) => {
+                    existing.insert("file_locks".to_string(), Value::Array(locks));
+                    if truncated {
+                        existing.insert("truncated".to_string(), Value::Bool(true));
+                    }
+                }
+                None => {
+                    let mut data = json!({"file_locks": locks});
+                    if truncated {
+                        data["truncated"] = Value::Bool(true);
+                    }
+                    out.structured_content = Some(data);
+                }
             }
-            out.structured_content = Some(data);
         }
         out
     }

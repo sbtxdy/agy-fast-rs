@@ -10,7 +10,7 @@ use windows_sys::Win32::System::RestartManager::{
     RmStartSession,
 };
 
-use super::handle::{filetime_to_u64, os_str_to_wide_null, win32_error};
+use super::handle::{filetime_to_u64, from_wide_slice, os_str_to_wide_null, win32_error};
 use super::proc_info::query_process_metadata_with_filetime;
 
 const MAX_RM_OWNERS: u32 = 4_096;
@@ -121,7 +121,11 @@ pub fn query_file_locks(path: &Path) -> io::Result<FileLocksInfo> {
             let proc_meta = query_process_metadata_with_filetime(pid, expected);
             let (name, image_path, command_line) = match proc_meta {
                 Some(m) => (m.name, m.image_path, m.command_line),
-                None => (String::new(), String::new(), String::new()),
+                None => (
+                    from_wide_slice(&entry.strAppName),
+                    String::new(),
+                    String::new(),
+                ),
             };
             owners.push(FileLockOwner {
                 pid,
