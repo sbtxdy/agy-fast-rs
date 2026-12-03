@@ -1,12 +1,15 @@
 //! Fast pure-Rust Git ODB reader (`gix-odb`) with automatic `git cat-file --batch` fallback.
 
-use super::git::{GIT_SHOW_TIMEOUT_MS, MAX_AST_FILE_BYTES, fetch_git_blob, remaining_timeout_ms};
+use super::git::{
+    GIT_SHOW_TIMEOUT_MS, MAX_AST_FILE_BYTES, fetch_git_blob, hardened_git_command,
+    map_decoded_text, remaining_timeout_ms,
+};
 use agyrs_core::encoding::{
     BoundedTextRead, RequestedEncoding, TextEncodingError, decode_text_buffer, decode_text_vec,
     read_text_file_bounded,
 };
-use agyrs_core::git::HARDENED_GIT_BASE_ARGS;
-use agyrs_core::paths::{canonicalize_best_effort, find_git_root, normalize_lexical};
+use agyrs_core::git::resolve_git_dirs_from_entry;
+use agyrs_core::paths::{canonicalize_best_effort, find_git_root};
 use gix_object::Find as _;
 use rayon::prelude::*;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +17,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 pub(super) struct GitDirs {
     pub git_dir: PathBuf,
@@ -52,54 +54,11 @@ pub(super) fn resolve_git_dirs(repo_root: &Path) -> Option<GitDirs> {
     if has_custom_git_env() {
         return None;
     }
-    let dot_git = repo_root.join(".git");
-    let meta = std::fs::metadata(&dot_git).ok()?;
-    let git_dir = if meta.is_dir() {
-        dot_git
-    } else if meta.is_file() {
-        let content = read_small_text_file(&dot_git, 8 * 1024)?;
-        let line = content.lines().find(|l| {
-            let t = l.trim();
-            t.len() >= 7 && t.as_bytes()[..7].eq_ignore_ascii_case(b"gitdir:")
-        })?;
-        let raw_target = line.trim()[7..].trim();
-        if raw_target.is_empty() {
-            return None;
-        }
-        let target = Path::new(raw_target);
-        if target.is_absolute() {
-            normalize_lexical(target)
-        } else {
-            normalize_lexical(&repo_root.join(target))
-        }
-    } else {
-        return None;
-    };
-
-    let common_dir = match read_small_text_file(&git_dir.join("commondir"), 8 * 1024) {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                git_dir.clone()
-            } else {
-                let p = Path::new(trimmed);
-                if p.is_absolute() {
-                    normalize_lexical(p)
-                } else {
-                    normalize_lexical(&git_dir.join(p))
-                }
-            }
-        }
-        None => git_dir.clone(),
-    };
-
-    let objects_dir = common_dir.join("objects");
-    if !objects_dir.is_dir() {
-        return None;
-    }
-    Some(GitDirs {
-        git_dir,
-        common_dir,
+    let resolved = resolve_git_dirs_from_entry(&repo_root.join(".git"))?;
+    let objects_dir = resolved.common_dir.join("objects");
+    objects_dir.is_dir().then_some(GitDirs {
+        git_dir: resolved.git_dir,
+        common_dir: resolved.common_dir,
         objects_dir,
     })
 }
@@ -130,9 +89,7 @@ pub(super) fn try_fast_has_head(repo_root: &Path) -> Option<bool> {
     let dirs = resolve_git_dirs(repo_root)?;
     let head_raw = read_small_text_file(&dirs.git_dir.join("HEAD"), 8 * 1024)?;
     let trimmed = head_raw.trim();
-    if (trimmed.len() == 40 || trimmed.len() == 64)
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if is_full_hex_oid(trimmed) {
         return Some(true);
     }
     let ref_name = trimmed.strip_prefix("ref:")?.trim();
@@ -143,17 +100,7 @@ pub(super) fn try_fast_has_head(repo_root: &Path) -> Option<bool> {
         return Some(true);
     }
     let packed = read_small_text_file(&dirs.common_dir.join("packed-refs"), 4 * 1024 * 1024)?;
-    let needle = format!(" {ref_name}");
-    for line in packed.lines() {
-        let l = line.trim_end_matches('\r');
-        if l.starts_with('#') || l.starts_with('^') {
-            continue;
-        }
-        if l.ends_with(&needle) {
-            return Some(true);
-        }
-    }
-    None
+    lookup_packed_ref_oid(Some(&packed), ref_name).map(|_| true)
 }
 
 fn is_full_hex_oid(s: &str) -> bool {
@@ -342,11 +289,12 @@ fn try_load_blobs_via_odb(
                 if obj.data.len() > MAX_AST_FILE_BYTES {
                     return Some(Err("exceeds 2 MiB limit".to_string()));
                 }
-                match decode_text_buffer(obj.data, &req.spec, RequestedEncoding::Auto, false) {
-                    Ok(decoded) => Some(Ok(Some(decoded.raw_content))),
-                    Err(TextEncodingError::BinaryFile(_)) => Some(Err("binary file".to_string())),
-                    Err(e) => Some(Err(e.to_string())),
-                }
+                Some(map_decoded_text(decode_text_buffer(
+                    obj.data,
+                    &req.spec,
+                    RequestedEncoding::Auto,
+                    false,
+                )))
             },
         )
         .collect();
@@ -385,21 +333,10 @@ async fn batch_cat_file_fallback(
         return out;
     }
 
-    let mut full: Vec<String> = Vec::with_capacity(HARDENED_GIT_BASE_ARGS.len() + 2);
-    full.extend(HARDENED_GIT_BASE_ARGS.iter().map(|s| (*s).to_string()));
-    full.push("cat-file".to_string());
-    full.push("--batch".to_string());
-
-    let mut cmd = Command::new("git");
-    cmd.args(&full)
-        .current_dir(repo_root)
-        .stdin(Stdio::piped())
+    let mut cmd = hardened_git_command(repo_root, &["cat-file", "--batch"]);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    for (k, v) in agyrs_core::git::hardened_git_env_for_dir(repo_root) {
-        cmd.env(k, v);
-    }
+        .stderr(Stdio::null());
 
     let Ok(mut child) = cmd.spawn() else {
         return out;
@@ -458,12 +395,12 @@ async fn batch_cat_file_fallback(
             reader.read_exact(&mut blob).await?;
             let mut nl = [0u8; 1];
             reader.read_exact(&mut nl).await?;
-            let decoded = match decode_text_vec(blob, spec, RequestedEncoding::Auto, false) {
-                Ok(d) => Ok(Some(d.raw_content)),
-                Err(TextEncodingError::BinaryFile(_)) => Err("binary file".to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            out[idx] = Some(decoded);
+            out[idx] = Some(map_decoded_text(decode_text_vec(
+                blob,
+                spec,
+                RequestedEncoding::Auto,
+                false,
+            )));
         }
         Ok::<(), std::io::Error>(())
     })

@@ -1,12 +1,14 @@
 //! Rust module/use path resolution and `Cargo.toml` workspace discovery.
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, clean_specifier};
-use crate::workspace_io::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
+use crate::workspace_io::{
+    is_posix_path_in_dir, read_bounded_text, rust_child_module_dir, rust_file_name_and_stem,
+};
 use agyrs_core::ImportedModule;
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use agyrs_core::toml::parse_cargo_toml_str;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub(super) struct RustCrateInfo {
@@ -23,21 +25,39 @@ pub(super) struct RustWorkspaceInfo {
     crates_by_ident: HashMap<String, RustCrateInfo>,
 }
 
-fn manifest_path_for(root: &Path, dir: &str) -> PathBuf {
-    if dir.is_empty() {
-        root.join("Cargo.toml")
-    } else {
-        root.join(dir).join("Cargo.toml")
-    }
-}
-
 impl ImportResolver {
     fn enclosing_rust_crate(&self, source_rel: &str) -> Option<&RustCrateInfo> {
-        self.rust_workspace.crates_by_dir.iter().find(|info| {
-            info.crate_dir.is_empty()
-                || source_rel == info.crate_dir
-                || source_rel.starts_with(&format!("{}/", info.crate_dir))
-        })
+        self.rust_workspace
+            .crates_by_dir
+            .iter()
+            .find(|info| is_posix_path_in_dir(source_rel, &info.crate_dir))
+    }
+
+    fn resolve_crate_subpath(
+        &self,
+        source_rel: &str,
+        src_dir: &str,
+        crate_info: Option<&RustCrateInfo>,
+        sub_segs: &[&str],
+        probe_root_files: bool,
+    ) -> Option<String> {
+        if !sub_segs.is_empty()
+            && let Some(hit) = self.probe_rust_module_from_dir(src_dir, sub_segs)
+            && hit != source_rel
+        {
+            return Some(hit);
+        }
+        let known_root = crate_info
+            .and_then(|c| c.lib_root.as_deref().or(c.bin_root.as_deref()))
+            .map(str::to_string);
+        let target = if probe_root_files {
+            known_root
+                .or_else(|| self.lookup_known(&join_posix(src_dir, "lib.rs")))
+                .or_else(|| self.lookup_known(&join_posix(src_dir, "main.rs")))
+        } else {
+            known_root
+        };
+        target.filter(|f| f != source_rel)
     }
 
     fn probe_rust_module_from_dir(&self, base_dir: &str, segs: &[&str]) -> Option<String> {
@@ -101,18 +121,7 @@ impl ImportResolver {
 
         match segs[0] {
             "crate" => {
-                if segs.len() > 1
-                    && let Some(hit) = self.probe_rust_module_from_dir(crate_src_dir, &segs[1..])
-                    && hit != source_rel
-                {
-                    return Some(hit);
-                }
-                enclosing
-                    .and_then(|c| c.lib_root.as_deref().or(c.bin_root.as_deref()))
-                    .map(str::to_string)
-                    .or_else(|| self.lookup_known(&join_posix(crate_src_dir, "lib.rs")))
-                    .or_else(|| self.lookup_known(&join_posix(crate_src_dir, "main.rs")))
-                    .filter(|f| f != source_rel)
+                self.resolve_crate_subpath(source_rel, crate_src_dir, enclosing, &segs[1..], true)
             }
             "self" => {
                 let base = rust_child_module_dir(source_rel)
@@ -156,18 +165,13 @@ impl ImportResolver {
             }
             first => {
                 if let Some(ws_crate) = self.rust_workspace.crates_by_ident.get(first) {
-                    if segs.len() > 1
-                        && let Some(hit) =
-                            self.probe_rust_module_from_dir(&ws_crate.src_dir, &segs[1..])
-                        && hit != source_rel
-                    {
-                        return Some(hit);
-                    }
-                    return ws_crate
-                        .lib_root
-                        .clone()
-                        .or_else(|| ws_crate.bin_root.clone())
-                        .filter(|f| f != source_rel);
+                    return self.resolve_crate_subpath(
+                        source_rel,
+                        &ws_crate.src_dir,
+                        Some(ws_crate),
+                        &segs[1..],
+                        false,
+                    );
                 }
 
                 // In Rust 2018+, bare `use child::Item;` can only resolve a direct child
@@ -348,7 +352,7 @@ pub(super) fn discover_rust_workspace(
 ) -> RustWorkspaceInfo {
     let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
 
-    let root_manifest_path = manifest_path_for(root, "");
+    let root_manifest_path = root.join("Cargo.toml");
     if root_manifest_path.is_file() {
         candidate_dirs.insert(String::new());
         if let Some(raw) = read_bounded_text(&root_manifest_path, MAX_CONFIG_BYTES) {
@@ -362,7 +366,7 @@ pub(super) fn discover_rust_workspace(
     for rel in known_files.iter().filter(|r| r.ends_with(".rs")) {
         let mut cur = parent_posix(rel).to_string();
         while checked_dirs.insert(cur.clone()) {
-            if manifest_path_for(root, &cur).is_file() {
+            if root.join(join_posix(&cur, "Cargo.toml")).is_file() {
                 candidate_dirs.insert(cur.clone());
             }
             if cur.is_empty() {
@@ -374,8 +378,10 @@ pub(super) fn discover_rust_workspace(
 
     let mut info = RustWorkspaceInfo::default();
     for crate_dir in candidate_dirs {
-        let Some(raw) = read_bounded_text(&manifest_path_for(root, &crate_dir), MAX_CONFIG_BYTES)
-        else {
+        let Some(raw) = read_bounded_text(
+            &root.join(join_posix(&crate_dir, "Cargo.toml")),
+            MAX_CONFIG_BYTES,
+        ) else {
             continue;
         };
         let parsed = parse_cargo_toml_str(&raw);

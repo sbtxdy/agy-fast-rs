@@ -3,22 +3,27 @@
 use super::{ImportResolver, ResolvedImport, clean_specifier};
 use agyrs_core::paths::{join_posix, parent_posix};
 
+fn local_excluding_self(hit: String, source_rel: &str) -> ResolvedImport {
+    if hit == source_rel {
+        ResolvedImport::Local(Vec::new())
+    } else {
+        ResolvedImport::Local(vec![hit])
+    }
+}
+
 impl ImportResolver {
     fn probe_python_module(&self, base_dir: &str, segs: &[&str]) -> Option<String> {
         if segs.is_empty() {
-            for init_name in ["__init__.py", "__init__.pyi"] {
-                let init = join_posix(base_dir, init_name);
-                if let Some(hit) = self.lookup_known(&init) {
-                    return Some(hit);
-                }
-            }
-            return None;
+            return ["__init__.py", "__init__.pyi"]
+                .into_iter()
+                .find_map(|init_name| self.lookup_known(&join_posix(base_dir, init_name)));
         }
         for len in (1..=segs.len()).rev() {
             let sub = segs[..len].join("/");
             for suffix in [".py", ".pyi", "/__init__.py", "/__init__.pyi"] {
-                let cand = join_posix(base_dir, &format!("{sub}{suffix}"));
-                if let Some(hit) = self.lookup_known(&cand) {
+                if let Some(hit) =
+                    self.lookup_known(&join_posix(base_dir, &format!("{sub}{suffix}")))
+                {
                     return Some(hit);
                 }
             }
@@ -46,22 +51,15 @@ impl ImportResolver {
                 .split('.')
                 .filter(|s| !s.is_empty() && *s != "*")
                 .collect();
-            if let Some(hit) = self.probe_python_module(&dir, &segs) {
-                return if hit == source_rel {
-                    ResolvedImport::Local(Vec::new())
-                } else {
-                    ResolvedImport::Local(vec![hit])
-                };
-            }
             // Fallback for `from . import SYMBOL` where `SYMBOL` is defined in the package's `__init__.py`.
-            if !segs.is_empty()
-                && let Some(hit) = self.probe_python_module(&dir, &[])
-            {
-                return if hit == source_rel {
-                    ResolvedImport::Local(Vec::new())
+            if let Some(hit) = self.probe_python_module(&dir, &segs).or_else(|| {
+                if !segs.is_empty() {
+                    self.probe_python_module(&dir, &[])
                 } else {
-                    ResolvedImport::Local(vec![hit])
-                };
+                    None
+                }
+            }) {
+                return local_excluding_self(hit, source_rel);
             }
             return ResolvedImport::External(cleaned);
         }
@@ -73,19 +71,11 @@ impl ImportResolver {
         if segs.is_empty() {
             return ResolvedImport::External(cleaned);
         }
-        if let Some(hit) = self.probe_python_module("", &segs) {
-            return if hit == source_rel {
-                ResolvedImport::Local(Vec::new())
-            } else {
-                ResolvedImport::Local(vec![hit])
-            };
-        }
-        if let Some(hit) = self.probe_python_module("src", &segs) {
-            return if hit == source_rel {
-                ResolvedImport::Local(Vec::new())
-            } else {
-                ResolvedImport::Local(vec![hit])
-            };
+        if let Some(hit) = self
+            .probe_python_module("", &segs)
+            .or_else(|| self.probe_python_module("src", &segs))
+        {
+            return local_excluding_self(hit, source_rel);
         }
         // Normalize non-relative external Python imports (`typing.Optional`, `collections.defaultdict`)
         // to their top-level external package name so symbol-qualified specifiers stay clean.

@@ -1,11 +1,15 @@
 //! Budget-aware report rendering for `dep_graph`.
 
-use super::graph::{DepGraphView, DetectedCycle, bfs_layers};
+use super::graph::{
+    DepGraphView, DetectedCycle, bfs_layers, collect_deps_within_depth, collect_relevant_nodes,
+    detect_graph_cycles,
+};
 use super::{DepDirection, DepGraphOpts};
-use crate::workspace_io::{DualBudget, pack_lines_with_footer};
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use crate::workspace_io::{
+    DualBudget, append_omitted_footer, compact_display, pack_lines_with_footer,
+};
 use agyrs_core::paths::extract_common_base_dir;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 const MAX_REPORTED_CYCLES: usize = 20;
@@ -125,6 +129,16 @@ fn pack_comma_line<S: AsRef<str>>(
     out
 }
 
+fn comma_omitted_suffix(shown: usize, omitted: usize) -> String {
+    if omitted == 0 {
+        "\n".to_string()
+    } else if shown > 0 {
+        format!(", ... (+{omitted} more)\n")
+    } else {
+        format!("... (+{omitted} more)\n")
+    }
+}
+
 fn format_layer_line_budgeted(label: &str, layers: &[Vec<String>], budget: DualBudget) -> String {
     let total: usize = layers.iter().map(Vec::len).sum();
     if total == 0 {
@@ -161,12 +175,8 @@ fn format_layer_line_budgeted(label: &str, layers: &[Vec<String>], budget: DualB
             } else {
                 format!(" (+{deeper} transitive at d2..d{})\n", layers.len())
             }
-        } else if omitted_d1 > 0 && shown > 0 {
-            format!(", ... (+{omitted_d1} more)\n")
-        } else if omitted_d1 > 0 {
-            format!("... (+{omitted_d1} more)\n")
         } else {
-            "\n".to_string()
+            comma_omitted_suffix(shown, omitted_d1)
         }
     })
 }
@@ -184,16 +194,7 @@ fn format_external_line_budgeted(exts: Option<&BTreeSet<String>>, budget: DualBu
         format!("- External ({}): ", items.len()),
         &items,
         budget,
-        |shown| {
-            let omitted = items.len().saturating_sub(shown);
-            if omitted > 0 && shown > 0 {
-                format!(", ... (+{omitted} more)\n")
-            } else if omitted > 0 {
-                format!("... (+{omitted} more)\n")
-            } else {
-                "\n".to_string()
-            }
-        },
+        |shown| comma_omitted_suffix(shown, items.len().saturating_sub(shown)),
     )
 }
 
@@ -312,17 +313,6 @@ fn format_cycles_section(cycles: &[DetectedCycle], budget: DualBudget) -> String
     out
 }
 
-fn focus_display<'a>(
-    focus_files: &'a [String],
-    base_compact: Option<&'a (String, Vec<&'a str>)>,
-    idx: usize,
-) -> &'a str {
-    match base_compact {
-        Some((_, shorts)) => shorts[idx],
-        None => focus_files[idx].as_str(),
-    }
-}
-
 fn render_focus_nodes_full(
     focus_files: &[String],
     base_compact: Option<&(String, Vec<&str>)>,
@@ -338,7 +328,7 @@ fn render_focus_nodes_full(
     for (idx, focus) in focus_files.iter().enumerate() {
         out.push_str(&format_focus_node(
             focus,
-            focus_display(focus_files, base_compact, idx),
+            compact_display(focus, base_compact, idx),
             opts,
             graph,
             collapse_deep_hops,
@@ -368,7 +358,7 @@ fn pack_focus_nodes_section(
     let hint = omitted_focus_hint(opts);
     let mut shown = 0usize;
     for (idx, focus) in focus_files.iter().enumerate() {
-        let display_name = focus_display(focus_files, base_compact, idx);
+        let display_name = compact_display(focus, base_compact, idx);
         let rem_after = focus_files.len().saturating_sub(shown + 1);
         let footer = if rem_after > 0 {
             format!("\n... (+{rem_after} more focus files omitted; {hint})")
@@ -411,19 +401,48 @@ fn pack_focus_nodes_section(
 
     let omitted = focus_files.len().saturating_sub(shown);
     if omitted > 0 {
-        let full_footer = format!("\n... (+{omitted} more focus files omitted; {hint})");
-        let short_footer = format!("\n... (+{omitted} more focus files omitted)");
-        let rem = total_budget.sub(&out);
-        if rem.fits(&full_footer) {
-            out.push_str(&full_footer);
-        } else if rem.fits(&short_footer) {
-            out.push_str(&short_footer);
-        }
+        append_omitted_footer(
+            &mut out,
+            total_budget,
+            &format!("\n... (+{omitted} more focus files omitted; {hint})"),
+            &format!("\n... (+{omitted} more focus files omitted)"),
+        );
     }
     out
 }
 
-pub(super) fn format_dep_graph_output(
+pub(super) fn render_dep_graph(
+    opts: &DepGraphOpts,
+    focus_files: &[String],
+    focus_set: &HashSet<String>,
+    focus_truncated: bool,
+    scan_truncated: bool,
+    graph: DepGraphView<'_>,
+) -> String {
+    let cycles = if opts.detect_cycles {
+        let relevant_nodes = collect_relevant_nodes(focus_files, opts.direction, graph);
+        let deps_within_depth =
+            collect_deps_within_depth(focus_files, opts.direction, opts.depth, graph);
+        detect_graph_cycles(
+            graph.cycle_forward_edges,
+            focus_set,
+            &relevant_nodes,
+            &deps_within_depth,
+        )
+    } else {
+        Vec::new()
+    };
+    format_dep_graph_output(
+        opts,
+        focus_files,
+        focus_truncated,
+        scan_truncated,
+        graph,
+        &cycles,
+    )
+}
+
+fn format_dep_graph_output(
     opts: &DepGraphOpts,
     focus_files: &[String],
     focus_truncated: bool,
@@ -460,48 +479,17 @@ pub(super) fn format_dep_graph_output(
 
     let focus_refs: Vec<&str> = focus_files.iter().map(String::as_str).collect();
     let base_compact = extract_common_base_dir(&focus_refs);
-    let sep = "\n\n";
-
     let full_focus =
         render_focus_nodes_full(focus_files, base_compact.as_ref(), opts, graph, false);
     let full_cycles = opts
         .detect_cycles
         .then(|| format_cycles_section(cycles, DualBudget::new(usize::MAX, usize::MAX)));
-    let full_combined = match full_cycles.as_deref() {
-        Some(cs) => format!("{header}{sep}{full_focus}{sep}{cs}"),
-        None => format!("{header}{sep}{full_focus}"),
-    };
-    if total_budget.fits(&full_combined) {
-        return full_combined;
-    }
 
-    let avail = total_budget.sub(&header).sub(sep);
-    let cycles_section = opts.detect_cycles.then(|| {
-        if cycles.is_empty() {
-            "Cycles: none".to_string()
-        } else {
-            format_cycles_section(
-                cycles,
-                avail.secondary_slice(30, 200, &full_focus, sep.len()),
-            )
-        }
-    });
-
-    let focus_budget = match cycles_section.as_deref() {
-        Some(cs) => avail.sub(cs).sub(sep),
-        None => avail,
-    };
-    let focus_section = pack_focus_nodes_section(
-        focus_files,
-        base_compact.as_ref(),
-        opts,
-        graph,
-        focus_budget,
-    );
-
-    let combined = match cycles_section {
-        Some(cs) => format!("{header}{sep}{focus_section}{sep}{cs}"),
-        None => format!("{header}{sep}{focus_section}"),
-    };
-    enforce_char_and_byte_budget(&combined, opts.max_chars, opts.max_bytes)
+    total_budget.render_two_section(
+        &header,
+        &full_focus,
+        full_cycles.as_deref().map(|s| (s, 30, 200)),
+        |budget| format_cycles_section(cycles, budget),
+        |budget| pack_focus_nodes_section(focus_files, base_compact.as_ref(), opts, graph, budget),
+    )
 }

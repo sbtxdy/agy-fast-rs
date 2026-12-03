@@ -1,18 +1,25 @@
 //! Shared bounded workspace walker, file reader, budget helpers, and path validation for `agyrs-analyze`.
 
-use agyrs_core::ToolOutput;
-use agyrs_core::args::with_validation_example;
+use agyrs_core::args::{
+    HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
+    with_validation_example,
+};
+use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_bounded};
+use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, is_windows_drive_relative_path,
     is_windows_reserved_device_path, join_posix, parent_posix, rel_posix_under,
     resolve_checked_path, validate_existing_dir,
 };
+use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use ignore::{WalkBuilder, WalkState};
+use parking_lot::Mutex;
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_WALK_DEPTH: usize = 32;
 
@@ -77,6 +84,41 @@ impl DualBudget {
                 .min(self.bytes),
         }
     }
+
+    /// Renders a two-section (`header` + primary + optional secondary) report, fitting in full
+    /// first and otherwise slicing the secondary budget before packing the primary section.
+    pub(crate) fn render_two_section(
+        self,
+        header: &str,
+        primary_full: &str,
+        secondary: Option<(&str, usize, usize)>,
+        render_secondary: impl FnOnce(Self) -> String,
+        render_primary: impl FnOnce(Self) -> String,
+    ) -> String {
+        let sep = "\n\n";
+        let full = match secondary {
+            Some((sec, _, _)) => format!("{header}{sep}{primary_full}{sep}{sec}"),
+            None => format!("{header}{sep}{primary_full}"),
+        };
+        if self.fits(&full) {
+            return full;
+        }
+
+        let avail = self.sub(header).sub(sep);
+        let sec_rendered = secondary.map(|(_, pct, floor)| {
+            render_secondary(avail.secondary_slice(pct, floor, primary_full, sep.len()))
+        });
+        let primary_budget = match sec_rendered.as_deref() {
+            Some(sec) => avail.sub(sec).sub(sep),
+            None => avail,
+        };
+        let primary = render_primary(primary_budget);
+        let combined = match sec_rendered {
+            Some(sec) => format!("{header}{sep}{primary}{sep}{sec}"),
+            None => format!("{header}{sep}{primary}"),
+        };
+        enforce_char_and_byte_budget(&combined, self.chars, self.bytes)
+    }
 }
 
 /// Reads a regular text file bounded by `max_bytes` using auto encoding detection.
@@ -85,6 +127,84 @@ pub(crate) fn read_bounded_text(path: &Path, max_bytes: u64) -> Option<String> {
         Ok(BoundedTextRead::Ok(d)) => Some(d.raw_content),
         _ => None,
     }
+}
+
+pub(crate) fn push_unique_str(vec: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+pub(crate) fn is_posix_path_in_dir(path: &str, dir: &str) -> bool {
+    dir.is_empty()
+        || path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn compact_display<'a>(
+    full: &'a str,
+    base_compact: Option<&(String, Vec<&'a str>)>,
+    idx: usize,
+) -> &'a str {
+    match base_compact {
+        Some((_, shorts)) => shorts[idx],
+        None => full,
+    }
+}
+
+pub(crate) fn append_omitted_footer(
+    out: &mut String,
+    budget: DualBudget,
+    full_footer: &str,
+    short_footer: &str,
+) {
+    let rem = budget.sub(out);
+    if rem.fits(full_footer) {
+        out.push_str(full_footer);
+    } else if rem.fits(short_footer) {
+        out.push_str(short_footer);
+    }
+}
+
+pub(crate) fn reject_unknown_keys(
+    obj: &Map<String, Value>,
+    allowed_keys: &[&'static str],
+    tool_name: &str,
+) -> Result<(), ToolOutput> {
+    let unknown = collect_unknown_key_errors(obj, allowed_keys, HOST_TOP_LEVEL_EXTRA_KEYS, &[], "");
+    if !unknown.is_empty() {
+        return Err(ToolOutput::err(format_unknown_keys_error(
+            tool_name, &unknown,
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_analyze_budget(
+    config: &ToolRuntimeConfig,
+    requested_max_chars: Option<usize>,
+) -> (DualBudget, Instant) {
+    let max_bytes = config.inline_max_bytes.max(1);
+    let (min_chars, default_chars) =
+        compute_default_max_chars(max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
+    let max_chars = requested_max_chars.map_or(default_chars, |v| v.clamp(min_chars, max_bytes));
+    let deadline = Instant::now() + Duration::from_secs(config.call_timeout_secs.clamp(5, 300));
+    (DualBudget::new(max_chars, max_bytes), deadline)
+}
+
+pub(crate) fn resolve_canonical_paths(
+    raw_paths: &[String],
+    base_cwd: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        out.push(canonicalize_best_effort(&resolve_checked_path(
+            raw, base_cwd,
+        )?));
+    }
+    Ok(out)
 }
 
 /// Formats up to `limit` items joined by `", "` with an optional ` (+N more)` suffix.
@@ -223,11 +343,7 @@ where
         impl Drop for LocalFlush {
             fn drop(&mut self) {
                 if !self.local.is_empty() {
-                    let mut guard = self
-                        .batches
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.push(std::mem::take(&mut self.local));
+                    self.batches.lock().push(std::mem::take(&mut self.local));
                 }
             }
         }
@@ -265,9 +381,7 @@ where
         })
     });
 
-    let batches = collected_batches
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let batches = collected_batches.lock();
     let total_len: usize = batches.iter().map(Vec::len).sum();
     result.files.reserve(total_len);
     for batch in batches.iter() {

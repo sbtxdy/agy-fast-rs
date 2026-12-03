@@ -1,27 +1,30 @@
 //! Constructor and inheritance caller matching (`Type::new`, `Self::new`, `super(...)`).
 
-use super::callers::{CallerMatchKind, CallerTarget, is_valid_ident_chars, overlaps_noise};
+use super::callers::{
+    CallerMatchKind, CallerTarget, has_ident_boundary_before, is_ident_char, is_valid_ident_chars,
+    overlaps_noise,
+};
 use agyrs_core::OutlineSymbol;
-use agyrs_core::lang::FileLang;
+use agyrs_core::lang::{DepLangFamily, FileLang};
 use regex::Regex;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
-pub(super) struct SecondaryCtorRegexes {
+struct SecondaryCtorRegexes {
     rust_self_new: Regex,
     js_super: Regex,
     py_super_init: Regex,
 }
 
-impl SecondaryCtorRegexes {
-    pub(super) fn compile() -> Self {
-        Self {
-            rust_self_new: Regex::new(r"\bSelf\s*::\s*new(?:\s*::\s*<[^()\n]*?>)?\s*\(")
-                .expect("valid regex"),
-            js_super: Regex::new(r"\bsuper\s*\(").expect("valid regex"),
-            py_super_init: Regex::new(r"\bsuper\s*\([^)\n]*\)\s*\.\s*__init__\s*\(")
-                .expect("valid regex"),
-        }
-    }
+fn secondary_ctor_regexes() -> &'static SecondaryCtorRegexes {
+    static REGEXES: OnceLock<SecondaryCtorRegexes> = OnceLock::new();
+    REGEXES.get_or_init(|| SecondaryCtorRegexes {
+        rust_self_new: Regex::new(r"\bSelf\s*::\s*new(?:\s*::\s*<[^()\n]*?>)?\s*\(")
+            .expect("valid regex"),
+        js_super: Regex::new(r"\bsuper\s*\(").expect("valid regex"),
+        py_super_init: Regex::new(r"\bsuper\s*\([^)\n]*\)\s*\.\s*__init__\s*\(")
+            .expect("valid regex"),
+    })
 }
 
 pub(super) struct SecondaryScanInput<'a> {
@@ -32,16 +35,7 @@ pub(super) struct SecondaryScanInput<'a> {
 }
 
 pub(super) fn is_js_ts_lang(lang: Option<FileLang>) -> bool {
-    matches!(
-        lang,
-        Some(
-            FileLang::TypeScript
-                | FileLang::Tsx
-                | FileLang::JavaScript
-                | FileLang::Vue
-                | FileLang::Svelte
-        )
-    )
+    lang.and_then(FileLang::dep_family) == Some(DepLangFamily::JsTs)
 }
 
 pub(super) fn extract_type_ident(raw: &str) -> Option<String> {
@@ -56,7 +50,7 @@ pub(super) fn extract_type_ident(raw: &str) -> Option<String> {
         .unwrap_or(without_generics);
     let last_seg = last_seg.rsplit('.').next().unwrap_or(last_seg);
     let last_seg = last_seg.split_whitespace().next_back().unwrap_or(last_seg);
-    let cleaned = last_seg.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+    let cleaned = last_seg.trim_matches(|c: char| !is_ident_char(c));
     if cleaned.chars().count() < 2 || !is_valid_ident_chars(cleaned) {
         return None;
     }
@@ -151,43 +145,41 @@ pub(super) fn is_target_lang_compatible(
     }
 }
 
+fn secondary_ctor_eligible(
+    kind: &CallerMatchKind,
+    raw_content: &str,
+    file_lang: Option<FileLang>,
+) -> bool {
+    let (owner, kw) = match kind {
+        CallerMatchKind::RustNew { type_name } => (type_name.as_str(), "Self"),
+        CallerMatchKind::NewConstructor { class_name }
+        | CallerMatchKind::PythonInit { class_name } => (class_name.as_str(), "super"),
+        CallerMatchKind::BareIdent => return false,
+    };
+    is_target_lang_compatible(kind, file_lang)
+        && raw_content.contains(owner)
+        && raw_content.contains(kw)
+}
+
 pub(super) fn file_may_have_secondary_ctor_caller(
     raw_content: &str,
     file_lang: Option<FileLang>,
     targets: &[CallerTarget],
     special_targets: &[(usize, Regex)],
 ) -> bool {
-    special_targets.iter().any(|&(idx, _)| {
-        let target = &targets[idx];
-        match &target.match_kind {
-            CallerMatchKind::RustNew { type_name } => {
-                file_lang == Some(FileLang::Rust)
-                    && raw_content.contains(type_name.as_str())
-                    && raw_content.contains("Self")
-            }
-            CallerMatchKind::NewConstructor { class_name } => {
-                is_js_ts_lang(file_lang)
-                    && raw_content.contains(class_name.as_str())
-                    && raw_content.contains("super")
-            }
-            CallerMatchKind::PythonInit { class_name } => {
-                file_lang == Some(FileLang::Python)
-                    && raw_content.contains(class_name.as_str())
-                    && raw_content.contains("super")
-            }
-            CallerMatchKind::BareIdent => false,
-        }
-    })
+    special_targets
+        .iter()
+        .any(|&(idx, _)| secondary_ctor_eligible(&targets[idx].match_kind, raw_content, file_lang))
 }
 
 pub(super) fn scan_secondary_ctor_callers(
     input: &SecondaryScanInput<'_>,
     targets: &[CallerTarget],
     special_targets: &[(usize, Regex)],
-    regexes: &SecondaryCtorRegexes,
     file_symbols: &[OutlineSymbol],
     mut on_hit: impl FnMut(usize, usize, &str),
 ) {
+    let regexes = secondary_ctor_regexes();
     let mut impl_syms = Vec::new();
     let mut class_syms = Vec::new();
     if input.file_lang == Some(FileLang::Rust) {
@@ -198,12 +190,11 @@ pub(super) fn scan_secondary_ctor_callers(
 
     for &(target_idx, _) in special_targets {
         let target = &targets[target_idx];
+        if !secondary_ctor_eligible(&target.match_kind, input.raw_content, input.file_lang) {
+            continue;
+        }
         match &target.match_kind {
-            CallerMatchKind::RustNew { type_name }
-                if input.file_lang == Some(FileLang::Rust)
-                    && input.raw_content.contains(type_name.as_str())
-                    && input.raw_content.contains("Self") =>
-            {
+            CallerMatchKind::RustNew { type_name } => {
                 for sym in &impl_syms {
                     if extract_type_ident(&sym.name).as_deref() != Some(type_name.as_str()) {
                         continue;
@@ -217,11 +208,7 @@ pub(super) fn scan_secondary_ctor_callers(
                     );
                 }
             }
-            CallerMatchKind::NewConstructor { class_name }
-                if is_js_ts_lang(input.file_lang)
-                    && input.raw_content.contains(class_name.as_str())
-                    && input.raw_content.contains("super") =>
-            {
+            CallerMatchKind::NewConstructor { class_name } => {
                 for sym in &class_syms {
                     let header =
                         join_header_until(input.lines, sym.start_line.max(1), sym.end_line, '{');
@@ -230,11 +217,7 @@ pub(super) fn scan_secondary_ctor_callers(
                     }
                 }
             }
-            CallerMatchKind::PythonInit { class_name }
-                if input.file_lang == Some(FileLang::Python)
-                    && input.raw_content.contains(class_name.as_str())
-                    && input.raw_content.contains("super") =>
-            {
+            CallerMatchKind::PythonInit { class_name } => {
                 for sym in &class_syms {
                     let header =
                         join_header_until(input.lines, sym.start_line.max(1), sym.end_line, ':');
@@ -249,7 +232,7 @@ pub(super) fn scan_secondary_ctor_callers(
                     }
                 }
             }
-            _ => {}
+            CallerMatchKind::BareIdent => {}
         }
     }
 }
@@ -315,11 +298,7 @@ fn join_header_until(lines: &[&str], start_line: usize, end_line: usize, stop_ch
 fn js_header_extends_class(header: &str, class_name: &str) -> bool {
     let mut search = header;
     while let Some(pos) = search.find("extends") {
-        let before_ok = pos == 0
-            || !search[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let before_ok = has_ident_boundary_before(&search[..pos]);
         let rest = &search[pos + "extends".len()..];
         let after_ok = rest.chars().next().is_some_and(char::is_whitespace);
         if before_ok && after_ok {

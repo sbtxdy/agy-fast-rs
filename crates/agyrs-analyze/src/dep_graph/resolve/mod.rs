@@ -137,11 +137,13 @@ impl WildcardPattern {
             template.to_string()
         }
     }
-}
 
-pub(super) fn push_unique_str(vec: &mut Vec<String>, item: String) {
-    if !item.is_empty() && !vec.iter().any(|existing| existing == &item) {
-        vec.push(item);
+    pub(super) fn prefix_specificity_key(&self) -> (bool, std::cmp::Reverse<usize>, &str) {
+        (
+            self.has_wildcard,
+            std::cmp::Reverse(self.prefix.len()),
+            self.prefix.as_str(),
+        )
     }
 }
 

@@ -62,55 +62,34 @@ fn unquote_git_path(raw: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'\\' | b'"' => {
-                    out.push(bytes[i + 1]);
-                    i += 2;
-                }
-                b't' => {
-                    out.push(b'\t');
-                    i += 2;
-                }
-                b'n' => {
-                    out.push(b'\n');
-                    i += 2;
-                }
-                b'r' => {
-                    out.push(b'\r');
-                    i += 2;
-                }
-                b'a' => {
-                    out.push(0x07);
-                    i += 2;
-                }
-                b'b' => {
-                    out.push(0x08);
-                    i += 2;
-                }
-                b'f' => {
-                    out.push(0x0c);
-                    i += 2;
-                }
-                b'v' => {
-                    out.push(0x0b);
-                    i += 2;
-                }
-                d0 @ b'0'..=b'7'
-                    if i + 3 < bytes.len()
-                        && matches!(bytes[i + 2], b'0'..=b'7')
-                        && matches!(bytes[i + 3], b'0'..=b'7') =>
-                {
-                    let val = ((d0 - b'0') as u16) * 64
-                        + ((bytes[i + 2] - b'0') as u16) * 8
-                        + ((bytes[i + 3] - b'0') as u16);
-                    out.push((val & 0xFF) as u8);
-                    i += 4;
-                }
-                other => {
-                    out.push(b'\\');
-                    out.push(other);
-                    i += 2;
-                }
+            let next = bytes[i + 1];
+            if let Some(unescaped) = match next {
+                b'\\' | b'"' => Some(next),
+                b't' => Some(b'\t'),
+                b'n' => Some(b'\n'),
+                b'r' => Some(b'\r'),
+                b'a' => Some(0x07),
+                b'b' => Some(0x08),
+                b'f' => Some(0x0c),
+                b'v' => Some(0x0b),
+                _ => None,
+            } {
+                out.push(unescaped);
+                i += 2;
+            } else if matches!(next, b'0'..=b'7')
+                && i + 3 < bytes.len()
+                && matches!(bytes[i + 2], b'0'..=b'7')
+                && matches!(bytes[i + 3], b'0'..=b'7')
+            {
+                let val = ((next - b'0') as u16) * 64
+                    + ((bytes[i + 2] - b'0') as u16) * 8
+                    + ((bytes[i + 3] - b'0') as u16);
+                out.push((val & 0xFF) as u8);
+                i += 4;
+            } else {
+                out.push(b'\\');
+                out.push(next);
+                i += 2;
             }
         } else {
             out.push(bytes[i]);

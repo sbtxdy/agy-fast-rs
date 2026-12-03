@@ -3,8 +3,8 @@
 use super::resolve::{ImportResolver, ResolvedImport};
 use super::{DepDirection, DepGraphOpts, MAX_SCAN_FILES};
 use crate::workspace_io::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
-use agyrs_core::AstAnalyzer;
 use agyrs_core::paths::parent_posix;
+use agyrs_core::{AstAnalyzer, ImportedModule};
 use rayon::prelude::*;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -14,12 +14,17 @@ use std::time::Instant;
 const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEEDS_PER_SCC: usize = 5;
 
+#[derive(Default)]
+pub(super) struct ResolvedFileEdges {
+    pub locals: BTreeSet<String>,
+    /// Local edges excluding structural Rust `mod` parent-to-child declarations, used for cycle detection.
+    pub cycle_locals: BTreeSet<String>,
+    pub externals: BTreeSet<String>,
+}
+
 struct ExtractedFileEdges {
     rel_path: String,
-    locals: BTreeSet<String>,
-    /// Local edges excluding structural Rust `mod` parent-to-child declarations, used for cycle detection.
-    cycle_locals: BTreeSet<String>,
-    externals: BTreeSet<String>,
+    edges: ResolvedFileEdges,
 }
 
 pub(super) struct BuiltDependencyGraph {
@@ -57,6 +62,33 @@ pub(super) struct DetectedCycle {
     pub touches_focus: bool,
 }
 
+pub(super) fn resolve_imports_to_edges(
+    rel_path: &str,
+    imports: &[ImportedModule],
+    resolver: &ImportResolver,
+    collect_external: bool,
+) -> ResolvedFileEdges {
+    let mut out = ResolvedFileEdges::default();
+    for imp in imports {
+        let counts_for_cycle = imp.kind != "mod";
+        match resolver.resolve(rel_path, imp) {
+            ResolvedImport::Local(targets) => {
+                for t in targets {
+                    if counts_for_cycle {
+                        out.cycle_locals.insert(t.clone());
+                    }
+                    out.locals.insert(t);
+                }
+            }
+            ResolvedImport::External(ext) if collect_external && !ext.is_empty() => {
+                out.externals.insert(ext);
+            }
+            ResolvedImport::External(_) => {}
+        }
+    }
+    out
+}
+
 fn extract_edges_for_file(
     rel_path: &str,
     abs_path: &Path,
@@ -64,36 +96,17 @@ fn extract_edges_for_file(
     resolver: &ImportResolver,
     collect_external: bool,
 ) -> ExtractedFileEdges {
-    let mut locals = BTreeSet::new();
-    let mut cycle_locals = BTreeSet::new();
-    let mut externals = BTreeSet::new();
-
-    if let Some(raw_content) = read_bounded_text(abs_path, MAX_SOURCE_FILE_BYTES) {
-        let normalized = agyrs_core::encoding::normalize_crlf_cow(&raw_content);
-        for imp in &ast_analyzer.extract_imports(abs_path, &normalized) {
-            let counts_for_cycle = imp.kind != "mod";
-            match resolver.resolve(rel_path, imp) {
-                ResolvedImport::Local(targets) => {
-                    for t in targets {
-                        if counts_for_cycle {
-                            cycle_locals.insert(t.clone());
-                        }
-                        locals.insert(t);
-                    }
-                }
-                ResolvedImport::External(ext) if collect_external && !ext.is_empty() => {
-                    externals.insert(ext);
-                }
-                ResolvedImport::External(_) => {}
-            }
-        }
-    }
+    let edges = read_bounded_text(abs_path, MAX_SOURCE_FILE_BYTES)
+        .map(|raw_content| {
+            let normalized = agyrs_core::encoding::normalize_crlf_cow(&raw_content);
+            let imports = ast_analyzer.extract_imports(abs_path, &normalized);
+            resolve_imports_to_edges(rel_path, &imports, resolver, collect_external)
+        })
+        .unwrap_or_default();
 
     ExtractedFileEdges {
         rel_path: rel_path.to_string(),
-        locals,
-        cycle_locals,
-        externals,
+        edges,
     }
 }
 
@@ -188,19 +201,19 @@ pub(super) fn build_dependency_graph(
 
             let mut next_frontier = Vec::new();
             for item in extracted {
-                for dst in &item.locals {
+                for dst in &item.edges.locals {
                     if !parsed.contains(dst) {
                         next_frontier.push(dst.clone());
                     }
                 }
-                if opts.include_external && !item.externals.is_empty() {
-                    external_edges.insert(item.rel_path.clone(), item.externals);
+                if opts.include_external && !item.edges.externals.is_empty() {
+                    external_edges.insert(item.rel_path.clone(), item.edges.externals);
                 }
-                if opts.detect_cycles && !item.cycle_locals.is_empty() {
-                    cycle_forward_edges.insert(item.rel_path.clone(), item.cycle_locals);
+                if opts.detect_cycles && !item.edges.cycle_locals.is_empty() {
+                    cycle_forward_edges.insert(item.rel_path.clone(), item.edges.cycle_locals);
                 }
-                if !item.locals.is_empty() {
-                    forward_edges.insert(item.rel_path, item.locals);
+                if !item.edges.locals.is_empty() {
+                    forward_edges.insert(item.rel_path, item.edges.locals);
                 }
             }
             frontier = next_frontier;
@@ -228,20 +241,20 @@ pub(super) fn build_dependency_graph(
         scanned_files = extracted.len();
 
         for item in extracted {
-            if opts.include_external && !item.externals.is_empty() {
-                external_edges.insert(item.rel_path.clone(), item.externals);
+            if opts.include_external && !item.edges.externals.is_empty() {
+                external_edges.insert(item.rel_path.clone(), item.edges.externals);
             }
-            for dst in &item.locals {
+            for dst in &item.edges.locals {
                 reverse_edges
                     .entry(dst.clone())
                     .or_default()
                     .insert(item.rel_path.clone());
             }
-            if !item.cycle_locals.is_empty() {
-                cycle_forward_edges.insert(item.rel_path.clone(), item.cycle_locals);
+            if !item.edges.cycle_locals.is_empty() {
+                cycle_forward_edges.insert(item.rel_path.clone(), item.edges.cycle_locals);
             }
-            if !item.locals.is_empty() {
-                forward_edges.insert(item.rel_path, item.locals);
+            if !item.edges.locals.is_empty() {
+                forward_edges.insert(item.rel_path, item.edges.locals);
             }
         }
     }
