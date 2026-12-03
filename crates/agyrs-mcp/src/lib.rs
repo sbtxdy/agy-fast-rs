@@ -11,7 +11,7 @@ pub mod tools;
 
 use crate::cli::{
     CliOutcome, is_cli_subcommand, root_help_text, run_cli_subcommand, run_schema_cli, split_flag,
-    subcommand_help_text,
+    subcommand_help_text, try_run_cli_subcommand_sync,
 };
 use crate::protocol::{McpServer, serve_stdio};
 #[cfg(test)]
@@ -187,6 +187,9 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                 std::process::exit(0);
             }
             sub if is_cli_subcommand(sub) => {
+                if let Some(outcome) = try_run_cli_subcommand_sync(sub, &args[1..]) {
+                    emit_cli_outcome_sync(outcome);
+                }
                 let rt = build_cli_runtime();
                 let outcome = rt.block_on(run_cli_subcommand(sub, &args[1..], None));
                 emit_cli_outcome_sync(outcome);
@@ -341,6 +344,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
         );
         let server = Arc::new(
             McpServer::new(registered)
+                .with_workspace_root_sync(true)
                 .with_plugin_root(plugin_root.clone())
                 .with_default_root(workspace_dir),
         );

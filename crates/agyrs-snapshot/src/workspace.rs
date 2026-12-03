@@ -1,9 +1,9 @@
 //! SessionStart workspace resolution with strict safety guards.
 
 use agyrs_core::paths::{
-    canonicalize_best_effort, file_uri_to_path, get_home_dir, is_filesystem_root, is_full_abs_path,
-    is_installed_plugin_path, is_same_dir, is_windows_drive_relative_path, normalize_lexical,
-    normalize_msys_path, rel_posix_under,
+    canonicalize_best_effort, file_uri_to_path, get_home_dir, is_full_abs_path,
+    is_installed_plugin_path, is_windows_drive_relative_path, normalize_lexical,
+    normalize_msys_path, rel_posix_under, to_posix_path,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -71,18 +71,34 @@ fn collect_env_plugin_roots() -> Vec<PathBuf> {
     roots
 }
 
+struct ValidatedDir {
+    path: PathBuf,
+    canon: PathBuf,
+}
+
+fn canon_paths_same_dir(canon_a: &Path, canon_b: &Path) -> bool {
+    let sa = to_posix_path(&canon_a.to_string_lossy());
+    let sb = to_posix_path(&canon_b.to_string_lossy());
+    let sa = sa.trim_end_matches('/');
+    let sb = sb.trim_end_matches('/');
+    if cfg!(any(windows, target_os = "macos")) {
+        sa.eq_ignore_ascii_case(sb)
+    } else {
+        sa == sb
+    }
+}
+
 fn is_plugin_install_dir(
     candidate: &Path,
     canon_candidate: &Path,
-    env_plugin_roots: &[PathBuf],
+    env_plugin_roots: &[(&Path, PathBuf)],
 ) -> bool {
     if is_installed_plugin_path(candidate) || is_installed_plugin_path(canon_candidate) {
         return true;
     }
 
-    for env_root in env_plugin_roots {
-        let canon_env_root = canonicalize_best_effort(env_root);
-        let matches_canon = rel_posix_under(&canon_env_root, canon_candidate).is_some();
+    for (env_root, canon_env_root) in env_plugin_roots {
+        let matches_canon = rel_posix_under(canon_env_root, canon_candidate).is_some();
         let matches_resolved = rel_posix_under(env_root, candidate).is_some();
         if !matches_canon && !matches_resolved {
             continue;
@@ -98,32 +114,32 @@ fn is_plugin_install_dir(
     false
 }
 
-/// Returns true if `dir` is a filesystem root, home directory,
-/// or installed plugin directory and must be skipped/rejected for SessionStart snapshots.
-fn is_unsafe_workspace_dir(
-    dir: &Path,
-    home_dir: Option<&Path>,
-    env_plugin_roots: &[PathBuf],
-) -> bool {
-    if is_filesystem_root(dir) {
-        return true;
-    }
-
-    if let Some(home) = home_dir
-        && is_same_dir(dir, home)
+/// Validates `dir` once (single `canonicalize_best_effort` per candidate) and rejects filesystem
+/// roots, the user home directory, and installed plugin directories.
+fn validate_safe_workspace_dir(
+    dir: PathBuf,
+    canon_home: Option<&Path>,
+    env_plugin_roots: &[(&Path, PathBuf)],
+) -> Option<ValidatedDir> {
+    let canon = canonicalize_best_effort(&dir);
+    canon.parent()?;
+    if let Some(home) = canon_home
+        && canon_paths_same_dir(&canon, home)
     {
-        return true;
+        return None;
     }
-
-    let canon = canonicalize_best_effort(dir);
-    is_plugin_install_dir(dir, &canon, env_plugin_roots)
+    if is_plugin_install_dir(&dir, &canon, env_plugin_roots) {
+        return None;
+    }
+    Some(ValidatedDir { path: dir, canon })
 }
 
 fn collect_explicit_roots(
     payload: &Map<String, Value>,
     home_dir: Option<&Path>,
-    env_plugin_roots: &[PathBuf],
-) -> Vec<PathBuf> {
+    canon_home: Option<&Path>,
+    env_plugin_roots: &[(&Path, PathBuf)],
+) -> Vec<ValidatedDir> {
     const ROOT_KEYS: &[&str] = &[
         "workspacePaths",
         "workspace_paths",
@@ -141,9 +157,10 @@ fn collect_explicit_roots(
                 continue;
             };
             if let Some(dir) = normalize_existing_workspace_dir(raw, home_dir)
-                && !is_unsafe_workspace_dir(&dir, home_dir, env_plugin_roots)
+                && let Some(validated) =
+                    validate_safe_workspace_dir(dir, canon_home, env_plugin_roots)
             {
-                roots.push(dir);
+                roots.push(validated);
             }
         }
     }
@@ -155,28 +172,34 @@ fn resolve_session_workspace_with(
     home_dir: Option<&Path>,
     env_plugin_roots: &[PathBuf],
 ) -> Option<PathBuf> {
-    let safe_explicit_roots = collect_explicit_roots(payload, home_dir, env_plugin_roots);
+    let canon_home = home_dir.map(canonicalize_best_effort);
+    let canon_env_roots: Vec<(&Path, PathBuf)> = env_plugin_roots
+        .iter()
+        .map(|root| (root.as_path(), canonicalize_best_effort(root)))
+        .collect();
+
+    let safe_explicit_roots =
+        collect_explicit_roots(payload, home_dir, canon_home.as_deref(), &canon_env_roots);
 
     let valid_cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .and_then(|raw| normalize_existing_workspace_dir(raw, home_dir))
-        .filter(|dir| !is_unsafe_workspace_dir(dir, home_dir, env_plugin_roots));
+        .and_then(|dir| validate_safe_workspace_dir(dir, canon_home.as_deref(), &canon_env_roots));
 
     if let Some(primary) = safe_explicit_roots.first() {
         if let Some(cwd_dir) = valid_cwd {
-            let canon_cwd = canonicalize_best_effort(&cwd_dir);
             let cwd_in_explicit = safe_explicit_roots
                 .iter()
-                .any(|root| rel_posix_under(&canonicalize_best_effort(root), &canon_cwd).is_some());
+                .any(|root| rel_posix_under(&root.canon, &cwd_dir.canon).is_some());
             if cwd_in_explicit {
-                return Some(cwd_dir);
+                return Some(cwd_dir.path);
             }
         }
-        return Some(primary.clone());
+        return Some(primary.path.clone());
     }
 
-    valid_cwd
+    valid_cwd.map(|v| v.path)
 }
 
 /// Resolves the target workspace directory from a parsed SessionStart hook payload.

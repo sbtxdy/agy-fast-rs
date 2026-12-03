@@ -30,8 +30,8 @@ struct ParsedGitStatus {
     status_lines: Vec<String>,
 }
 
-fn find_git_entry(workspace_dir: &Path) -> Option<PathBuf> {
-    find_git_root(&normalize_lexical(workspace_dir)).map(|root| root.join(".git"))
+fn find_git_entry_normalized(norm_ws: &Path) -> Option<PathBuf> {
+    find_git_root(norm_ws).map(|root| root.join(".git"))
 }
 
 fn read_branch_from_git_entry(git_entry: &Path) -> Option<String> {
@@ -52,13 +52,16 @@ fn read_branch_from_git_entry(git_entry: &Path) -> Option<String> {
     Some("HEAD".to_string())
 }
 
-fn resolve_nested_repo_info(workspace_dir: &Path, git_entry: &Path) -> (usize, String, PathBuf) {
-    let norm_ws = normalize_lexical(workspace_dir);
-    if git_entry.parent() == Some(norm_ws.as_path()) {
+fn resolve_nested_repo_info(
+    workspace_dir: &Path,
+    norm_ws: &Path,
+    git_entry: &Path,
+) -> (usize, String, PathBuf) {
+    if git_entry.parent() == Some(norm_ws) {
         return (0, String::new(), git_entry.to_path_buf());
     }
     let real_ws = canonicalize_best_effort(workspace_dir);
-    let Some(real_entry) = find_git_entry(&real_ws) else {
+    let Some(real_entry) = find_git_entry_normalized(&real_ws) else {
         return (0, String::new(), git_entry.to_path_buf());
     };
     let Some(repo_root) = real_entry.parent() else {
@@ -459,8 +462,10 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
     let (nesting_depth, workspace_rel_prefix, effective_git_entry) = if has_explicit_git_env {
         (0usize, String::new(), None)
     } else {
-        let git_entry = find_git_entry(workspace_dir)?;
-        let (depth, ws_prefix, effective) = resolve_nested_repo_info(workspace_dir, &git_entry);
+        let norm_ws = normalize_lexical(workspace_dir);
+        let git_entry = find_git_entry_normalized(&norm_ws)?;
+        let (depth, ws_prefix, effective) =
+            resolve_nested_repo_info(workspace_dir, &norm_ws, &git_entry);
         (depth, ws_prefix, Some(effective))
     };
     let is_nested = nesting_depth > 0;

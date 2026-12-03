@@ -347,6 +347,18 @@ impl WorkspaceEngine {
         Some(repo)
     }
 
+    /// Returns sorted canonical roots of all currently tracked, non-removed repositories.
+    pub fn tracked_roots(&self) -> Vec<PathBuf> {
+        let repos = self.registry.repos.read();
+        let mut roots: Vec<PathBuf> = repos
+            .iter()
+            .filter(|(_, handle)| !handle.is_root_removed())
+            .map(|(root, _)| root.clone())
+            .collect();
+        roots.sort();
+        roots
+    }
+
     fn find_tracked_ancestor(&self, canon: &Path) -> Option<Arc<RepoHandle>> {
         let repos = self.registry.repos.read();
         repos

@@ -1,6 +1,7 @@
 //! Profile selection, dispatch ownership and CLI/schema metadata for one host.
 use agyrs_core::limits::resolve_inline_max_bytes;
 use agyrs_mcp::cli::CliOutcome;
+use agyrs_mcp::protocol::CodeTools;
 use agyrs_mcp::tools::{TOOL_SPECS, ToolSpec};
 use agyrs_shell::shared::schemas::tool_definition_by_name;
 use agyrs_shell::shared::tools::{READ_ONLY_TOOLS, TOOL_NAMES, ToolFilter};
@@ -45,13 +46,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn definition(self, eager: bool) -> Value {
-        let mut value = match self.engine {
-            Engine::Code(spec) => (spec.build_definition)(resolve_inline_max_bytes(None)),
-            Engine::Shell => {
-                tool_definition_by_name(self.name).expect("shell catalog entry has a schema")
-            }
-        };
+    fn apply_eager_meta(value: &mut Value, eager: bool) {
         if let Some(map) = value.as_object_mut() {
             if eager {
                 map.insert("_meta".into(), json!({"anthropic/alwaysLoad": true}));
@@ -59,6 +54,16 @@ impl Entry {
                 map.remove("_meta");
             }
         }
+    }
+
+    fn definition(self, eager: bool, inline_max_bytes: usize) -> Value {
+        let mut value = match self.engine {
+            Engine::Code(spec) => (spec.build_definition)(inline_max_bytes),
+            Engine::Shell => {
+                tool_definition_by_name(self.name).expect("shell catalog entry has a schema")
+            }
+        };
+        Self::apply_eager_meta(&mut value, eager);
         value
     }
 
@@ -218,10 +223,36 @@ impl Registry {
         )
     }
 
+    pub fn tool_names(&self) -> Vec<&'static str> {
+        self.enabled.iter().map(|entry| entry.name).collect()
+    }
+
+    #[cfg(test)]
     pub fn definitions(&self) -> Vec<Value> {
+        let inline_max_bytes = resolve_inline_max_bytes(None);
         self.enabled
             .iter()
-            .map(|entry| entry.definition(self.eager.contains(entry.name)))
+            .map(|entry| entry.definition(self.eager.contains(entry.name), inline_max_bytes))
+            .collect()
+    }
+
+    pub fn definitions_reusing_code(&self, code: &CodeTools) -> Vec<Value> {
+        let mut fallback_max_bytes: Option<usize> = None;
+        self.enabled
+            .iter()
+            .map(|entry| {
+                let eager = self.eager.contains(entry.name);
+                if matches!(entry.engine, Engine::Code(_))
+                    && let Some(def) = code.tool_definition(entry.name)
+                {
+                    let mut value = def.clone();
+                    Entry::apply_eager_meta(&mut value, eager);
+                    return value;
+                }
+                let max_bytes =
+                    *fallback_max_bytes.get_or_insert_with(|| resolve_inline_max_bytes(None));
+                entry.definition(eager, max_bytes)
+            })
             .collect()
     }
 
@@ -243,8 +274,9 @@ impl Registry {
                 s => return CliOutcome::usage_err(format!("Unexpected schema argument '{s}'.")),
             }
         }
+        let inline_max_bytes = resolve_inline_max_bytes(None);
         let build = |e: &Entry| {
-            let mut value = e.definition(self.eager.contains(e.name));
+            let mut value = e.definition(self.eager.contains(e.name), inline_max_bytes);
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
             }

@@ -47,6 +47,11 @@ async fn collect_project_and_tree(
         budget,
         tokio::task::spawn_blocking(move || {
             let mut scan = tree::scan_workspace_entries(&dir, deadline);
+            if scan.read_ok && std::time::Instant::now() < deadline {
+                let mut subdirs = manifest::collect_manifest_subdir_names(&scan);
+                subdirs.extend(tree::collect_tree_subdir_names(&scan));
+                tree::prefetch_subdirs_parallel(&dir, &mut scan, subdirs, deadline);
+            }
             let oversized = rules_limit::detect_oversized_workspace_rule_files(
                 &dir,
                 &scan,

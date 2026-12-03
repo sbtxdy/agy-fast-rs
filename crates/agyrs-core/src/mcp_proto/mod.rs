@@ -191,6 +191,9 @@ pub trait McpHandler: Send + Sync + 'static {
     fn list_tools_raw_json(&self) -> Option<&str> {
         None
     }
+    fn list_tools_raw_json_2026(&self) -> Option<&str> {
+        None
+    }
     /// An accepted transaction can return its final effects after explicit cancellation.
     fn report_cancelled_tool(&self, _name: &str) -> bool {
         false
@@ -444,7 +447,7 @@ pub fn create_peer() -> (PeerHandle, PeerDriver) {
 
 impl PeerDriver {
     /// Run the bidirectional NDJSON JSON-RPC 2.0 loop until EOF, transport error, or shutdown.
-    pub async fn run<R, W, H>(self, mut reader: R, mut writer: W, handler: Arc<H>) -> io::Result<()>
+    pub async fn run<R, W, H>(self, mut reader: R, writer: W, handler: Arc<H>) -> io::Result<()>
     where
         R: AsyncBufRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -456,19 +459,21 @@ impl PeerDriver {
         let writer_stop_clone = writer_stop.clone();
         let writer_shutdown = peer.shutdown.clone();
         let writer_task = tokio::spawn(async move {
-            let mut batch_buf = String::new();
+            let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, writer);
             loop {
                 let maybe_line = tokio::select! {
                     biased;
                     line = rx.recv() => line,
                     () = writer_stop_clone.cancelled() => {
-                        // Drain any remaining queued replies before exiting.
-                        batch_buf.clear();
+                        let mut wrote = false;
                         while let Ok(line) = rx.try_recv() {
-                            batch_buf.push_str(&line);
+                            if writer.write_all(line.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            wrote = true;
                         }
-                        if !batch_buf.is_empty() {
-                            let _ = write_ndjson_bytes(&mut writer, batch_buf.as_bytes()).await;
+                        if wrote {
+                            let _ = writer.flush().await;
                         }
                         break;
                     }
@@ -476,19 +481,19 @@ impl PeerDriver {
                 let Some(first) = maybe_line else {
                     break;
                 };
-                // Coalesce any immediately queued frames so we flush in a single syscall.
-                let write_res = match rx.try_recv() {
-                    Err(_) => write_ndjson_bytes(&mut writer, first.as_bytes()).await,
-                    Ok(second) => {
-                        batch_buf.clear();
-                        batch_buf.push_str(&first);
-                        batch_buf.push_str(&second);
-                        while let Ok(extra) = rx.try_recv() {
-                            batch_buf.push_str(&extra);
+                // Coalesce immediately queued frames inside BufWriter and flush once.
+                let mut write_res = writer.write_all(first.as_bytes()).await;
+                if write_res.is_ok() {
+                    while let Ok(extra) = rx.try_recv() {
+                        write_res = writer.write_all(extra.as_bytes()).await;
+                        if write_res.is_err() {
+                            break;
                         }
-                        write_ndjson_bytes(&mut writer, batch_buf.as_bytes()).await
                     }
-                };
+                }
+                if write_res.is_ok() {
+                    write_res = writer.flush().await;
+                }
                 if write_res.is_err() {
                     writer_shutdown.cancel();
                     break;
@@ -543,11 +548,6 @@ impl PeerDriver {
             None => Ok(()),
         }
     }
-}
-
-async fn write_ndjson_bytes<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
-    writer.write_all(bytes).await?;
-    writer.flush().await
 }
 
 fn route_client_response(pending_outbound: &PendingMap, obj: &Map<String, Value>) {

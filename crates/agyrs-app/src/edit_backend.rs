@@ -4,13 +4,13 @@
 use agyrs_edits::{LockOwner, VerifyLogHandle, VerifyRequest, VerifyResult};
 use agyrs_mcp::edit_services::{EditServices, EditSessionBackend};
 use agyrs_shell::session::{
-    BuildOutputCompactor, CompactCommandInput, ExecutionService, InlineVerifyRequest,
-    PendingRetainedLog,
+    BuildOutputCompactor, CompactCommandInput, ExecutionService, ExecutionServiceConfig,
+    InlineVerifyRequest, PendingRetainedLog,
 };
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +24,35 @@ impl VerifyLogHandle for PendingShellLog {
 
 struct WindowsEditBackend {
     execution: Arc<ExecutionService>,
+}
+
+/// Deferred one-shot `ExecutionService` handle for CLI `apply`/`verify` so IPC hits, dry runs,
+/// and non-verify edits avoid constructing a shell execution service altogether.
+pub struct LazyExecutionSlot {
+    execution: Arc<OnceLock<Arc<ExecutionService>>>,
+}
+
+impl LazyExecutionSlot {
+    pub async fn close_if_initialized(&self) {
+        if let Some(execution) = self.execution.get() {
+            execution.close().await;
+        }
+    }
+}
+
+struct LazyWindowsEditBackend {
+    execution: Arc<OnceLock<Arc<ExecutionService>>>,
+}
+
+impl LazyWindowsEditBackend {
+    fn execution(&self) -> Arc<ExecutionService> {
+        Arc::clone(self.execution.get_or_init(|| {
+            ExecutionService::with_config(ExecutionServiceConfig {
+                one_shot: true,
+                ..Default::default()
+            })
+        }))
+    }
 }
 
 struct AgyrsVerifyCompactor;
@@ -60,6 +89,91 @@ pub fn windows_edit_services(
     )
 }
 
+pub fn lazy_windows_edit_services(
+    can_execute: bool,
+    can_read_log: bool,
+) -> (EditServices, LazyExecutionSlot) {
+    let execution = Arc::new(OnceLock::new());
+    let services = EditServices::with_backend(
+        Arc::new(LazyWindowsEditBackend {
+            execution: Arc::clone(&execution),
+        }),
+        can_execute,
+        can_read_log,
+    );
+    (services, LazyExecutionSlot { execution })
+}
+
+async fn run_verify_with_execution(
+    execution: Arc<ExecutionService>,
+    req: VerifyRequest<'_>,
+    standalone: bool,
+    cancel: CancellationToken,
+) -> VerifyResult {
+    let started = Instant::now();
+    let launch = InlineVerifyRequest {
+        command: req.command.to_owned(),
+        cwd: req.cwd.to_owned(),
+        deadline: req.deadline,
+        capture_bytes: agyrs_verify::VERIFY_MAX_CAPTURE_BYTES,
+        retain_log: req.retain_log,
+    };
+    let decode = agyrs_core::process::decode_process_segment;
+    let capture = if standalone {
+        execution
+            .execute_standalone_verify_with_decoder(launch, cancel, decode)
+            .await
+    } else {
+        execution
+            .execute_inline_verify_with_decoder(launch, cancel, decode)
+            .await
+    };
+    let output = agyrs_core::process::ExecOutput {
+        exit_code: capture.exit_code,
+        stdout: capture.stdout,
+        stderr: capture.stderr,
+        timed_out: capture.timed_out,
+        error: capture.error,
+    };
+    let pending_log = capture
+        .pending_log
+        .map(|pending| Box::new(PendingShellLog(pending)) as Box<dyn VerifyLogHandle>);
+    VerifyResult {
+        executed: agyrs_verify::prepare_executed_verify_in_dir(
+            req.command,
+            Some(req.cwd),
+            output,
+            started.elapsed().as_millis(),
+            req.max_bytes,
+        ),
+        log_id: None,
+        pending_log,
+        capture_truncated: capture.capture_truncated,
+    }
+}
+
+async fn lock_owners_with_execution(
+    execution: Arc<ExecutionService>,
+    path: std::path::PathBuf,
+) -> Vec<LockOwner> {
+    let jobs = Arc::clone(execution.jobs());
+    tokio::task::spawn_blocking(move || {
+        let Ok(info) = agyrs_win32::win32::query_file_locks(&path) else {
+            return Vec::new();
+        };
+        info.owners
+            .into_iter()
+            .map(|owner| LockOwner {
+                pid: owner.pid,
+                process_name: owner.name,
+                job_id: jobs.job_id_for_pid(owner.pid),
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 impl EditSessionBackend for WindowsEditBackend {
     fn run_verify<'a>(
         &'a self,
@@ -67,73 +181,42 @@ impl EditSessionBackend for WindowsEditBackend {
         standalone: bool,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
-        Box::pin(async move {
-            let started = Instant::now();
-            let launch = InlineVerifyRequest {
-                command: req.command.to_owned(),
-                cwd: req.cwd.to_owned(),
-                deadline: req.deadline,
-                capture_bytes: agyrs_verify::VERIFY_MAX_CAPTURE_BYTES,
-                retain_log: req.retain_log,
-            };
-            let decode = agyrs_core::process::decode_process_segment;
-            let capture = if standalone {
-                self.execution
-                    .execute_standalone_verify_with_decoder(launch, cancel, decode)
-                    .await
-            } else {
-                self.execution
-                    .execute_inline_verify_with_decoder(launch, cancel, decode)
-                    .await
-            };
-            let output = agyrs_core::process::ExecOutput {
-                exit_code: capture.exit_code,
-                stdout: capture.stdout,
-                stderr: capture.stderr,
-                timed_out: capture.timed_out,
-                error: capture.error,
-            };
-            let pending_log = capture
-                .pending_log
-                .map(|pending| Box::new(PendingShellLog(pending)) as Box<dyn VerifyLogHandle>);
-            VerifyResult {
-                executed: agyrs_verify::prepare_executed_verify_in_dir(
-                    req.command,
-                    Some(req.cwd),
-                    output,
-                    started.elapsed().as_millis(),
-                    req.max_bytes,
-                ),
-                log_id: None,
-                pending_log,
-                capture_truncated: capture.capture_truncated,
-            }
-        })
+        let execution = Arc::clone(&self.execution);
+        Box::pin(run_verify_with_execution(
+            execution, req, standalone, cancel,
+        ))
     }
 
     fn lock_owners<'a>(
         &'a self,
         path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>> {
+        let execution = Arc::clone(&self.execution);
         let path = path.to_owned();
-        let jobs = Arc::clone(self.execution.jobs());
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let Ok(info) = agyrs_win32::win32::query_file_locks(&path) else {
-                    return Vec::new();
-                };
-                info.owners
-                    .into_iter()
-                    .map(|owner| LockOwner {
-                        pid: owner.pid,
-                        process_name: owner.name,
-                        job_id: jobs.job_id_for_pid(owner.pid),
-                    })
-                    .collect()
-            })
-            .await
-            .unwrap_or_default()
-        })
+        Box::pin(lock_owners_with_execution(execution, path))
+    }
+}
+
+impl EditSessionBackend for LazyWindowsEditBackend {
+    fn run_verify<'a>(
+        &'a self,
+        req: VerifyRequest<'a>,
+        standalone: bool,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+        let execution = self.execution();
+        Box::pin(run_verify_with_execution(
+            execution, req, standalone, cancel,
+        ))
+    }
+
+    fn lock_owners<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>> {
+        let execution = self.execution();
+        let path = path.to_owned();
+        Box::pin(lock_owners_with_execution(execution, path))
     }
 }
 
