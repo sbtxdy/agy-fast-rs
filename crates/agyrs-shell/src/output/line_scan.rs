@@ -58,12 +58,9 @@ impl<'a> RawReader<'a> {
         let want = (self.readable - offset).min(dst.len() as u64) as usize;
         let end_req = offset.saturating_add(want as u64);
         if end_req <= self.mem_len || self.spill.is_none() {
-            let mut tmp = Vec::new();
-            self.channel
-                .read_memory_head_into(offset as usize, want, &mut tmp);
-            let n = tmp.len().min(want);
-            dst[..n].copy_from_slice(&tmp[..n]);
-            return n;
+            return self
+                .channel
+                .read_memory_head_slice(offset as usize, &mut dst[..want]);
         }
         if let Some(ref mut reader) = self.spill {
             match reader.read_at_slice(offset, &mut dst[..want]) {
@@ -78,12 +75,9 @@ impl<'a> RawReader<'a> {
         }
         if offset < self.readable {
             let fallback_want = (self.readable - offset).min(dst.len() as u64) as usize;
-            let mut tmp = Vec::new();
-            self.channel
-                .read_memory_head_into(offset as usize, fallback_want, &mut tmp);
-            let n = tmp.len().min(fallback_want);
-            dst[..n].copy_from_slice(&tmp[..n]);
-            return n;
+            return self
+                .channel
+                .read_memory_head_slice(offset as usize, &mut dst[..fallback_want]);
         }
         0
     }

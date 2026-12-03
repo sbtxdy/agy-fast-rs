@@ -6,8 +6,8 @@ use crate::jobs::service::{
     build_target_payload,
 };
 use crate::output::{
-    LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint,
-    select_log_lines,
+    LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, TailSelectionSnapshot,
+    build_read_hint, select_log_lines, select_log_lines_with_snapshot,
 };
 use crate::shared::present::{FIT_SEARCH_TOLERANCE, binary_search_budget, compact_wire_len};
 use crate::shared::settings::configured_preview_bytes;
@@ -16,23 +16,75 @@ use serde_json::{Map, Value, json};
 
 const DEFAULT_MAX_MATCHES: usize = 100;
 
-pub(crate) fn select_pages(
+struct StreamFitSnapshot {
+    snapshot: TailSelectionSnapshot,
+    bytes_total: u64,
+    readable_bytes: u64,
+    log_truncated: bool,
+    has_filter: bool,
+}
+
+impl StreamFitSnapshot {
+    fn render(&self, tail_bytes: usize) -> SelectedStreamPage {
+        let res = self.snapshot.render_for_tail_bytes(tail_bytes);
+        SelectedStreamPage {
+            text: res.text,
+            offset: res.offset,
+            next_offset: res.next_offset,
+            bytes_total: self.bytes_total,
+            readable_bytes: self.readable_bytes,
+            log_truncated: self.log_truncated || res.spill_error.is_some(),
+            error: res.spill_error,
+            match_count: self.has_filter.then_some(res.match_count),
+            selection_truncated: res.selection_truncated,
+            long_lines_skipped: res.long_lines_skipped,
+            clipped_line_start: res.clipped_line_start,
+        }
+    }
+}
+
+/// Captured per-stream tail lines from the initial `select_pages` scan so `fit_default_snapshot_in_place`
+/// can shrink `tail_bytes` in memory without re-scanning full spilled logs on each bisection step.
+pub(crate) struct SelectedPagesSnapshot {
+    stdout: Option<StreamFitSnapshot>,
+    stderr: Option<StreamFitSnapshot>,
+}
+
+impl SelectedPagesSnapshot {
+    fn render(&self, tail_bytes: usize) -> SelectedPages {
+        SelectedPages {
+            stdout: self.stdout.as_ref().map(|s| s.render(tail_bytes)),
+            stderr: self.stderr.as_ref().map(|s| s.render(tail_bytes)),
+        }
+    }
+}
+
+pub(crate) fn select_pages_with_snapshot(
     target: &ReadTarget,
     req: &ReadJobRequest,
     filter_pattern: Option<&Regex>,
-    offset_bytes: Option<u64>,
-    stderr_offset_bytes: Option<u64>,
+    offsets: (Option<u64>, Option<u64>),
     tail_bytes: Option<usize>,
     strip_ansi: bool,
-) -> Option<SelectedPages> {
+    capture_snapshot: bool,
+) -> (Option<SelectedPages>, Option<SelectedPagesSnapshot>) {
+    let (offset_bytes, stderr_offset_bytes) = offsets;
     if req.options.filter_regex.is_none() && req.options.tail_lines.is_none() {
-        return None;
+        return (None, None);
     }
-    let (stdout_ch, stderr_ch) = target.channels()?;
+    let Some((stdout_ch, stderr_ch)) = target.channels() else {
+        return (None, None);
+    };
     let sel = req.stream.unwrap_or(StreamSelection::Both);
     let mut pages = SelectedPages::default();
+    let mut snap = SelectedPagesSnapshot {
+        stdout: None,
+        stderr: None,
+    };
 
-    let run_one = |ch: &OutputChannel, offset: Option<u64>| -> SelectedStreamPage {
+    let run_one = |ch: &OutputChannel,
+                   offset: Option<u64>|
+     -> (SelectedStreamPage, Option<StreamFitSnapshot>) {
         let params = LineSelectParams {
             filter_regex: filter_pattern.cloned(),
             tail_lines: req.options.tail_lines,
@@ -42,30 +94,49 @@ pub(crate) fn select_pages(
             offset,
             strip_ansi,
         };
-        let res = select_log_lines(ch, &params);
+        let (res, tail_snap) = if capture_snapshot {
+            select_log_lines_with_snapshot(ch, &params)
+        } else {
+            (select_log_lines(ch, &params), None)
+        };
         let readable = ch.readable_bytes();
-        SelectedStreamPage {
+        let bytes_total = ch.total_bytes();
+        let base_log_truncated = ch.log_truncated();
+        let page = SelectedStreamPage {
             text: res.text,
             offset: res.offset,
             next_offset: res.next_offset,
-            bytes_total: ch.total_bytes(),
+            bytes_total,
             readable_bytes: readable,
-            log_truncated: ch.log_truncated() || res.spill_error.is_some(),
+            log_truncated: base_log_truncated || res.spill_error.is_some(),
             error: res.spill_error,
             match_count: filter_pattern.map(|_| res.match_count),
             selection_truncated: res.selection_truncated,
             long_lines_skipped: res.long_lines_skipped,
             clipped_line_start: res.clipped_line_start,
-        }
+        };
+        let fit_snap = tail_snap.map(|snapshot| StreamFitSnapshot {
+            snapshot,
+            bytes_total,
+            readable_bytes: readable,
+            log_truncated: base_log_truncated,
+            has_filter: filter_pattern.is_some(),
+        });
+        (page, fit_snap)
     };
 
     if sel.includes_stdout() {
-        pages.stdout = Some(run_one(stdout_ch, offset_bytes));
+        let (page, s) = run_one(stdout_ch, offset_bytes);
+        pages.stdout = Some(page);
+        snap.stdout = s;
     }
     if sel.includes_stderr() {
-        pages.stderr = Some(run_one(stderr_ch, stderr_offset_bytes));
+        let (page, s) = run_one(stderr_ch, stderr_offset_bytes);
+        pages.stderr = Some(page);
+        snap.stderr = s;
     }
-    Some(pages)
+    let out_snap = (snap.stdout.is_some() || snap.stderr.is_some()).then_some(snap);
+    (Some(pages), out_snap)
 }
 
 pub(crate) struct SnapshotFitCtx<'a> {
@@ -74,24 +145,31 @@ pub(crate) struct SnapshotFitCtx<'a> {
     pub(crate) prepared: &'a PreparedRead,
     pub(crate) render_opts: &'a PayloadRenderOptions,
     pub(crate) observation: &'a Map<String, Value>,
+    pub(crate) pages_snapshot: Option<&'a SelectedPagesSnapshot>,
     pub(crate) handle: &'a ReadHintHandle,
     pub(crate) streams: &'a [&'static str],
     pub(crate) effective_page: usize,
     pub(crate) screen_budget: usize,
 }
 
-fn render_snapshot_candidate(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> (Value, usize, usize) {
+fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
     let mut opts = ctx.render_opts.clone();
     opts.tail_bytes = Some(tail_bytes);
-    let pages = select_pages(
-        ctx.target,
-        ctx.req,
-        ctx.prepared.filter_pattern.as_ref(),
-        None,
-        None,
-        Some(tail_bytes),
-        opts.strip_ansi,
-    );
+    let pages = match ctx.pages_snapshot {
+        Some(snap) => Some(snap.render(tail_bytes)),
+        None => {
+            select_pages_with_snapshot(
+                ctx.target,
+                ctx.req,
+                ctx.prepared.filter_pattern.as_ref(),
+                (None, None),
+                Some(tail_bytes),
+                opts.strip_ansi,
+                false,
+            )
+            .0
+        }
+    };
     let stdout_clipped = pages
         .as_ref()
         .and_then(|p| p.stdout.as_ref())
@@ -117,10 +195,7 @@ fn render_snapshot_candidate(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> (Va
         ctx.req.compact,
     ));
     map.insert("read_hint".to_string(), json!(hint));
-    let val = Value::Object(map);
-    let strict_len = compact_wire_len(&val, false);
-    let omitted_len = compact_wire_len(&val, true);
-    (val, strict_len, omitted_len)
+    Value::Object(map)
 }
 
 /// Re-read and shrink a default-snapshot (`offset_bytes == None && stderr_offset_bytes == None`)
@@ -150,18 +225,18 @@ pub(crate) fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &m
     }
 
     let mut lo = 64.min(hi);
-    let (mut best, strict_lo, omitted_lo) = render_snapshot_candidate(ctx, lo);
-    let use_strict = if strict_lo <= ctx.screen_budget {
+    let mut best = render_snapshot_value(ctx, lo);
+    let use_strict = if compact_wire_len(&best, false) <= ctx.screen_budget {
         true
-    } else if omitted_lo <= ctx.screen_budget {
+    } else if compact_wire_len(&best, true) <= ctx.screen_budget {
         false
     } else {
         lo = 1;
-        let (min_val, min_strict, min_omitted) = render_snapshot_candidate(ctx, lo);
-        if min_strict <= ctx.screen_budget {
+        let min_val = render_snapshot_value(ctx, lo);
+        if compact_wire_len(&min_val, false) <= ctx.screen_budget {
             best = min_val;
             true
-        } else if min_omitted <= ctx.screen_budget {
+        } else if compact_wire_len(&min_val, true) <= ctx.screen_budget {
             best = min_val;
             false
         } else {
@@ -169,10 +244,10 @@ pub(crate) fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &m
         }
     };
 
+    let omit_redundant = !use_strict;
     let try_tail = |tail_bytes: usize| -> Option<Value> {
-        let (val, strict_len, omitted_len) = render_snapshot_candidate(ctx, tail_bytes);
-        let measured = if use_strict { strict_len } else { omitted_len };
-        (measured <= ctx.screen_budget).then_some(val)
+        let val = render_snapshot_value(ctx, tail_bytes);
+        (compact_wire_len(&val, omit_redundant) <= ctx.screen_budget).then_some(val)
     };
 
     let probe = (hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE)

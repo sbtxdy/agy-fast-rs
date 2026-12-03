@@ -1,7 +1,9 @@
 //! Terminal output normalization, failure-line classification, and green build/pass folding.
 
 use agyrs_core::budget::{slice_safe_chars, slice_utf8_bytes_tail};
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, bytes::Regex as BytesRegex};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 const MIN_FOLD_RUN_LINES: usize = 4;
@@ -14,6 +16,8 @@ pub enum FailureLineSignal {
     None,
 }
 
+use crate::terminal_norm::for_each_normalized_line;
+pub use crate::terminal_norm::normalize_terminal_output;
 pub use agyrs_core::budget::strip_ansi;
 
 macro_rules! static_re {
@@ -23,51 +27,42 @@ macro_rules! static_re {
     }};
 }
 
-pub fn normalize_terminal_output(raw: &str) -> String {
-    let line_erase_re = static_re!(r"\x1b\[(?:2K|0?K)");
-    let leading_clear_re = static_re!(r"^(?:\x1b\[0?K)+");
-    let norm = raw.replace("\r\n", "\n");
-    let mut normalized_lines = Vec::new();
+macro_rules! static_bytes_re {
+    ($pat:expr) => {{
+        static RE: OnceLock<BytesRegex> = OnceLock::new();
+        RE.get_or_init(|| BytesRegex::new($pat).expect("valid bytes regex"))
+    }};
+}
 
-    for raw_line in norm.split('\n') {
-        if raw_line.is_empty() {
-            normalized_lines.push(String::new());
-            continue;
-        }
-        let had_line_erase = line_erase_re.is_match(raw_line);
-        let working = raw_line
-            .rfind("\x1b[2K")
-            .map_or(raw_line, |pos| &raw_line[pos + 4..]);
-        if !working.contains('\r') && !had_line_erase {
-            normalized_lines.push(strip_ansi(working));
-            continue;
-        }
-
-        let mut current_frame = String::new();
-        for (idx, raw_seg) in working.split('\r').enumerate() {
-            if idx > 0 && leading_clear_re.is_match(raw_seg) {
-                current_frame = strip_ansi(&leading_clear_re.replace(raw_seg, ""));
-                continue;
-            }
-            let clean_seg = strip_ansi(raw_seg);
-            if !clean_seg.is_empty() {
-                current_frame = clean_seg;
-            }
-        }
-        if had_line_erase && current_frame.is_empty() {
-            continue;
-        }
-        normalized_lines.push(current_frame);
+fn char_count_fast(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
     }
+}
 
-    normalized_lines.join("\n").trim_end().to_string()
+fn contains_ascii_no_word(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i].eq_ignore_ascii_case(&b'n')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 2].is_ascii_whitespace()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn strip_matches<'a>(
     re: &Regex,
     text: &'a str,
     pred: impl Fn(usize, usize, &str) -> bool,
-) -> std::borrow::Cow<'a, str> {
+) -> Cow<'a, str> {
     re.replace_all(text, |caps: &Captures<'_>| match caps.get(0) {
         Some(m) if pred(m.start(), m.end(), m.as_str()) => " ",
         Some(m) => &text[m.start()..m.end()],
@@ -75,7 +70,11 @@ fn strip_matches<'a>(
     })
 }
 
-fn strip_benign_zero_counts(line: &str) -> String {
+fn strip_benign_zero_counts(line: &str) -> Cow<'_, str> {
+    let has_zero = line.as_bytes().contains(&b'0');
+    if !has_zero && !contains_ascii_no_word(line) {
+        return Cow::Borrowed(line);
+    }
     let zero_entity_re = static_re!(
         r"(?i)\b(?:worker|task|step|job|shard|rank|stage|attempt|node|process|test|check|thread|agent|container|pod|case|suite|phase|index|slot|cpu|gpu|core|port|channel|client|server|host|peer)(?:\s+#?|-)\s*$"
     );
@@ -89,33 +88,53 @@ fn strip_benign_zero_counts(line: &str) -> String {
                 }) && !zero_entity_re.is_match(slice_utf8_bytes_tail(&line[..start], 32))
             },
         );
-    let s = after_leading.as_ref();
-    strip_matches(
-        static_re!(
-            r"(?i)\b(?:errors|error\(s\)|warnings|warning\(s\)|failures|failure\(s\)|failed|failing)\s*(?:(?::|=)\s*0|\(\s*0\s*\))"
-        ),
-        s,
-        |_, end, matched| {
-            let rest = s[end..].trim_start();
-            matched.ends_with(')')
-                || rest.is_empty()
-                || rest.starts_with([',', ';', ')', ']', '|'])
-                || (rest.starts_with('.') && !rest[1..].starts_with(|c: char| c.is_ascii_digit()))
-                || [
-                    "skipped", "warning", "error", "failure", "total", "ignored", "pending",
-                ]
-                .iter()
-                .any(|kw| {
-                    rest.as_bytes()
-                        .get(..kw.len())
-                        .is_some_and(|head| head.eq_ignore_ascii_case(kw.as_bytes()))
-                })
+    if !has_zero {
+        return after_leading;
+    }
+    let second_re = static_re!(
+        r"(?i)\b(?:errors|error\(s\)|warnings|warning\(s\)|failures|failure\(s\)|failed|failing)\s*(?:(?::|=)\s*0|\(\s*0\s*\))"
+    );
+    let pred = |s: &str, end: usize, matched: &str| {
+        let rest = s[end..].trim_start();
+        matched.ends_with(')')
+            || rest.is_empty()
+            || rest.starts_with([',', ';', ')', ']', '|'])
+            || (rest.starts_with('.') && !rest[1..].starts_with(|c: char| c.is_ascii_digit()))
+            || [
+                "skipped", "warning", "error", "failure", "total", "ignored", "pending",
+            ]
+            .iter()
+            .any(|kw| {
+                rest.as_bytes()
+                    .get(..kw.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(kw.as_bytes()))
+            })
+    };
+    match after_leading {
+        Cow::Borrowed(s) => strip_matches(second_re, s, |_, end, m| pred(s, end, m)),
+        Cow::Owned(s) => match strip_matches(second_re, &s, |_, end, m| pred(&s, end, m)) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(out) => Cow::Owned(out),
         },
-    )
-    .into_owned()
+    }
 }
 
 fn is_root_cause_header_line(line: &str) -> bool {
+    if line.is_ascii() {
+        let re1 = static_bytes_re!(
+            r"(?i-u)(?:^\s*(?:description|action):|caused by:|application failed to start|compilation error|^thread '[^']*' panicked at)"
+        );
+        if re1.is_match(line.as_bytes()) {
+            return true;
+        }
+        let trimmed = line.trim();
+        let first = trimmed.as_bytes().first().copied().unwrap_or(0);
+        return matches!(first, b'=' | b'E')
+            && static_bytes_re!(
+                r"(?-u)^(?:={3,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={3,}$|E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b))"
+            )
+            .is_match(trimmed.as_bytes());
+    }
     static_re!(
         r"(?i)(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error|^thread '[^']*' panicked at)"
     )
@@ -126,22 +145,33 @@ fn is_root_cause_header_line(line: &str) -> bool {
         .is_match(line.trim())
 }
 
-fn is_error_line_cleaned(raw_line: &str, cleaned: &str) -> bool {
-    if static_re!(
-        r"(?i)(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic(?:ked)?|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)"
-    )
-    .is_match(cleaned)
-    {
-        return true;
+fn has_error_path_hint(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b':' | b'(' => {
+                if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    return true;
+                }
+            }
+            b'"' => return true,
+            _ => {}
+        }
+        i += 1;
     }
-    if raw_line.trim().strip_prefix("● ").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest != "Console"
-            && !["(SSG)", "(Static)", "(Dynamic)", "(ISR)"]
-                .iter()
-                .any(|p| rest.starts_with(p))
-    }) {
-        return true;
+    false
+}
+
+fn is_error_path_line(raw_line: &str) -> bool {
+    let bytes = raw_line.as_bytes();
+    if !has_error_path_hint(bytes) {
+        return false;
+    }
+    if raw_line.is_ascii() {
+        return static_bytes_re!(
+            r#"(?-u)(?:-->\s+\S+:\d+:\d+|File\s+"[^"]+",\s+line\s+\d+|(?:^|[\s(\[])(?:file:///)?(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?::|\s|\)|\]|$)|(?:[\(\[])(?:file:///)?(?:[A-Za-z]:[\\/])[^\r\n()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?:[\)\]])|(?:^|\s)(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:ts|tsx|js|jsx|cs)\(\d+,\d+\):)"#
+        )
+        .is_match(bytes);
     }
     static_re!(
         r#"(?:-->\s+\S+:\d+:\d+|File\s+"[^"]+",\s+line\s+\d+|(?:^|[\s(\[])(?:file:///)?(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?::|\s|\)|\]|$)|(?:[\(\[])(?:file:///)?(?:[A-Za-z]:[\\/])[^\r\n()\[\]:"<>|]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|vue|svelte|json|toml|yaml|yml):\d+(?::\d+)?(?:[\)\]])|(?:^|\s)(?:[A-Za-z]:[\\/])?[^\s()\[\]:"<>|]+\.(?:ts|tsx|js|jsx|cs)\(\d+,\d+\):)"#
@@ -149,33 +179,180 @@ fn is_error_line_cleaned(raw_line: &str, cleaned: &str) -> bool {
     .is_match(raw_line)
 }
 
+fn is_error_line_cleaned(raw_line: &str, cleaned: &str) -> bool {
+    if cleaned.is_ascii() {
+        if static_bytes_re!(
+            r"(?i-u)(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic(?:ked)?|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*not ok\b|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error))"
+        )
+        .is_match(cleaned.as_bytes())
+        {
+            return true;
+        }
+    } else if static_re!(
+        r"(?i)(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic(?:ked)?|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)"
+    )
+    .is_match(cleaned)
+    {
+        return true;
+    }
+    if !raw_line.is_ascii()
+        && raw_line.trim().strip_prefix("● ").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest != "Console"
+                && !["(SSG)", "(Static)", "(Dynamic)", "(ISR)"]
+                    .iter()
+                    .any(|p| rest.starts_with(p))
+        })
+    {
+        return true;
+    }
+    is_error_path_line(raw_line)
+}
+
 fn is_error_line(line: &str) -> bool {
-    is_error_line_cleaned(line, &strip_benign_zero_counts(line))
+    let cleaned = strip_benign_zero_counts(line);
+    is_error_line_cleaned(line, cleaned.as_ref())
 }
 
 fn has_fold_danger_token(line: &str) -> bool {
     let cleaned = strip_benign_zero_counts(line);
-    is_error_line_cleaned(line, &cleaned)
-        || static_re!(
+    if is_error_line_cleaned(line, cleaned.as_ref()) {
+        return true;
+    }
+    if cleaned.is_ascii() {
+        static_bytes_re!(
+            r"(?i-u)(?:\b(?:warns?|warnings?|exceptions|tracebacks|panics|fatals|assertions|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)\b|\bexit\s+(?:status|code)\s+[1-9]\d*\b)"
+        )
+        .is_match(cleaned.as_bytes())
+    } else {
+        static_re!(
             r"(?i)(?:\b(?:warns?|warnings?|exceptions|tracebacks|panics|fatals|assertions|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)\b|\bexit\s+(?:status|code)\s+[1-9]\d*\b|[✖✕✘✗×]\s+|错误|失败|异常|警告)"
         )
-        .is_match(&cleaned)
+        .is_match(cleaned.as_ref())
+    }
+}
+
+/// Zero-false-negative single-pass ASCII word-stem prefilter covering every token in
+/// `is_root_cause_header_line`, `is_error_line_cleaned`, and `has_fold_danger_token`.
+fn ascii_might_have_fold_blocker(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut in_word = false;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        let is_word = b.is_ascii_alphanumeric() || b == b'_';
+        if !is_word {
+            in_word = false;
+            match b {
+                b':' => {
+                    if bytes
+                        .get(i + 1)
+                        .is_some_and(|n| n.is_ascii_digit() || n.is_ascii_whitespace())
+                    {
+                        return true;
+                    }
+                }
+                b'(' => {
+                    if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                        return true;
+                    }
+                }
+                b'"' => return true,
+                b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') => {
+                    return true;
+                }
+                b'=' if bytes.get(i + 1) == Some(&b'=') && bytes.get(i + 2) == Some(&b'=') => {
+                    return true;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if !in_word {
+            in_word = true;
+            let b0 = b.to_ascii_lowercase();
+            let b1 = bytes.get(i + 1).map_or(0, u8::to_ascii_lowercase);
+            let b2 = bytes.get(i + 2).map_or(0, u8::to_ascii_lowercase);
+            let hit = match [b0, b1, b2] {
+                [b'e', b'r', b'r']
+                | [b'f', b'a', b'i' | b't']
+                | [b'w', b'a', b'r']
+                | [b'p', b'a', b'n']
+                | [b'e', b'x', b'c' | b'i']
+                | [b't', b'r', b'a']
+                | [b'a', b's', b's']
+                | [b's', b'y', b'n']
+                | [b't', b'y', b'p']
+                | [b'r', b'e', b'f']
+                | [b'z', b'o', b'd']
+                | [b'v', b'a', b'l']
+                | [b'c', b'a', b'n' | b'u']
+                | [b'n', b'o', b't']
+                | [b'u', b'n', b'e' | b'd' | b'h']
+                | [b'k', b'i', b'l']
+                | [b's', b'i', b'g']
+                | [b'o', b'o', b'm']
+                | [b'o', b'u', b't']
+                | [b't', b'i', b'm']
+                | [b'd', b'e', b'n' | b's']
+                | [b'p', b'e', b'r']
+                | [b'm', b'i', b's']
+                | [b'a', b'c', b't']
+                | [b'a', b'p', b'p']
+                | [b't', b'h', b'r'] => true,
+                [b't', b's', d] if d.is_ascii_digit() => true,
+                [b'e', d, _] if d.is_ascii_digit() => true,
+                [b'e', w0, w1]
+                    if b == b'E' && w0.is_ascii_whitespace() && w1.is_ascii_whitespace() =>
+                {
+                    true
+                }
+                [b'c', b'o', b'm'] => bytes
+                    .get(i..i + 11)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"compilation")),
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fast single-pass ASCII pre-screen for green-line folding: every benign zero-count pattern
+/// contains `error`/`warn`/`fail`, so a non-match guarantees `!is_root_cause && !has_fold_danger`.
+fn has_any_fold_blocker(trimmed: &str) -> bool {
+    if !trimmed.is_ascii() {
+        return is_root_cause_header_line(trimmed) || has_fold_danger_token(trimmed);
+    }
+    if !ascii_might_have_fold_blocker(trimmed.as_bytes()) {
+        return false;
+    }
+    is_root_cause_header_line(trimmed) || has_fold_danger_token(trimmed)
 }
 
 pub fn is_failure_noise_line(line: &str) -> bool {
-    if static_re!(
-        r"(?i)^(?:\[ERROR\]\s*(?:To see the full stack trace|Re-run Maven using the -X|For more information about the errors|\[Help \d+\]|->\s*\[Help \d+\])|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings)"
-    )
-    .is_match(line)
+    let first = line.as_bytes().first().copied().unwrap_or(0);
+    if matches!(first, b'[' | b'(')
+        && static_re!(
+            r"(?i)^(?:\[ERROR\]\s*(?:To see the full stack trace|Re-run Maven using the -X|For more information about the errors|\[Help \d+\]|->\s*\[Help \d+\])|\(node:\d+\)\s*ExperimentalWarning:|\(Use `node --trace-warnings)"
+        )
+        .is_match(line)
     {
         return true;
+    }
+    if line.trim_start().as_bytes().first() != Some(&b'{') {
+        return false;
     }
     static_re!(
         r#"(?i)^\s*\{(?:"level"\s*:\s*(?:10|20|30)\b|[^}]*"level"\s*:\s*"(?:trace|debug|info)")"#
     )
     .is_match(line)
         && !static_re!(r#"(?i)"statusCode"\s*:\s*5\d\d|\b(?:error|exception|failed|fatal)\b"#)
-            .is_match(&strip_benign_zero_counts(line))
+            .is_match(strip_benign_zero_counts(line).as_ref())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -188,10 +365,14 @@ pub struct CargoTestResult {
 }
 
 pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("test result:") {
+        return None;
+    }
     let caps = static_re!(
         r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed(?:;\s+(\d+)\s+ignored)?(?:;\s+(\d+)\s+measured)?(?:;\s+(\d+)\s+filtered out)?"
     )
-    .captures(line.trim())?;
+    .captures(trimmed)?;
     let parse_u64 = |idx: usize| caps.get(idx)?.as_str().parse::<u64>().ok();
     Some(CargoTestResult {
         passed: parse_u64(1)?,
@@ -200,6 +381,14 @@ pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
         measured: parse_u64(4).unwrap_or(0),
         filtered: parse_u64(5).unwrap_or(0),
     })
+}
+
+fn has_ws_then_non_ws(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_whitespace() && chars.any(|c| !c.is_whitespace())
 }
 
 fn is_test_pass_item_line(trimmed: &str) -> bool {
@@ -217,6 +406,16 @@ fn is_test_pass_item_line(trimmed: &str) -> bool {
             return true;
         }
     }
+    let first = trimmed.as_bytes().first().copied().unwrap_or(0);
+    let first_token = trimmed
+        .split_once(|c: char| c.is_whitespace())
+        .map_or(trimmed, |(tok, _)| tok);
+    let maybe_item = matches!(first, b'-' | b'o' | b't' | b'P')
+        || trimmed.ends_with("ok")
+        || first_token.contains(".py");
+    if !maybe_item {
+        return false;
+    }
     static_re!(
         r"^(?:---\s+PASS:\s+\S|ok\s+\d+\s+-\s+\S|test\s+\S+\s+\.\.\.\s+ok\b|PASS\s+\S+\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|vue|svelte)\b|PASS[ \t]+\[[ \t]{0,8}\d+(?:\.\d+)?(?:ms|s|m)\][ \t]+\S|(?:[A-Za-z]:[\\/])?[^\s:]+\.py::[^\s\[\]]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\])?[ \t]+PASSED(?:[ \t]+\[[ \t]*\d+%\])?$|(?:[A-Za-z]:[\\/])?[^\s:]+\.py[ \t]+\.+(?:[ \t]+\[[ \t]*\d+%\])?$|[A-Za-z_]\w*[ \t]+\([A-Za-z_][\w.<>]*\)[ \t]+\.\.\.[ \t]+ok$)"
     )
@@ -225,20 +424,82 @@ fn is_test_pass_item_line(trimmed: &str) -> bool {
 
 /// Progress lines shared between non-summary filtering and green build-phase folding.
 fn is_shared_build_progress_line(trimmed: &str) -> bool {
-    static_re!(
-        r"^(?:(?:Compiling|Checking|Downloading|Downloaded|Updating|Fresh|Locking|Packaging|Documenting)\s+\S|(?i:running\s+\d+\s+tests?$)|===\s+(?:RUN|PAUSE|CONT)\s+\S)"
-    )
-    .is_match(trimmed)
+    let bytes = trimmed.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    match first {
+        b'C' => trimmed
+            .strip_prefix("Compiling")
+            .or_else(|| trimmed.strip_prefix("Checking"))
+            .is_some_and(has_ws_then_non_ws),
+        b'D' => trimmed
+            .strip_prefix("Downloading")
+            .or_else(|| trimmed.strip_prefix("Downloaded"))
+            .or_else(|| trimmed.strip_prefix("Documenting"))
+            .is_some_and(has_ws_then_non_ws),
+        b'U' => trimmed
+            .strip_prefix("Updating")
+            .is_some_and(has_ws_then_non_ws),
+        b'F' => trimmed
+            .strip_prefix("Fresh")
+            .is_some_and(has_ws_then_non_ws),
+        b'L' => trimmed
+            .strip_prefix("Locking")
+            .is_some_and(has_ws_then_non_ws),
+        b'P' => trimmed
+            .strip_prefix("Packaging")
+            .is_some_and(has_ws_then_non_ws),
+        b'=' => {
+            if let Some(rest) = trimmed.strip_prefix("===") {
+                let mut chars = rest.chars();
+                if chars.next().is_some_and(char::is_whitespace) {
+                    let after_ws = rest.trim_start();
+                    return after_ws
+                        .strip_prefix("RUN")
+                        .or_else(|| after_ws.strip_prefix("PAUSE"))
+                        .or_else(|| after_ws.strip_prefix("CONT"))
+                        .is_some_and(has_ws_then_non_ws);
+                }
+            }
+            false
+        }
+        b'r' | b'R' => {
+            bytes.len() >= 14
+                && bytes[..7].eq_ignore_ascii_case(b"running")
+                && static_bytes_re!(r"(?i-u)^running\s+\d+\s+tests?$").is_match(bytes)
+        }
+        _ => false,
+    }
 }
 
 fn is_non_summary_progress_or_item_line(trimmed: &str) -> bool {
     is_shared_build_progress_line(trimmed)
         || is_test_pass_item_line(trimmed)
-        || static_re!(r"^(?:(?i:doc-tests)(?:\s|$)|Running\s+\S|test\s+\S+\s+\.\.\.\s+ignored\b)")
-            .is_match(trimmed)
+        || (matches!(
+            trimmed.as_bytes().first().copied().unwrap_or(0),
+            b'd' | b'D' | b'R' | b't'
+        ) && static_re!(
+            r"^(?:(?i:doc-tests)(?:\s|$)|Running\s+\S|test\s+\S+\s+\.\.\.\s+ignored\b)"
+        )
+        .is_match(trimmed))
+}
+
+fn has_colon_then_ws(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b':' && bytes[i + 1].is_ascii_whitespace() {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn strip_monorepo_prefix(trimmed: &str) -> Option<(&str, &str)> {
+    if !has_colon_then_ws(trimmed.as_bytes()) {
+        return None;
+    }
     let m = static_re!(r"^(?:@[\w.-]+/)?[\w./-]+(?::[A-Za-z][\w.-]*|\s+[A-Za-z][\w.-]*):\s+")
         .find(trimmed)?;
     let inner = trimmed[m.end()..].trim();
@@ -247,16 +508,49 @@ fn strip_monorepo_prefix(trimmed: &str) -> Option<(&str, &str)> {
 
 fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
     !trimmed.is_empty()
-        && !trimmed.contains(['✖', '✕', '✘', '✗', '×'])
-        && (is_test_pass_item_line(trimmed) || static_re!(r"^ok\t\S").is_match(trimmed))
+        && (trimmed.is_ascii() || !trimmed.contains(['✖', '✕', '✘', '✗', '×']))
+        && (is_test_pass_item_line(trimmed)
+            || trimmed
+                .strip_prefix("ok\t")
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_whitespace())))
 }
 
 fn is_green_phase_line(trimmed: &str) -> bool {
-    is_shared_build_progress_line(trimmed)
-        || static_re!(
-            r"^(?:Finished\s+\S|Running\s+(?:unittests|tests/|benches/)\S*|Doc-tests\s+\S|test result:\s+ok\.|go:\s+downloading\s+\S|PASS\s+\S|[✓✔]\s+\S|(?i:(?:vite|rollup|esbuild|webpack|rspack|parcel|tsup|rolldown)\s+v?\d)|(?i:(?:transforming|rendering chunks|bundling|minifying))|>\s+(?:@[\w.-]+/)?[\w.-]+@|(?i:\[INFO\]\s*(?:Building|Compiling|Downloading|Downloaded|Tests run:\s*\d+,\s*Failures:\s*0,\s*Errors:\s*0|BUILD SUCCESS)))"
-        )
-        .is_match(trimmed)
+    if is_shared_build_progress_line(trimmed) {
+        return true;
+    }
+    let first = trimmed.as_bytes().first().copied().unwrap_or(0);
+    let maybe_green = matches!(
+        first,
+        b'F' | b'R'
+            | b'D'
+            | b't'
+            | b'T'
+            | b'g'
+            | b'P'
+            | b'p'
+            | b'v'
+            | b'V'
+            | b'r'
+            | b'e'
+            | b'E'
+            | b'w'
+            | b'W'
+            | b'b'
+            | b'B'
+            | b'm'
+            | b'M'
+            | b'>'
+            | b'['
+            | 0xE2
+    );
+    if !maybe_green {
+        return false;
+    }
+    static_re!(
+        r"^(?:Finished\s+\S|Running\s+(?:unittests|tests/|benches/)\S*|Doc-tests\s+\S|test result:\s+ok\.|go:\s+downloading\s+\S|PASS\s+\S|[✓✔]\s+\S|(?i:(?:vite|rollup|esbuild|webpack|rspack|parcel|tsup|rolldown)\s+v?\d)|(?i:(?:transforming|rendering chunks|bundling|minifying))|>\s+(?:@[\w.-]+/)?[\w.-]+@|(?i:\[INFO\]\s*(?:Building|Compiling|Downloading|Downloaded|Tests run:\s*\d+,\s*Failures:\s*0,\s*Errors:\s*0|BUILD SUCCESS)))"
+    )
+    .is_match(trimmed)
 }
 
 pub fn is_summary_line(line: &str) -> bool {
@@ -268,10 +562,17 @@ pub fn is_summary_line(line: &str) -> bool {
     {
         return false;
     }
-    static_re!(
-        r"(?i)(?:\b(?:passed|passing|tests?|specs?|suites?|ok|warnings?|errors?|built in|compiled|done in|finished|build success(?:ful)?)\b|^(?:duration|time:?)\s+\d|^ℹ\s+(?:pass|fail|cancelled|skipped|todo|duration_ms)\s+\d)"
-    )
-    .is_match(trimmed)
+    if trimmed.is_ascii() {
+        static_bytes_re!(
+            r"(?i-u)(?:\b(?:passed|passing|tests?|specs?|suites?|ok|warnings?|errors?|built in|compiled|done in|finished|build success(?:ful)?)\b|^(?:duration|time:?)\s+\d)"
+        )
+        .is_match(trimmed.as_bytes())
+    } else {
+        static_re!(
+            r"(?i)(?:\b(?:passed|passing|tests?|specs?|suites?|ok|warnings?|errors?|built in|compiled|done in|finished|build success(?:ful)?)\b|^(?:duration|time:?)\s+\d|^ℹ\s+(?:pass|fail|cancelled|skipped|todo|duration_ms)\s+\d)"
+        )
+        .is_match(trimmed)
+    }
 }
 
 fn is_green_build_or_pass_line(line: &str) -> bool {
@@ -286,13 +587,16 @@ fn is_green_build_or_pass_line(line: &str) -> bool {
     if mono_inner.is_some_and(is_unambiguous_test_pass_line) {
         return true;
     }
-    if is_root_cause_header_line(trimmed) || has_fold_danger_token(trimmed) {
+    let direct_green = is_green_phase_line(trimmed);
+    let mono_green = !direct_green
+        && mono_inner.is_some_and(|inner| inner == "Done" || is_green_phase_line(inner));
+    if !direct_green && !mono_green {
         return false;
     }
-    is_green_phase_line(trimmed)
-        || mono_inner.is_some_and(|inner| {
-            !is_root_cause_header_line(inner) && (inner == "Done" || is_green_phase_line(inner))
-        })
+    if has_any_fold_blocker(trimmed) {
+        return false;
+    }
+    direct_green || mono_inner.is_some_and(|inner| !is_root_cause_header_line(inner))
 }
 
 pub fn classify_failure_line(line: &str) -> FailureLineSignal {
@@ -323,6 +627,163 @@ fn format_last_collapsed_preview(line: &str) -> String {
     } else {
         format!("{}...", slice_safe_chars(trimmed, 117))
     }
+}
+
+/// Guaranteed upper bound on the char length of a `... (collapsed N build/pass lines; last: ...)`
+/// placeholder (`41 + 20 + 120 = 181`), allowing streaming folding to drop buffered lines early.
+const MAX_COLLAPSE_PLACEHOLDER_CHARS: usize = 220;
+
+struct StreamGreenFolder {
+    out: Vec<String>,
+    tail_window: VecDeque<String>,
+    in_run: bool,
+    run_len: usize,
+    green_count: usize,
+    orig_chars: usize,
+    last_green: String,
+    saved_run: Option<Vec<String>>,
+    pending_blanks: Vec<String>,
+    pending_blank_chars: usize,
+}
+
+impl StreamGreenFolder {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            tail_window: VecDeque::with_capacity(PROTECTED_TAIL_LINES),
+            in_run: false,
+            run_len: 0,
+            green_count: 0,
+            orig_chars: 0,
+            last_green: String::new(),
+            saved_run: None,
+            pending_blanks: Vec::new(),
+            pending_blank_chars: 0,
+        }
+    }
+
+    fn push_line(&mut self, line: &str) {
+        if self.tail_window.len() < PROTECTED_TAIL_LINES {
+            self.tail_window.push_back(line.to_owned());
+            return;
+        }
+        if let Some(mut evicted) = self.tail_window.pop_front() {
+            self.process_foldable(&evicted);
+            evicted.clear();
+            evicted.push_str(line);
+            self.tail_window.push_back(evicted);
+        }
+    }
+
+    fn process_foldable(&mut self, line: &str) {
+        if !self.in_run {
+            if is_green_build_or_pass_line(line) {
+                self.in_run = true;
+                self.run_len = 1;
+                self.green_count = 1;
+                self.orig_chars = char_count_fast(line);
+                self.last_green.clear();
+                self.last_green.push_str(line);
+                self.saved_run = Some(vec![line.to_owned()]);
+                self.pending_blanks.clear();
+                self.pending_blank_chars = 0;
+            } else {
+                self.out.push(line.to_owned());
+            }
+            return;
+        }
+
+        if is_green_build_or_pass_line(line) {
+            if !self.pending_blanks.is_empty() {
+                let nb = self.pending_blanks.len();
+                self.run_len += nb;
+                self.orig_chars += self.pending_blank_chars + nb;
+                if let Some(saved) = self.saved_run.as_mut() {
+                    saved.append(&mut self.pending_blanks);
+                } else {
+                    self.pending_blanks.clear();
+                }
+                self.pending_blank_chars = 0;
+            }
+            self.run_len += 1;
+            self.green_count += 1;
+            if self.orig_chars <= MAX_COLLAPSE_PLACEHOLDER_CHARS {
+                self.orig_chars += 1 + char_count_fast(line);
+            }
+            self.last_green.clear();
+            self.last_green.push_str(line);
+            if self.green_count >= MIN_FOLD_RUN_LINES
+                && self.orig_chars > MAX_COLLAPSE_PLACEHOLDER_CHARS
+            {
+                self.saved_run = None;
+            } else if let Some(saved) = self.saved_run.as_mut() {
+                saved.push(line.to_owned());
+            }
+        } else if line.trim().is_empty() {
+            if self.orig_chars <= MAX_COLLAPSE_PLACEHOLDER_CHARS {
+                self.pending_blank_chars += char_count_fast(line);
+            }
+            self.pending_blanks.push(line.to_owned());
+        } else {
+            self.flush_run();
+            self.out.push(line.to_owned());
+        }
+    }
+
+    fn flush_run(&mut self) {
+        if !self.in_run {
+            return;
+        }
+        self.in_run = false;
+        if self.green_count >= MIN_FOLD_RUN_LINES {
+            let placeholder = format!(
+                "... (collapsed {} build/pass lines; last: {})",
+                self.run_len,
+                format_last_collapsed_preview(&self.last_green)
+            );
+            if placeholder.chars().count() < self.orig_chars {
+                self.out.push(placeholder);
+                self.saved_run = None;
+            } else if let Some(mut saved) = self.saved_run.take() {
+                self.out.append(&mut saved);
+            }
+        } else if let Some(mut saved) = self.saved_run.take() {
+            self.out.append(&mut saved);
+        }
+        self.out.append(&mut self.pending_blanks);
+        self.pending_blank_chars = 0;
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.flush_run();
+        self.out.extend(self.tail_window);
+        self.out
+    }
+}
+
+/// Single-pass normalization, failure-noise filtering, and green build-phase folding for
+/// failing command output without materializing intermediate multi-megabyte line vectors.
+pub(crate) fn normalize_and_fold_failure_lines(stdout: &str, stderr: &str) -> Vec<String> {
+    let mut folder = StreamGreenFolder::new();
+    let mut had_any_line = false;
+    let mut kept_non_noise = false;
+    let mut feed_filtered = |line: &str| {
+        had_any_line = true;
+        if !is_failure_noise_line(line) {
+            kept_non_noise = true;
+            folder.push_line(line);
+        }
+    };
+    for_each_normalized_line(stdout, &mut feed_filtered);
+    for_each_normalized_line(stderr, &mut feed_filtered);
+
+    if had_any_line && !kept_non_noise {
+        let mut fallback = StreamGreenFolder::new();
+        for_each_normalized_line(stdout, |line| fallback.push_line(line));
+        for_each_normalized_line(stderr, |line| fallback.push_line(line));
+        return fallback.finish();
+    }
+    folder.finish()
 }
 
 pub fn fold_green_build_phase_lines(lines: &[String]) -> Vec<String> {
@@ -374,286 +835,5 @@ pub fn fold_green_build_phase_lines(lines: &[String]) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_terminal_output_handles_erase_and_cr_frames() {
-        let raw = "\x1b[32mStep 1\x1b[0m\r\nprogress 10%\rprogress 100%\nold\x1b[2K\x1b[31mfinal\x1b[0m\n\x1b[2K\nkept";
-        assert_eq!(
-            normalize_terminal_output(raw),
-            "Step 1\nprogress 100%\nfinal\nkept"
-        );
-    }
-
-    #[test]
-    fn strip_benign_zero_counts_avoids_false_positives_and_preserves_entities() {
-        assert_eq!(
-            classify_failure_line("Build succeeded: 0 errors, 0 warnings, failed: 0"),
-            FailureLineSignal::None
-        );
-        assert_eq!(
-            classify_failure_line("worker 0 failed to connect"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line("errors: 0.5 threshold exceeded"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line("1 error generated"),
-            FailureLineSignal::Error
-        );
-    }
-
-    #[test]
-    fn classify_failure_line_detects_root_cause_windows_paths_and_ignores_passes() {
-        assert_eq!(
-            classify_failure_line("thread 'main' panicked at src/lib.rs:42:9"),
-            FailureLineSignal::RootCause
-        );
-        assert_eq!(
-            classify_failure_line("=== FAILURES ==="),
-            FailureLineSignal::RootCause
-        );
-        assert_eq!(
-            classify_failure_line("Caused by: connection refused"),
-            FailureLineSignal::RootCause
-        );
-        assert_eq!(
-            classify_failure_line(r"    at D:\repo\src\app.ts:42:5"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line(r"    at run (D:\repo\src\bare_only.ts:42)"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line(r"    at [D:\repo\src\bracketed.ts:42]"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line(r"    at run (C:\Users\示例用户\My Project\src\app.ts:42:5)"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line("    at run (file:///D:/repo/src/app.mjs:42:5)"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line("    at handler (node_modules/@org/pkg/index.js:12:3)"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line(r#"  File "D:\repo\src\app.py", line 42, in handle"#),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line(
-                "tests/test_auth.py::test_login[invalid_error_token] PASSED [ 12%]"
-            ),
-            FailureLineSignal::None
-        );
-        assert_eq!(
-            classify_failure_line(r"C:\workspace\src\index.ts(10,3): something wrong"),
-            FailureLineSignal::Error
-        );
-        assert_eq!(
-            classify_failure_line("@pkg/web:build: Caused by: missing env"),
-            FailureLineSignal::RootCause
-        );
-        assert_eq!(
-            classify_failure_line("✓ handles error recovery cleanly"),
-            FailureLineSignal::None
-        );
-        assert_eq!(
-            classify_failure_line("test suite::error_case ... ok"),
-            FailureLineSignal::None
-        );
-    }
-
-    #[test]
-    fn is_failure_noise_line_filters_info_json_but_keeps_5xx_or_errors() {
-        assert!(is_failure_noise_line(
-            "[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch."
-        ));
-        assert!(is_failure_noise_line(
-            r#"{"level":"info","msg":"listening on 3000","errors":0}"#
-        ));
-        assert!(!is_failure_noise_line(
-            r#"{"level":"info","statusCode":500,"msg":"internal boom"}"#
-        ));
-        assert!(!is_failure_noise_line(
-            r#"{"level":30,"msg":"unhandled error in route"}"#
-        ));
-    }
-
-    #[test]
-    fn fold_green_build_phase_lines_folds_long_green_runs_and_protects_tail() {
-        let mut lines: Vec<String> = (0..10)
-            .map(|i| format!("   Compiling crate-{i} v0.1.0 (very long padding padding)"))
-            .collect();
-        lines.push("error[E0308]: mismatched types".to_string());
-        for i in 0..PROTECTED_TAIL_LINES {
-            lines.push(format!("   Compiling tail-{i} v0.1.0"));
-        }
-
-        let folded = fold_green_build_phase_lines(&lines);
-        assert!(
-            folded
-                .iter()
-                .any(|l| l.contains("collapsed 10 build/pass lines")),
-            "expected leading 10 green lines collapsed: {folded:#?}"
-        );
-        assert!(folded.iter().any(|l| l.contains("mismatched types")));
-        assert!(folded.iter().any(|l| l.contains("tail-14")));
-    }
-
-    #[test]
-    fn parse_cargo_test_result_line_handles_full_and_abbreviated_formats() {
-        assert_eq!(
-            parse_cargo_test_result_line(
-                "test result: ok. 17 passed; 0 failed; 2 ignored; 1 measured; 3 filtered out; finished in 0.02s"
-            ),
-            Some(CargoTestResult {
-                passed: 17,
-                failed: 0,
-                ignored: 2,
-                measured: 1,
-                filtered: 3,
-            })
-        );
-        assert_eq!(
-            parse_cargo_test_result_line("  test result: ok. 12 passed; 0 failed  "),
-            Some(CargoTestResult {
-                passed: 12,
-                failed: 0,
-                ignored: 0,
-                measured: 0,
-                filtered: 0,
-            })
-        );
-        assert_eq!(
-            parse_cargo_test_result_line("test result: FAILED. 10 passed; 1 failed; 0 ignored"),
-            None
-        );
-        assert_eq!(parse_cargo_test_result_line("Doc-tests agyrs_verify"), None);
-    }
-
-    #[test]
-    fn is_summary_line_rejects_doc_tests_headers_and_per_test_lines() {
-        assert!(!is_summary_line("   Doc-tests agyrs_snapshot"));
-        assert!(!is_summary_line("   Doc-tests agyrs_verify"));
-        assert!(!is_summary_line(
-            "     Running tests/cli_integration.rs (target/debug/deps/cli_integration-abc)"
-        ));
-        assert!(!is_summary_line("running 17 tests"));
-        assert!(!is_summary_line("test compactor::tests::foo ... ok"));
-        assert!(!is_summary_line("   Compiling my-tests v0.1.0"));
-        assert!(!is_summary_line("PASS src/app.test.ts"));
-        assert!(!is_summary_line("✓ src/app.test.ts (5 tests) 12ms"));
-        assert!(!is_summary_line("--- PASS: TestAlpha (0.00s)"));
-        assert!(!is_summary_line("tests/test_a.py::test_ok PASSED [ 50%]"));
-        assert!(!is_summary_line(
-            "tests/test_a.py::test_param[case_1] PASSED [ 50%]"
-        ));
-
-        assert!(is_summary_line("ℹ pass 25"));
-        assert!(is_summary_line("ℹ fail 0"));
-        assert!(is_summary_line("ℹ duration_ms 123.4"));
-        assert!(is_summary_line(
-            "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s"
-        ));
-        assert!(is_summary_line(
-            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.45s"
-        ));
-        assert!(is_summary_line("Test Files  5 passed (5)"));
-        assert!(is_summary_line("Duration  1.45s (transform 120ms)"));
-        assert!(is_summary_line("✓ built in 1.23s"));
-        assert!(is_summary_line("ok  \tgithub.com/org/pkg\t0.012s"));
-    }
-
-    #[test]
-    fn folds_pytest_dot_and_nested_verbose_passes_while_preserving_failures() {
-        // Pure-dot pytest pass lines and nested-bracket verbose PASSED lines count as pass items.
-        assert!(is_unambiguous_test_pass_line(
-            "tests/test_a.py ..... [ 20%]"
-        ));
-        assert!(is_unambiguous_test_pass_line(
-            "tests/test_error_paths.py .... [ 50%]"
-        ));
-        assert!(is_unambiguous_test_pass_line(
-            "tests/test_matrix.py::test_fn[[1, 2]] PASSED [ 50%]"
-        ));
-        assert!(!is_summary_line("tests/test_a.py ..... [ 20%]"));
-        assert!(!is_summary_line(
-            "tests/test_matrix.py::test_fn[[1, 2]] PASSED [ 50%]"
-        ));
-        // Filename containing `error` on a pure-dot pass line must NOT classify as an error.
-        assert_eq!(
-            classify_failure_line("tests/test_error_paths.py .... [ 50%]"),
-            FailureLineSignal::None
-        );
-
-        // Any F/E/x/X/s marker in pytest dot progress MUST NOT be treated as a pure pass line.
-        for non_pure in [
-            "tests/test_bad.py ..F. [ 60%]",
-            "tests/test_bad.py .E. [ 60%]",
-            "tests/test_bad.py .x. [ 60%]",
-            "tests/test_bad.py .s. [ 60%]",
-        ] {
-            assert!(
-                !is_unambiguous_test_pass_line(non_pure),
-                "must not treat non-pure dot line as pass: {non_pure}"
-            );
-        }
-
-        // Green-phase folding collapses runs of pure-dot + nested-bracket pass lines while keeping `..F.` intact.
-        let mut lines: Vec<String> = (1..=10)
-            .map(|n| format!("tests/test_{n}.py ..... [ {:>2}%]", n * 5))
-            .collect();
-        lines.push("tests/test_matrix.py::test_fn[[1, 2]] PASSED [ 55%]".to_string());
-        lines.push("tests/test_matrix.py::test_fn[[3, 4]] PASSED [ 60%]".to_string());
-        lines.push("tests/test_bad.py ..F. [ 65%]".to_string());
-        lines.push(
-            "=================================== FAILURES ==================================="
-                .to_string(),
-        );
-        lines.push(
-            "__________________________________ test_bad ____________________________________"
-                .to_string(),
-        );
-        for frame in 1..=8 {
-            lines.push(format!("    frame_{frame}()"));
-        }
-        lines.push(">       assert 1 == 2".to_string());
-        lines.push("E       AssertionError: expected 1 == 2".to_string());
-        lines.push("tests/test_bad.py:42: AssertionError".to_string());
-        lines.push(
-            "=========================== short test summary info ============================"
-                .to_string(),
-        );
-        lines.push(
-            "FAILED tests/test_bad.py::test_bad - AssertionError: expected 1 == 2".to_string(),
-        );
-        lines.push("1 failed, 52 passed in 0.84s".to_string());
-
-        let folded = fold_green_build_phase_lines(&lines);
-        assert!(
-            folded
-                .iter()
-                .any(|l| l.contains("collapsed 12 build/pass lines")),
-            "expected 12 pytest passing lines to fold: {folded:?}"
-        );
-        assert!(
-            folded.iter().any(|l| l == "tests/test_bad.py ..F. [ 65%]"),
-            "must preserve failing pytest dot line: {folded:?}"
-        );
-        assert!(
-            folded
-                .iter()
-                .any(|l| l.contains("AssertionError: expected 1 == 2")),
-            "must preserve assertion error: {folded:?}"
-        );
-    }
-}
+#[path = "log_rules_tests.rs"]
+mod tests;

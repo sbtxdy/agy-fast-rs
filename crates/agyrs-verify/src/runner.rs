@@ -11,7 +11,8 @@ use agyrs_core::process::{
     ExecOutput, exec_binary_async, find_windows_git_bash, windows_git_bash_path_env,
     windows_refreshed_path_env,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Capture up to 8 MiB per stream so 2+ MB noisy build/test logs are preserved in full
@@ -107,18 +108,34 @@ fn build_verify_shell_invocation(
     (program, args, env_pairs)
 }
 
+fn cached_windows_git_bash() -> Option<&'static Path> {
+    if !cfg!(windows) {
+        return None;
+    }
+    static WINDOWS_GIT_BASH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    WINDOWS_GIT_BASH
+        .get_or_init(find_windows_git_bash)
+        .as_deref()
+}
+
 pub async fn execute_verify_shell(
     command: &str,
     cwd: &Path,
     timeout_ms: u64,
 ) -> (ExecOutput, u128) {
     let started = Instant::now();
-    let windows_bash = cfg!(windows).then(find_windows_git_bash).flatten();
+    let windows_bash = cached_windows_git_bash();
     let (program, args, owned_env) = build_verify_shell_invocation(
         command,
         cfg!(windows),
-        |key| std::env::vars_os().any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key)),
-        windows_bash.as_deref(),
+        |key| {
+            if cfg!(windows) {
+                std::env::var_os(key).is_some()
+            } else {
+                std::env::vars_os().any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+            }
+        },
+        windows_bash,
         |bash| bash.map_or_else(windows_refreshed_path_env, windows_git_bash_path_env),
     );
     let env_pairs: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();

@@ -1,6 +1,8 @@
 //! Authoritative server environment variable catalog, defaults and unified parsers.
 
 use crate::shared::limits::{DEFAULT_PREVIEW_BYTES, MIN_PREVIEW_BYTES, OUTPUT_CAP_BYTES};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 
 pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
@@ -76,8 +78,22 @@ pub fn read_bool_env(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+#[cfg(not(test))]
+fn cached_bool_env(cell: &OnceLock<bool>, name: &str, default: bool) -> bool {
+    *cell.get_or_init(|| read_bool_env(name, default))
+}
+
+#[cfg(test)]
+fn cached_bool_env(_cell: &(), name: &str, default: bool) -> bool {
+    read_bool_env(name, default)
+}
+
 pub fn is_compact_default_enabled() -> bool {
-    read_bool_env("AGYRS_SHELL_COMPACT_DEFAULT", false)
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_COMPACT_DEFAULT", false)
 }
 
 pub fn use_compact(explicit: Option<bool>) -> bool {
@@ -85,23 +101,43 @@ pub fn use_compact(explicit: Option<bool>) -> bool {
 }
 
 pub fn is_structured_content_enabled() -> bool {
-    read_bool_env("AGYRS_SHELL_STRUCTURED_CONTENT", true)
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_STRUCTURED_CONTENT", true)
 }
 
 pub fn is_strip_ansi_default() -> bool {
-    read_bool_env("AGYRS_SHELL_STRIP_ANSI", true)
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_STRIP_ANSI", true)
 }
 
 pub fn is_windowsapps_order_kept() -> bool {
-    read_bool_env("AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER", false)
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER", false)
 }
 
 pub fn is_cwd_required() -> bool {
-    read_bool_env("AGYRS_SHELL_REQUIRE_CWD", false)
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_REQUIRE_CWD", false)
 }
 
 pub fn is_env_scrubbing_enabled() -> bool {
-    read_bool_env("AGYRS_SHELL_SCRUB_ENV", false)
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_SCRUB_ENV", false)
 }
 
 pub fn is_pathconv_enabled_from<'a, F>(get: F) -> bool
@@ -143,9 +179,21 @@ pub fn parse_preview_bytes(raw: &str) -> usize {
 }
 
 pub fn configured_preview_bytes() -> usize {
-    std::env::var("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")
-        .map(|v| parse_preview_bytes(&v))
-        .unwrap_or(DEFAULT_PREVIEW_BYTES)
+    #[cfg(not(test))]
+    {
+        static CACHE: OnceLock<usize> = OnceLock::new();
+        *CACHE.get_or_init(|| {
+            std::env::var("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")
+                .map(|v| parse_preview_bytes(&v))
+                .unwrap_or(DEFAULT_PREVIEW_BYTES)
+        })
+    }
+    #[cfg(test)]
+    {
+        std::env::var("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")
+            .map(|v| parse_preview_bytes(&v))
+            .unwrap_or(DEFAULT_PREVIEW_BYTES)
+    }
 }
 
 pub fn configured_output_encoding() -> String {

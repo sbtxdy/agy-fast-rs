@@ -7,8 +7,10 @@ use agyrs_core::paths::{
     normalize_lexical, rel_posix_under, to_posix_path,
 };
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -73,6 +75,14 @@ fn normalize_raw_path(raw: &str) -> Option<String> {
 }
 
 fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
+    let bytes = line.as_bytes();
+    let has_colon = bytes.contains(&b':');
+    let has_paren = bytes.contains(&b'(');
+    let has_quote = bytes.contains(&b'"');
+    if !has_colon && !has_paren && !has_quote {
+        return Vec::new();
+    }
+    let has_dot = bytes.contains(&b'.');
     let pats = patterns();
     let mut out = Vec::new();
     let mut push = |raw: &str, line_str: &str| {
@@ -84,17 +94,27 @@ fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
         }
     };
 
-    if let Some(cap) = pats.rust_arrow.captures(line) {
+    if has_colon
+        && (line.contains("-->") || line.contains(":::"))
+        && let Some(cap) = pats.rust_arrow.captures(line)
+    {
         push(&cap[1], &cap[2]);
     }
-    if let Some(cap) = pats.python_file.captures(line) {
+    if has_quote
+        && line.contains("File \"")
+        && let Some(cap) = pats.python_file.captures(line)
+    {
         push(&cap[1], &cap[2]);
     }
-    for cap in pats.ts_paren.captures_iter(line) {
-        push(&cap[1], &cap[2]);
+    if has_paren && has_dot {
+        for cap in pats.ts_paren.captures_iter(line) {
+            push(&cap[1], &cap[2]);
+        }
     }
-    for cap in pats.colon_line.captures_iter(line) {
-        push(&cap[1], &cap[2]);
+    if has_colon && has_dot {
+        for cap in pats.colon_line.captures_iter(line) {
+            push(&cap[1], &cap[2]);
+        }
     }
     out
 }
@@ -160,7 +180,34 @@ fn read_text_file_bounded(path: &Path) -> Option<String> {
         false,
     )
     .ok()?;
-    Some(decoded.raw_content.replace("\r\n", "\n"))
+    Some(decoded.raw_content)
+}
+
+fn format_snippet_window(
+    display_path: &str,
+    target_line: usize,
+    from: usize,
+    window: &[String],
+) -> String {
+    let to = from + window.len() - 1;
+    let width = to.to_string().len();
+    let mut out = format!("Source context ({display_path}:{target_line}):");
+    for (idx, line) in window.iter().enumerate() {
+        let ln = from + idx;
+        let marker = if ln == target_line { '>' } else { ' ' };
+        let raw = line.trim_end_matches('\r');
+        let _ = write!(out, "\n{marker} {ln:>width$} | ");
+        if raw.chars().count() > MAX_LINE_DISPLAY_CHARS {
+            out.push_str(slice_safe_chars(
+                raw,
+                MAX_LINE_DISPLAY_CHARS.saturating_sub(3),
+            ));
+            out.push_str("...");
+        } else {
+            out.push_str(raw);
+        }
+    }
+    out
 }
 
 fn render_snippet(display_path: &str, content: &str, target_line: usize) -> Option<String> {
@@ -178,23 +225,105 @@ fn render_snippet(display_path: &str, content: &str, target_line: usize) -> Opti
     let to = target_line
         .saturating_add(CONTEXT_RADIUS_LINES)
         .min(effective_len);
-    let width = to.to_string().len();
+    let window: Vec<String> = lines[(from - 1)..to]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    Some(format_snippet_window(
+        display_path,
+        target_line,
+        from,
+        &window,
+    ))
+}
 
-    let mut out = format!("Source context ({display_path}:{target_line}):");
-    for ln in from..=to {
-        let marker = if ln == target_line { '>' } else { ' ' };
-        let raw = lines[ln - 1].trim_end_matches('\r');
-        let clipped = if raw.chars().count() > MAX_LINE_DISPLAY_CHARS {
-            format!(
-                "{}...",
-                slice_safe_chars(raw, MAX_LINE_DISPLAY_CHARS.saturating_sub(3))
-            )
-        } else {
-            raw.to_string()
-        };
-        out.push_str(&format!("\n{marker} {ln:>width$} | {clipped}"));
+enum StreamSnippet {
+    Snippet(String),
+    OutOfRange,
+    Unreadable,
+}
+
+/// Stream only up to `target_line + CONTEXT_RADIUS_LINES` for UTF-8 files, avoiding full-file
+/// reads and full-buffer allocations when extracting a 7-line context window.
+fn read_snippet_bounded(path: &Path, display_path: &str, target_line: usize) -> StreamSnippet {
+    if target_line == 0 {
+        return StreamSnippet::OutOfRange;
     }
-    Some(out)
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return StreamSnippet::Unreadable,
+    };
+    let mut probe = [0u8; 8_192];
+    let mut probe_len = 0usize;
+    while probe_len < probe.len() {
+        match file.read(&mut probe[probe_len..]) {
+            Ok(0) => break,
+            Ok(n) => probe_len += n,
+            Err(_) => return StreamSnippet::Unreadable,
+        }
+    }
+    let head = &probe[..probe_len];
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        return match read_text_file_bounded(path) {
+            Some(content) => match render_snippet(display_path, &content, target_line) {
+                Some(snippet) => StreamSnippet::Snippet(snippet),
+                None => StreamSnippet::OutOfRange,
+            },
+            None => StreamSnippet::Unreadable,
+        };
+    }
+    if head.contains(&0) {
+        return StreamSnippet::Unreadable;
+    }
+    if probe_len == 0 {
+        return if target_line == 1 {
+            StreamSnippet::Snippet(format_snippet_window(display_path, 1, 1, &[String::new()]))
+        } else {
+            StreamSnippet::OutOfRange
+        };
+    }
+
+    let skip_bom = usize::from(head.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let chained = Cursor::new(&head[skip_bom..])
+        .chain(file.take((MAX_CONTEXT_FILE_BYTES + 1).saturating_sub(probe_len as u64)));
+    let mut reader = BufReader::with_capacity(16 * 1024, chained);
+    let from = target_line.saturating_sub(CONTEXT_RADIUS_LINES).max(1);
+    let to = target_line.saturating_add(CONTEXT_RADIUS_LINES);
+    let mut window: Vec<String> = Vec::with_capacity(to.saturating_sub(from) + 1);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut bytes_seen: u64 = skip_bom as u64;
+    let mut line_no = 0usize;
+
+    while line_no < to {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(n) => n,
+            Err(_) => return StreamSnippet::Unreadable,
+        };
+        if n == 0 {
+            break;
+        }
+        bytes_seen = bytes_seen.saturating_add(n as u64);
+        if bytes_seen > MAX_CONTEXT_FILE_BYTES {
+            return StreamSnippet::Unreadable;
+        }
+        line_no += 1;
+        if line_no >= from {
+            let trimmed = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+            let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+            window.push(String::from_utf8_lossy(trimmed).into_owned());
+        }
+    }
+
+    if target_line > line_no || window.is_empty() {
+        return StreamSnippet::OutOfRange;
+    }
+    StreamSnippet::Snippet(format_snippet_window(
+        display_path,
+        target_line,
+        from,
+        &window,
+    ))
 }
 
 /// Extract a bounded `<= 7`-line source snippet around the first valid workspace-local
@@ -204,19 +333,34 @@ pub fn extract_first_error_source_context(text: &str, cwd: &Path) -> Option<Stri
         return None;
     }
     let canon_cwd = fs::canonicalize(cwd).ok()?;
+    let mut resolved_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut unreadable_files: HashSet<PathBuf> = HashSet::new();
     for line in text.lines().take(MAX_SCAN_LINES) {
         for (raw_path, line_no) in extract_line_candidates(line) {
-            let Some(canon_file) = resolve_workspace_file(&raw_path, cwd, &canon_cwd) else {
-                continue;
+            let canon_file = match resolved_cache.get(&raw_path) {
+                Some(Some(cached)) => cached.clone(),
+                Some(None) => continue,
+                None => {
+                    let resolved = resolve_workspace_file(&raw_path, cwd, &canon_cwd);
+                    resolved_cache.insert(raw_path.clone(), resolved.clone());
+                    match resolved {
+                        Some(p) => p,
+                        None => continue,
+                    }
+                }
             };
-            let Some(content) = read_text_file_bounded(&canon_file) else {
+            if unreadable_files.contains(&canon_file) {
                 continue;
-            };
+            }
             let display = rel_posix_under(&canon_cwd, &canon_file)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| to_posix_path(&raw_path));
-            if let Some(snippet) = render_snippet(&display, &content, line_no) {
-                return Some(snippet);
+            match read_snippet_bounded(&canon_file, &display, line_no) {
+                StreamSnippet::Snippet(snippet) => return Some(snippet),
+                StreamSnippet::OutOfRange => {}
+                StreamSnippet::Unreadable => {
+                    unreadable_files.insert(canon_file);
+                }
             }
         }
     }

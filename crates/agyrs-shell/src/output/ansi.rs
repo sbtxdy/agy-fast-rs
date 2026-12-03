@@ -228,6 +228,122 @@ pub(crate) fn strip_ansi_into(input: &str, state: &mut AnsiState, out: &mut Stri
     scan_ansi(input, state, |s, e| out.push_str(&input[s..e]));
 }
 
+/// Strip ANSI sequences across a complete multi-line UTF-8 block starting in `AnsiMode::Normal`
+/// into `out`, verifying 1:1 line correspondence (`\n` count and `AnsiMode::Normal` at every line
+/// boundary). Returns `false` if any OSC sequence spans a newline or the block ends outside
+/// `AnsiMode::Normal`, signaling the caller to fall back to the per-line scanner.
+pub(crate) fn strip_ansi_block_line_aligned(input: &str, out: &mut String) -> bool {
+    out.clear();
+    if out.capacity() < input.len() {
+        out.reserve(input.len() - out.capacity());
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut mode = AnsiMode::Normal;
+    let mut i = 0usize;
+    let mut osc_start = 0usize;
+
+    while i < len {
+        match mode {
+            AnsiMode::Normal => {
+                if let Some((esc_idx, next_idx, next_mode)) = find_ansi_introducer(bytes, i) {
+                    if esc_idx > i {
+                        out.push_str(&input[i..esc_idx]);
+                    }
+                    if next_mode == AnsiMode::Osc {
+                        osc_start = next_idx;
+                    }
+                    mode = next_mode;
+                    i = next_idx;
+                } else {
+                    out.push_str(&input[i..len]);
+                    i = len;
+                }
+            }
+            AnsiMode::Osc => {
+                if let Some(rel) = memchr::memchr3(0x07, 0x1B, 0xC2, &bytes[i..]) {
+                    let idx = i + rel;
+                    match bytes[idx] {
+                        0x07 => {
+                            if memchr::memchr(b'\n', &bytes[osc_start..idx]).is_some() {
+                                return false;
+                            }
+                            mode = AnsiMode::Normal;
+                            i = idx + 1;
+                        }
+                        0x1B => {
+                            mode = AnsiMode::OscEscape;
+                            i = idx + 1;
+                        }
+                        _ => {
+                            if bytes.get(idx + 1) == Some(&0x9C) {
+                                if memchr::memchr(b'\n', &bytes[osc_start..idx]).is_some() {
+                                    return false;
+                                }
+                                mode = AnsiMode::Normal;
+                                i = idx + 2;
+                            } else {
+                                i = idx + 1;
+                            }
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            }
+            AnsiMode::OscEscape => {
+                let b = bytes[i];
+                if b == b'\\' || b == 0x07 {
+                    if memchr::memchr(b'\n', &bytes[osc_start..i]).is_some() {
+                        return false;
+                    }
+                    mode = AnsiMode::Normal;
+                    i += 1;
+                } else if b == 0xC2 && bytes.get(i + 1) == Some(&0x9C) {
+                    if memchr::memchr(b'\n', &bytes[osc_start..i]).is_some() {
+                        return false;
+                    }
+                    mode = AnsiMode::Normal;
+                    i += 2;
+                } else if b == 0x1B {
+                    i += 1;
+                } else {
+                    mode = AnsiMode::Osc;
+                    i += 1;
+                }
+            }
+            AnsiMode::Escape | AnsiMode::Csi => {
+                let is_esc = mode == AnsiMode::Escape;
+                let b = bytes[i];
+                if is_esc && b == b'[' {
+                    mode = AnsiMode::Csi;
+                    i += 1;
+                } else if is_esc && b == b']' {
+                    osc_start = i + 1;
+                    mode = AnsiMode::Osc;
+                    i += 1;
+                } else if (is_esc && (b'0'..=b'~').contains(&b))
+                    || (!is_esc && (b'@'..=b'~').contains(&b))
+                {
+                    mode = AnsiMode::Normal;
+                    i += 1;
+                } else if (b' '..=b'?').contains(&b) {
+                    i += 1;
+                } else if let Some((next_idx, next_mode)) = introducer_at(bytes, i) {
+                    if next_mode == AnsiMode::Osc {
+                        osc_start = next_idx;
+                    }
+                    mode = next_mode;
+                    i = next_idx;
+                } else {
+                    mode = AnsiMode::Normal;
+                }
+            }
+        }
+    }
+    mode == AnsiMode::Normal
+}
+
 /// Strip ANSI sequences across chunks while preserving unclosed escape state in `state`.
 pub fn strip_ansi_streaming(input: &str, state: &mut AnsiState) -> String {
     if state.mode == AnsiMode::Normal && !has_ansi_introducer(input) {

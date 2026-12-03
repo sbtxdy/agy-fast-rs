@@ -3,7 +3,10 @@
 
 use crate::exec::{Heartbeat, Runtime, validate_common_option_bounds};
 use crate::jobs::outcomes::MissingHandleOutcome;
-use crate::jobs::read_pages::{SnapshotFitCtx, fit_default_snapshot_in_place, select_pages};
+use crate::jobs::read_pages::{
+    SelectedPagesSnapshot, SnapshotFitCtx, fit_default_snapshot_in_place,
+    select_pages_with_snapshot,
+};
 use crate::jobs::registry::{JobRegistry, wait_for_job_event};
 use crate::jobs::service::{
     PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, StreamSelection, UNKNOWN_JOB_HINT,
@@ -290,6 +293,7 @@ struct ReadBody {
     clipped_starts: ClippedLineStarts,
     render_opts: PayloadRenderOptions,
     observation: Map<String, Value>,
+    pages_snapshot: Option<SelectedPagesSnapshot>,
 }
 
 impl ReadBody {
@@ -299,6 +303,7 @@ impl ReadBody {
             clipped_starts: ClippedLineStarts::default(),
             render_opts: PayloadRenderOptions::default(),
             observation: Map::new(),
+            pages_snapshot: None,
         }
     }
 }
@@ -424,17 +429,22 @@ async fn read_target_body(
         }
     }
 
-    let pages = if render_opts.summary {
-        None
+    let capture_snapshot = compact_screen_budget.is_some()
+        && !render_opts.summary
+        && req.compact != Some(false)
+        && eff_offset.is_none()
+        && eff_stderr_offset.is_none();
+    let (pages, pages_snapshot) = if render_opts.summary {
+        (None, None)
     } else {
-        select_pages(
+        select_pages_with_snapshot(
             target,
             req,
             prepared.filter_pattern.as_ref(),
-            eff_offset,
-            eff_stderr_offset,
+            (eff_offset, eff_stderr_offset),
             page_tail_bytes,
             strip_ansi,
+            capture_snapshot,
         )
     };
 
@@ -458,6 +468,7 @@ async fn read_target_body(
         clipped_starts,
         render_opts,
         observation,
+        pages_snapshot,
     }
 }
 
@@ -606,6 +617,7 @@ fn attach_job_read_hint(
             prepared,
             render_opts: &body.render_opts,
             observation: &body.observation,
+            pages_snapshot: body.pages_snapshot.as_ref(),
             handle: &handle,
             streams: &streams,
             effective_page,

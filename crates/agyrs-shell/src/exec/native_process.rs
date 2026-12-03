@@ -23,25 +23,189 @@ const PYTHON_FILE_LOADER: &str = concat!(
     "exec(globals().pop('_gitbash_code'))",
 );
 
+const PWSH_STATUS_SETTLEMENT: &str = concat!(
+    r#"$gitbashExitCode = if ($?) { 0 } else { "#,
+    r#"$gitbashFinalExit = $ExecutionContext.SessionState.PSVariable.GetValue("LASTEXITCODE"); "#,
+    r#"if ($gitbashFinalExit -and ![object]::ReferenceEquals($gitbashPreviousExit, $gitbashFinalExit)) { $gitbashFinalExit } else { 1 } }"#,
+);
+
+/// Returns `true` when `command` can be embedded directly inside `try { ... } finally { ... }`
+/// without running the slower nested-Base64 + double `[ScriptBlock]::Create` AST rewriter.
+///
+/// Any script with script-root declarations (`param`, `begin`/`process`/`end`/`clean`, `using`,
+/// `#requires`, `class`/`enum`, `trap`), top-level `return`/`break`/`continue`, here-strings,
+/// backtick escapes, block comments, interpolated subexpressions `$(` inside `"..."`, smart
+/// quotes, or unbalanced braces/quotes conservatively falls back to the AST wrapper.
+fn can_use_direct_pwsh_wrapper(command: &str) -> bool {
+    if command.contains('\0')
+        || command.contains('`')
+        || command.contains("<#")
+        || command
+            .chars()
+            .any(|c| matches!(c, '\u{2018}'..='\u{201F}'))
+    {
+        return false;
+    }
+
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'#' => {
+                if bytes[i + 1..]
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"requires"))
+                {
+                    return false;
+                }
+                in_comment = true;
+                i += 1;
+            }
+            b'@' if matches!(bytes.get(i + 1), Some(b'\'' | b'"')) => return false,
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                let Some(next) = brace_depth.checked_sub(1) else {
+                    return false;
+                };
+                brace_depth = next;
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let prev = i.checked_sub(1).map(|idx| bytes[idx]);
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+                {
+                    i += 1;
+                }
+                if brace_depth == 0
+                    && !matches!(prev, Some(b'$' | b'.' | b':' | b'-'))
+                    && is_pwsh_ast_only_keyword(&command[start..i])
+                {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    !in_single && !in_double && brace_depth == 0
+}
+
+fn is_pwsh_ast_only_keyword(word: &str) -> bool {
+    const KEYWORDS: [&str; 15] = [
+        "param",
+        "begin",
+        "process",
+        "end",
+        "clean",
+        "dynamicparam",
+        "using",
+        "trap",
+        "return",
+        "break",
+        "continue",
+        "class",
+        "enum",
+        "cmdletbinding",
+        "outputtype",
+    ];
+    KEYWORDS.iter().any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
 /// Build the lightweight PowerShell 7 host wrapper preserving `docs/CONTRACT.md` §3 block exit-code
 /// settlement (`begin`/`process`/`end`/`clean`), UTF-8 console encoding, and conditional
 /// line-by-line pipeline stdin binding (`$input`, `ValueFromPipeline`, outer `$_`/`$PSItem`).
 pub fn build_pwsh_source(command: &str, has_stdin: bool) -> String {
-    let status = concat!(
-        r#"$gitbashExitCode = if ($?) { 0 } else { "#,
-        r#"$gitbashFinalExit = $ExecutionContext.SessionState.PSVariable.GetValue("LASTEXITCODE"); "#,
-        r#"if ($gitbashFinalExit -and ![object]::ReferenceEquals($gitbashPreviousExit, $gitbashFinalExit)) { $gitbashFinalExit } else { 1 } }"#,
+    if !has_stdin && can_use_direct_pwsh_wrapper(command) {
+        return build_pwsh_direct_source(command);
+    }
+    build_pwsh_ast_source(command, has_stdin)
+}
+
+fn build_pwsh_direct_source(command: &str) -> String {
+    let mut out = String::with_capacity(command.len() + 520);
+    out.push_str(
+        "$ErrorActionPreference = 'Stop'\n\
+$ProgressPreference = 'SilentlyContinue'\n\
+[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding\n\
+$gitbashExitCode = 0\n\
+$gitbashPreviousExit = $null\n\
+$ExecutionContext.InvokeCommand.PostCommandLookupAction = {\n\
+  $script:gitbashPreviousExit = $ExecutionContext.SessionState.PSVariable.GetValue(\"LASTEXITCODE\")\n\
+}\n\
+try {\n",
     );
+    out.push_str(command);
+    if !command.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("} finally { ");
+    out.push_str(PWSH_STATUS_SETTLEMENT);
+    out.push_str(" }\nexit $gitbashExitCode");
+    out
+}
+
+fn build_pwsh_ast_source(command: &str, has_stdin: bool) -> String {
     let encoded_body = BASE64_STANDARD.encode(command.as_bytes());
     let decode_line = format!(
         "  $body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_body}'))"
     );
-    let finally_line = format!("    }} else {{ ' }} finally {{ {status} }}' }}");
+    let finally_line = format!("    }} else {{ ' }} finally {{ {PWSH_STATUS_SETTLEMENT} }}' }}");
 
     let mut lines: Vec<&str> = vec![
         "$ErrorActionPreference = 'Stop'",
         "$ProgressPreference = 'SilentlyContinue'",
-        "[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+        "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding",
         "$gitbashScript = & {",
         &decode_line,
         "  $script = [ScriptBlock]::Create($body)",
@@ -248,13 +412,34 @@ mod tests {
             .collect();
         let decoded_src = String::from_utf16(&units).unwrap();
         assert!(decoded_src.contains("$ProgressPreference = 'SilentlyContinue'"));
-        assert!(decoded_src.contains("CleanBlock"));
+        // Plain command without stdin takes the single-pass direct wrapper (no nested Base64/AST).
+        assert!(!decoded_src.contains("FromBase64String"));
+        assert!(!decoded_src.contains("CleanBlock"));
         assert!(!decoded_src.contains("ValueFromPipeline"));
+        assert!(decoded_src.contains("Write-Output 'hello'"));
+
+        // Block-scoped scripts fall back to the full AST wrapper preserving CleanBlock handling.
+        let clean_src = build_pwsh_source("end { 'ok' }\nclean { throw 'boom' }", false);
+        assert!(clean_src.contains("CleanBlock"));
+        assert!(clean_src.contains("FromBase64String"));
 
         // With stdin enabled, pipeline probe code is included.
         let with_stdin = build_pwsh_source("process { $_ }", true);
         assert!(with_stdin.contains("ValueFromPipeline"));
         assert!(with_stdin.contains("[Console]::ReadLine()"));
+
+        // Conservative fallback checks for script-root keywords and syntax hazards.
+        assert!(can_use_direct_pwsh_wrapper(
+            "Get-ChildItem | ForEach-Object { $_.Name } # trailing comment"
+        ));
+        assert!(can_use_direct_pwsh_wrapper("Write-Output 'clean return'"));
+        assert!(!can_use_direct_pwsh_wrapper("param($x)\n$x"));
+        assert!(!can_use_direct_pwsh_wrapper("return 42"));
+        assert!(!can_use_direct_pwsh_wrapper("#requires -Version 7"));
+        assert!(!can_use_direct_pwsh_wrapper("Write-Output \"$(1 + 1)\""));
+        assert!(!can_use_direct_pwsh_wrapper("Write-Output `\"hi`\""));
+        assert!(!can_use_direct_pwsh_wrapper("} finally {"));
+        assert!(!can_use_direct_pwsh_wrapper("@'\nhere\n'@"));
 
         // Long command spills to .ps1
         let long_cmd = format!("Write-Output '{}'", "x".repeat(9_000));

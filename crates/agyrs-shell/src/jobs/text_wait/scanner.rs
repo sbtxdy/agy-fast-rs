@@ -5,8 +5,8 @@ use super::{LiteralFinder, TextMatch};
 use crate::output::{
     AnsiMode, AnsiState, OutputChannel, RawReader, StreamEncoding, VisibleText,
     ansi_state_at_with_fallback, bytes_through_text_with_fallback, decode_bytes_with_fallback,
-    index_at_byte, newline_forward, read_window, rewind_to_line_start, starts_with_utf8_bom,
-    starts_with_utf16_bom, strip_line_ending, visible_line_with_byte_map,
+    index_at_byte, newline_forward, read_window, read_window_with_raw, rewind_to_line_start,
+    starts_with_utf8_bom, starts_with_utf16_bom, strip_line_ending, visible_line_with_byte_map,
 };
 use crate::shared::limits::{MAX_PATTERN_LENGTH, MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use encoding_rs::Encoding;
@@ -186,20 +186,25 @@ impl<'a> RegexLineState<'a> {
         let encoding = self.channel.encoding();
         let wide = encoding == StreamEncoding::Utf16Le;
         let raw_line = decode_bytes_with_fallback(raw, encoding, l_start == 0, cfg.fallback);
-        if utf16_len(strip_line_ending(&raw_line)) > MAX_REGEX_LINE {
+        let body = strip_line_ending(&raw_line);
+        if body.len() > MAX_REGEX_LINE && utf16_len(body) > MAX_REGEX_LINE {
             self.skipped += 1;
             return None;
         }
-        let visible = if cfg.strip_ansi {
-            if self.ansi_offset != Some(l_start) {
-                self.ansi = ansi_state_at_with_fallback(self.channel, l_start, cfg.fallback);
-            }
-            let view = visible_line_with_byte_map(&raw_line, &mut self.ansi);
-            self.ansi_offset = Some(l_end);
-            view
-        } else {
-            VisibleText::identity(&raw_line)
-        };
+        let visible =
+            if cfg.strip_ansi && self.channel.first_ansi_offset().is_some_and(|o| l_end > o) {
+                if self.ansi_offset != Some(l_start) {
+                    self.ansi = ansi_state_at_with_fallback(self.channel, l_start, cfg.fallback);
+                }
+                let view = visible_line_with_byte_map(&raw_line, &mut self.ansi);
+                self.ansi_offset = Some(l_end);
+                view
+            } else {
+                if cfg.strip_ansi {
+                    self.ansi_offset = Some(l_end);
+                }
+                VisibleText::identity(&raw_line)
+            };
         let signature = if l_start == 0 && wide && starts_with_utf16_bom(raw) {
             2u64
         } else if l_start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw) {
@@ -397,7 +402,7 @@ impl<'a> LiteralStreamState<'a> {
         let cap = OUTPUT_CAP_BYTES
             .min(readable.saturating_sub(self.offset) as usize)
             .max(1);
-        let page = read_window(ch, Some(self.offset), cap, false, false);
+        let (page, raw_opt) = read_window_with_raw(ch, self.offset, cap);
         if page.spill_error.is_some() && self.pending.is_some() {
             return (Some(self.take_pending(true)), false);
         }
@@ -407,8 +412,7 @@ impl<'a> LiteralStreamState<'a> {
         }
         self.stalled_at = None;
 
-        let raw_len = page.next_offset.saturating_sub(page.offset) as usize;
-        let Some(raw_bytes) = read_raw_exact(ch, page.offset, raw_len) else {
+        let Some(raw_bytes) = raw_opt else {
             (self.stalled_at, self.stalled_at_end) = (Some(readable), at_end);
             return (
                 self.pending.is_some().then(|| self.take_pending(true)),
