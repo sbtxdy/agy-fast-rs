@@ -364,17 +364,29 @@ pub fn fit_sections_to_byte_budget(
     }
     let (byte_sections, mut fitted) =
         fit_sections_by_unit(sections, max_bytes, separator, mode, BudgetUnit::Bytes);
-    if !byte_sections.is_empty() && fitted.chars().count() > max_chars {
-        fitted = fit_sections_to_budget(&byte_sections, max_chars, separator, mode);
+    if fitted.chars().count() > max_chars {
+        fitted = if !byte_sections.is_empty() {
+            fit_sections_to_budget(&byte_sections, max_chars, separator, mode)
+        } else {
+            match mode {
+                TruncateMode::Head => truncate_with_char_notice(&fitted, max_chars),
+                TruncateMode::HeadTail => truncate_head_tail_with_char_notice(&fitted, max_chars),
+            }
+        };
     }
-    if fitted.len() <= max_bytes {
-        fitted
-    } else {
-        match mode {
+    if fitted.len() > max_bytes {
+        fitted = match mode {
             TruncateMode::Head => truncate_with_byte_notice(&fitted, max_bytes),
             TruncateMode::HeadTail => truncate_head_tail_with_byte_notice(&fitted, max_bytes),
-        }
+        };
     }
+    if fitted.chars().count() > max_chars {
+        fitted = match mode {
+            TruncateMode::Head => truncate_with_char_notice(&fitted, max_chars),
+            TruncateMode::HeadTail => truncate_head_tail_with_char_notice(&fitted, max_chars),
+        };
+    }
+    fitted
 }
 
 /// Strictly enforces both `max_chars` (Unicode scalar count) and `max_bytes` (UTF-8 byte cap).
@@ -501,5 +513,17 @@ mod tests {
             strip_ansi("\x1b]0;title\x07hi\x1b]8;;https://example.com\x1b\\link"),
             "hilink"
         );
+    }
+
+    #[test]
+    fn fit_sections_to_byte_budget_enforces_max_chars_when_separator_exceeds_max_bytes() {
+        let sections = vec!["abcdef".to_string(), "gh".to_string()];
+        for mode in [TruncateMode::Head, TruncateMode::HeadTail] {
+            let out = fit_sections_to_byte_budget(&sections, 4, 5, "中中", mode);
+            assert!(
+                out.chars().count() <= 4 && out.len() <= 5,
+                "mode={mode:?} violated budget: out={out:?}"
+            );
+        }
     }
 }

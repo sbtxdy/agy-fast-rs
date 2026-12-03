@@ -7,7 +7,7 @@ pub use agyrs_core::mcp_proto::{
     ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
     JSONRPC_UNSUPPORTED_PROTOCOL_VERSION as UNSUPPORTED_PROTOCOL_VERSION_CODE,
     META_PROTOCOL_VERSION_KEY, META_SERVER_INFO_KEY, McpHandler, PROTOCOL_VERSION_2026, PeerHandle,
-    RequestContext, RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
+    RequestContext, RpcClientError, RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
 };
 use agyrs_core::paths::{
     canonicalize_best_effort, file_uri_to_path, find_git_root, infer_common_existing_dir,
@@ -406,11 +406,24 @@ impl McpServer {
         if !should_fetch {
             return;
         }
-        let Ok(result) = peer
+        let result = match peer
             .send_request("roots/list", json!({}), self.roots_timeout, cancel)
             .await
-        else {
-            return;
+        {
+            Ok(result) => result,
+            Err(RpcClientError::Cancelled) => {
+                // Only per-request cancellation restores dirtiness; Timeout/Closed stay cleared
+                // so unresponsive hosts do not stall every subsequent call.
+                let mut st = self
+                    .roots_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if st.client_supports_roots {
+                    st.roots_dirty = true;
+                }
+                return;
+            }
+            Err(_) => return,
         };
         if let Some(roots) = result.get("roots").and_then(Value::as_array) {
             let valid_roots: Vec<PathBuf> = roots
@@ -553,6 +566,10 @@ impl McpHandler for McpServer {
         })
     }
 
+    fn report_cancelled_tool(&self, name: &str) -> bool {
+        name == "apply_edits"
+    }
+
     fn call_tool(
         &self,
         name: String,
@@ -565,14 +582,17 @@ impl McpHandler for McpServer {
                 _ => Map::new(),
             };
             if !ctx.modern_2026 && should_request_roots_for_args(&args) {
-                self.ensure_roots_if_needed(&ctx.peer, ctx.cancel).await;
+                self.ensure_roots_if_needed(&ctx.peer, ctx.cancel.clone())
+                    .await;
             }
             let default_root = self.default_workspace_root();
-            let out = match self
-                .code
-                .call(&name, args, default_root, ToolCallOverrides::default())
-                .await
-            {
+            let overrides = ToolCallOverrides {
+                entered_at: Some(ctx.entered_at),
+                #[cfg(windows)]
+                cancel: Some(ctx.cancel),
+                ..Default::default()
+            };
+            let out = match self.code.call(&name, args, default_root, overrides).await {
                 Ok(out) => out,
                 Err(IpcDispatchRejection::ToolNotEnabled) => {
                     ToolOutput::err(format!("Unknown tool: {name}"))
@@ -1318,6 +1338,203 @@ mod tests {
             output.text.contains("timed out") && output.text.contains("cleanup grace exceeded"),
             "unexpected timeout output: {}",
             output.text
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_apply_edits_still_emits_response_and_forwards_overrides() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let saw_entered_at = Arc::new(AtomicBool::new(false));
+        let started_c = Arc::clone(&started);
+        let release_c = Arc::clone(&release);
+        let saw_entered_at_c = Arc::clone(&saw_entered_at);
+
+        let apply_tool = RegisteredTool {
+            name: "apply_edits".to_string(),
+            definition: json!({"name": "apply_edits"}),
+            handler: Arc::new(move |_args, _root, overrides| {
+                let started = Arc::clone(&started_c);
+                let release = Arc::clone(&release_c);
+                let saw_entered_at = Arc::clone(&saw_entered_at_c);
+                Box::pin(async move {
+                    saw_entered_at.store(overrides.entered_at.is_some(), Ordering::Release);
+                    started.notify_one();
+                    release.notified().await;
+                    ToolOutput::ok("applied [effects: applied]")
+                })
+            }),
+        };
+        let server = Arc::new(McpServer::new(vec![apply_tool]));
+        let (mut in_writer, in_reader) = tokio::io::duplex(8192);
+        let (mut out_reader, out_writer) = tokio::io::duplex(8192);
+
+        let srv = Arc::clone(&server);
+        let serve_task = tokio::spawn(async move {
+            serve_stdio(srv, in_reader, out_writer).await;
+        });
+
+        let call = concat!(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"apply_edits","arguments":{"cwd":"/tmp"}}}"#,
+            "\n"
+        );
+        in_writer.write_all(call.as_bytes()).await.expect("write");
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("handler started");
+
+        let cancel = concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#,
+            "\n"
+        );
+        in_writer
+            .write_all(cancel.as_bytes())
+            .await
+            .expect("write cancel");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release.notify_one();
+
+        let mut buf = [0u8; 2048];
+        let mut collected = String::new();
+        while !collected.contains("[effects: applied]") {
+            let n = tokio::time::timeout(Duration::from_secs(2), out_reader.read(&mut buf))
+                .await
+                .expect("expected apply_edits response even after cancellation")
+                .expect("read");
+            assert!(n > 0, "unexpected EOF before response: {collected}");
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+
+        drop(in_writer);
+        serve_task.await.expect("serve_stdio");
+        assert!(
+            saw_entered_at.load(Ordering::Acquire),
+            "expected entered_at override to be forwarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_roots_fetch_preserves_dirty_flag_for_next_request() {
+        let echo_tool = RegisteredTool {
+            name: "echo_root".to_string(),
+            definition: json!({"name": "echo_root"}),
+            handler: Arc::new(|_args, root, _overrides| {
+                Box::pin(async move {
+                    ToolOutput::ok(
+                        root.map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "none".to_string()),
+                    )
+                })
+            }),
+        };
+        let server = Arc::new(McpServer::new(vec![echo_tool]));
+        let (mut in_writer, in_reader) = tokio::io::duplex(8192);
+        let (mut out_reader, out_writer) = tokio::io::duplex(8192);
+
+        let srv = Arc::clone(&server);
+        let serve_task = tokio::spawn(async move {
+            serve_stdio(srv, in_reader, out_writer).await;
+        });
+
+        let init_and_first = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{}}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo_root","arguments":{}}}"#,
+            "\n"
+        );
+        in_writer
+            .write_all(init_and_first.as_bytes())
+            .await
+            .expect("write");
+
+        let mut buf = [0u8; 2048];
+        let mut collected = String::new();
+        let mut first_roots_id: Option<Value> = None;
+        while first_roots_id.is_none() {
+            let n = tokio::time::timeout(Duration::from_secs(2), out_reader.read(&mut buf))
+                .await
+                .expect("wait first roots/list")
+                .expect("read");
+            assert!(n > 0);
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            first_roots_id = collected
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v.get("method").and_then(Value::as_str) == Some("roots/list"))
+                .and_then(|v| v.get("id").cloned());
+        }
+
+        // Cancel request #2 while roots/list is still pending, then send request #3.
+        let cancel_and_second = concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo_root","arguments":{}}}"#,
+            "\n"
+        );
+        in_writer
+            .write_all(cancel_and_second.as_bytes())
+            .await
+            .expect("write cancel and second call");
+
+        let mut second_roots_id: Option<Value> = None;
+        while second_roots_id.is_none() {
+            let n = tokio::time::timeout(Duration::from_secs(2), out_reader.read(&mut buf))
+                .await
+                .expect("expected second roots/list after cancelled first fetch")
+                .expect("read");
+            assert!(n > 0);
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            second_roots_id = collected
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|v| v.get("method").and_then(Value::as_str) == Some("roots/list"))
+                .filter_map(|v| v.get("id").cloned())
+                .find(|id| Some(id) != first_roots_id.as_ref());
+        }
+
+        let dir = std::env::temp_dir();
+        let uri = format!(
+            "file:///{}",
+            dir.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let resp = format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": second_roots_id, "result": {"roots": [{"uri": uri}]}})
+        );
+        in_writer
+            .write_all(resp.as_bytes())
+            .await
+            .expect("write second roots response");
+
+        while !collected.lines().any(|l| {
+            serde_json::from_str::<Value>(l)
+                .ok()
+                .is_some_and(|v| v.get("id") == Some(&json!(3)))
+        }) {
+            let n = tokio::time::timeout(Duration::from_secs(2), out_reader.read(&mut buf))
+                .await
+                .expect("wait request #3 response")
+                .expect("read");
+            assert!(n > 0);
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+
+        drop(in_writer);
+        serve_task.await.expect("serve_stdio");
+
+        let third_resp = collected
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("id") == Some(&json!(3)))
+            .expect("response for id=3");
+        let text = third_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert_ne!(
+            text, "none",
+            "second request should resolve default_root after first fetch was cancelled"
         );
     }
 }
