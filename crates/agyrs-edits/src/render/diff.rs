@@ -2,6 +2,8 @@
 
 use crate::types::{PlanKind, PlannedWrite};
 use agyrs_core::budget::{TruncateMode, fit_sections_to_byte_budget};
+use agyrs_core::encoding::normalize_crlf_cow;
+use rayon::prelude::*;
 use similar::TextDiff;
 
 const LARGE_WHOLE_FILE_DIFF_LINES: usize = 60;
@@ -14,19 +16,22 @@ fn build_compact_unified_diff(
     old_label: &str,
     new_label: &str,
 ) -> String {
-    let old_norm = old_text.replace("\r\n", "\n");
-    let new_norm = new_text.replace("\r\n", "\n");
+    let old_norm = normalize_crlf_cow(old_text);
+    let new_norm = normalize_crlf_cow(new_text);
     if old_norm == new_norm {
         return String::new();
     }
-    let diff = TextDiff::from_lines(&old_norm, &new_norm);
-    let rendered = diff
+    let diff = TextDiff::from_lines(old_norm.as_ref(), new_norm.as_ref());
+    let mut rendered = diff
         .unified_diff()
         .context_radius(2)
         .missing_newline_hint(false)
         .header(old_label, new_label)
         .to_string();
-    rendered.trim_end_matches('\n').to_string()
+    while rendered.ends_with('\n') {
+        rendered.pop();
+    }
+    rendered
 }
 
 fn format_compact_whole_file_diff(
@@ -35,8 +40,8 @@ fn format_compact_whole_file_diff(
     new_label: &str,
     is_created: bool,
 ) -> String {
-    let norm = text.replace("\r\n", "\n");
-    let trimmed = norm.strip_suffix('\n').unwrap_or(&norm);
+    let norm = normalize_crlf_cow(text);
+    let trimmed = norm.strip_suffix('\n').unwrap_or(norm.as_ref());
     let lines: Vec<&str> = if trimmed.is_empty() {
         Vec::new()
     } else {
@@ -45,9 +50,9 @@ fn format_compact_whole_file_diff(
 
     if lines.len() <= LARGE_WHOLE_FILE_DIFF_LINES && text.len() <= LARGE_WHOLE_FILE_DIFF_BYTES {
         return if is_created {
-            build_compact_unified_diff("", &norm, old_label, new_label)
+            build_compact_unified_diff("", norm.as_ref(), old_label, new_label)
         } else {
-            build_compact_unified_diff(&norm, "", old_label, new_label)
+            build_compact_unified_diff(norm.as_ref(), "", old_label, new_label)
         };
     }
 
@@ -76,88 +81,94 @@ fn format_compact_whole_file_diff(
     out.join("\n")
 }
 
-pub(crate) fn build_plans_diff_section(plans: &[PlannedWrite], max_diff_bytes: usize) -> String {
-    let mut blocks = Vec::new();
-    for p in plans {
-        if p.is_no_op {
-            continue;
+fn build_plan_diff_block(p: &PlannedWrite) -> Option<String> {
+    if p.is_no_op {
+        return None;
+    }
+    match p.kind {
+        PlanKind::Delete => {
+            if let Some(old_text) = p.diff_old_text.as_deref() {
+                let d = format_compact_whole_file_diff(
+                    old_text,
+                    &format!("a/{}", p.rel_path),
+                    "/dev/null",
+                    false,
+                );
+                (!d.is_empty()).then_some(d)
+            } else {
+                Some(format!(
+                    "--- a/{}\n+++ /dev/null\n(binary or symlink deleted)",
+                    p.rel_path
+                ))
+            }
         }
-        match p.kind {
-            PlanKind::Delete => {
-                if let Some(old_text) = p.diff_old_text.as_deref() {
-                    let d = format_compact_whole_file_diff(
-                        old_text,
-                        &format!("a/{}", p.rel_path),
-                        "/dev/null",
-                        false,
-                    );
-                    if !d.is_empty() {
-                        blocks.push(d);
-                    }
+        PlanKind::Rename => {
+            let rename_rel = p.rename_rel_path.as_deref().unwrap_or(&p.rel_path);
+            let header = format!("rename from {}\nrename to {rename_rel}", p.rel_path);
+            if let (Some(old_text), Some(new_text)) =
+                (p.diff_old_text.as_deref(), p.diff_new_text.as_deref())
+                && old_text != new_text
+            {
+                let d = build_compact_unified_diff(
+                    old_text,
+                    new_text,
+                    &format!("a/{}", p.rel_path),
+                    &format!("b/{rename_rel}"),
+                );
+                if !d.is_empty() {
+                    Some(format!("{header}\n{d}"))
                 } else {
-                    blocks.push(format!(
-                        "--- a/{}\n+++ /dev/null\n(binary or symlink deleted)",
-                        p.rel_path
-                    ));
+                    Some(header)
                 }
+            } else {
+                Some(header)
             }
-            PlanKind::Rename => {
-                let rename_rel = p.rename_rel_path.as_deref().unwrap_or(&p.rel_path);
-                let header = format!("rename from {}\nrename to {rename_rel}", p.rel_path);
-                if let (Some(old_text), Some(new_text)) =
-                    (p.diff_old_text.as_deref(), p.diff_new_text.as_deref())
-                    && old_text != new_text
-                {
-                    let d = build_compact_unified_diff(
-                        old_text,
-                        new_text,
-                        &format!("a/{}", p.rel_path),
-                        &format!("b/{rename_rel}"),
-                    );
-                    if !d.is_empty() {
-                        blocks.push(format!("{header}\n{d}"));
-                    } else {
-                        blocks.push(header);
-                    }
-                } else {
-                    blocks.push(header);
-                }
-            }
-            PlanKind::Write => {
-                if p.created {
-                    let text = p.diff_new_text.as_deref().unwrap_or("");
-                    let d = format_compact_whole_file_diff(
-                        text,
-                        "/dev/null",
-                        &format!("b/{}", p.rel_path),
-                        true,
-                    );
-                    if !d.is_empty() {
-                        blocks.push(d);
-                    }
-                } else if let (Some(old_text), Some(new_text)) =
-                    (p.diff_old_text.as_deref(), p.diff_new_text.as_deref())
-                {
-                    let d = build_compact_unified_diff(
-                        old_text,
-                        new_text,
-                        &format!("a/{}", p.rel_path),
-                        &format!("b/{}", p.rel_path),
-                    );
-                    if !d.is_empty() {
-                        blocks.push(d);
-                    }
-                }
+        }
+        PlanKind::Write => {
+            if p.created {
+                let text = p.diff_new_text.as_deref().unwrap_or("");
+                let d = format_compact_whole_file_diff(
+                    text,
+                    "/dev/null",
+                    &format!("b/{}", p.rel_path),
+                    true,
+                );
+                (!d.is_empty()).then_some(d)
+            } else if let (Some(old_text), Some(new_text)) =
+                (p.diff_old_text.as_deref(), p.diff_new_text.as_deref())
+            {
+                let d = build_compact_unified_diff(
+                    old_text,
+                    new_text,
+                    &format!("a/{}", p.rel_path),
+                    &format!("b/{}", p.rel_path),
+                );
+                (!d.is_empty()).then_some(d)
+            } else {
+                None
             }
         }
     }
+}
 
-    if blocks.is_empty() {
-        return String::new();
-    }
+pub(crate) fn build_plans_diff_section(plans: &[PlannedWrite], max_diff_bytes: usize) -> String {
     let prefix = "\n\nDiff:\n";
     let body_budget = max_diff_bytes.saturating_sub(prefix.len());
     if body_budget < 64 {
+        return String::new();
+    }
+    let active_count = plans.iter().filter(|p| !p.is_no_op).count();
+    if active_count == 0 {
+        return String::new();
+    }
+
+    let blocks: Vec<String> = if active_count >= 4 {
+        plans.par_iter().filter_map(build_plan_diff_block).collect()
+    } else {
+        plans.iter().filter_map(build_plan_diff_block).collect()
+    };
+
+    if blocks.is_empty() {
         return String::new();
     }
     let fitted = fit_sections_to_byte_budget(

@@ -183,6 +183,25 @@ fn collect_key_docs_summary(top_files: &[String]) -> Option<String> {
     }
 }
 
+pub(crate) fn collect_manifest_subdir_names(scan: &WorkspaceDirScan) -> Vec<String> {
+    if !scan.read_ok || scan.top_dirs.is_empty() {
+        return Vec::new();
+    }
+    let mut subdirs: Vec<String> = scan
+        .top_dirs
+        .iter()
+        .filter(|name| !should_skip_top_entry(name, true) && !is_skipped_manifest_subdir(name))
+        .cloned()
+        .collect();
+    subdirs.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    subdirs.truncate(8);
+    subdirs
+}
+
 pub(crate) fn build_manifest_summary_from_scan(
     workspace_dir: &Path,
     scan: &mut WorkspaceDirScan,
@@ -196,37 +215,31 @@ pub(crate) fn build_manifest_summary_from_scan(
     let mut root_hints = detect_manifests_in_dir(
         workspace_dir,
         "",
-        if known_files.is_empty() && scan.top_dirs.is_empty() {
-            None
-        } else {
+        if scan.read_ok {
             Some(&known_files)
+        } else {
+            None
         },
     );
     root_hints.sort();
 
     let mut sub_hints = Vec::new();
     if Instant::now() < deadline && !scan.top_dirs.is_empty() {
-        let mut subdirs: Vec<String> = scan
-            .top_dirs
-            .iter()
-            .filter(|name| !should_skip_top_entry(name, true) && !is_skipped_manifest_subdir(name))
-            .cloned()
-            .collect();
-        subdirs.sort_by(|a, b| {
-            a.to_ascii_lowercase()
-                .cmp(&b.to_ascii_lowercase())
-                .then_with(|| a.cmp(b))
-        });
-
-        for sub in subdirs.into_iter().take(8) {
+        for sub in collect_manifest_subdir_names(scan) {
             if Instant::now() >= deadline {
                 break;
             }
-            if !scan.subdir_entries.contains_key(&sub)
-                && let Some((entries, files)) = read_subdir_once(workspace_dir, &sub)
-            {
-                scan.subdir_entries.insert(sub.clone(), entries);
-                scan.subdir_files.insert(sub.clone(), files);
+            if scan.unreadable_subdirs.contains(&sub) {
+                continue;
+            }
+            if !scan.subdir_entries.contains_key(&sub) {
+                if let Some((entries, files)) = read_subdir_once(workspace_dir, &sub) {
+                    scan.subdir_entries.insert(sub.clone(), entries);
+                    scan.subdir_files.insert(sub.clone(), files);
+                } else {
+                    scan.unreadable_subdirs.insert(sub);
+                    continue;
+                }
             }
             let prefix = format!("{sub}/");
             let known_sub = scan.subdir_files.get(&sub);

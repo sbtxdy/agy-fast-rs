@@ -13,11 +13,13 @@ use crate::scan::engine::{
 };
 use crate::scan::fused::{
     BatchWalkCache, FusedGroupKey, FusedQueryItem, SharedWalkKey, run_fused_text_group,
+    shared_walk_key_for_glob,
 };
 use crate::scan::git::run_git_query;
 use crate::scan::glob::run_glob_query;
+use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
-    IndexedTextSearchParams, eligible_repo_sub_prefix, try_run_indexed_glob,
+    IndexedTextSearchParams, eligible_repo_sub_prefix_fast, try_run_indexed_glob,
     try_run_indexed_text_or_regex,
 };
 use agyrs_core::args::{
@@ -239,25 +241,57 @@ fn execute_indexed_batch(
     ast_caches: &AstCaches,
     engine: &WorkspaceEngine,
 ) -> (Vec<(usize, ExecutedQuerySection)>, Vec<IndexedCandidate>) {
-    // Pre-sync each unique tracked repo ONCE before fanning out all queries in parallel.
+    // Resolve & pre-sync each unique `search_root` ONCE (eliminating 4-5x redundant
+    // `canonicalize` syscalls per query in multi-query batches).
+    struct ResolvedSearchRoot {
+        repo: Arc<RepoHandle>,
+        sub_prefix: String,
+    }
     let mut repo_plan: HashMap<PathBuf, (Arc<RepoHandle>, bool)> = HashMap::new();
+    let mut search_root_map: HashMap<PathBuf, Option<ResolvedSearchRoot>> = HashMap::new();
+
     for (_, _, query, search_root, _) in &candidates {
-        let root_key = engine.resolve_tracked_root(search_root);
-        if eligible_repo_sub_prefix(&root_key, search_root).is_none() {
-            continue;
-        }
         let needs_content = matches!(
             query.query_type,
             SearchQueryType::Text | SearchQueryType::Regex
         );
+        if let Some(resolved) = search_root_map.get(search_root) {
+            if let Some(r) = resolved
+                && let Some(entry) = repo_plan.get_mut(r.repo.root())
+            {
+                entry.1 |= needs_content;
+            }
+            continue;
+        }
+        let root_key = engine.resolve_tracked_root(search_root);
+        let existing_no_symlinks = engine
+            .get_tracked_repo(search_root)
+            .is_some_and(|r| !r.read_state().has_symlinks);
+        let Some(sub_prefix) =
+            eligible_repo_sub_prefix_fast(&root_key, search_root, existing_no_symlinks)
+        else {
+            search_root_map.insert(search_root.clone(), None);
+            continue;
+        };
         let entry = repo_plan
             .entry(root_key)
             .or_insert_with(|| (engine.get_or_create_repo(search_root), false));
         entry.1 |= needs_content;
+        search_root_map.insert(
+            search_root.clone(),
+            Some(ResolvedSearchRoot {
+                repo: Arc::clone(&entry.0),
+                sub_prefix,
+            }),
+        );
     }
     for (repo, want_content) in repo_plan.values() {
         repo.sync_if_needed(*want_content);
     }
+
+    let mut completed: Vec<(usize, ExecutedQuerySection)> = Vec::new();
+    let mut fallbacks: Vec<IndexedCandidate> = Vec::new();
+    let remaining_candidates = candidates;
 
     enum IndexedOutcome {
         Done(usize, Box<ExecutedQuerySection>),
@@ -266,16 +300,23 @@ fn execute_indexed_batch(
 
     let run_one =
         |(idx, header, query, search_root, target_meta): IndexedCandidate| -> IndexedOutcome {
-            let root_key = engine.resolve_tracked_root(&search_root);
-            let pre_repo = repo_plan.get(&root_key).map(|(r, _)| r);
+            let resolved = search_root_map.get(&search_root).and_then(|o| o.as_ref());
+            let pre_repo = resolved.map(|r| &r.repo);
+            let pre_sub = resolved.map(|r| r.sub_prefix.as_str());
             let done = match query.query_type {
-                SearchQueryType::Glob => {
-                    try_run_indexed_glob(&query, &search_root, base_cwd, budget, engine, pre_repo)
-                        .map(|res| match res {
-                            Ok(out) => ExecutedQuerySection::ok(header.clone(), &out),
-                            Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
-                        })
-                }
+                SearchQueryType::Glob => try_run_indexed_glob(
+                    &query,
+                    &search_root,
+                    base_cwd,
+                    budget,
+                    engine,
+                    pre_repo,
+                    pre_sub,
+                )
+                .map(|res| match res {
+                    Ok(out) => ExecutedQuerySection::ok(header.clone(), &out),
+                    Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
+                }),
                 SearchQueryType::Text | SearchQueryType::Regex => {
                     try_run_indexed_text_or_regex(&IndexedTextSearchParams {
                         query: &query,
@@ -286,6 +327,7 @@ fn execute_indexed_batch(
                         ast_caches,
                         engine,
                         pre_synced_repo: pre_repo,
+                        pre_sub_prefix: pre_sub,
                     })
                     .map(|res| match res {
                         Ok((search_res, ast_stats)) => finalize_text_or_regex_section(
@@ -313,14 +355,12 @@ fn execute_indexed_batch(
             }
         };
 
-    let results: Vec<IndexedOutcome> = if candidates.len() >= 2 {
-        candidates.into_par_iter().map(run_one).collect()
+    let results: Vec<IndexedOutcome> = if remaining_candidates.len() >= 2 {
+        remaining_candidates.into_par_iter().map(run_one).collect()
     } else {
-        candidates.into_iter().map(run_one).collect()
+        remaining_candidates.into_iter().map(run_one).collect()
     };
 
-    let mut completed = Vec::new();
-    let mut fallbacks = Vec::new();
     for r in results {
         match r {
             IndexedOutcome::Done(idx, sec) => completed.push((idx, *sec)),
@@ -528,6 +568,37 @@ async fn run_prepared_queries(
                 group_key.search_root,
                 item.target_meta,
             )));
+        }
+    }
+
+    // Pre-register shared disk walks when `>= 2` cold directory `glob` queries share the same
+    // walk parameters so they perform ONE directory traversal instead of Q full walks.
+    let mut glob_walk_counts: HashMap<SharedWalkKey, usize> = HashMap::new();
+    for (_, _, query, search_root, target_meta) in &deferred_non_fused {
+        if query.query_type == SearchQueryType::Glob && target_meta.is_dir() {
+            let trimmed = query.pattern.trim();
+            let pattern = if trimmed.is_empty() { "**/*" } else { trimmed };
+            if let Ok(Some(pf)) =
+                parse_glob_filter_for_kind(Some(pattern), query.case_sensitive, query.kind)
+                && let Ok(ef) = parse_glob_filter_for_kind(
+                    query.glob.as_deref(),
+                    query.case_sensitive,
+                    query.kind,
+                )
+                && let Some(key) = shared_walk_key_for_glob(
+                    query,
+                    search_root,
+                    &validated_cwd,
+                    &[Some(&pf), ef.as_ref()],
+                )
+            {
+                *glob_walk_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+    for (key, count) in glob_walk_counts {
+        if count >= 2 {
+            walk_cache.pre_register(key);
         }
     }
 

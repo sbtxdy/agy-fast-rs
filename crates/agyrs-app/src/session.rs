@@ -1,9 +1,10 @@
 //! Unified connection lifetime. Both engines use the shell peer and its workspace resolver.
 use crate::edit_backend::{windows_edit_services, windows_output_compactor};
 use crate::registry::{Engine, Registry};
+use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
-use agyrs_mcp::protocol::{CodeTools, ToolCallOverrides, parse_tool_arguments, tool_result};
+use agyrs_mcp::protocol::{CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result};
 use agyrs_mcp::{detect_plugin_root_from_exe, resources, tools::register_tools_with_services};
 use agyrs_shell::mcp::{
     McpHandler, McpSession, McpSessionConfig, PeerHandle, RequestContext, RpcError, create_peer,
@@ -15,13 +16,13 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::BufReader;
 
 struct UnifiedSession {
     registry: Registry,
-    tools_json: String,
+    tools_json_cache: OnceLock<(String, String)>,
     shell: Arc<McpSession>,
     code: Arc<CodeTools>,
     workspace: Option<PathBuf>,
@@ -54,16 +55,31 @@ impl UnifiedSession {
                 edits,
             ),
             allow,
-        );
-        let tools_json = json!({"tools": registry.definitions()}).to_string();
+        )
+        .with_workspace_root_sync(true);
         Self {
             shell,
             code: Arc::new(code),
             registry,
             workspace,
             plugin_root,
-            tools_json,
+            tools_json_cache: OnceLock::new(),
         }
+    }
+
+    fn tools_json_pair(&self) -> &(String, String) {
+        self.tools_json_cache.get_or_init(|| {
+            let defs = self.registry.definitions_reusing_code(&self.code);
+            let legacy = json!({"tools": defs}).to_string();
+            let modern = json!({
+                "tools": defs,
+                "resultType": "complete",
+                "ttlMs": DEFAULT_CACHE_TTL_MS,
+                "cacheScope": "public",
+            })
+            .to_string();
+            (legacy, modern)
+        })
     }
 
     async fn workspace_for(&self, ctx: &RequestContext, allow_roots: bool) -> Option<PathBuf> {
@@ -128,10 +144,13 @@ impl McpHandler for UnifiedSession {
     }
 
     fn list_tools(&self) -> Vec<Value> {
-        self.registry.definitions()
+        self.registry.definitions_reusing_code(&self.code)
     }
     fn list_tools_raw_json(&self) -> Option<&str> {
-        Some(&self.tools_json)
+        Some(&self.tools_json_pair().0)
+    }
+    fn list_tools_raw_json_2026(&self) -> Option<&str> {
+        Some(&self.tools_json_pair().1)
     }
     fn instructions(&self) -> Option<Cow<'_, str>> {
         if !self.has_code() {
@@ -218,7 +237,7 @@ impl McpHandler for UnifiedSession {
             return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
         };
         match entry.engine {
-            Engine::Code(_) => parse_tool_arguments(entry.name, Some(&args))
+            Engine::Code(_) => parse_tool_arguments_owned(entry.name, args)
                 .map(Value::Object)
                 .map_err(RpcError::invalid_params),
             Engine::Shell => self.shell.prepare_arguments(entry.name, args),
@@ -459,5 +478,27 @@ mod tests {
                 .is_ok()
         );
         shell.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn unified_session_caches_both_legacy_and_modern_2026_tools_list() {
+        let (session, _ctx) = test_session(Profile::All);
+        let legacy_raw = session
+            .list_tools_raw_json()
+            .expect("legacy cached tools json");
+        let modern_raw = session
+            .list_tools_raw_json_2026()
+            .expect("modern 2026 cached tools json");
+        let legacy: Value = serde_json::from_str(legacy_raw).expect("valid legacy json");
+        let modern: Value = serde_json::from_str(modern_raw).expect("valid modern json");
+        assert_eq!(legacy["tools"], modern["tools"]);
+        assert_eq!(modern["resultType"], "complete");
+        assert_eq!(modern["ttlMs"], DEFAULT_CACHE_TTL_MS);
+        assert_eq!(modern["cacheScope"], "public");
+        assert_eq!(
+            legacy["tools"].as_array().map(Vec::len),
+            Some(session.registry.tool_names().len())
+        );
+        session.shell.close().await;
     }
 }

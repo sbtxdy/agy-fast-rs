@@ -9,6 +9,7 @@ use crate::commit::fs_ops::{
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -408,9 +409,12 @@ fn commit_parallel_writes<'a>(
     tx: &mut TxState,
     conflicts: &LockConflicts,
 ) -> io::Result<()> {
+    let mut checked_parents: HashSet<&Path> = HashSet::new();
     for &idx in writes {
         *failed_path = Some(&plans[idx].write_target_path);
-        if let Some(parent) = plans[idx].write_target_path.parent() {
+        if let Some(parent) = plans[idx].write_target_path.parent()
+            && checked_parents.insert(parent)
+        {
             ensure_parent_dir_tracked(parent, tx)?;
         }
     }

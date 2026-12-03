@@ -1,9 +1,10 @@
 //! Cross-process 256-slot sharded advisory write lock in OS temp directory.
 
-use crate::commit::fs_ops::{canonicalize_link_path, normalize_path_key};
+use crate::commit::fs_ops::{canonicalize_target_path, normalize_path_key};
 use crate::lock_diagnostics::format_io_error;
 use crate::types::PlannedWrite;
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -30,8 +31,21 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn slot_for_path(path: &Path) -> usize {
-    let key = normalize_path_key(&canonicalize_link_path(path));
+fn slot_for_path(path: &Path, parent_canon_map: &HashMap<&Path, PathBuf>) -> usize {
+    let link_path = match path.parent() {
+        Some(parent) if parent != path => {
+            let real_parent = parent_canon_map
+                .get(parent)
+                .map(PathBuf::as_path)
+                .unwrap_or(parent);
+            match path.file_name() {
+                Some(name) => real_parent.join(name),
+                None => real_parent.to_path_buf(),
+            }
+        }
+        _ => path.to_path_buf(),
+    };
+    let key = normalize_path_key(&link_path);
     (fnv1a_64(key.as_bytes()) as usize) & (LOCK_SLOTS - 1)
 }
 
@@ -60,11 +74,33 @@ pub(crate) fn acquire_for_paths_with_timeout(
         return Ok(FileLockGuard { _held: Vec::new() });
     }
 
-    let mut slots: Vec<usize> = if paths.len() >= 2 {
-        paths.par_iter().copied().map(slot_for_path).collect()
+    let mut unique_parents: Vec<&Path> = Vec::new();
+    let mut seen_parents: HashSet<&Path> = HashSet::new();
+    for &path in paths {
+        if let Some(parent) = path.parent()
+            && parent != path
+            && seen_parents.insert(parent)
+        {
+            unique_parents.push(parent);
+        }
+    }
+    let parent_canon_map: HashMap<&Path, PathBuf> = if unique_parents.len() >= 4 {
+        unique_parents
+            .par_iter()
+            .map(|&p| (p, canonicalize_target_path(p)))
+            .collect()
     } else {
-        paths.iter().copied().map(slot_for_path).collect()
+        unique_parents
+            .iter()
+            .map(|&p| (p, canonicalize_target_path(p)))
+            .collect()
     };
+
+    let mut slots: Vec<usize> = paths
+        .iter()
+        .copied()
+        .map(|p| slot_for_path(p, &parent_canon_map))
+        .collect();
     slots.sort_unstable();
     slots.dedup();
 

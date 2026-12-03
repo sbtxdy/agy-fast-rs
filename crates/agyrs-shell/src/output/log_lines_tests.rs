@@ -513,3 +513,97 @@ fn block_prefilter_terminates_cleanly_on_empty_matching_regexes() {
         );
     }
 }
+
+fn channel_with(bytes: &[u8]) -> OutputChannel {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(bytes);
+    ch.finish();
+    ch
+}
+
+#[test]
+fn ansi_block_fast_path_matches_exact_selection_with_context_and_osc_fallback() {
+    let mut payload = String::new();
+    for i in 0..2000 {
+        if i == 500 || i == 1500 {
+            payload.push_str(&format!("\x1b[31;1mERROR\x1b[0m: failure #{i} 中文\n"));
+        } else {
+            payload.push_str(&format!("\x1b[32mCompiling\x1b[0m crate_{i:04} v0.1.0\n"));
+        }
+    }
+    let ch = channel_with(payload.as_bytes());
+    let re = compile_log_pattern("ERROR: failure #\\d+", false).expect("compile");
+    let res = select_log_lines(
+        &ch,
+        &LineSelectParams {
+            filter_regex: Some(re.clone()),
+            context_lines: 1,
+            max_matches: 10,
+            strip_ansi: true,
+            ..LineSelectParams::default()
+        },
+    );
+    assert_eq!(res.match_count, 2);
+    assert!(res.text.contains(
+        "Compiling crate_0499 v0.1.0\nERROR: failure #500 中文\nCompiling crate_0501 v0.1.0\n"
+    ));
+    assert!(res.text.contains(
+        "Compiling crate_1499 v0.1.0\nERROR: failure #1500 中文\nCompiling crate_1501 v0.1.0\n"
+    ));
+    assert!(!res.text.contains('\x1b'));
+
+    // Cross-line OSC sequence falls back cleanly to exact per-line ANSI state tracking.
+    let osc_payload =
+        "\x1b]0;title line 1\nhidden line 2\x07visible\n\x1b[31mERROR\x1b[0m: after osc\n";
+    let osc_ch = channel_with(osc_payload.as_bytes());
+    let osc_res = select_log_lines(
+        &osc_ch,
+        &LineSelectParams {
+            filter_regex: Some(compile_log_pattern("ERROR: after osc|hidden", false).unwrap()),
+            strip_ansi: true,
+            ..LineSelectParams::default()
+        },
+    );
+    assert_eq!(osc_res.match_count, 1);
+    assert_eq!(osc_res.text, "ERROR: after osc\n");
+}
+
+#[test]
+fn tail_selection_snapshot_matches_fresh_select_log_lines_across_budgets() {
+    let mut payload = String::new();
+    for i in 0..400 {
+        payload.push_str(&format!(
+            "\x1b[33mWARN\x1b[0m #{i:03}: payload-中文-item-{:04}\n",
+            i * 7
+        ));
+    }
+    let ch = channel_with(payload.as_bytes());
+    let re = compile_log_pattern("WARN #\\d+", false).expect("compile");
+    let base_params = LineSelectParams {
+        filter_regex: Some(re.clone()),
+        tail_bytes: Some(8192),
+        context_lines: 1,
+        max_matches: 100,
+        offset: None,
+        strip_ansi: true,
+        tail_lines: None,
+    };
+    let (base_res, snap) = select_log_lines_with_snapshot(&ch, &base_params);
+    let snap = snap.expect("from_end selection must yield TailSelectionSnapshot");
+    assert_eq!(snap.render_for_tail_bytes(8192), base_res);
+
+    for budget in [1, 16, 48, 64, 150, 512, 1500, 4096] {
+        let fresh = select_log_lines(
+            &ch,
+            &LineSelectParams {
+                tail_bytes: Some(budget),
+                ..base_params.clone()
+            },
+        );
+        let cached = snap.render_for_tail_bytes(budget);
+        assert_eq!(
+            cached, fresh,
+            "TailSelectionSnapshot must match fresh select_log_lines for budget={budget}"
+        );
+    }
+}

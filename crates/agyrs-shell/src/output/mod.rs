@@ -26,7 +26,10 @@ pub use line_scan::{
     RawReader, index_at_byte, newline_backward, newline_forward, rewind_to_line_start,
     strip_line_ending,
 };
-pub use log_lines::{LineSelectParams, compile_log_pattern, select_log_lines};
+pub use log_lines::{
+    LineSelectParams, TailSelectionSnapshot, compile_log_pattern, select_log_lines,
+    select_log_lines_with_snapshot,
+};
 pub use read_hint::{
     ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget,
     screen_page_bytes_for_channels,
@@ -41,7 +44,10 @@ pub use spill::{
     write_command_script,
 };
 pub(crate) use window_read::ansi_state_at_with_fallback;
-pub use window_read::{ansi_state_at, preview_head_and_tail, read_retained_tail_text, read_window};
+pub use window_read::{
+    ansi_state_at, preview_head_and_tail, read_retained_tail_text, read_window,
+    read_window_with_raw,
+};
 
 pub use agyrs_core::process::describe_fatal_exit_code;
 

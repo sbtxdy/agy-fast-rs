@@ -17,7 +17,12 @@ impl WireFormat {
                 json.push('\n');
                 json
             }
-            Self::ContentLength => format!("Content-Length: {}\r\n\r\n{json}", json.len()),
+            Self::ContentLength => {
+                use std::fmt::Write;
+                let mut out = String::with_capacity(32 + json.len());
+                let _ = write!(out, "Content-Length: {}\r\n\r\n{}", json.len(), json);
+                out
+            }
         }
     }
 }

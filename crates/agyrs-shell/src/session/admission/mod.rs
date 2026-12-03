@@ -645,9 +645,8 @@ pub async fn admit_execution(
         Err(rejected) => return rejected,
     };
 
-    // Background execution checks the directory immediately; foreground execution re-checks
-    // after acquiring a concurrency gate slot so a directory deleted while queued fails cleanly.
-    if req.run_in_background && req.runtime != Runtime::Wsl {
+    // Background checks cwd immediately unless already freshly verified; foreground re-checks after queue wait.
+    if req.run_in_background && req.runtime != Runtime::Wsl && !cwd_verified {
         let dir_start = Instant::now();
         let budget = ctx.remaining_budget();
         let budget_ms = duration_ms(budget);

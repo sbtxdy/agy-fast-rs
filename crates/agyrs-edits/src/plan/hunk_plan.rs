@@ -16,6 +16,7 @@ use crate::plan::matcher::{
 };
 use crate::plan::regex_match::{build_regex, match_regex_hunk, parse_regex_flags};
 use crate::types::{EditHunk, MatchSpan};
+use agyrs_core::encoding::normalize_crlf_cow;
 
 const PRIOR_HUNK_MATCH_NOTE: &str = "Note: all hunks match against the original file content (not sequentially); merge dependent edits into a single hunk.";
 const OVERLAP_HUNK_NOTE: &str = "Note: all hunks match against the original file content; merge overlapping edits into a single hunk.";
@@ -513,8 +514,8 @@ pub(crate) fn plan_hunks_for_content(
             format!(" within lines {eff_start}-{eff_end}{eof_note}")
         };
 
-        let norm_target = hunk.target.replace("\r\n", "\n");
-        let norm_replacement = hunk.replacement.replace("\r\n", "\n");
+        let norm_target = normalize_crlf_cow(&hunk.target);
+        let norm_replacement = normalize_crlf_cow(&hunk.replacement);
         let ctx = HunkMatchContext {
             normalized_content,
             line_starts: &line_starts,

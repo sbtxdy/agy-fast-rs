@@ -1,18 +1,16 @@
 //! Fast-path CLI and protocol startup for the unified Windows executable.
-use crate::edit_backend::{windows_edit_services, windows_output_compactor};
+use crate::edit_backend::{lazy_windows_edit_services, windows_output_compactor};
 use crate::options::Options;
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
 use agyrs_mcp::cli::{
     CliOutcome, is_cli_subcommand, run_apply_with_services, run_cli_subcommand,
-    run_verify_with_services,
+    run_verify_with_services, try_run_cli_subcommand_sync,
 };
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
 use agyrs_shell::cli::{CliAction, run_cli_as_with_compactor};
-use agyrs_shell::session::ExecutionService;
 use agyrs_win32::win32;
 use std::io::Write;
-use std::sync::Arc;
 
 const HOST_USAGE: &str = "agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--workspace DIR] [--ipc]";
 
@@ -21,12 +19,7 @@ fn usage(message: impl Into<String>) -> ! {
 }
 
 fn help(registry: &Registry) -> String {
-    let names = registry
-        .definitions()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names = registry.tool_names().join(", ");
     format!(
         "agyrs {} — Windows MCP, code tools and terminal\n\nUsage: {HOST_USAGE}\n\nDefault tool selection: {names}\n\nCommands: search, outline, apply, diff-impact, dep-graph, snapshot, verify, session-start, schema, exec, doctor, wsl-doctor, port-listeners, file-locks, audit.\nUse agyrs help COMMAND for command options.",
         env!("CARGO_PKG_VERSION")
@@ -158,24 +151,21 @@ pub fn run(args: Vec<String>) -> ! {
     if options.profile == Profile::Shell && !is_help {
         usage(format!("'{sub}' belongs to the code engine."));
     }
+    if let Some(outcome) = try_run_cli_subcommand_sync(&sub, &options.args) {
+        emit_cli_outcome_sync(outcome);
+    }
     let runtime = build_cli_runtime();
     let result = if sub == "apply" || sub == "verify" {
         runtime.block_on(async {
-            let execution =
-                ExecutionService::with_config(agyrs_shell::session::ExecutionServiceConfig {
-                    one_shot: true,
-                    ..Default::default()
-                });
-            // A short-lived CLI cannot return a session log for later MCP requests. When IPC
-            // forwards the call, the resident host supplies its own retention settings.
-            let services =
-                windows_edit_services(Arc::clone(&execution), registry.can_execute(), false);
+            // Delay constructing `ExecutionService` until local verify or lock inspection runs,
+            // so IPC hits, dry-runs, non-verify edits, and usage errors pay zero shell startup.
+            let (services, lazy_exec) = lazy_windows_edit_services(registry.can_execute(), false);
             let result = if sub == "apply" {
                 run_apply_with_services(&options.args, None, &services).await
             } else {
                 run_verify_with_services(&options.args, &services).await
             };
-            execution.close().await;
+            lazy_exec.close_if_initialized().await;
             result
         })
     } else {

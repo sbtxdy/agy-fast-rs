@@ -15,15 +15,18 @@ pub mod server;
 pub use client::try_forward_tool;
 pub use server::start_ipc_server;
 
-use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
+use agyrs_core::paths::{
+    canonicalize_best_effort, normalize_lexical, rel_posix_under, strip_windows_verbatim,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -69,8 +72,8 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Generates a 128-bit (32 lowercase hex chars) unpredictable session token using OS entropy
-/// mixed through SHA-256 without any `unsafe` code or extra dependencies.
+/// Generates a 128-bit (32 lowercase hex chars) unpredictable session token using OS-seeded
+/// `RandomState` entropy mixed through SHA-256 without spawning an OS thread or `unsafe` code.
 pub fn generate_session_token() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -85,30 +88,33 @@ pub fn generate_session_token() -> String {
         }
     }
 
-    // Spawn a tiny fresh thread so `RandomState::new()` pulls fresh 128-bit OS CSPRNG seed
-    // material on Windows (`ProcessPrng`) and Unix alike, even across multiple calls in one PID.
-    let thread_entropy = std::thread::spawn(|| {
-        let s1 = RandomState::new();
-        let s2 = RandomState::new();
-        let mut h1 = s1.build_hasher();
-        h1.write_u64(0x9E37_79B9_7F4A_7C15);
-        let mut h2 = s2.build_hasher();
-        h2.write_u64(0xBF58_476D_1CE4_E5B9);
-        (h1.finish(), h2.finish())
-    })
-    .join()
-    .unwrap_or_else(|_| {
-        let s = RandomState::new();
-        let mut h = s.build_hasher();
-        h.write_u64(seq);
-        (h.finish(), seq.rotate_left(17))
-    });
+    // `RandomState::new()` seeds thread-local SipHash keys from OS CSPRNG (`ProcessPrng` on
+    // Windows, `getrandom` on Unix) and advances state per call without spawning an OS thread.
+    let s1 = RandomState::new();
+    let s2 = RandomState::new();
+    let mut h1 = s1.build_hasher();
+    h1.write_u64(0x9E37_79B9_7F4A_7C15 ^ seq);
+    let mut h2 = s2.build_hasher();
+    h2.write_u64(0xBF58_476D_1CE4_E5B9 ^ seq.rotate_left(29));
+    let entropy_a = h1.finish();
+    let entropy_b = h2.finish();
 
-    hasher.update(&thread_entropy.0.to_le_bytes());
-    hasher.update(&thread_entropy.1.to_le_bytes());
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mono_debug = Instant::now();
+    let mut h3 = s1.build_hasher();
+    std::hash::Hash::hash(&mono_debug, &mut h3);
+    std::hash::Hash::hash(&std::thread::current().id(), &mut h3);
+    let entropy_c = h3.finish();
+
+    hasher.update(&entropy_a.to_le_bytes());
+    hasher.update(&entropy_b.to_le_bytes());
+    hasher.update(&entropy_c.to_le_bytes());
     hasher.update(&std::process::id().to_le_bytes());
     hasher.update(&seq.to_le_bytes());
-    hasher.update(&now_unix_ms().to_le_bytes());
+    hasher.update(&now_nanos.to_le_bytes());
     let local_addr = (&seq as *const u64) as usize;
     hasher.update(&local_addr.to_le_bytes());
 
@@ -117,7 +123,7 @@ pub fn generate_session_token() -> String {
             let hex = oid.to_hex().to_string();
             hex.chars().take(32).collect()
         }
-        Err(_) => format!("{:016x}{:016x}", thread_entropy.0, thread_entropy.1),
+        Err(_) => format!("{entropy_a:016x}{entropy_b:016x}"),
     }
 }
 
@@ -283,7 +289,7 @@ pub(crate) fn write_discovery_file_atomic(
         ));
     };
     ensure_private_dir(parent)?;
-    let bytes = serde_json::to_vec(&record.to_json_value()).map_err(std::io::Error::other)?;
+    let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     let tmp_name = format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -316,20 +322,48 @@ pub(crate) fn write_discovery_file_atomic(
     }
 }
 
-/// Computes the best matching root component depth for `cwd` against `record.roots`.
-/// Returns `None` if no advertised root contains `cwd`.
-pub(crate) fn match_root_specificity(cwd: &Path, roots: &[String]) -> Option<usize> {
-    let canon_cwd = canonicalize_best_effort(cwd);
+/// Computes the best matching root component depth for pre-canonicalized `canon_cwd` against
+/// `roots`, trying zero-syscall lexical matching first and reusing `canon_cache` across files.
+pub(crate) fn match_root_specificity_canon(
+    canon_cwd: &Path,
+    roots: &[String],
+    canon_cache: &mut HashMap<String, PathBuf>,
+) -> Option<usize> {
+    if roots.is_empty() {
+        return None;
+    }
     let mut best: Option<usize> = None;
     for raw_root in roots {
-        let root_path = Path::new(raw_root);
-        let canon_root = canonicalize_best_effort(root_path);
-        if rel_posix_under(&canon_root, &canon_cwd).is_some() {
+        let raw_path = Path::new(raw_root);
+        let has_parent_dir = raw_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !has_parent_dir {
+            let lex_root = normalize_lexical(&strip_windows_verbatim(PathBuf::from(raw_root)));
+            if rel_posix_under(&lex_root, canon_cwd).is_some() {
+                let depth = lex_root.components().count();
+                best = Some(best.map_or(depth, |cur| cur.max(depth)));
+                continue;
+            }
+        }
+        let canon_root = canon_cache
+            .entry(raw_root.clone())
+            .or_insert_with(|| canonicalize_best_effort(raw_path));
+        if rel_posix_under(canon_root, canon_cwd).is_some() {
             let depth = canon_root.components().count();
             best = Some(best.map_or(depth, |cur| cur.max(depth)));
         }
     }
     best
+}
+
+/// Computes the best matching root component depth for `cwd` against `record.roots`.
+/// Returns `None` if no advertised root contains `cwd`.
+#[cfg(test)]
+pub(crate) fn match_root_specificity(cwd: &Path, roots: &[String]) -> Option<usize> {
+    let canon_cwd = canonicalize_best_effort(cwd);
+    let mut cache = HashMap::new();
+    match_root_specificity_canon(&canon_cwd, roots, &mut cache)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1157,6 +1191,126 @@ mod tests {
         .expect("CLI should match IPC session via warmed repo2 root");
         assert!(!hit2.is_error);
         assert_eq!(hit2.text, "WARMED_OUTLINE_IPC_HIT");
+
+        handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn explicit_cwd_warming_syncs_session_roots_synchronously_for_cli_discovery() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::{McpServer, ToolCallOverrides};
+        use crate::tools::register_tools_with_mode;
+        use agyrs_core::workspace::WorkspaceEngine;
+        use std::sync::Arc;
+
+        let base = short_ipc_test_base("sync-cwd");
+        let ipc_dir = base.join("runtime");
+        let default_ws = base.join("mcp-home");
+        let warmed_repo = base.join("warmed-repo");
+        let warmed_sub = warmed_repo.join("src");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+        fs::create_dir_all(&default_ws).expect("mkdir default_ws");
+        fs::create_dir_all(warmed_repo.join(".git")).expect("mkdir warmed .git");
+        fs::create_dir_all(&warmed_sub).expect("mkdir warmed src");
+        fs::write(
+            warmed_sub.join("lib.rs"),
+            "pub fn ipc_sync_needle_marker() -> usize { 42 }\n",
+        )
+        .expect("write lib.rs");
+
+        let tools = register_tools_with_mode(None, false, None);
+        let server = Arc::new(
+            McpServer::new(tools)
+                .with_workspace_root_sync(true)
+                .with_default_root(Some(default_ws.clone())),
+        );
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![default_ws.clone()]),
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let read_roots = || -> Vec<String> {
+            let raw = fs::read_to_string(handle.discovery_path()).expect("read discovery");
+            SessionDiscoveryRecord::from_json_str(&raw)
+                .expect("parse discovery")
+                .roots
+        };
+        let expected_warmed = canonicalize_best_effort(&warmed_repo)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !read_roots().contains(&expected_warmed),
+            "unwarmed repo must not appear before tool call"
+        );
+
+        let mut search_args = serde_json::Map::new();
+        search_args.insert(
+            "queries".to_string(),
+            json!([{ "type": "text", "pattern": "ipc_sync_needle_marker" }]),
+        );
+        assert!(
+            try_forward_tool_in_dir(
+                "batch_search",
+                &search_args,
+                &warmed_sub,
+                9_800,
+                30,
+                Some(&ipc_dir),
+            )
+            .await
+            .is_none(),
+            "CLI must miss IPC before explicit-cwd warming"
+        );
+
+        // Warm the non-default repo via explicit `cwd` on `batch_search`.
+        let mut warm_args = search_args.clone();
+        warm_args.insert("cwd".to_string(), json!(warmed_sub));
+        let warm_out = server
+            .code_tools()
+            .call(
+                "batch_search",
+                warm_args,
+                Some(default_ws.clone()),
+                ToolCallOverrides::default(),
+            )
+            .await
+            .expect("warm batch_search");
+        assert!(!warm_out.is_error, "warm call failed: {}", warm_out.text);
+
+        // Immediately (with zero sleep!) verify both WorkspaceEngine::tracked_roots() and
+        // session-<pid>.json contain the warmed repo root, and CLI discovery hits directly.
+        let tracked = WorkspaceEngine::global().tracked_roots();
+        let expected_warmed_path = canonicalize_best_effort(&warmed_repo);
+        assert!(
+            tracked.iter().any(|p| p == &expected_warmed_path),
+            "WorkspaceEngine::tracked_roots() should include warmed repo: {tracked:?}"
+        );
+        let synced_roots = read_roots();
+        assert!(
+            synced_roots.contains(&expected_warmed),
+            "session discovery roots must synchronously include warmed repo: {synced_roots:?}"
+        );
+
+        let hit = try_forward_tool_in_dir(
+            "batch_search",
+            &search_args,
+            &warmed_sub,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("CLI discovery must immediately hit IPC server after explicit-cwd warming");
+        assert!(!hit.is_error);
+        assert!(hit.text.contains("ipc_sync_needle_marker"));
 
         handle.shutdown().await;
         let _ = fs::remove_dir_all(&base);

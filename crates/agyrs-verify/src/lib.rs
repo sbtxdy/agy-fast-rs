@@ -6,6 +6,7 @@ pub mod compactor;
 pub mod log_rules;
 pub mod runner;
 pub mod source_context;
+mod terminal_norm;
 
 pub use compactor::{
     PreparedCommandOutput, PreparedKind, compact_long_failure_lines, describe_fatal_exit_code,

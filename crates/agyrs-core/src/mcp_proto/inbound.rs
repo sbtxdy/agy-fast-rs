@@ -112,6 +112,48 @@ impl Reply {
     }
 }
 
+/// Emits a JSON-RPC `-32603` internal error if the spawned handler unwinds, eliminating a nested
+/// wrapper `tokio::spawn` on every async request.
+struct PanicReplyGuard {
+    reply: Option<Reply>,
+    fallback_id: Option<Value>,
+}
+
+impl PanicReplyGuard {
+    fn complete(mut self, message: Option<String>) {
+        if let Some(reply) = self.reply.take() {
+            reply.finish(message);
+        }
+    }
+}
+
+impl Drop for PanicReplyGuard {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let id = self.fallback_id.take().unwrap_or(Value::Null);
+            reply.finish(Some(response(
+                id,
+                Err(RpcError::new(
+                    -32603,
+                    "Internal error: tool execution panicked",
+                )),
+            )));
+        }
+    }
+}
+
+fn is_sync_inline_method(method: &str) -> bool {
+    matches!(
+        method,
+        "ping"
+            | "tools/list"
+            | "prompts/list"
+            | "prompts/get"
+            | "resources/list"
+            | "resources/templates/list"
+    )
+}
+
 pub(super) struct Requests<H> {
     peer: PeerHandle,
     handler: Arc<H>,
@@ -203,9 +245,13 @@ impl<H: McpHandler> Requests<H> {
             }) => {
                 let entered = Instant::now();
                 let cancel = peer.shutdown.child_token();
-                if matches!(method.as_str(), "initialize" | "server/discover") {
-                    peer.session_header_framing
-                        .store(format == WireFormat::ContentLength, Ordering::Relaxed);
+                if matches!(method.as_str(), "initialize" | "server/discover")
+                    || is_sync_inline_method(&method)
+                {
+                    if matches!(method.as_str(), "initialize" | "server/discover") {
+                        peer.session_header_framing
+                            .store(format == WireFormat::ContentLength, Ordering::Relaxed);
+                    }
                     reply.finish(
                         handle_client_request(
                             peer,
@@ -244,28 +290,21 @@ impl<H: McpHandler> Requests<H> {
                 tokio::spawn(async move {
                     let _active = active;
                     let _guard = guard;
-                    let task = tokio::spawn(async move {
-                        handle_client_request(
-                            &peer,
-                            handler.as_ref(),
-                            id,
-                            &method,
-                            params,
-                            cancel,
-                            entered,
-                        )
-                        .await
-                    });
-                    match task.await {
-                        Ok(message) => reply.finish(message),
-                        Err(_) => reply.finish(Some(response(
-                            fallback_id,
-                            Err(RpcError::new(
-                                -32603,
-                                "Internal error: tool execution panicked",
-                            )),
-                        ))),
-                    }
+                    let panic_guard = PanicReplyGuard {
+                        reply: Some(reply),
+                        fallback_id: Some(fallback_id),
+                    };
+                    let message = handle_client_request(
+                        &peer,
+                        handler.as_ref(),
+                        id,
+                        &method,
+                        params,
+                        cancel,
+                        entered,
+                    )
+                    .await;
+                    panic_guard.complete(message);
                 });
             }
         }

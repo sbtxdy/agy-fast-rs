@@ -8,10 +8,12 @@
 
 use crate::paths::{find_git_root, normalize_lexical};
 use crate::process::{ExecOutput, exec_binary_async};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::UNIX_EPOCH;
 
 #[cfg(windows)]
 const NULL_DEVICE: &str = "NUL";
@@ -30,6 +32,55 @@ const MAX_INCLUDE_DEPTH: usize = 3;
 const MAX_CONFIG_FILES: usize = 8;
 const MAX_VISITED_CONFIG_PATHS: usize = 64;
 const MAX_DYNAMIC_OVERRIDE_KEYS: usize = 128;
+const MAX_CONFIG_CACHE_ENTRIES: usize = 64;
+const GIT_CONFIG_CACHE_SAFETY_WINDOW_NANOS: u128 = 2_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileStamp {
+    Missing,
+    Regular { len: u64, mtime_nanos: u128 },
+    Uncacheable,
+}
+
+#[derive(Debug, Clone)]
+struct CachedGitConfigEntry {
+    fingerprints: Vec<(PathBuf, FileStamp)>,
+    dangerous_keys: Vec<String>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct GitConfigCache {
+    clock: u64,
+    entries: HashMap<Vec<PathBuf>, CachedGitConfigEntry>,
+}
+
+static GIT_CONFIG_CACHE: LazyLock<Mutex<GitConfigCache>> =
+    LazyLock::new(|| Mutex::new(GitConfigCache::default()));
+
+fn stamp_from_metadata(meta: &std::fs::Metadata) -> FileStamp {
+    if !meta.is_file() {
+        return FileStamp::Missing;
+    }
+    match meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+    {
+        Some(dur) => FileStamp::Regular {
+            len: meta.len(),
+            mtime_nanos: dur.as_nanos(),
+        },
+        None => FileStamp::Uncacheable,
+    }
+}
+
+fn stat_file_stamp(path: &Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => stamp_from_metadata(&meta),
+        Err(_) => FileStamp::Missing,
+    }
+}
 
 /// Static Git config overrides applied via `GIT_CONFIG_COUNT` (Git 2.31+ child-process inheritance).
 /// Intentionally omits `diff.external` (setting `diff.external=` breaks `git diff` on changed
@@ -128,12 +179,21 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<String> {
 /// Reads a Git config file while skipping pure comment/blank lines before applying the
 /// effective-content byte cap (`MAX_GIT_CONFIG_BYTES`), bounded overall by `MAX_GIT_CONFIG_RAW_BYTES`
 /// so leading comment padding cannot push malicious sections past the read cutoff.
-fn read_bounded_git_config(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+fn read_bounded_git_config_with_stamp(path: &Path) -> (FileStamp, Option<String>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (FileStamp::Missing, None);
+        }
+        Err(_) => return (FileStamp::Uncacheable, None),
+    };
+    let Ok(meta) = file.metadata() else {
+        return (FileStamp::Uncacheable, None);
+    };
+    let stamp = stamp_from_metadata(&meta);
     if !meta.is_file() {
-        return None;
+        return (stamp, None);
     }
-    let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(MAX_GIT_CONFIG_RAW_BYTES as u64));
     let mut out = String::new();
     let mut line_buf = Vec::new();
@@ -142,7 +202,9 @@ fn read_bounded_git_config(path: &Path) -> Option<String> {
 
     while out.len() < MAX_GIT_CONFIG_BYTES {
         line_buf.clear();
-        let n = reader.read_until(b'\n', &mut line_buf).ok()?;
+        let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+            return (FileStamp::Uncacheable, None);
+        };
         if n == 0 {
             break;
         }
@@ -176,7 +238,7 @@ fn read_bounded_git_config(path: &Path) -> Option<String> {
             break;
         }
     }
-    Some(out)
+    (stamp, Some(out))
 }
 
 fn has_odd_trailing_backslashes(s: &str) -> bool {
@@ -458,6 +520,7 @@ fn format_canonical_git_key(section: &str, subsection: Option<&str>, key: &str) 
 
 struct ConfigScanState {
     visited_files: HashSet<PathBuf>,
+    fingerprints: Vec<(PathBuf, FileStamp)>,
     readable_files: usize,
     seen_keys: HashSet<String>,
     dangerous_keys: Vec<String>,
@@ -534,7 +597,15 @@ fn scan_config_content(
                 let resolved = if inc_path.is_absolute() {
                     normalize_lexical(inc_path)
                 } else if let Some(dir) = base_dir {
-                    normalize_lexical(&dir.join(inc_path))
+                    let has_parent = inc_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                    if has_parent {
+                        let real_dir = crate::paths::canonicalize_best_effort(dir);
+                        normalize_lexical(&real_dir.join(inc_path))
+                    } else {
+                        normalize_lexical(&dir.join(inc_path))
+                    }
                 } else {
                     continue;
                 };
@@ -566,26 +637,103 @@ fn scan_config_file(path: &Path, depth: usize, state: &mut ConfigScanState) {
     if !state.visited_files.insert(norm.clone()) {
         return;
     }
-    let Some(content) = read_bounded_git_config(&norm) else {
+    let (stamp, content) = read_bounded_git_config_with_stamp(&norm);
+    state.fingerprints.push((norm.clone(), stamp));
+    let Some(content) = content else {
         return;
     };
     state.readable_files += 1;
     scan_config_content(&content, norm.parent(), depth, state);
 }
 
+fn lookup_cached_config_keys(root_configs: &[PathBuf]) -> Option<Vec<String>> {
+    let candidate = {
+        let mut cache = GIT_CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.clock = cache.clock.wrapping_add(1);
+        let now = cache.clock;
+        let entry = cache.entries.get_mut(root_configs)?;
+        entry.last_used = now;
+        (entry.fingerprints.clone(), entry.dangerous_keys.clone())
+    };
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos());
+    let all_fresh = candidate.0.iter().all(|(path, expected)| match *expected {
+        FileStamp::Uncacheable => false,
+        FileStamp::Missing => stat_file_stamp(path) == FileStamp::Missing,
+        FileStamp::Regular { mtime_nanos, .. } => {
+            now_nanos.is_some_and(|now| {
+                now >= mtime_nanos.saturating_add(GIT_CONFIG_CACHE_SAFETY_WINDOW_NANOS)
+            }) && stat_file_stamp(path) == *expected
+        }
+    });
+    all_fresh.then_some(candidate.1)
+}
+
+fn store_cached_config_keys(
+    root_configs: Vec<PathBuf>,
+    fingerprints: Vec<(PathBuf, FileStamp)>,
+    dangerous_keys: Vec<String>,
+) {
+    if fingerprints
+        .iter()
+        .any(|(_, stamp)| *stamp == FileStamp::Uncacheable)
+    {
+        return;
+    }
+    let mut cache = GIT_CONFIG_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.clock = cache.clock.wrapping_add(1);
+    let now = cache.clock;
+    cache.entries.insert(
+        root_configs,
+        CachedGitConfigEntry {
+            fingerprints,
+            dangerous_keys,
+            last_used: now,
+        },
+    );
+    if cache.entries.len() > MAX_CONFIG_CACHE_ENTRIES
+        && let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, v)| v.last_used)
+            .map(|(k, _)| k.clone())
+    {
+        cache.entries.remove(&oldest);
+    }
+}
+
 /// Scans repository-scoped Git config files under `cwd` (including worktree/commondir configs
 /// and bounded local `[include]` targets) and returns exact config keys that could execute
 /// external programs (filter/merge/diff drivers, LFS extensions/custom transfers, GPG programs).
 pub fn collect_dangerous_repo_git_config_keys(cwd: &Path) -> Vec<String> {
+    let root_configs = resolve_git_config_files(cwd);
+    if root_configs.is_empty() {
+        return Vec::new();
+    }
+    if let Some(cached) = lookup_cached_config_keys(&root_configs) {
+        return cached;
+    }
     let mut state = ConfigScanState {
         visited_files: HashSet::new(),
+        fingerprints: Vec::with_capacity(root_configs.len()),
         readable_files: 0,
         seen_keys: HashSet::new(),
         dangerous_keys: Vec::new(),
     };
-    for cfg in resolve_git_config_files(cwd) {
-        scan_config_file(&cfg, 0, &mut state);
+    for cfg in &root_configs {
+        scan_config_file(cfg, 0, &mut state);
     }
+    store_cached_config_keys(
+        root_configs,
+        state.fingerprints,
+        state.dangerous_keys.clone(),
+    );
     state.dangerous_keys
 }
 
@@ -904,5 +1052,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_cache_invalidates_when_config_or_included_file_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "agyrs-git-cfg-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let git_dir = root.join(".git");
+        std::fs::create_dir_all(&git_dir).expect("mkdir .git");
+        let inc = git_dir.join("extra.cfg");
+        let cfg = git_dir.join("config");
+        std::fs::write(&cfg, "[include]\n\tpath = extra.cfg\n").expect("write cfg");
+
+        assert!(collect_dangerous_repo_git_config_keys(&root).is_empty());
+        assert!(collect_dangerous_repo_git_config_keys(&root).is_empty());
+
+        // Creating a previously-missing included file must invalidate the cache immediately.
+        std::fs::write(&inc, "[filter \"x\"]\n\tclean = /bin/evil\n").expect("write inc");
+        let keys_after_inc = collect_dangerous_repo_git_config_keys(&root);
+        assert_eq!(keys_after_inc, vec!["filter.x.clean".to_string()]);
+
+        // Modifying `.git/config` must also invalidate the cache.
+        std::fs::write(
+            &cfg,
+            "[include]\n\tpath = extra.cfg\n[diff \"pdf\"]\n\ttextconv = /bin/pdftotext\n",
+        )
+        .expect("update cfg");
+        let keys_after_cfg = collect_dangerous_repo_git_config_keys(&root);
+        assert!(keys_after_cfg.contains(&"filter.x.clean".to_string()));
+        assert!(keys_after_cfg.contains(&"diff.pdf.textconv".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

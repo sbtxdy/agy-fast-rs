@@ -13,16 +13,51 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub(super) struct RustCrateInfo {
     crate_dir: String,
+    default_src_dir: String,
+    lib_cand: String,
     src_dir: String,
     lib_root: Option<String>,
     bin_root: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct RustWorkspaceInfo {
     /// Sorted by `crate_dir.len()` descending so nested crates match before parent crates.
     crates_by_dir: Vec<RustCrateInfo>,
     crates_by_ident: HashMap<String, RustCrateInfo>,
+}
+
+impl RustWorkspaceInfo {
+    pub(super) fn with_updated_known_files(&self, known_files: &HashSet<String>) -> Self {
+        let refresh = |info: &RustCrateInfo| {
+            let lib_root = known_files
+                .contains(&info.lib_cand)
+                .then(|| info.lib_cand.clone());
+            let src_dir = if lib_root.is_some() {
+                parent_posix(&info.lib_cand).to_string()
+            } else {
+                info.default_src_dir.clone()
+            };
+            let bin_cand = join_posix(&src_dir, "main.rs");
+            let bin_root = known_files.contains(&bin_cand).then_some(bin_cand);
+            RustCrateInfo {
+                crate_dir: info.crate_dir.clone(),
+                default_src_dir: info.default_src_dir.clone(),
+                lib_cand: info.lib_cand.clone(),
+                src_dir,
+                lib_root,
+                bin_root,
+            }
+        };
+        Self {
+            crates_by_dir: self.crates_by_dir.iter().map(refresh).collect(),
+            crates_by_ident: self
+                .crates_by_ident
+                .iter()
+                .map(|(k, v)| (k.clone(), refresh(v)))
+                .collect(),
+        }
+    }
 }
 
 impl ImportResolver {
@@ -351,40 +386,69 @@ pub(super) fn discover_rust_workspace(
     known_files: &HashSet<String>,
 ) -> RustWorkspaceInfo {
     let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut root_parsed_cache = None;
 
-    let root_manifest_path = root.join("Cargo.toml");
-    if root_manifest_path.is_file() {
-        candidate_dirs.insert(String::new());
-        if let Some(raw) = read_bounded_text(&root_manifest_path, MAX_CONFIG_BYTES) {
-            for member in &parse_cargo_toml_str(&raw).workspace_members {
-                candidate_dirs.extend(expand_workspace_member(root, member));
-            }
+    // Collect `Cargo.toml` directories straight from `known_files` when manifests are indexed
+    // (full repo catalogs include `Cargo.toml`), avoiding O(dirs) disk `is_file()` syscalls.
+    let mut known_cargo_manifests = false;
+    for rel in known_files {
+        if rel == "Cargo.toml" {
+            known_cargo_manifests = true;
+            candidate_dirs.insert(String::new());
+        } else if let Some(dir) = rel.strip_suffix("/Cargo.toml") {
+            known_cargo_manifests = true;
+            candidate_dirs.insert(dir.to_string());
         }
     }
 
-    let mut checked_dirs: HashSet<String> = HashSet::new();
-    for rel in known_files.iter().filter(|r| r.ends_with(".rs")) {
-        let mut cur = parent_posix(rel).to_string();
-        while checked_dirs.insert(cur.clone()) {
-            if root.join(join_posix(&cur, "Cargo.toml")).is_file() {
-                candidate_dirs.insert(cur.clone());
+    let root_manifest_path = root.join("Cargo.toml");
+    if (known_cargo_manifests && candidate_dirs.contains(""))
+        || (!known_cargo_manifests && root_manifest_path.is_file())
+    {
+        candidate_dirs.insert(String::new());
+        if let Some(raw) = read_bounded_text(&root_manifest_path, MAX_CONFIG_BYTES) {
+            let parsed_root = parse_cargo_toml_str(&raw);
+            if !known_cargo_manifests {
+                for member in &parsed_root.workspace_members {
+                    candidate_dirs.extend(expand_workspace_member(root, member));
+                }
             }
-            if cur.is_empty() {
-                break;
+            root_parsed_cache = Some(parsed_root);
+        }
+    }
+
+    // Fallback for minimal test callers that only pass `.rs` paths into `known_files`.
+    if !known_cargo_manifests {
+        let mut checked_dirs: HashSet<String> = HashSet::new();
+        for rel in known_files.iter().filter(|r| r.ends_with(".rs")) {
+            let mut cur = parent_posix(rel).to_string();
+            while checked_dirs.insert(cur.clone()) {
+                if root.join(join_posix(&cur, "Cargo.toml")).is_file() {
+                    candidate_dirs.insert(cur.clone());
+                }
+                if cur.is_empty() {
+                    break;
+                }
+                cur = parent_posix(&cur).to_string();
             }
-            cur = parent_posix(&cur).to_string();
         }
     }
 
     let mut info = RustWorkspaceInfo::default();
     for crate_dir in candidate_dirs {
-        let Some(raw) = read_bounded_text(
-            &root.join(join_posix(&crate_dir, "Cargo.toml")),
-            MAX_CONFIG_BYTES,
-        ) else {
-            continue;
+        let parsed = if crate_dir.is_empty()
+            && let Some(cached) = root_parsed_cache.take()
+        {
+            cached
+        } else {
+            let Some(raw) = read_bounded_text(
+                &root.join(join_posix(&crate_dir, "Cargo.toml")),
+                MAX_CONFIG_BYTES,
+            ) else {
+                continue;
+            };
+            parse_cargo_toml_str(&raw)
         };
-        let parsed = parse_cargo_toml_str(&raw);
         let Some(crate_ident) = parsed
             .lib_name
             .as_deref()
@@ -405,13 +469,15 @@ pub(super) fn discover_rust_workspace(
         let src_dir = if lib_root.is_some() {
             parent_posix(&lib_cand).to_string()
         } else {
-            default_src_dir
+            default_src_dir.clone()
         };
         let bin_cand = join_posix(&src_dir, "main.rs");
         let bin_root = known_files.contains(&bin_cand).then_some(bin_cand);
 
         let crate_info = RustCrateInfo {
             crate_dir,
+            default_src_dir,
+            lib_cand,
             src_dir,
             lib_root,
             bin_root,

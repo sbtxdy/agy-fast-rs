@@ -425,3 +425,305 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
     );
     assert_eq!(fs::read_to_string(&new_path).expect("new"), "brand-new\n");
 }
+
+#[test]
+fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_within_window() {
+    use std::fs::OpenOptions;
+    use std::time::{Duration, SystemTime};
+
+    fn set_file_mtime(path: &Path, mtime: SystemTime) {
+        let f = OpenOptions::new().write(true).open(path).expect("open");
+        f.set_modified(mtime).expect("set_modified");
+    }
+
+    let dir = TestDir::new("cas-fast-window");
+
+    // 1. Aged file (> 2s old): untouched passes; normal same-size overwrite (new mtime) fails;
+    //    same-size overwrite with artificially restored old mtime skips full-byte re-read.
+    let aged = dir.path().join("aged.txt");
+    fs::write(&aged, "alpha\n").expect("write aged");
+    let old_mtime = SystemTime::now()
+        .checked_sub(Duration::from_secs(10))
+        .expect("old mtime");
+    set_file_mtime(&aged, old_mtime);
+
+    let args_aged = json!({
+        "edits": [{
+            "path": "aged.txt",
+            "hunks": [{ "target": "alpha", "replacement": "delta" }]
+        }]
+    });
+    let batch = prepare_batch_entries(&args_aged, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    assert!(errors.is_empty());
+    assert_eq!(plans.len(), 1);
+
+    let ok_res = verify_plans_unchanged_on_disk(plans.clone(), &Default::default());
+    assert!(
+        ok_res.errors.is_empty(),
+        "untouched aged file must pass CAS"
+    );
+    assert_eq!(ok_res.fresh_plans.len(), 1);
+    assert_eq!(ok_res.stale_count, 0);
+
+    // Normal external same-size overwrite updates mtime -> must be caught immediately.
+    fs::write(&aged, "omega\n").expect("external write aged");
+    let stale_res = verify_plans_unchanged_on_disk(plans.clone(), &Default::default());
+    assert!(stale_res.fresh_plans.is_empty());
+    assert_eq!(stale_res.stale_count, 1);
+    assert_eq!(stale_res.errors.len(), 1);
+    assert!(stale_res.errors[0].contains("changed on disk since planning"));
+
+    // Artificially restoring the aged mtime exercises the metadata fast-path (>2s window).
+    set_file_mtime(&aged, old_mtime);
+    let fast_res = verify_plans_unchanged_on_disk(plans, &Default::default());
+    assert!(
+        fast_res.errors.is_empty() && fast_res.fresh_plans.len() == 1,
+        "aged file with matching len+mtime must take fast-path without byte re-read"
+    );
+
+    // 2. Fresh file (< 2s safety window): same-size tampering with IDENTICAL restored mtime
+    //    MUST still be caught by the full-byte fallback!
+    let fresh = dir.path().join("fresh.txt");
+    fs::write(&fresh, "alpha\n").expect("write fresh");
+    let orig_mtime = fs::metadata(&fresh)
+        .expect("meta fresh")
+        .modified()
+        .expect("mtime fresh");
+
+    let args_fresh = json!({
+        "edits": [{
+            "path": "fresh.txt",
+            "hunks": [{ "target": "alpha", "replacement": "delta" }]
+        }]
+    });
+    let batch = prepare_batch_entries(&args_fresh, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    assert!(errors.is_empty());
+    assert_eq!(plans.len(), 1);
+
+    // Same-length overwrite AND explicitly restore exact original mtime to simulate
+    // a coarse-clock / same-second silent overwrite within the 2s window.
+    fs::write(&fresh, "beta!\n").expect("tamper fresh");
+    set_file_mtime(&fresh, orig_mtime);
+
+    let caught_res = verify_plans_unchanged_on_disk(plans, &Default::default());
+    assert!(
+        caught_res.fresh_plans.is_empty(),
+        "same-size tampering within 2s safety window must NOT slip past CAS"
+    );
+    assert_eq!(caught_res.stale_count, 1);
+    assert_eq!(caught_res.errors.len(), 1);
+    assert!(caught_res.errors[0].contains("changed on disk since planning"));
+
+    // 3. Future mtime (clock skew): same-size tampering with identical restored future mtime
+    //    MUST fall back conservatively to full-byte comparison and be caught.
+    let future = dir.path().join("future.txt");
+    fs::write(&future, "alpha\n").expect("write future");
+    let future_mtime = SystemTime::now() + Duration::from_secs(60);
+    set_file_mtime(&future, future_mtime);
+
+    let args_future = json!({
+        "edits": [{
+            "path": "future.txt",
+            "hunks": [{ "target": "alpha", "replacement": "delta" }]
+        }]
+    });
+    let batch = prepare_batch_entries(&args_future, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    assert!(errors.is_empty());
+
+    fs::write(&future, "gamma\n").expect("tamper future");
+    set_file_mtime(&future, future_mtime);
+
+    let skew_res = verify_plans_unchanged_on_disk(plans, &Default::default());
+    assert!(
+        skew_res.fresh_plans.is_empty(),
+        "future mtime must fall back to byte comparison"
+    );
+    assert_eq!(skew_res.stale_count, 1);
+    assert_eq!(skew_res.errors.len(), 1);
+    assert!(skew_res.errors[0].contains("changed on disk since planning"));
+}
+
+#[tokio::test]
+async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_cache() {
+    use crate::{EditServices, run_apply_edits_with_services};
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+    use agyrs_core::{AstAnalyzer, OutlineSymbol, SyntaxCheckReport};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingExportAstAnalyzer {
+        extract_calls: Arc<AtomicUsize>,
+    }
+
+    impl AstAnalyzer for CountingExportAstAnalyzer {
+        fn is_supported_path(&self, path: &Path) -> bool {
+            path.extension().and_then(|e| e.to_str()) == Some("rs")
+        }
+
+        fn extract_symbols(&self, _path: &Path, lines: &[&str]) -> Vec<OutlineSymbol> {
+            self.extract_calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = Vec::new();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("pub fn ")
+                    && let Some(name) = rest.split('(').next()
+                {
+                    out.push(OutlineSymbol {
+                        name: name.trim().to_string(),
+                        kind: "fn".to_string(),
+                        start_line: idx + 1,
+                        end_line: idx + 1,
+                        decl_line: idx + 1,
+                        exported: true,
+                        detail: None,
+                        fields: Vec::new(),
+                        children: Vec::new(),
+                    });
+                }
+            }
+            out
+        }
+
+        fn check_syntax(&self, path: &Path, _source: &str) -> SyntaxCheckReport {
+            if self.is_supported_path(path) {
+                SyntaxCheckReport {
+                    supported: true,
+                    issues: Vec::new(),
+                }
+            } else {
+                SyntaxCheckReport::unsupported()
+            }
+        }
+    }
+
+    let dir = TestDir::new("sig-cache-parallel");
+    let engine: &'static WorkspaceEngine = Box::leak(Box::new(WorkspaceEngine::new_default()));
+    let mut cfg = default_cfg();
+    cfg.workspace_engine = Some(engine);
+
+    let extract_calls = Arc::new(AtomicUsize::new(0));
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(CountingExportAstAnalyzer {
+        extract_calls: Arc::clone(&extract_calls),
+    });
+
+    // 5 files >= 4 exercises parallel Phase 0, parallel boundary check, parallel sig_impact,
+    // and parallel diff generation while preserving deterministic output ordering.
+    let mut edits = Vec::new();
+    let mut paths = Vec::new();
+    for i in 0..5 {
+        let name = format!("f{i}.rs");
+        let file = dir.path().join(&name);
+        let src = format!("pub fn api_{i}(a: i32) -> i32 {{\n    a\n}}\n");
+        fs::write(&file, &src).expect("write rs");
+        let fp = FileFingerprint::from_path(&file).expect("fp");
+        let pre_syms = vec![OutlineSymbol {
+            name: format!("api_{i}"),
+            kind: "fn".to_string(),
+            start_line: 1,
+            end_line: 1,
+            decl_line: 1,
+            exported: true,
+            detail: None,
+            fields: Vec::new(),
+            children: Vec::new(),
+        }];
+        engine
+            .ast_cache()
+            .put_outline(&file, fp, Arc::from(src.as_str()), Arc::new(pre_syms));
+        paths.push(file);
+        edits.push(json!({
+            "path": name,
+            "target": "a: i32",
+            "replacement": "a: i64"
+        }));
+    }
+
+    let passed = run_apply_edits_with_services(
+        json!({
+            "edits": edits,
+            "showDiff": true,
+            "verify": "echo verify-ok",
+            "rollbackOnVerifyFail": true
+        }),
+        dir.path(),
+        cfg,
+        Some(Arc::clone(&analyzer)),
+        EditServices::default(),
+    )
+    .await;
+
+    assert!(!passed.is_error, "expected pass: {}", passed.text);
+    assert!(passed.text.contains("Verify [PASS"), "{}", passed.text);
+    assert!(
+        passed
+            .text
+            .contains("[api-impact: 5 exported symbol(s) changed/removed:"),
+        "missing api-impact summary: {}",
+        passed.text
+    );
+    // Deterministic ordering across parallel Rayon workers (first 4 displayed in input order).
+    let pos0 = passed.text.find("f0.rs:api_0").expect("f0 in api-impact");
+    let pos1 = passed.text.find("f1.rs:api_1").expect("f1 in api-impact");
+    let pos2 = passed.text.find("f2.rs:api_2").expect("f2 in api-impact");
+    let pos3 = passed.text.find("f3.rs:api_3").expect("f3 in api-impact");
+    assert!(
+        pos0 < pos1 && pos1 < pos2 && pos2 < pos3,
+        "api-impact entries must preserve input order: {}",
+        passed.text
+    );
+    // Pre-edit symbols came from ast_cache (0 old parses); only the 5 new texts were parsed.
+    assert_eq!(
+        extract_calls.load(Ordering::SeqCst),
+        5,
+        "pre-edit symbols should be reused from ast_cache without re-parsing old text"
+    );
+
+    // Post-edit writes invalidate pre-edit entries safely without unlocked cache poisoning.
+    // Re-warming post-edit entries simulates subsequent reads; verifying rollback evicts them.
+    for file in &paths {
+        let fp = FileFingerprint::from_path(file).expect("post fp");
+        let text = fs::read_to_string(file).expect("read post");
+        engine
+            .ast_cache()
+            .put_outline(file, fp, Arc::from(text), Arc::new(Vec::new()));
+    }
+    let warm_bytes_with_five = engine.ast_cache().approx_bytes();
+    assert!(warm_bytes_with_five > 0);
+
+    // Now verify FAILS with rollbackOnVerifyFail: true -> must roll back AND invalidate cache!
+    #[cfg(windows)]
+    let fail_cmd = "echo verify-fail 1>&2 & exit /b 1";
+    #[cfg(not(windows))]
+    let fail_cmd = "echo verify-fail >&2; exit 1";
+
+    let failed = run_apply_edits_with_services(
+        json!({
+            "edits": [{
+                "path": "f0.rs",
+                "target": "a: i64",
+                "replacement": "a: u128"
+            }],
+            "verify": fail_cmd,
+            "rollbackOnVerifyFail": true
+        }),
+        dir.path(),
+        cfg,
+        Some(analyzer),
+        EditServices::default(),
+    )
+    .await;
+    assert!(failed.is_error, "expected rollback error: {}", failed.text);
+    assert!(
+        fs::read_to_string(&paths[0])
+            .expect("read f0")
+            .contains("a: i64"),
+        "f0.rs should be rolled back"
+    );
+    assert!(
+        engine.ast_cache().approx_bytes() < warm_bytes_with_five,
+        "actual rollback must evict rolled-back f0.rs entry from ast_cache"
+    );
+}

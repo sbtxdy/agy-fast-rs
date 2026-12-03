@@ -67,15 +67,30 @@ impl Default for ChannelConfig {
 }
 
 #[derive(Debug)]
+struct SpillMeta {
+    bytes_written: u64,
+    truncated: bool,
+    write_error: Option<String>,
+}
+
+impl SpillMeta {
+    fn from_sink(sink: &SpillSink) -> Self {
+        Self {
+            bytes_written: sink.bytes_written(),
+            truncated: sink.is_truncated(),
+            write_error: sink.error().map(str::to_string),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ChannelInner {
-    encoding: StreamEncoding,
-    strip_ansi: bool,
-    memory_cap: usize,
-    spill_cap: u64,
-    spill_dir: Option<PathBuf>,
     memory: Vec<u8>,
     tail_ring: TailRing,
-    spill: Option<SpillSink>,
+    spill_path: Option<PathBuf>,
+    spill_bytes_written: u64,
+    spill_truncated: bool,
+    spill_write_error: Option<String>,
     spill_read_error: Option<String>,
     total_bytes: u64,
     head_truncated: bool,
@@ -85,8 +100,26 @@ struct ChannelInner {
     first_ansi_offset: Option<u64>,
 }
 
+impl ChannelInner {
+    fn apply_spill_meta(&mut self, meta: SpillMeta) {
+        self.spill_bytes_written = meta.bytes_written;
+        self.spill_truncated = meta.truncated;
+        if meta.write_error.is_some() {
+            self.spill_write_error = meta.write_error;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ChannelShared {
+    encoding: StreamEncoding,
+    strip_ansi: bool,
+    memory_cap: usize,
+    spill_cap: u64,
+    spill_dir: Option<PathBuf>,
+    /// Disk spill sink guarded by its own mutex so readers querying `inner` never block on disk I/O.
+    /// Global lock order: always acquire `spill` before `inner`, never `spill` while holding `inner`.
+    spill: Mutex<Option<SpillSink>>,
     inner: Mutex<ChannelInner>,
     notify: Arc<Notify>,
     raw_tap: Option<RawByteTap>,
@@ -111,14 +144,12 @@ impl OutputChannel {
         let memory_cap = config.memory_cap.max(1);
         let raw_tap = config.raw_tap;
         let inner = ChannelInner {
-            encoding: config.encoding,
-            strip_ansi: config.strip_ansi,
-            memory_cap,
-            spill_cap: config.spill_cap,
-            spill_dir: config.spill_dir,
             memory: Vec::new(),
             tail_ring: TailRing::new(config.tail_capacity),
-            spill: None,
+            spill_path: None,
+            spill_bytes_written: 0,
+            spill_truncated: false,
+            spill_write_error: None,
             spill_read_error: None,
             total_bytes: 0,
             head_truncated: false,
@@ -129,6 +160,12 @@ impl OutputChannel {
         };
         Self {
             shared: Arc::new(ChannelShared {
+                encoding: config.encoding,
+                strip_ansi: config.strip_ansi,
+                memory_cap,
+                spill_cap: config.spill_cap,
+                spill_dir: config.spill_dir,
+                spill: Mutex::new(None),
                 inner: Mutex::new(inner),
                 notify: Arc::new(Notify::new()),
                 raw_tap,
@@ -140,59 +177,107 @@ impl OutputChannel {
         self.shared.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock_spill(&self) -> MutexGuard<'_, Option<SpillSink>> {
+        self.shared.spill.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Push raw bytes from the child process pipe.
     /// Empty chunks do not advance `last_output_at` or the global arrival sequence.
     pub fn push(&self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
+        // Fast in-memory path: stays entirely under `inner` without touching the disk spill mutex.
         {
             let mut inner = self.lock();
             if inner.finished {
                 return;
             }
-            inner.last_output_at = Some(Instant::now());
-            inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
-
-            if inner.first_ansi_offset.is_none()
-                && has_ansi_start_bytes(chunk, inner.encoding, inner.total_bytes)
-            {
-                inner.first_ansi_offset = Some(inner.total_bytes.saturating_sub(1));
-            }
-
-            let inner = &mut *inner;
             if !inner.head_truncated
-                && inner.memory.len().saturating_add(chunk.len()) <= inner.memory_cap
+                && inner.memory.len().saturating_add(chunk.len()) <= self.shared.memory_cap
             {
+                inner.last_output_at = Some(Instant::now());
+                inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+                if inner.first_ansi_offset.is_none()
+                    && has_ansi_start_bytes(chunk, self.shared.encoding, inner.total_bytes)
+                {
+                    inner.first_ansi_offset = Some(inner.total_bytes.saturating_sub(1));
+                }
                 inner.memory.extend_from_slice(chunk);
                 inner.total_bytes = inner.total_bytes.saturating_add(chunk.len() as u64);
-            } else {
-                if !inner.head_truncated {
+                drop(inner);
+                if let Some(ref tap) = self.shared.raw_tap {
+                    tap.on_chunk(chunk);
+                }
+                self.shared.notify.notify_waiters();
+                return;
+            }
+        }
+
+        // Spill path: acquire `spill` before `inner` to serialize spill write order while keeping
+        // `inner` unlocked during disk open/write I/O.
+        {
+            let mut spill = self.lock_spill();
+            let first_spill_head = {
+                let mut inner = self.lock();
+                if inner.finished {
+                    return;
+                }
+                inner.last_output_at = Some(Instant::now());
+                inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+                if inner.first_ansi_offset.is_none()
+                    && has_ansi_start_bytes(chunk, self.shared.encoding, inner.total_bytes)
+                {
+                    inner.first_ansi_offset = Some(inner.total_bytes.saturating_sub(1));
+                }
+                let inner = &mut *inner;
+                let head_for_spill = if !inner.head_truncated {
                     inner.head_truncated = true;
                     if !inner.memory.is_empty() {
                         inner.tail_ring.push(&inner.memory);
                     }
-                    if inner.spill_cap > 0 {
-                        let dir = inner.spill_dir.clone().unwrap_or_else(spill_root_dir);
-                        let mut sink = SpillSink::new_in_dir(dir, inner.spill_cap);
-                        if sink.open() {
-                            if !inner.memory.is_empty() {
-                                sink.write(&inner.memory);
-                            }
-                            sink.write(chunk);
-                        }
-                        inner.spill = Some(sink);
-                    }
-                    let room = inner.memory_cap.saturating_sub(inner.memory.len());
+                    let captured = (self.shared.spill_cap > 0).then(|| inner.memory.clone());
+                    let room = self.shared.memory_cap.saturating_sub(inner.memory.len());
                     if room > 0 {
                         let take = room.min(chunk.len());
                         inner.memory.extend_from_slice(&chunk[..take]);
                     }
-                } else if let Some(sink) = inner.spill.as_mut() {
-                    sink.write(chunk);
-                }
+                    captured
+                } else {
+                    None
+                };
                 inner.tail_ring.push(chunk);
                 inner.total_bytes = inner.total_bytes.saturating_add(chunk.len() as u64);
+                head_for_spill
+            };
+
+            let mut opened_path: Option<PathBuf> = None;
+            let meta = if let Some(head_bytes) = first_spill_head {
+                let dir = self.shared.spill_dir.clone().unwrap_or_else(spill_root_dir);
+                let mut sink = SpillSink::new_in_dir(dir, self.shared.spill_cap);
+                if sink.open() {
+                    if !head_bytes.is_empty() {
+                        sink.write(&head_bytes);
+                    }
+                    sink.write(chunk);
+                    opened_path = sink.path().map(PathBuf::from);
+                }
+                let meta = SpillMeta::from_sink(&sink);
+                *spill = Some(sink);
+                Some(meta)
+            } else if let Some(sink) = spill.as_mut() {
+                sink.write(chunk);
+                Some(SpillMeta::from_sink(sink))
+            } else {
+                None
+            };
+
+            if let Some(meta) = meta {
+                let mut inner = self.lock();
+                if opened_path.is_some() {
+                    inner.spill_path = opened_path;
+                }
+                inner.apply_spill_meta(meta);
             }
         }
         if let Some(ref tap) = self.shared.raw_tap {
@@ -203,7 +288,7 @@ impl OutputChannel {
 
     /// Flush any buffered disk spill writes so readers immediately observe all written bytes.
     pub fn flush_spill(&self) {
-        if let Some(sink) = self.lock().spill.as_mut() {
+        if let Some(sink) = self.lock_spill().as_mut() {
             sink.flush();
         }
     }
@@ -211,10 +296,12 @@ impl OutputChannel {
     /// Mark the stream as finished (EOF), flush and close the spill writer, and wake all waiters.
     pub fn finish(&self) {
         {
-            let mut inner = self.lock();
-            inner.finished = true;
-            if let Some(sink) = inner.spill.as_mut() {
+            let mut spill = self.lock_spill();
+            self.lock().finished = true;
+            if let Some(sink) = spill.as_mut() {
                 sink.finish();
+                let meta = SpillMeta::from_sink(sink);
+                self.lock().apply_spill_meta(meta);
             }
         }
         self.shared.notify.notify_waiters();
@@ -231,13 +318,10 @@ impl OutputChannel {
     pub fn readable_bytes(&self) -> u64 {
         let inner = self.lock();
         let mem = inner.memory.len() as u64;
-        if inner.spill_read_error.is_some() {
+        if inner.spill_read_error.is_some() || inner.spill_write_error.is_some() {
             return mem;
         }
-        match inner.spill.as_ref() {
-            Some(sink) if sink.error().is_none() => mem.max(sink.bytes_written()),
-            _ => mem,
-        }
+        mem.max(inner.spill_bytes_written)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -250,32 +334,27 @@ impl OutputChannel {
 
     pub fn log_truncated(&self) -> bool {
         let inner = self.lock();
-        if inner.spill_read_error.is_some() {
+        if inner.spill_read_error.is_some() || inner.spill_write_error.is_some() {
             return true;
         }
-        match inner.spill.as_ref() {
-            Some(sink) => sink.is_truncated() || sink.error().is_some(),
-            None => inner.head_truncated,
+        if inner.spill_path.is_some() || inner.spill_bytes_written > 0 {
+            inner.spill_truncated
+        } else {
+            inner.head_truncated
         }
     }
 
     pub fn spill_path(&self) -> Option<PathBuf> {
-        self.lock()
-            .spill
-            .as_ref()
-            .and_then(|s| s.path().map(PathBuf::from))
+        self.lock().spill_path.clone()
     }
 
     pub fn spill_bytes(&self) -> u64 {
-        self.lock()
-            .spill
-            .as_ref()
-            .map_or(0, SpillSink::bytes_written)
+        self.lock().spill_bytes_written
     }
 
     pub fn spill_error(&self) -> Option<String> {
         let inner = self.lock();
-        let write_err = inner.spill.as_ref().and_then(SpillSink::error);
+        let write_err = inner.spill_write_error.as_deref();
         let read_err = inner.spill_read_error.as_deref();
         match (write_err, read_err) {
             (Some(w), Some(r)) if w != r => Some(format!("{w}; {r}")),
@@ -294,11 +373,11 @@ impl OutputChannel {
     }
 
     pub fn encoding(&self) -> StreamEncoding {
-        self.lock().encoding
+        self.shared.encoding
     }
 
     pub fn strip_ansi(&self) -> bool {
-        self.lock().strip_ansi
+        self.shared.strip_ansi
     }
 
     pub fn first_ansi_offset(&self) -> Option<u64> {
@@ -326,7 +405,7 @@ impl OutputChannel {
 
     /// Delete any backing spill file owned by this channel (used on registry eviction or discard).
     pub fn remove_spill_file(&self) {
-        if let Some(sink) = self.lock().spill.as_mut() {
+        if let Some(sink) = self.lock_spill().as_mut() {
             sink.remove_file();
         }
     }
@@ -354,16 +433,38 @@ impl OutputChannel {
         out.extend_from_slice(&inner.memory[start..end]);
     }
 
+    /// Copy up to `dst.len()` bytes of the retained in-memory head directly into `dst` (zero alloc).
+    pub fn read_memory_head_slice(&self, start: usize, dst: &mut [u8]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        let inner = self.lock();
+        if start >= inner.memory.len() {
+            return 0;
+        }
+        let n = (inner.memory.len() - start).min(dst.len());
+        dst[..n].copy_from_slice(&inner.memory[start..start + n]);
+        n
+    }
+
     /// Open a verified single-handle [`SpillReader`] for multi-chunk scans when a spill file exists.
     /// Returns `Ok(None)` when all output is still strictly in memory, `Ok(Some((reader, readable)))`
     /// on healthy spill, or `Err(message)` while recording `spill_read_error` on spill failure.
     pub fn open_spill_reader(&self) -> Result<Option<(SpillReader, u64)>, String> {
-        let mut inner = self.lock();
-        let mem_len = inner.memory.len() as u64;
-        let Some(sink) = inner.spill.as_mut() else {
+        if self.shared.spill_cap == 0 || !self.lock().head_truncated {
+            return Ok(None);
+        }
+        let mut spill = self.lock_spill();
+        let Some(sink) = spill.as_mut() else {
             return Ok(None);
         };
-        match sink.open_reader() {
+        let res = sink.open_reader();
+        let meta = SpillMeta::from_sink(sink);
+        drop(spill);
+        let mut inner = self.lock();
+        inner.apply_spill_meta(meta);
+        let mem_len = inner.memory.len() as u64;
+        match res {
             Ok(reader) => {
                 inner.spill_read_error = None;
                 let readable = mem_len.max(reader.len());
@@ -383,16 +484,31 @@ impl OutputChannel {
     /// Verify spill file health and return the current readable byte watermark.
     /// If the spill file vanished or was replaced, records `spill_read_error` and returns `Err`.
     pub fn probe_readable_bytes(&self) -> Result<u64, String> {
-        let mut inner = self.lock();
-        let mem_len = inner.memory.len() as u64;
-        let Some(sink) = inner.spill.as_mut() else {
-            return Ok(mem_len);
+        {
+            let inner = self.lock();
+            if self.shared.spill_cap == 0 || !inner.head_truncated {
+                return Ok(inner.memory.len() as u64);
+            }
+        }
+        let mut spill = self.lock_spill();
+        let Some(sink) = spill.as_mut() else {
+            return Ok(self.lock().memory.len() as u64);
         };
         if let Some(err) = sink.error() {
-            return Err(err.to_string());
+            let msg = err.to_string();
+            let meta = SpillMeta::from_sink(sink);
+            drop(spill);
+            self.lock().apply_spill_meta(meta);
+            return Err(msg);
         }
         sink.flush();
-        match sink.stat_len() {
+        let res = sink.stat_len();
+        let meta = SpillMeta::from_sink(sink);
+        drop(spill);
+        let mut inner = self.lock();
+        inner.apply_spill_meta(meta);
+        let mem_len = inner.memory.len() as u64;
+        match res {
             Ok(file_len) => {
                 inner.spill_read_error = None;
                 Ok(mem_len.max(file_len))

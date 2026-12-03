@@ -50,6 +50,29 @@ pub async fn run_verify_with_services(
     unwrap_outcome(verify::run_verify_cli_with_services(args, services).await)
 }
 
+pub fn try_run_cli_subcommand_sync(subcmd: &str, args: &[String]) -> Option<CliOutcome> {
+    match subcmd {
+        "help" => {
+            if let Some(target) = args.first() {
+                match subcommand_help_text(target) {
+                    Some(text) => Some(CliOutcome::ok(text)),
+                    None => Some(CliOutcome::usage_err(format!(
+                        "Error: unknown subcommand '{target}'.\n\n{}",
+                        root_help_text()
+                    ))),
+                }
+            } else {
+                Some(CliOutcome::ok(root_help_text()))
+            }
+        }
+        "schema" => Some(run_schema_cli(args)),
+        _ if matches!(args, [arg] if matches!(arg.as_str(), "-h" | "--help")) => {
+            subcommand_help_text(subcmd).map(CliOutcome::ok)
+        }
+        _ => None,
+    }
+}
+
 pub async fn run_cli_subcommand(
     subcmd: &str,
     args: &[String],

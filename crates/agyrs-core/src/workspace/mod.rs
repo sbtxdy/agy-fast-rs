@@ -7,6 +7,7 @@ mod dirty;
 pub mod repo;
 mod sync;
 pub mod trigram;
+mod trigram_hash;
 mod watcher_idle;
 
 pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
@@ -165,6 +166,15 @@ impl WorkspaceEngine {
     /// Resolves the canonical workspace root to track for `target_dir`: prefers an already-tracked
     /// ancestor repo or the enclosing git root so subdirectory queries share one live index.
     pub fn resolve_tracked_root(&self, target_dir: &Path) -> PathBuf {
+        let lex = crate::paths::normalize_lexical(&crate::paths::strip_windows_verbatim(
+            target_dir.to_path_buf(),
+        ));
+        if let Some(existing) = self.find_tracked_ancestor(&lex)
+            && (repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
+                || !existing.read_state().has_symlinks)
+        {
+            return existing.root.clone();
+        }
         let canon = canonicalize_best_effort(target_dir);
         if let Some(existing) = self.find_tracked_ancestor(&canon) {
             return existing.root.clone();
@@ -226,7 +236,7 @@ impl WorkspaceEngine {
         }
         let canon_paths: Vec<PathBuf> = paths.iter().map(|p| canonicalize_best_effort(p)).collect();
         for p in &canon_paths {
-            self.ast_cache.invalidate_path(p);
+            self.ast_cache.invalidate_canonical_path(p);
         }
 
         let matching_repos: Vec<(Arc<RepoHandle>, Vec<PathBuf>)> = {
@@ -249,7 +259,7 @@ impl WorkspaceEngine {
         };
 
         for (handle, hits) in matching_repos {
-            handle.apply_write_through(&hits);
+            handle.apply_write_through_pre_normalized(hits);
         }
     }
 
@@ -286,15 +296,67 @@ impl WorkspaceEngine {
         }
     }
 
+    /// Looks up an already-tracked ancestor repository without creating a new entry.
+    pub fn get_tracked_repo(&self, path: &Path) -> Option<Arc<RepoHandle>> {
+        let lex = crate::paths::normalize_lexical(&crate::paths::strip_windows_verbatim(
+            path.to_path_buf(),
+        ));
+        if let Some(existing) = self.find_tracked_ancestor(&lex)
+            && (repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
+                || !existing.read_state().has_symlinks)
+        {
+            existing.touch(self.registry.next_tick());
+            return Some(existing);
+        }
+        let canon = canonicalize_best_effort(path);
+        let existing = self.find_tracked_ancestor(&canon)?;
+        existing.touch(self.registry.next_tick());
+        Some(existing)
+    }
+
+    /// Returns an already-tracked ancestor repo, or creates one ONLY when `path` is outside
+    /// ephemeral OS temp directories (avoiding catalog allocation for disposable test folders).
+    pub fn get_tracked_or_persistent_repo(&self, path: &Path) -> Option<Arc<RepoHandle>> {
+        if let Some(existing) = self.get_tracked_repo(path) {
+            return Some(existing);
+        }
+        let root = self.resolve_tracked_root(path);
+        if repo::is_ephemeral_temp_dir(&root) {
+            return None;
+        }
+        Some(self.get_or_create_repo(&root))
+    }
+
     /// Hold an access lease and synchronize an existing watched repo before using its caches.
     pub fn sync_tracked_path(&self, path: &Path) -> Option<Arc<RepoHandle>> {
-        let repo = self.find_tracked_ancestor(&canonicalize_best_effort(path))?;
+        let lex = crate::paths::normalize_lexical(&crate::paths::strip_windows_verbatim(
+            path.to_path_buf(),
+        ));
+        let repo = self
+            .find_tracked_ancestor(&lex)
+            .filter(|existing| {
+                repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
+                    || !existing.read_state().has_symlinks
+            })
+            .or_else(|| self.find_tracked_ancestor(&canonicalize_best_effort(path)))?;
         if !repo.has_watcher_or_needs_restart() {
             return None;
         }
         repo.touch(self.registry.next_tick());
         repo.sync_if_needed(false);
         Some(repo)
+    }
+
+    /// Returns sorted canonical roots of all currently tracked, non-removed repositories.
+    pub fn tracked_roots(&self) -> Vec<PathBuf> {
+        let repos = self.registry.repos.read();
+        let mut roots: Vec<PathBuf> = repos
+            .iter()
+            .filter(|(_, handle)| !handle.is_root_removed())
+            .map(|(root, _)| root.clone())
+            .collect();
+        roots.sort();
+        roots
     }
 
     fn find_tracked_ancestor(&self, canon: &Path) -> Option<Arc<RepoHandle>> {

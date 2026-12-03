@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const WINDOWS_FILE_LOCK_HINT: &str = " (Windows file lock suspected; inspect holding processes via `agyrs file-locks <path> --json` before retrying)";
 
@@ -27,8 +27,8 @@ pub(crate) fn is_lock_conflict(err: &io::Error) -> bool {
     cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-#[derive(Default)]
-pub(crate) struct LockConflicts(Mutex<BTreeSet<PathBuf>>);
+#[derive(Clone, Default)]
+pub(crate) struct LockConflicts(Arc<Mutex<BTreeSet<PathBuf>>>);
 
 impl LockConflicts {
     pub(crate) fn record(&self, path: &Path) {

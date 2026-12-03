@@ -249,13 +249,23 @@ where
     }
 
     let canon_root = canonicalize_best_effort(opts.search_root);
-    let mut initial_dirs = HashSet::new();
-    initial_dirs.insert(canon_root.clone());
+    let visited_shards: Arc<[Mutex<HashSet<PathBuf>>; 16]> =
+        Arc::new(std::array::from_fn(|_| Mutex::new(HashSet::new())));
+    let shard_for = |p: &Path| -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        p.hash(&mut h);
+        (h.finish() as usize) & 15
+    };
+    visited_shards[shard_for(&canon_root)]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(canon_root.clone());
 
-    let visited_dirs = Arc::new(Mutex::new(initial_dirs));
     let symlink_dirs: Arc<Mutex<Vec<(PathBuf, PathBuf)>>> = Arc::new(Mutex::new(Vec::new()));
     let has_symlink_dirs = Arc::new(AtomicBool::new(false));
     let visited_dir_count = Arc::new(AtomicUsize::new(1));
+    let deadline_ticks = Arc::new(AtomicUsize::new(0));
     let dirs_truncated_flag = Arc::new(AtomicBool::new(false));
     let timed_out_flag = Arc::new(AtomicBool::new(false));
 
@@ -268,10 +278,11 @@ where
         relative_prefix(opts.base_cwd, opts.search_root).filter(|p| !p.is_empty());
     let filter_files_only = opts.kind == GlobKind::File;
     let filter_max_dirs = opts.budget.walk_max_dirs;
-    let filter_visited_dirs = Arc::clone(&visited_dirs);
+    let filter_visited_shards = Arc::clone(&visited_shards);
     let filter_symlink_dirs = Arc::clone(&symlink_dirs);
     let filter_has_symlinks = Arc::clone(&has_symlink_dirs);
     let filter_dir_count = Arc::clone(&visited_dir_count);
+    let filter_deadline_ticks = Arc::clone(&deadline_ticks);
     let filter_dirs_trunc = Arc::clone(&dirs_truncated_flag);
     let filter_timed_out = Arc::clone(&timed_out_flag);
 
@@ -279,8 +290,15 @@ where
         if entry.depth() == 0 {
             return true;
         }
-        if Instant::now() >= walk_deadline {
+        if filter_deadline_ticks
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(32)
+            && Instant::now() >= walk_deadline
+        {
             filter_timed_out.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if filter_timed_out.load(Ordering::Relaxed) {
             return false;
         }
         let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
@@ -342,7 +360,11 @@ where
             )
         };
         let inserted = {
-            let mut guard = filter_visited_dirs
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            canon.hash(&mut h);
+            let shard_idx = (h.finish() as usize) & 15;
+            let mut guard = filter_visited_shards[shard_idx]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.insert(canon)

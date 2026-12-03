@@ -4,11 +4,13 @@ use super::{
     ENV_IPC_ENDPOINT, ENV_IPC_TOKEN, ENV_NO_IPC, FrameReadError, IPC_CONNECT_HANDSHAKE_TIMEOUT_MS,
     IPC_PROTOCOL_VERSION, MAX_DISCOVERY_FILE_BYTES, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES,
     STALE_DISCOVERY_GRACE_MS, SessionDiscoveryRecord, env_flag_enabled, is_forwardable_tool,
-    is_safe_discovery_dir, match_root_specificity, now_unix_ms, read_bounded_ndjson_line_buf,
+    is_safe_discovery_dir, match_root_specificity_canon, now_unix_ms, read_bounded_ndjson_line_buf,
     resolve_ipc_runtime_dir, write_ndjson_value,
 };
 use agyrs_core::ToolOutput;
+use agyrs_core::paths::canonicalize_best_effort;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -76,6 +78,8 @@ fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<Ip
         return Vec::new();
     };
 
+    let canon_cwd = canonicalize_best_effort(cwd);
+    let mut canon_root_cache: HashMap<String, PathBuf> = HashMap::new();
     let mut candidates = Vec::new();
     let mut matched_files = 0usize;
     for entry in entries.flatten().take(MAX_DISCOVERY_DIR_ENTRIES) {
@@ -109,7 +113,9 @@ fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<Ip
         let Some(record) = SessionDiscoveryRecord::from_json_str(&raw) else {
             continue;
         };
-        let Some(specificity) = match_root_specificity(cwd, &record.roots) else {
+        let Some(specificity) =
+            match_root_specificity_canon(&canon_cwd, &record.roots, &mut canon_root_cache)
+        else {
             continue;
         };
         candidates.push(IpcCandidate {

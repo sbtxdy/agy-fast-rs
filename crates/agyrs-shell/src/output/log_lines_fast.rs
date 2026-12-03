@@ -129,6 +129,7 @@ pub(crate) struct DecodeSpec {
     pub wide: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct DecodedLine {
     raw: Vec<u8>,
     pub raw_line: String,
@@ -223,6 +224,30 @@ impl DecodedLine {
                     self.fallback,
                 ) as u64
         }
+    }
+
+    /// Clip this line's head if its raw span exceeds `limit`, returning `(vis_from, size, head_clipped)`.
+    pub fn clip_tail_to_limit(&self, limit: usize) -> (usize, usize, bool) {
+        let (mut from, mut begin, mut head_clipped) = (self.from, self.begin, false);
+        if self.end.saturating_sub(begin) > limit as u64 {
+            let wanted = self.end - limit as u64;
+            from = self.index_at_byte(wanted);
+            let next = next_char_index(&self.raw_line, from);
+            if self.byte_at(from) < wanted && next < self.raw_line.len() {
+                from = next;
+            }
+            begin = if from > 0 {
+                self.byte_at(from)
+            } else {
+                self.start
+            };
+            head_clipped = begin > self.begin;
+        }
+        (
+            self.visible.visible_at_source(from),
+            self.end.saturating_sub(begin) as usize,
+            head_clipped,
+        )
     }
 
     pub fn index_at_byte(&self, target_offset: u64) -> usize {
@@ -412,6 +437,7 @@ pub(crate) fn push_tail_context_lines(
     base_offset: u64,
     from: usize,
     to: usize,
+    strip_ansi_line: bool,
 ) {
     let cap = ring.cap();
     if cap == 0 || from >= to {
@@ -438,7 +464,7 @@ pub(crate) fn push_tail_context_lines(
             base_offset + ls as u64,
             base_offset + le as u64,
             AnsiState::default(),
-            false,
+            strip_ansi_line,
         );
     }
 }
@@ -462,6 +488,7 @@ pub(super) struct SelectionState<'a> {
     pub(super) aligned_start: u64,
     pub(super) output: VecDeque<String>,
     pub(super) retained: VecDeque<RetainedLine>,
+    pub(super) kept_lines: Option<VecDeque<DecodedLine>>,
     pub(super) preceding: PrecedingRing,
     pub(super) match_starts: VecDeque<u64>,
     pub(super) bytes: usize,
@@ -479,6 +506,9 @@ impl<'a> SelectionState<'a> {
             self.bytes = self.bytes.saturating_sub(first.size);
         }
         self.output.pop_front();
+        if let Some(ref mut kept) = self.kept_lines {
+            kept.pop_front();
+        }
         self.clipped = true;
     }
 
@@ -514,34 +544,18 @@ impl<'a> SelectionState<'a> {
         if self.last_end.is_some_and(|le| line.end <= le) {
             return false;
         }
-        let mut from = line.from;
-        let mut begin = line.begin;
+        let from = line.from;
+        let begin = line.begin;
 
         if self.from_end {
             self.last_end = Some(line.end);
-            let mut head_clipped = false;
-            if line.end.saturating_sub(begin) > self.limit as u64 {
-                let wanted = line.end - self.limit as u64;
-                from = line.index_at_byte(wanted);
-                let next = next_char_index(&line.raw_line, from);
-                if line.byte_at(from) < wanted && next < line.raw_line.len() {
-                    from = next;
-                }
-                begin = if from > 0 {
-                    line.byte_at(from)
-                } else {
-                    line.start
-                };
-                if begin > line.begin {
-                    self.clipped = true;
-                    head_clipped = true;
-                }
+            let (vis_from, size, head_clipped) = line.clip_tail_to_limit(self.limit);
+            if head_clipped {
+                self.clipped = true;
             }
-            let size = line.end.saturating_sub(begin) as usize;
             while !self.retained.is_empty() && self.bytes + size > self.limit {
                 self.discard_first();
             }
-            let vis_from = line.visible.visible_at_source(from);
             self.output
                 .push_back(line.visible.text[vis_from..].to_string());
             self.retained.push_back(RetainedLine {
@@ -549,6 +563,9 @@ impl<'a> SelectionState<'a> {
                 size,
                 head_clipped,
             });
+            if let Some(ref mut kept) = self.kept_lines {
+                kept.push_back(line.clone());
+            }
             self.bytes += size;
             return true;
         }

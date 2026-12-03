@@ -331,7 +331,13 @@ pub(crate) fn scan_callers(
     let has_source_paths = targets.iter().any(|t| !t.source_paths.is_empty());
 
     // Prefer WorkspaceEngine's RAM + trigram store when available; fall back seamlessly to disk walk.
-    let mut scan_files: Option<(Vec<CallerScanFile>, HashSet<String>, bool)> = None;
+    struct WorkspaceCallerScan {
+        files: Vec<CallerScanFile>,
+        known_files: HashSet<String>,
+        truncated: bool,
+        reused_resolver: Option<Arc<ImportResolver>>,
+    }
+    let mut scan_files: Option<WorkspaceCallerScan> = None;
     if let Some(engine) = workspace_engine {
         let repo = engine.get_or_create_repo(repo_root);
         if repo.root() == canonicalize_best_effort(repo_root) {
@@ -361,11 +367,26 @@ pub(crate) fn scan_callers(
                     }
                 }
 
-                // Sound trigram pruning when all targets are BareIdent (no secondary ctor aliases).
-                let candidate_indices: Vec<usize> = if special_targets.is_empty()
-                    && let Some(ref tri) = state.trigrams
-                {
-                    match tri.query_any_literals(&bare_names, true) {
+                // Sound trigram pruning: every BareIdent match requires `bare_name`, and every
+                // constructor target (both primary `Type::new`/`new Class` and secondary
+                // `Self::new`/`super(...)`) requires its owner type/class name to appear in file text.
+                let candidate_indices: Vec<usize> = if let Some(ref tri) = state.trigrams {
+                    let mut trigger_literals: Vec<&str> = Vec::with_capacity(targets.len());
+                    for target in targets {
+                        match &target.match_kind {
+                            CallerMatchKind::BareIdent => {
+                                trigger_literals.push(target.bare_name.as_str());
+                            }
+                            CallerMatchKind::RustNew { type_name } => {
+                                trigger_literals.push(type_name.as_str());
+                            }
+                            CallerMatchKind::PythonInit { class_name }
+                            | CallerMatchKind::NewConstructor { class_name } => {
+                                trigger_literals.push(class_name.as_str());
+                            }
+                        }
+                    }
+                    match tri.query_any_literals(&trigger_literals, true) {
                         TrigramQueryResult::Candidates(ids) => {
                             let eligible_set: HashSet<usize> =
                                 eligible_indices.into_iter().collect();
@@ -381,6 +402,23 @@ pub(crate) fn scan_callers(
                     }
                 } else {
                     eligible_indices
+                };
+
+                let cached_resolver = if has_source_paths {
+                    let dep_ext =
+                        repo.dep_graph_extension(crate::dep_graph::cache::CachedRepoDepGraph::new);
+                    dep_ext
+                        .cached_resolver_if_fresh(
+                            state.catalog_generation,
+                            state.manifest_generation,
+                        )
+                        .filter(|res| {
+                            targets
+                                .iter()
+                                .all(|t| t.source_paths.iter().all(|p| res.contains_known_file(p)))
+                        })
+                } else {
+                    None
                 };
 
                 let files: Vec<CallerScanFile> = candidate_indices
@@ -399,13 +437,19 @@ pub(crate) fn scan_callers(
                         })
                     })
                     .collect();
-                scan_files = Some((files, known_files, truncated));
+                scan_files = Some(WorkspaceCallerScan {
+                    files,
+                    known_files,
+                    truncated,
+                    reused_resolver: cached_resolver,
+                });
             }
         }
     }
 
-    let (candidate_files, known_for_resolver, walked_truncated) = match scan_files {
-        Some(triple) => triple,
+    let (candidate_files, known_for_resolver, walked_truncated, reused_resolver) = match scan_files
+    {
+        Some(ws) => (ws.files, ws.known_files, ws.truncated, ws.reused_resolver),
         None => {
             let walked = walk_repo_files(
                 repo_root,
@@ -431,17 +475,21 @@ pub(crate) fn scan_callers(
                     ram_text: None,
                 })
                 .collect();
-            (files, known, walked.truncated)
+            (files, known, walked.truncated, None)
         }
     };
 
-    let resolver = (has_source_paths && Instant::now() < deadline).then(|| {
+    let resolver: Option<Arc<ImportResolver>> = if !has_source_paths || Instant::now() >= deadline {
+        None
+    } else if let Some(cached) = reused_resolver {
+        Some(cached)
+    } else {
         let mut known_files = known_for_resolver;
         for t in targets {
             known_files.extend(t.source_paths.iter().cloned());
         }
-        ImportResolver::build(repo_root, known_files)
-    });
+        Some(Arc::new(ImportResolver::build(repo_root, known_files)))
+    };
 
     let deadline_hit = AtomicBool::new(false);
     let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files
@@ -475,16 +523,24 @@ pub(crate) fn scan_callers(
                 imports: true,
             };
             let cached_bundle = workspace_engine.and_then(|engine| {
-                let fp = wf
-                    .fingerprint
-                    .or_else(|| FileFingerprint::from_path(&wf.abs_path))?;
-                Some(engine.ast_cache().get_or_compute_bundle(
-                    &wf.abs_path,
-                    fp,
-                    &normalized,
-                    ast_analyzer,
-                    want,
-                ))
+                if let Some(fp) = wf.fingerprint {
+                    Some(engine.ast_cache().get_or_compute_bundle_canonical(
+                        &wf.abs_path,
+                        fp,
+                        &normalized,
+                        ast_analyzer,
+                        want,
+                    ))
+                } else {
+                    let fp = FileFingerprint::from_path(&wf.abs_path)?;
+                    Some(engine.ast_cache().get_or_compute_bundle(
+                        &wf.abs_path,
+                        fp,
+                        &normalized,
+                        ast_analyzer,
+                        want,
+                    ))
+                }
             });
             let (noise_spans_arc, symbols_arc, imports_arc) = if let Some(cb) = cached_bundle {
                 (

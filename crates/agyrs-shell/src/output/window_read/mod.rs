@@ -61,6 +61,19 @@ fn read_channel_raw_page_with_fallback(
     from_tail: bool,
     fallback: &'static Encoding,
 ) -> (RawWindowPage, u64, bool, Option<String>) {
+    let (page, readable, log_trunc, err, _) =
+        read_channel_raw_page_inner(channel, offset, max_bytes, from_tail, fallback, false);
+    (page, readable, log_trunc, err)
+}
+
+fn read_channel_raw_page_inner(
+    channel: &OutputChannel,
+    offset: Option<u64>,
+    max_bytes: usize,
+    from_tail: bool,
+    fallback: &'static Encoding,
+    capture_raw: bool,
+) -> (RawWindowPage, u64, bool, Option<String>, Option<Vec<u8>>) {
     let cap = max_bytes.clamp(1, OUTPUT_CAP_BYTES);
     let total_bytes = channel.total_bytes();
     let tail = from_tail || offset.is_none();
@@ -80,10 +93,19 @@ fn read_channel_raw_page_with_fallback(
         fallback,
     };
 
+    let mut last_read: Option<(u64, Vec<u8>)> = None;
     let page = {
         let mut read_fn = |pos: u64, len: usize| -> Vec<u8> {
             let mut buf = Vec::new();
             reader.read_into(pos, len, &mut buf);
+            if capture_raw {
+                let covers_prev = last_read.as_ref().is_some_and(|(p, b)| {
+                    *p <= pos && p + b.len() as u64 >= pos + buf.len() as u64
+                });
+                if !covers_prev {
+                    last_read = Some((pos, buf.clone()));
+                }
+            }
             buf
         };
         dispatch_window_read(
@@ -116,13 +138,43 @@ fn read_channel_raw_page_with_fallback(
             cap,
             &fb_opts,
         );
+        let raw_bytes = capture_raw.then(|| {
+            let raw_len = fb_page.next_offset.saturating_sub(fb_page.offset) as usize;
+            channel.memory_head_range(fb_page.offset as usize, raw_len)
+        });
         return (
             fb_page,
             mem_len,
             true,
             channel.spill_error().or_else(|| reader.into_error()),
+            raw_bytes,
         );
     }
+
+    let raw_bytes = if capture_raw {
+        let raw_len = page.next_offset.saturating_sub(page.offset) as usize;
+        if raw_len == 0 {
+            Some(Vec::new())
+        } else if let Some((pos, buf)) = last_read
+            && pos <= page.offset
+            && pos + buf.len() as u64 >= page.next_offset
+        {
+            let start = (page.offset - pos) as usize;
+            Some(buf[start..start + raw_len].to_vec())
+        } else {
+            let mut buf = Vec::with_capacity(raw_len);
+            reader.read_into(page.offset, raw_len, &mut buf);
+            if buf.len() == raw_len {
+                Some(buf)
+            } else if page.next_offset <= channel.head_bytes() as u64 {
+                Some(channel.memory_head_range(page.offset as usize, raw_len))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut lost_spill = reader.into_error();
     let past_head =
@@ -136,6 +188,7 @@ fn read_channel_raw_page_with_fallback(
         readable,
         log_truncated,
         channel.spill_error().or(lost_spill),
+        raw_bytes,
     )
 }
 
@@ -179,6 +232,37 @@ pub(crate) fn ansi_state_at_with_fallback(
     scan_ansi_range(start, target_offset, |pos, chunk| {
         read_channel_raw_page_with_fallback(channel, Some(pos), chunk, false, fallback).0
     })
+}
+
+/// Read an unstripped forward window along with the exact raw bytes for `[page.offset..page.next_offset]`
+/// using a single [`RawReader`] handle (eliminating duplicate spill opens and disk reads in `text_wait`).
+pub fn read_window_with_raw(
+    channel: &OutputChannel,
+    offset: u64,
+    max_bytes: usize,
+) -> (WindowPage, Option<Vec<u8>>) {
+    let (raw_page, readable_bytes, log_truncated, spill_error, raw_bytes) =
+        read_channel_raw_page_inner(
+            channel,
+            Some(offset),
+            max_bytes,
+            false,
+            legacy_fallback_encoding(),
+            true,
+        );
+    let total_bytes = channel.total_bytes();
+    let truncated = raw_page.offset > 0 || raw_page.next_offset < total_bytes || log_truncated;
+    let page = WindowPage {
+        text: raw_page.text,
+        offset: raw_page.offset,
+        next_offset: raw_page.next_offset,
+        total_bytes,
+        readable_bytes,
+        truncated,
+        log_truncated,
+        spill_error,
+    };
+    (page, raw_bytes)
 }
 
 /// Read a character-aligned window of output from `channel`.

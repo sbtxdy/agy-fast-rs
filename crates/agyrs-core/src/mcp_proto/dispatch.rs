@@ -175,6 +175,22 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                 return Some(format!(
                     r#"{{"jsonrpc":"2.0","id":{id_json},"result":{raw_result}}}"#
                 ));
+            } else if era == ProtocolEra::Modern2026
+                && let Some(raw_result) = handler.list_tools_raw_json_2026()
+            {
+                let id_json = id.to_string();
+                return Some(format!(
+                    r#"{{"jsonrpc":"2.0","id":{id_json},"result":{raw_result}}}"#
+                ));
+            } else if era == ProtocolEra::Modern2026
+                && let Some(raw_result) = handler.list_tools_raw_json()
+                && let Some(inner) = raw_result.strip_suffix('}')
+                && raw_result.starts_with('{')
+            {
+                let id_json = id.to_string();
+                return Some(format!(
+                    r#"{{"jsonrpc":"2.0","id":{id_json},"result":{inner},"resultType":"complete","ttlMs":{DEFAULT_CACHE_TTL_MS},"cacheScope":"public"}}}}"#
+                ));
             } else {
                 Ok(decorate_result(
                     json!({ "tools": handler.list_tools() }),

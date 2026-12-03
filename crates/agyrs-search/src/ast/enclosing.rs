@@ -176,11 +176,6 @@ pub(crate) fn classify_matched_line(
     query: &SearchQuery,
     line_regex: Option<&Regex>,
 ) -> bool {
-    let mut enclosing: Vec<&IndexedOutlineSymbol> = symbols
-        .iter()
-        .filter(|entry| entry.start_line <= line.line_number && line.line_number <= entry.end_line)
-        .collect();
-
     let first_token: &str = match query.query_type {
         SearchQueryType::Text => &query.pattern,
         _ => match (line.match_start, line.match_end) {
@@ -196,20 +191,29 @@ pub(crate) fn classify_matched_line(
         },
     };
 
-    let decl_on_line: Vec<&IndexedOutlineSymbol> = enclosing
-        .iter()
-        .copied()
-        .filter(|entry| entry.decl_line == line.line_number)
-        .collect();
+    let line_num = line.line_number;
+    let mut best_enclosing: Option<&IndexedOutlineSymbol> = None;
+    let mut best_def: Option<&IndexedOutlineSymbol> = None;
+    let mut has_decl_on_line = false;
 
-    let mut def_candidates: Vec<&IndexedOutlineSymbol> = decl_on_line
-        .iter()
-        .copied()
-        .filter(|entry| matches_symbol_token(&entry.name, first_token, query.case_sensitive))
-        .collect();
+    for entry in symbols {
+        if entry.start_line <= line_num && line_num <= entry.end_line {
+            if best_enclosing.is_none_or(|cur| compare_narrowest(entry, cur).is_lt()) {
+                best_enclosing = Some(entry);
+            }
+            if entry.decl_line == line_num {
+                has_decl_on_line = true;
+                if matches_symbol_token(&entry.name, first_token, query.case_sensitive)
+                    && best_def.is_none_or(|cur| compare_narrowest(entry, cur).is_lt())
+                {
+                    best_def = Some(entry);
+                }
+            }
+        }
+    }
 
     // Check additional matches on a declaration line in case an earlier match precedes the declared name.
-    if def_candidates.is_empty() && !decl_on_line.is_empty() {
+    if best_def.is_none() && has_decl_on_line {
         let mut extra_tokens: Vec<&str> = Vec::new();
         if query.query_type == SearchQueryType::Regex
             && let Some(re) = line_regex
@@ -227,21 +231,22 @@ pub(crate) fn classify_matched_line(
             }
         }
         if !extra_tokens.is_empty() {
-            def_candidates = decl_on_line
-                .iter()
-                .copied()
-                .filter(|entry| {
-                    extra_tokens
+            for entry in symbols {
+                if entry.start_line <= line_num
+                    && line_num <= entry.end_line
+                    && entry.decl_line == line_num
+                    && extra_tokens
                         .iter()
                         .any(|tok| matches_symbol_token(&entry.name, tok, query.case_sensitive))
-                })
-                .collect();
+                    && best_def.is_none_or(|cur| compare_narrowest(entry, cur).is_lt())
+                {
+                    best_def = Some(entry);
+                }
+            }
         }
     }
 
-    if !def_candidates.is_empty() {
-        def_candidates.sort_by(|a, b| compare_narrowest(a, b));
-        let def_sym = def_candidates[0];
+    if let Some(def_sym) = best_def {
         line.annotation = Some(EnclosingTag::Def {
             kind: def_sym.kind.clone(),
             name: def_sym.name.clone(),
@@ -251,9 +256,7 @@ pub(crate) fn classify_matched_line(
         return true;
     }
 
-    if !enclosing.is_empty() {
-        enclosing.sort_by(|a, b| compare_narrowest(a, b));
-        let inner = enclosing[0];
+    if let Some(inner) = best_enclosing {
         line.annotation = Some(EnclosingTag::RefIn {
             kind: inner.kind.clone(),
             name: inner.name.clone(),

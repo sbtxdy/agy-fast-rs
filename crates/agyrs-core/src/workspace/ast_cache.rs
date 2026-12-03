@@ -8,8 +8,10 @@ use crate::{AstAnalyzer, AstBundleRequest, ImportedModule, NoiseSpan, OutlineSym
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::Metadata;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 /// Compact file state fingerprint (`len`, `mtime_ns`) used for O(1) cache verification.
@@ -72,32 +74,161 @@ struct AstCacheEntry {
     last_used: u64,
 }
 
-struct AstCacheInner {
+const AST_CACHE_SHARDS: usize = 16;
+
+struct AstCacheShard {
     entries: HashMap<PathBuf, AstCacheEntry>,
-    total_bytes: usize,
-    clock: u64,
 }
 
-/// Thread-safe, LRU-evicting per-file AST cache shared across all MCP tools.
+/// Thread-safe, sharded, LRU-evicting per-file AST cache shared across all MCP tools.
 pub struct FileAstCache {
     max_bytes: usize,
-    inner: Mutex<AstCacheInner>,
+    shards: [Mutex<AstCacheShard>; AST_CACHE_SHARDS],
+    total_bytes: AtomicUsize,
+    clock: AtomicU64,
+    evict_lock: Mutex<()>,
 }
 
 impl FileAstCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            inner: Mutex::new(AstCacheInner {
-                entries: HashMap::new(),
-                total_bytes: 0,
-                clock: 0,
+            shards: std::array::from_fn(|_| {
+                Mutex::new(AstCacheShard {
+                    entries: HashMap::new(),
+                })
             }),
+            total_bytes: AtomicUsize::new(0),
+            clock: AtomicU64::new(0),
+            evict_lock: Mutex::new(()),
         }
+    }
+
+    #[inline]
+    fn next_clock(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    #[inline]
+    fn shard_for_key(&self, key: &Path) -> &Mutex<AstCacheShard> {
+        &self.shards[shard_index_for_key(key)]
+    }
+
+    #[inline]
+    fn adjust_total_bytes(&self, old_bytes: usize, new_bytes: usize) {
+        if new_bytes >= old_bytes {
+            self.total_bytes
+                .fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
+        } else {
+            let delta = old_bytes - new_bytes;
+            let mut cur = self.total_bytes.load(Ordering::Relaxed);
+            while let Err(next) = self.total_bytes.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(delta),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = next;
+            }
+        }
+    }
+
+    fn lookup_bundle_by_key(
+        &self,
+        cache_key: &Path,
+        fingerprint: FileFingerprint,
+        want: AstBundleRequest,
+    ) -> (CachedAstBundle, AstBundleRequest, bool) {
+        let mut missing = AstBundleRequest::default();
+        let mut cached = CachedAstBundle::default();
+        let now = self.next_clock();
+        let mut guard = self.shard_for_key(cache_key).lock();
+        if let Some(entry) = guard.entries.get_mut(cache_key)
+            && entry.fingerprint == fingerprint
+        {
+            entry.last_used = now;
+            if want.symbols {
+                if let Some(ref s) = entry.symbols {
+                    cached.symbols = Some(Arc::clone(s));
+                } else {
+                    missing.symbols = true;
+                }
+            }
+            if want.noise_spans {
+                if let Some(ref n) = entry.noise_spans {
+                    cached.noise_spans = Some(Arc::clone(n));
+                } else {
+                    missing.noise_spans = true;
+                }
+            }
+            if want.imports {
+                if let Some(ref i) = entry.imports {
+                    cached.imports = Some(Arc::clone(i));
+                } else {
+                    missing.imports = true;
+                }
+            }
+            (cached, missing, true)
+        } else {
+            (cached, want, false)
+        }
+    }
+
+    fn store_bundle_by_key(
+        &self,
+        cache_key: PathBuf,
+        fingerprint: FileFingerprint,
+        cached: &CachedAstBundle,
+    ) {
+        let now = self.next_clock();
+        {
+            let mut guard = self.shard_for_key(&cache_key).lock();
+            let old_bytes = guard
+                .entries
+                .get(&cache_key)
+                .map(|e| e.approx_bytes)
+                .unwrap_or(0);
+            let entry = guard
+                .entries
+                .entry(cache_key)
+                .or_insert_with(|| AstCacheEntry {
+                    fingerprint,
+                    source_text: None,
+                    symbols: None,
+                    noise_spans: None,
+                    imports: None,
+                    approx_bytes: 0,
+                    last_used: now,
+                });
+            if entry.fingerprint != fingerprint {
+                entry.fingerprint = fingerprint;
+                entry.source_text = None;
+                entry.symbols = None;
+                entry.noise_spans = None;
+                entry.imports = None;
+            }
+            entry.last_used = now;
+            if let Some(ref s) = cached.symbols {
+                entry.symbols = Some(Arc::clone(s));
+            }
+            if let Some(ref n) = cached.noise_spans {
+                entry.noise_spans = Some(Arc::clone(n));
+            }
+            if let Some(ref i) = cached.imports {
+                entry.imports = Some(Arc::clone(i));
+            }
+            let new_bytes = estimate_entry_bytes(entry);
+            entry.approx_bytes = new_bytes;
+            self.adjust_total_bytes(old_bytes, new_bytes);
+        }
+        self.evict_if_over_cap();
     }
 
     /// Returns requested AST slices for `(abs_path, fingerprint)`, computing ONLY missing
     /// fields in a single lock-free `analyze_bundle` pass when needed.
+    ///
+    /// Probes the lexical normalized key first (zero syscalls on warm hits), falling back to
+    /// canonicalization only on misses to preserve symlink / short-path aliasing semantics.
     pub fn get_or_compute_bundle(
         &self,
         abs_path: &Path,
@@ -106,43 +237,19 @@ impl FileAstCache {
         analyzer: &dyn AstAnalyzer,
         want: AstBundleRequest,
     ) -> CachedAstBundle {
-        let cache_key = normalize_ast_cache_key(abs_path);
-        let mut missing = AstBundleRequest::default();
-        let mut cached = CachedAstBundle::default();
-
-        {
-            let mut guard = self.inner.lock();
-            guard.clock = guard.clock.wrapping_add(1);
-            let now = guard.clock;
-            if let Some(entry) = guard.entries.get_mut(&cache_key)
-                && entry.fingerprint == fingerprint
-            {
-                entry.last_used = now;
-                if want.symbols {
-                    if let Some(ref s) = entry.symbols {
-                        cached.symbols = Some(Arc::clone(s));
-                    } else {
-                        missing.symbols = true;
-                    }
-                }
-                if want.noise_spans {
-                    if let Some(ref n) = entry.noise_spans {
-                        cached.noise_spans = Some(Arc::clone(n));
-                    } else {
-                        missing.noise_spans = true;
-                    }
-                }
-                if want.imports {
-                    if let Some(ref i) = entry.imports {
-                        cached.imports = Some(Arc::clone(i));
-                    } else {
-                        missing.imports = true;
-                    }
-                }
-            } else {
-                missing = want;
+        let lex_key = lexical_ast_cache_key(abs_path);
+        let (mut cached, mut missing, hit) = self.lookup_bundle_by_key(&lex_key, fingerprint, want);
+        let cache_key = if hit {
+            lex_key
+        } else {
+            let canon_key = normalize_ast_cache_key(abs_path);
+            if canon_key != lex_key {
+                let (c2, m2, _) = self.lookup_bundle_by_key(&canon_key, fingerprint, want);
+                cached = c2;
+                missing = m2;
             }
-        }
+            canon_key
+        };
 
         if !missing.symbols && !missing.noise_spans && !missing.imports {
             return cached;
@@ -160,65 +267,87 @@ impl FileAstCache {
             cached.imports = Some(Arc::new(computed.imports));
         }
 
-        let mut guard = self.inner.lock();
-        guard.clock = guard.clock.wrapping_add(1);
-        let now = guard.clock;
-        let old_bytes = guard
-            .entries
-            .get(&cache_key)
-            .map(|e| e.approx_bytes)
-            .unwrap_or(0);
-        let entry = guard
-            .entries
-            .entry(cache_key)
-            .or_insert_with(|| AstCacheEntry {
-                fingerprint,
-                source_text: None,
-                symbols: None,
-                noise_spans: None,
-                imports: None,
-                approx_bytes: 0,
-                last_used: now,
-            });
-        if entry.fingerprint != fingerprint {
-            entry.fingerprint = fingerprint;
-            entry.source_text = None;
-            entry.symbols = None;
-            entry.noise_spans = None;
-            entry.imports = None;
-        }
-        entry.last_used = now;
-        if let Some(ref s) = cached.symbols {
-            entry.symbols = Some(Arc::clone(s));
-        }
-        if let Some(ref n) = cached.noise_spans {
-            entry.noise_spans = Some(Arc::clone(n));
-        }
-        if let Some(ref i) = cached.imports {
-            entry.imports = Some(Arc::clone(i));
-        }
-        let new_bytes = estimate_entry_bytes(entry);
-        entry.approx_bytes = new_bytes;
-        guard.total_bytes = guard
-            .total_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        evict_if_over_cap(&mut guard, self.max_bytes);
-
+        self.store_bundle_by_key(cache_key, fingerprint, &cached);
         cached
     }
 
-    /// Looks up a cached `(source_text, symbols)` pair for `quick_outline` (Auto encoding).
-    pub fn get_outline(
+    /// Zero-syscall variant of `get_or_compute_bundle` for callers whose `abs_path` is already
+    /// canonicalized (e.g. paths originating from a `WorkspaceEngine` tracked catalog).
+    pub fn get_or_compute_bundle_canonical(
         &self,
         abs_path: &Path,
         fingerprint: FileFingerprint,
+        normalized_source: &str,
+        analyzer: &dyn AstAnalyzer,
+        want: AstBundleRequest,
+    ) -> CachedAstBundle {
+        let cache_key = lexical_ast_cache_key(abs_path);
+        let (mut cached, missing, _) = self.lookup_bundle_by_key(&cache_key, fingerprint, want);
+        if !missing.symbols && !missing.noise_spans && !missing.imports {
+            return cached;
+        }
+
+        let computed = analyzer.analyze_bundle(abs_path, normalized_source, missing);
+        if missing.symbols {
+            cached.symbols = Some(Arc::new(computed.symbols));
+        }
+        if missing.noise_spans {
+            cached.noise_spans = Some(Arc::new(computed.noise_spans));
+        }
+        if missing.imports {
+            cached.imports = Some(Arc::new(computed.imports));
+        }
+
+        self.store_bundle_by_key(cache_key, fingerprint, &cached);
+        cached
+    }
+
+    /// Looks up ONLY cached bundle slices without parsing on miss (lexical-first fast path).
+    pub fn get_cached_bundle(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+        want: AstBundleRequest,
+    ) -> Option<CachedAstBundle> {
+        let lex_key = lexical_ast_cache_key(abs_path);
+        let (cached, missing, hit) = self.lookup_bundle_by_key(&lex_key, fingerprint, want);
+        if hit && !missing.symbols && !missing.noise_spans && !missing.imports {
+            return Some(cached);
+        }
+        let canon_key = normalize_ast_cache_key(abs_path);
+        if canon_key != lex_key {
+            let (c2, m2, h2) = self.lookup_bundle_by_key(&canon_key, fingerprint, want);
+            if h2 && !m2.symbols && !m2.noise_spans && !m2.imports {
+                return Some(c2);
+            }
+        }
+        None
+    }
+
+    /// Looks up ONLY cached bundle slices without parsing on miss (zero syscalls for canonical paths).
+    pub fn get_cached_bundle_canonical(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+        want: AstBundleRequest,
+    ) -> Option<CachedAstBundle> {
+        let cache_key = lexical_ast_cache_key(abs_path);
+        let (cached, missing, hit) = self.lookup_bundle_by_key(&cache_key, fingerprint, want);
+        if hit && !missing.symbols && !missing.noise_spans && !missing.imports {
+            Some(cached)
+        } else {
+            None
+        }
+    }
+
+    fn get_outline_by_key(
+        &self,
+        cache_key: &Path,
+        fingerprint: FileFingerprint,
     ) -> Option<CachedOutlineEntry> {
-        let cache_key = normalize_ast_cache_key(abs_path);
-        let mut guard = self.inner.lock();
-        guard.clock = guard.clock.wrapping_add(1);
-        let now = guard.clock;
-        let entry = guard.entries.get_mut(&cache_key)?;
+        let now = self.next_clock();
+        let mut guard = self.shard_for_key(cache_key).lock();
+        let entry = guard.entries.get_mut(cache_key)?;
         if entry.fingerprint != fingerprint {
             return None;
         }
@@ -231,6 +360,75 @@ impl FileAstCache {
         })
     }
 
+    /// Looks up a cached `(source_text, symbols)` pair for `quick_outline` (Auto encoding).
+    pub fn get_outline(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+    ) -> Option<CachedOutlineEntry> {
+        let lex_key = lexical_ast_cache_key(abs_path);
+        if let Some(hit) = self.get_outline_by_key(&lex_key, fingerprint) {
+            return Some(hit);
+        }
+        let canon_key = normalize_ast_cache_key(abs_path);
+        if canon_key != lex_key {
+            return self.get_outline_by_key(&canon_key, fingerprint);
+        }
+        None
+    }
+
+    /// Zero-syscall lookup of `(source_text, symbols)` when `abs_path` is already canonical.
+    pub fn get_outline_canonical(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+    ) -> Option<CachedOutlineEntry> {
+        let cache_key = lexical_ast_cache_key(abs_path);
+        self.get_outline_by_key(&cache_key, fingerprint)
+    }
+
+    fn put_outline_by_key(
+        &self,
+        cache_key: PathBuf,
+        fingerprint: FileFingerprint,
+        source_text: Arc<str>,
+        symbols: Arc<Vec<OutlineSymbol>>,
+    ) {
+        let now = self.next_clock();
+        {
+            let mut guard = self.shard_for_key(&cache_key).lock();
+            let old_bytes = guard
+                .entries
+                .get(&cache_key)
+                .map(|e| e.approx_bytes)
+                .unwrap_or(0);
+            let entry = guard
+                .entries
+                .entry(cache_key)
+                .or_insert_with(|| AstCacheEntry {
+                    fingerprint,
+                    source_text: None,
+                    symbols: None,
+                    noise_spans: None,
+                    imports: None,
+                    approx_bytes: 0,
+                    last_used: now,
+                });
+            if entry.fingerprint != fingerprint {
+                entry.fingerprint = fingerprint;
+                entry.noise_spans = None;
+                entry.imports = None;
+            }
+            entry.source_text = Some(source_text);
+            entry.symbols = Some(symbols);
+            entry.last_used = now;
+            let new_bytes = estimate_entry_bytes(entry);
+            entry.approx_bytes = new_bytes;
+            self.adjust_total_bytes(old_bytes, new_bytes);
+        }
+        self.evict_if_over_cap();
+    }
+
     /// Inserts or updates a cached `(source_text, symbols)` pair for `quick_outline`.
     pub fn put_outline(
         &self,
@@ -240,76 +438,112 @@ impl FileAstCache {
         symbols: Arc<Vec<OutlineSymbol>>,
     ) {
         let cache_key = normalize_ast_cache_key(abs_path);
-        let mut guard = self.inner.lock();
-        guard.clock = guard.clock.wrapping_add(1);
-        let now = guard.clock;
-        let old_bytes = guard
-            .entries
-            .get(&cache_key)
-            .map(|e| e.approx_bytes)
-            .unwrap_or(0);
-        let entry = guard
-            .entries
-            .entry(cache_key)
-            .or_insert_with(|| AstCacheEntry {
-                fingerprint,
-                source_text: None,
-                symbols: None,
-                noise_spans: None,
-                imports: None,
-                approx_bytes: 0,
-                last_used: now,
-            });
-        if entry.fingerprint != fingerprint {
-            entry.fingerprint = fingerprint;
-            entry.noise_spans = None;
-            entry.imports = None;
+        self.put_outline_by_key(cache_key, fingerprint, source_text, symbols);
+    }
+
+    /// Zero-syscall insert of `(source_text, symbols)` when `abs_path` is already canonical.
+    pub fn put_outline_canonical(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+        source_text: Arc<str>,
+        symbols: Arc<Vec<OutlineSymbol>>,
+    ) {
+        let cache_key = lexical_ast_cache_key(abs_path);
+        self.put_outline_by_key(cache_key, fingerprint, source_text, symbols);
+    }
+
+    fn remove_by_key(&self, cache_key: &Path) {
+        let mut guard = self.shard_for_key(cache_key).lock();
+        if let Some(removed) = guard.entries.remove(cache_key) {
+            self.adjust_total_bytes(removed.approx_bytes, 0);
         }
-        entry.source_text = Some(source_text);
-        entry.symbols = Some(symbols);
-        entry.last_used = now;
-        let new_bytes = estimate_entry_bytes(entry);
-        entry.approx_bytes = new_bytes;
-        guard.total_bytes = guard
-            .total_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        evict_if_over_cap(&mut guard, self.max_bytes);
     }
 
     /// Immediately removes any cached AST entries for `abs_path`.
     pub fn invalidate_path(&self, abs_path: &Path) {
-        let cache_key = normalize_ast_cache_key(abs_path);
-        let mut guard = self.inner.lock();
-        if let Some(removed) = guard.entries.remove(&cache_key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+        let lex_key = lexical_ast_cache_key(abs_path);
+        self.remove_by_key(&lex_key);
+        let canon_key = normalize_ast_cache_key(abs_path);
+        if canon_key != lex_key {
+            self.remove_by_key(&canon_key);
         }
+    }
+
+    /// Zero-syscall invalidation for callers holding an already-canonical path.
+    pub fn invalidate_canonical_path(&self, abs_path: &Path) {
+        let cache_key = lexical_ast_cache_key(abs_path);
+        self.remove_by_key(&cache_key);
     }
 
     /// Drop cached parses whose fingerprints can no longer be trusted while a watch is suspended.
     pub(super) fn invalidate_root(&self, root: &Path) {
-        let root = normalize_ast_cache_key(root);
-        let mut guard = self.inner.lock();
-        let mut removed_bytes = 0;
-        guard.entries.retain(|path, entry| {
-            if path.starts_with(&root) {
-                removed_bytes += entry.approx_bytes;
-                false
-            } else {
-                true
-            }
-        });
-        guard.total_bytes = guard.total_bytes.saturating_sub(removed_bytes);
+        let root_key = lexical_ast_cache_key(root);
+        let mut removed_bytes = 0usize;
+        for shard in &self.shards {
+            let mut guard = shard.lock();
+            guard.entries.retain(|path, entry| {
+                if path.starts_with(&root_key) {
+                    removed_bytes += entry.approx_bytes;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if removed_bytes > 0 {
+            self.adjust_total_bytes(removed_bytes, 0);
+        }
     }
 
     /// Current approximate memory usage in bytes.
     pub fn approx_bytes(&self) -> usize {
-        self.inner.lock().total_bytes
+        self.total_bytes.load(Ordering::Relaxed)
     }
+
+    fn evict_if_over_cap(&self) {
+        if self.total_bytes.load(Ordering::Relaxed) <= self.max_bytes {
+            return;
+        }
+        let _evict_guard = self.evict_lock.lock();
+        if self.total_bytes.load(Ordering::Relaxed) <= self.max_bytes {
+            return;
+        }
+        let target_bytes = self.max_bytes.saturating_mul(3) / 4;
+        let mut keys_by_age: Vec<(u64, usize, PathBuf)> = Vec::new();
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            let guard = shard.lock();
+            for (k, v) in &guard.entries {
+                keys_by_age.push((v.last_used, shard_idx, k.clone()));
+            }
+        }
+        keys_by_age.sort_unstable_by_key(|(ts, _, _)| *ts);
+        for (_, shard_idx, key) in keys_by_age {
+            if self.total_bytes.load(Ordering::Relaxed) <= target_bytes {
+                break;
+            }
+            let mut guard = self.shards[shard_idx].lock();
+            if let Some(removed) = guard.entries.remove(&key) {
+                self.adjust_total_bytes(removed.approx_bytes, 0);
+            }
+        }
+    }
+}
+
+#[inline]
+fn lexical_ast_cache_key(path: &Path) -> PathBuf {
+    super::repo::abs_lookup_key(path)
 }
 
 fn normalize_ast_cache_key(path: &Path) -> PathBuf {
     super::repo::platform_path_key(crate::paths::canonicalize_best_effort(path))
+}
+
+#[inline]
+fn shard_index_for_key(key: &Path) -> usize {
+    let mut h = super::trigram_hash::FastU32Hasher::default();
+    key.hash(&mut h);
+    (h.finish() as usize) & (AST_CACHE_SHARDS - 1)
 }
 
 fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {
@@ -322,27 +556,6 @@ fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {
 
 fn count_symbols(syms: &[OutlineSymbol]) -> usize {
     syms.iter().map(|s| 1 + count_symbols(&s.children)).sum()
-}
-
-fn evict_if_over_cap(guard: &mut AstCacheInner, max_bytes: usize) {
-    if guard.total_bytes <= max_bytes {
-        return;
-    }
-    let target_bytes = (max_bytes * 3) / 4;
-    let mut keys_by_age: Vec<(u64, PathBuf)> = guard
-        .entries
-        .iter()
-        .map(|(k, v)| (v.last_used, k.clone()))
-        .collect();
-    keys_by_age.sort_unstable_by_key(|(ts, _)| *ts);
-    for (_, key) in keys_by_age {
-        if guard.total_bytes <= target_bytes {
-            break;
-        }
-        if let Some(removed) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
-        }
-    }
 }
 
 #[cfg(test)]

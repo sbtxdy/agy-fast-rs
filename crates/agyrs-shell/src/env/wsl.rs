@@ -2,6 +2,7 @@
 
 use super::child_env::{BuiltEnv, WSL_FORWARDED_ENV, build_child_env_from, hash_env_pairs};
 use super::windows_tools::{windows_root, wsl_executable};
+use super::{FlightOps, FlightTable, coalesce_in_flight};
 use crate::shared::WSL_PROBE_PY;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::settings::configured_wsl_distro;
@@ -335,6 +336,28 @@ struct WslCommandOutput {
     stderr: String,
 }
 
+const WSL_FLIGHT_OPS: FlightOps<WslError> = FlightOps {
+    cancelled: || WslError::new(ErrorCode::Cancelled, "WSL probe was cancelled."),
+    timeout: || {
+        WslError::new(
+            ErrorCode::WslDetectionTimeout,
+            "The WSL environment probe timed out. Check the selected distribution.",
+        )
+    },
+    retryable: |e| {
+        matches!(
+            e.error_code,
+            ErrorCode::Cancelled | ErrorCode::WslDetectionTimeout
+        )
+    },
+};
+
+type WslProbeKey = (Option<String>, String, bool);
+static WSL_LIST_FLIGHTS: LazyLock<FlightTable<(), Vec<WslDistroRow>, WslError>> =
+    LazyLock::new(Default::default);
+static WSL_PROBE_FLIGHTS: LazyLock<FlightTable<WslProbeKey, WslProbeResult, WslError>> =
+    LazyLock::new(Default::default);
+
 async fn run_wsl_command(
     executable: &Path,
     args: &[&str],
@@ -342,18 +365,11 @@ async fn run_wsl_command(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<WslCommandOutput, WslError> {
-    let cancelled = || WslError::new(ErrorCode::Cancelled, "WSL probe was cancelled.");
-    let timed_out = || {
-        WslError::new(
-            ErrorCode::WslDetectionTimeout,
-            "The WSL environment probe timed out. Check the selected distribution.",
-        )
-    };
     if cancel.is_cancelled() {
-        return Err(cancelled());
+        return Err((WSL_FLIGHT_OPS.cancelled)());
     }
     if timeout.is_zero() {
-        return Err(timed_out());
+        return Err((WSL_FLIGHT_OPS.timeout)());
     }
 
     let launcher_env = build_wsl_launcher_env();
@@ -395,9 +411,9 @@ async fn run_wsl_command(
 
     let output = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(cancelled()),
+        () = cancel.cancelled() => return Err((WSL_FLIGHT_OPS.cancelled)()),
         res = child.wait_with_output() => res.map_err(|err| wsl_unavailable(err.to_string()))?,
-        () = tokio::time::sleep(timeout) => return Err(timed_out()),
+        () = tokio::time::sleep(timeout) => return Err((WSL_FLIGHT_OPS.timeout)()),
     };
 
     Ok(WslCommandOutput {
@@ -419,15 +435,25 @@ fn ensure_wsl_success(out: &WslCommandOutput) -> Result<(), WslError> {
     Err(wsl_unavailable(detail))
 }
 
-/// List registered WSL distributions via `wsl.exe -l -v`.
+/// List registered WSL distributions via `wsl.exe -l -v`, coalescing concurrent calls.
 pub async fn list_wsl_distros(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Vec<WslDistroRow>, WslError> {
-    let exe = wsl_executable();
-    let out = run_wsl_command(&exe, &["-l", "-v"], None, timeout, &cancel).await?;
-    ensure_wsl_success(&out)?;
-    Ok(parse_wsl_distro_list(&out.stdout))
+    coalesce_in_flight(
+        &WSL_LIST_FLIGHTS,
+        (),
+        timeout,
+        &cancel,
+        WSL_FLIGHT_OPS,
+        |rem, tok| async move {
+            let exe = wsl_executable();
+            let out = run_wsl_command(&exe, &["-l", "-v"], None, rem, &tok).await?;
+            ensure_wsl_success(&out)?;
+            Ok(parse_wsl_distro_list(&out.stdout))
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -550,7 +576,8 @@ pub async fn probe_wsl(
     probe_wsl_for_distro(requested_cwd, distro_opt, detail_doctor, timeout, cancel).await
 }
 
-/// Probe an explicitly specified (or default) WSL 2 distribution.
+/// Probe an explicitly specified (or default) WSL 2 distribution, coalescing identical
+/// concurrent probes across callers.
 pub async fn probe_wsl_for_distro(
     requested_cwd: &str,
     configured_distro: Option<&str>,
@@ -558,103 +585,102 @@ pub async fn probe_wsl_for_distro(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<WslProbeResult, WslError> {
-    if cancel.is_cancelled() {
-        return Err(WslError::new(
-            ErrorCode::Cancelled,
-            "WSL probe was cancelled.",
-        ));
-    }
-    if timeout.is_zero() {
-        return Err(WslError::new(
-            ErrorCode::WslDetectionTimeout,
-            "The WSL environment probe timed out. Check the selected distribution.",
-        ));
-    }
-
-    let deadline = Instant::now() + timeout;
-    let rows = list_wsl_distros(timeout, cancel.clone()).await?;
-    let selected = select_wsl_distro(&rows, configured_distro)?;
-
-    let executable = wsl_executable();
-    let mode = if detail_doctor { "doctor" } else { "exec" };
-    let check_python = "test -x /usr/bin/python3 || exit 84; exec /usr/bin/python3 -I - \"$@\"";
-
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let out = run_wsl_command(
-        &executable,
-        &[
-            "-d",
-            &selected.name,
-            "--cd",
-            "/",
-            "--exec",
-            "/bin/sh",
-            "-c",
-            check_python,
-            "gitbash-wsl-probe",
-            requested_cwd,
-            mode,
-        ],
-        Some(WSL_PROBE_PY.as_bytes()),
-        remaining,
-        &cancel,
-    )
-    .await?;
-
-    if out.status_code == Some(WSL_PYTHON_MISSING_EXIT) {
-        return Err(WslError::new(
-            ErrorCode::WslPythonNotFound,
-            "Install /usr/bin/python3 in the selected WSL distribution.",
-        ));
-    }
-    ensure_wsl_success(&out)?;
-
-    let (mut result, drives) = parse_guest_probe_json_with_drives(
-        &out.stdout,
-        &selected.name,
-        executable.clone(),
+    let key: WslProbeKey = (
+        normalized_distro_cache_key(configured_distro),
+        requested_cwd.to_string(),
         detail_doctor,
-    )?;
-
-    if result.context.home.is_some() {
-        let key = normalized_distro_cache_key(configured_distro);
-        WSL_PROBE_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                key,
-                CachedWslDistroProbe {
-                    cached_at: Instant::now(),
-                    info: CachedWslDistroInfo {
+    );
+    coalesce_in_flight(
+        &WSL_PROBE_FLIGHTS,
+        key,
+        timeout,
+        &cancel,
+        WSL_FLIGHT_OPS,
+        |rem, tok| {
+            let cwd = requested_cwd.to_string();
+            let distro = configured_distro.map(str::to_string);
+            async move {
+                let deadline = Instant::now() + rem;
+                let rows = list_wsl_distros(rem, tok.clone()).await?;
+                let selected = select_wsl_distro(&rows, distro.as_deref())?;
+                let executable = wsl_executable();
+                let mode = if detail_doctor { "doctor" } else { "exec" };
+                let check_py =
+                    "test -x /usr/bin/python3 || exit 84; exec /usr/bin/python3 -I - \"$@\"";
+                let probe_args = [
+                    "-d",
+                    &selected.name,
+                    "--cd",
+                    "/",
+                    "--exec",
+                    "/bin/sh",
+                    "-c",
+                    check_py,
+                    "gitbash-wsl-probe",
+                    &cwd,
+                    mode,
+                ];
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let out = run_wsl_command(
+                    &executable,
+                    &probe_args,
+                    Some(WSL_PROBE_PY.as_bytes()),
+                    remaining,
+                    &tok,
+                )
+                .await?;
+                if out.status_code == Some(WSL_PYTHON_MISSING_EXIT) {
+                    return Err(WslError::new(
+                        ErrorCode::WslPythonNotFound,
+                        "Install /usr/bin/python3 in the selected WSL distribution.",
+                    ));
+                }
+                ensure_wsl_success(&out)?;
+                let (mut result, drives) = parse_guest_probe_json_with_drives(
+                    &out.stdout,
+                    &selected.name,
+                    executable.clone(),
+                    detail_doctor,
+                )?;
+                if result.context.home.is_some() {
+                    let cache_key = normalized_distro_cache_key(distro.as_deref());
+                    let info = CachedWslDistroInfo {
                         executable: executable.clone(),
                         distro: result.context.distro.clone(),
                         home: result.context.home.clone(),
                         mount_root: result.context.mount_root.clone(),
                         drives,
-                    },
-                },
-            );
-    }
-
-    if detail_doctor && let Some(ref mut doctor) = result.doctor {
-        let ver_remaining = deadline.saturating_duration_since(Instant::now());
-        if !ver_remaining.is_zero() {
-            match run_wsl_command(&executable, &["--version"], None, ver_remaining, &cancel).await {
-                Ok(ver_out) if ver_out.status_code == Some(0) => {
-                    doctor.wsl_version = WSL_VERSION_RE
-                        .find(&ver_out.stdout)
-                        .map(|m| m.as_str().to_string());
+                    };
+                    let cached = CachedWslDistroProbe {
+                        cached_at: Instant::now(),
+                        info,
+                    };
+                    WSL_PROBE_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(cache_key, cached);
                 }
-                Err(err) if err.error_code == ErrorCode::Cancelled => return Err(err),
-                _ => {
-                    // Older WSL launchers do not support `--version`; registration already proved WSL 2.
-                    doctor.wsl_version = None;
+                if detail_doctor && let Some(ref mut doctor) = result.doctor {
+                    let ver_rem = deadline.saturating_duration_since(Instant::now());
+                    if !ver_rem.is_zero() {
+                        match run_wsl_command(&executable, &["--version"], None, ver_rem, &tok)
+                            .await
+                        {
+                            Ok(ver_out) if ver_out.status_code == Some(0) => {
+                                doctor.wsl_version = WSL_VERSION_RE
+                                    .find(&ver_out.stdout)
+                                    .map(|m| m.as_str().to_string());
+                            }
+                            Err(err) if err.error_code == ErrorCode::Cancelled => return Err(err),
+                            _ => doctor.wsl_version = None,
+                        }
+                    }
                 }
+                Ok(result)
             }
-        }
-    }
-
-    Ok(result)
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

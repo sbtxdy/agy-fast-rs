@@ -14,7 +14,7 @@ use std::time::Instant;
 const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEEDS_PER_SCC: usize = 5;
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct ResolvedFileEdges {
     pub locals: BTreeSet<String>,
     /// Local edges excluding structural Rust `mod` parent-to-child declarations, used for cycle detection.

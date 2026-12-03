@@ -247,6 +247,16 @@ pub(crate) fn scan_decoded_content(
     ctx: &ScanContext<'_>,
     searcher: &mut Searcher,
 ) -> FileScanOutcome {
+    scan_decoded_content_with_seed(target, content, None, ctx, searcher)
+}
+
+pub(crate) fn scan_decoded_content_with_seed(
+    target: &TargetFile,
+    content: &str,
+    ram_seed: Option<(agyrs_core::workspace::FileFingerprint, &std::sync::Arc<str>)>,
+    ctx: &ScanContext<'_>,
+    searcher: &mut Searcher,
+) -> FileScanOutcome {
     if content.is_empty() {
         return FileScanOutcome::NoMatch;
     }
@@ -337,8 +347,17 @@ pub(crate) fn scan_decoded_content(
         && (ctx.ast_filter.is_some() || ctx.query.enclosing)
         && ctx.ast_analyzer.is_supported_path(&target.abs)
     {
-        ctx.ast_caches
-            .seed_source(&target.abs, ctx.query.encoding, content);
+        if let Some((fp, src_arc)) = ram_seed {
+            ctx.ast_caches.seed_arc_and_fingerprint(
+                &target.abs,
+                ctx.query.encoding,
+                fp,
+                std::sync::Arc::clone(src_arc),
+            );
+        } else {
+            ctx.ast_caches
+                .seed_source(&target.abs, ctx.query.encoding, content);
+        }
     }
 
     let (mut filtered_noise, mut filtered_defs, mut filtered_refs) = (0, 0, 0);

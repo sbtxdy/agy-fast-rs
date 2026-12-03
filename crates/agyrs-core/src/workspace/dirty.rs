@@ -1,10 +1,12 @@
 //! Incremental dirty-path classification and atomic in-place state application.
 
 use super::ast_cache::FileFingerprint;
-use super::catalog::read_and_decode_for_index;
+use super::catalog::{LoadedFileContent, read_and_decode_for_index};
 use super::repo::{
     IndexedDecodeKind, RepoHandle, abs_lookup_key, is_manifest_rel_path, normalize_event_path,
 };
+use super::sync::{LoadTarget, load_targets_on_sync_pool, run_on_sync_pool};
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -14,168 +16,280 @@ impl RepoHandle {
     /// required (e.g. a brand-new file or directory appeared/disappeared that must be filtered
     /// through `.gitignore` rules or reflected in `state.dirs`).
     ///
-    /// Performs a read-only classification pass FIRST before mutating any `fingerprint` in
-    /// `state.files` so falling back to `full_catalog_sync` never loses `content_generation`
-    /// or `manifest_generation` increments for already-modified sibling files in the same batch.
+    /// Runs metadata probing and file reading/decoding/trigram extraction OUTSIDE `state.write()`
+    /// in parallel, then commits all updates, removals, and sharded trigram deltas atomically
+    /// under a single brief write lock.
     pub(super) fn apply_incremental_dirty_paths(&self, dirty_paths: &HashSet<PathBuf>) -> bool {
-        enum DirtyAction {
-            UpdateFile {
-                norm: PathBuf,
-                new_fp: FileFingerprint,
-            },
-            RemoveFile {
-                norm: PathBuf,
-            },
+        struct PendingUpdate {
+            idx: usize,
+            file_id: u32,
+            rel_posix: String,
+            abs_path: PathBuf,
+            new_fp: FileFingerprint,
         }
 
-        let mut state = self.state.write();
-        let mut actions: Vec<DirtyAction> = Vec::with_capacity(dirty_paths.len());
-        let mut seen_keys: HashSet<PathBuf> = HashSet::with_capacity(dirty_paths.len());
-        let root_key = abs_lookup_key(&self.root);
+        struct PendingRemove {
+            file_id: u32,
+            rel_posix: String,
+        }
 
-        // Pass 1: classify all dirty paths without mutating `state.files` fingerprints.
+        // Deduplicate & normalize dirty paths without holding `state.write()`.
+        let mut deduped: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(dirty_paths.len());
+        let mut seen_keys: HashSet<PathBuf> = HashSet::with_capacity(dirty_paths.len());
         for raw_path in dirty_paths {
             let norm = normalize_event_path(raw_path, &self.root);
-            self.ast_cache.invalidate_path(&norm);
             let norm_key = abs_lookup_key(&norm);
-            if !seen_keys.insert(norm_key.clone()) {
-                continue;
+            if seen_keys.insert(norm_key.clone()) {
+                deduped.push((norm, norm_key));
             }
+        }
 
-            let maybe_idx = state.lookup_abs_idx(&norm);
-            match std::fs::metadata(&norm) {
-                Ok(meta) if meta.is_file() => {
-                    if maybe_idx.is_none() {
-                        // Unknown new file -> full catalog diff honors `.gitignore` 100%.
-                        return true;
-                    }
-                    actions.push(DirtyAction::UpdateFile {
-                        norm,
-                        new_fp: FileFingerprint::from_metadata(&meta),
-                    });
+        // Stat dirty paths in parallel when multiple files mutated simultaneously.
+        let stat_results: Vec<(PathBuf, PathBuf, Option<std::fs::Metadata>)> = if deduped.len() >= 4
+        {
+            run_on_sync_pool(move || {
+                deduped
+                    .into_par_iter()
+                    .map(|(norm, key)| {
+                        let meta = std::fs::metadata(&norm).ok();
+                        (norm, key, meta)
+                    })
+                    .collect()
+            })
+        } else {
+            deduped
+                .into_iter()
+                .map(|(norm, key)| {
+                    let meta = std::fs::metadata(&norm).ok();
+                    (norm, key, meta)
+                })
+                .collect()
+        };
+
+        let root_key = abs_lookup_key(&self.root);
+        let mut updates: Vec<PendingUpdate> = Vec::with_capacity(stat_results.len());
+        let mut removals: Vec<PendingRemove> = Vec::new();
+        let content_loaded;
+        let has_symlinks;
+
+        // Pass 1: classify under a shared read lock without mutating `state.files`.
+        // Deduplicate by `file_id` (not just lexical path) so 8.3 short paths or symlink aliases
+        // targeting the same file never emit duplicate/conflicting trigram updates.
+        {
+            let state = self.state.read();
+            content_loaded = state.content_loaded;
+            has_symlinks = state.has_symlinks;
+            let mut seen_update_ids: HashSet<u32> = HashSet::with_capacity(stat_results.len());
+            let mut seen_remove_ids: HashSet<u32> = HashSet::new();
+
+            for (norm, norm_key, maybe_meta) in stat_results {
+                if has_symlinks {
+                    self.ast_cache.invalidate_path(&norm);
+                } else {
+                    self.ast_cache.invalidate_canonical_path(&norm);
                 }
-                Ok(meta) if meta.is_dir() => {
-                    // New directory (e.g. from `CreateKind::Any`) must enter `state.dirs` + walk subtree.
-                    if norm_key != root_key
-                        && !state
+
+                let maybe_idx = state.lookup_abs_idx(&norm);
+                match maybe_meta {
+                    Some(meta) if meta.is_file() => {
+                        let Some(idx) = maybe_idx else {
+                            // Unknown new file -> full catalog diff honors `.gitignore` 100%.
+                            return true;
+                        };
+                        let f = &state.files[idx];
+                        if seen_remove_ids.contains(&f.id) {
+                            return true;
+                        }
+                        if seen_update_ids.insert(f.id) {
+                            updates.push(PendingUpdate {
+                                idx,
+                                file_id: f.id,
+                                rel_posix: f.rel_posix.clone(),
+                                abs_path: f.abs_path.clone(),
+                                new_fp: FileFingerprint::from_metadata(&meta),
+                            });
+                        }
+                    }
+                    Some(meta) if meta.is_dir() => {
+                        if norm_key != root_key
+                            && !state
+                                .dirs
+                                .iter()
+                                .any(|d| abs_lookup_key(&d.abs_path) == norm_key)
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {
+                        if let Some(idx) = maybe_idx {
+                            let f = &state.files[idx];
+                            if seen_update_ids.contains(&f.id) {
+                                return true;
+                            }
+                            if seen_remove_ids.insert(f.id) {
+                                removals.push(PendingRemove {
+                                    file_id: f.id,
+                                    rel_posix: f.rel_posix.clone(),
+                                });
+                            }
+                        } else if state
                             .dirs
                             .iter()
                             .any(|d| abs_lookup_key(&d.abs_path) == norm_key)
-                    {
-                        return true;
-                    }
-                }
-                _ => {
-                    if maybe_idx.is_some() {
-                        actions.push(DirtyAction::RemoveFile { norm });
-                    } else if state
-                        .dirs
-                        .iter()
-                        .any(|d| abs_lookup_key(&d.abs_path) == norm_key)
-                    {
-                        // Deleted directory (e.g. from `RemoveKind::Any`) must purge `state.dirs` + subtree.
-                        return true;
+                        {
+                            // Deleted directory must purge `state.dirs` + subtree.
+                            return true;
+                        }
                     }
                 }
             }
         }
 
-        // Pass 2: every dirty path is a known tracked file update/removal — apply atomically.
+        // Pass 2: read, decode, and extract trigrams in parallel OUTSIDE `state.write()`.
+        let loaded_by_pos: Vec<Option<LoadedFileContent>> = if content_loaded && !updates.is_empty()
+        {
+            if updates.len() == 1 {
+                let u = &updates[0];
+                vec![Some(read_and_decode_for_index(
+                    &u.abs_path,
+                    &u.rel_posix,
+                    u.new_fp.len,
+                ))]
+            } else {
+                let targets: Vec<LoadTarget> = updates
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, u)| (pos, u.abs_path.clone(), u.rel_posix.clone(), u.new_fp.len))
+                    .collect();
+                let mut slots: Vec<Option<LoadedFileContent>> =
+                    (0..updates.len()).map(|_| None).collect();
+                for (pos, loaded) in load_targets_on_sync_pool(targets) {
+                    slots[pos] = Some(loaded);
+                }
+                slots
+            }
+        } else {
+            Vec::new()
+        };
+
+        // Pass 3: single brief write lock committing all updates, removals, and sharded trigrams.
+        let mut state = self.state.write();
         let mut removed_any = false;
         let mut content_changed = false;
         let mut manifest_changed = false;
+        let mut tri_remove_ids: Vec<u32> = Vec::with_capacity(removals.len());
+        let mut tri_upserts: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(updates.len());
+        let mut budget_exceeded = false;
 
-        for action in actions {
-            match action {
-                DirtyAction::UpdateFile { norm, new_fp } => {
-                    let Some(idx) = state.lookup_abs_idx(&norm) else {
-                        continue;
-                    };
-                    let file_id = state.files[idx].id;
-                    let rel_posix = state.files[idx].rel_posix.clone();
-                    let abs_path = state.files[idx].abs_path.clone();
-                    let old_bytes = state.files[idx].text.as_ref().map_or(0, |t| t.len());
-                    content_changed = true;
-                    if is_manifest_rel_path(&rel_posix) {
-                        manifest_changed = true;
-                    }
+        let mut loaded_iter = loaded_by_pos.into_iter();
+        for upd in updates {
+            let Some(file) = state.files.get_mut(upd.idx) else {
+                let _ = loaded_iter.next();
+                continue;
+            };
+            if file.id != upd.file_id {
+                let _ = loaded_iter.next();
+                continue;
+            }
+            let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
+            content_changed = true;
+            if is_manifest_rel_path(&upd.rel_posix) {
+                manifest_changed = true;
+            }
 
-                    if state.content_loaded {
-                        let loaded = read_and_decode_for_index(&abs_path, &rel_posix, new_fp.len);
-                        state.content_bytes = state.content_bytes.saturating_sub(old_bytes);
-                        if loaded.decode_kind == IndexedDecodeKind::Unreadable {
-                            // Never commit `new_fp` on a transient read/lock failure so the next
-                            // sync retries reading the file once the lock clears.
-                            state.files[idx].fingerprint = FileFingerprint::INVALID;
-                            state.files[idx].decode_kind = IndexedDecodeKind::Unreadable;
-                            state.files[idx].text = None;
-                            if let Some(ref mut tri) = state.trigrams {
-                                tri.remove_file(file_id);
-                            }
-                            continue;
-                        }
-                        state.files[idx].fingerprint = new_fp;
-                        state.files[idx].decode_kind = loaded.decode_kind;
-                        if let Some(text) = loaded.text {
-                            let file_tri_est = loaded
-                                .trigrams
-                                .as_ref()
-                                .map_or(0, |v| v.len().saturating_mul(12));
-                            if state
-                                .content_bytes
-                                .saturating_add(text.len())
-                                .saturating_add(file_tri_est)
-                                <= self.max_content_bytes
-                            {
-                                let next_content_bytes = state.content_bytes + text.len();
-                                let over_after_tri = if let Some(ref mut tri) = state.trigrams {
-                                    tri.upsert_file(file_id, loaded.trigrams);
-                                    next_content_bytes.saturating_add(tri.approx_bytes())
-                                        > self.max_content_bytes
-                                } else {
-                                    false
-                                };
-                                if over_after_tri {
-                                    state.clear_content(true);
-                                } else {
-                                    state.content_bytes = next_content_bytes;
-                                    state.files[idx].text = Some(text);
-                                }
-                            } else {
-                                state.clear_content(true);
-                            }
-                        } else {
-                            state.files[idx].text = None;
-                            if let Some(ref mut tri) = state.trigrams {
-                                tri.remove_file(file_id);
-                            }
-                        }
+            if state.content_loaded && !budget_exceeded {
+                let loaded = loaded_iter.next().flatten().unwrap_or_else(|| {
+                    read_and_decode_for_index(&upd.abs_path, &upd.rel_posix, upd.new_fp.len)
+                });
+                state.content_bytes = state.content_bytes.saturating_sub(old_bytes);
+                if loaded.decode_kind == IndexedDecodeKind::Unreadable {
+                    // Never commit `new_fp` on a transient read/lock failure so the next
+                    // sync retries reading the file once the lock clears.
+                    state.files[upd.idx].fingerprint = FileFingerprint::INVALID;
+                    state.files[upd.idx].decode_kind = IndexedDecodeKind::Unreadable;
+                    state.files[upd.idx].text = None;
+                    tri_remove_ids.push(upd.file_id);
+                    continue;
+                }
+                state.files[upd.idx].fingerprint = upd.new_fp;
+                state.files[upd.idx].decode_kind = loaded.decode_kind;
+                if let Some(text) = loaded.text {
+                    let file_tri_est = loaded
+                        .trigrams
+                        .as_ref()
+                        .map_or(0, |v| v.len().saturating_mul(12));
+                    if state
+                        .content_bytes
+                        .saturating_add(text.len())
+                        .saturating_add(file_tri_est)
+                        <= self.max_content_bytes
+                    {
+                        state.content_bytes = state.content_bytes.saturating_add(text.len());
+                        state.files[upd.idx].text = Some(text);
+                        tri_upserts.push((upd.file_id, loaded.trigrams));
                     } else {
-                        state.files[idx].fingerprint = new_fp;
-                        state.files[idx].text = None;
-                        state.files[idx].decode_kind = IndexedDecodeKind::Unloaded;
+                        budget_exceeded = true;
                     }
+                } else {
+                    state.files[upd.idx].text = None;
+                    tri_remove_ids.push(upd.file_id);
                 }
-                DirtyAction::RemoveFile { norm } => {
-                    if let Some(idx) = state.lookup_abs_idx(&norm) {
-                        let removed = state.files.swap_remove(idx);
-                        if let Some(ref t) = removed.text {
-                            state.content_bytes = state.content_bytes.saturating_sub(t.len());
-                        }
-                        if let Some(ref mut tri) = state.trigrams {
-                            tri.remove_file(removed.id);
-                        }
-                        if is_manifest_rel_path(&removed.rel_posix) {
-                            manifest_changed = true;
-                        }
-                        removed_any = true;
-                        content_changed = true;
-                        state.rebuild_lookups();
-                    }
-                }
+            } else {
+                let _ = loaded_iter.next();
+                state.files[upd.idx].fingerprint = upd.new_fp;
+                state.files[upd.idx].text = None;
+                state.files[upd.idx].decode_kind = IndexedDecodeKind::Unloaded;
             }
         }
 
+        if !removals.is_empty() {
+            let mut remove_id_set: HashSet<u32> = HashSet::with_capacity(removals.len());
+            for rem in removals {
+                remove_id_set.insert(rem.file_id);
+                if is_manifest_rel_path(&rem.rel_posix) {
+                    manifest_changed = true;
+                }
+                tri_remove_ids.push(rem.file_id);
+            }
+            let before_len = state.files.len();
+            let mut freed_bytes = 0usize;
+            state.files.retain(|f| {
+                if remove_id_set.contains(&f.id) {
+                    if let Some(ref t) = f.text {
+                        freed_bytes += t.len();
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if state.files.len() != before_len {
+                state.content_bytes = state.content_bytes.saturating_sub(freed_bytes);
+                removed_any = true;
+                content_changed = true;
+                // `retain` preserves DFS order; rebuild hash maps once outside the loop.
+                state.rebuild_lookups_sorted();
+            }
+        }
+
+        if budget_exceeded {
+            state.clear_content(true);
+        } else if !tri_remove_ids.is_empty() || !tri_upserts.is_empty() {
+            let content_bytes = state.content_bytes;
+            let over_after_tri = if let Some(ref mut tri) = state.trigrams {
+                tri.batch_update_files(&tri_remove_ids, tri_upserts);
+                content_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes
+            } else {
+                false
+            };
+            if over_after_tri {
+                state.clear_content(true);
+            }
+        }
+
+        if content_changed && !removed_any {
+            state.refresh_decode_skip_indices();
+        }
         if removed_any {
             state.catalog_generation += 1;
         }

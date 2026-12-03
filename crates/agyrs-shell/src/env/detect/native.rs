@@ -2,7 +2,8 @@
 
 use super::{
     DetectError, EnvSnapshot, PathLookupFilter, ProbeResult, PythonAliasStatus, RuntimeCache,
-    RuntimeKind, clean_configured_path, expand_path_candidates, lookup_path_async, probe_path,
+    RuntimeKind, cached_registry_paths, clean_configured_path, expand_path_candidates,
+    lookup_path_async, probe_path,
 };
 use crate::env::path_stat::is_network_path;
 use crate::win32::CREATE_NO_WINDOW;
@@ -35,8 +36,8 @@ static PYTHON_MANAGER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid python manager regex")
 });
 
-static PWSH_CACHE: RuntimeCache<PathBuf> = RuntimeCache::new();
-static PYTHON_CACHE: RuntimeCache<PathBuf> = RuntimeCache::new();
+static PWSH_CACHE: RuntimeCache<Option<PathBuf>> = RuntimeCache::new();
+static PYTHON_CACHE: RuntimeCache<Option<PathBuf>> = RuntimeCache::new();
 
 pub(super) fn invalidate_pwsh_cache() {
     PWSH_CACHE.clear();
@@ -48,8 +49,28 @@ pub(super) fn invalidate_python_cache() {
 
 pub(super) fn invalidate_cache_by_path(target_lower: &str) {
     for cache in [&PWSH_CACHE, &PYTHON_CACHE] {
-        cache.clear_if(|_, p| p.to_string_lossy().to_ascii_lowercase() == target_lower);
+        cache.clear_if(|_, entry| {
+            entry
+                .as_ref()
+                .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase() == target_lower)
+        });
     }
+}
+
+/// Build a minimal `EnvSnapshot` carrying only `PATH` (+ registry additions) and `PATHEXT`,
+/// avoiding cloning every unrelated process environment variable on each native runtime lookup.
+fn native_env_snapshot() -> EnvSnapshot {
+    let mut pairs = Vec::with_capacity(2);
+    if let Ok(path) = std::env::var("PATH") {
+        pairs.push(("PATH".to_string(), path));
+    }
+    if let Ok(pathext) = std::env::var("PATHEXT") {
+        pairs.push(("PATHEXT".to_string(), pathext));
+    }
+    let mut snapshot = EnvSnapshot::from_pairs(std::env::current_dir().unwrap_or_default(), pairs);
+    let reg_snapshot = cached_registry_paths(false);
+    snapshot.append_registry_paths(&reg_snapshot);
+    snapshot
 }
 
 /// Returns `true` when `dir` is `...\Microsoft\WindowsApps` or a path nested inside it.
@@ -187,7 +208,7 @@ pub async fn detect_pwsh(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<PathBuf, DetectError> {
-    let snapshot = EnvSnapshot::from_process();
+    let snapshot = native_env_snapshot();
     detect_native_with_snapshot(
         RuntimeKind::Pwsh,
         &snapshot,
@@ -206,7 +227,7 @@ pub async fn detect_python(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<PathBuf, DetectError> {
-    let snapshot = EnvSnapshot::from_process();
+    let snapshot = native_env_snapshot();
     detect_native_with_snapshot(
         RuntimeKind::Python,
         &snapshot,
@@ -237,8 +258,8 @@ pub(super) async fn detect_native_with_snapshot(
     let settings_key = snapshot.native_cache_key();
     if use_global_cache && force_refresh {
         cache.clear();
-    } else if use_global_cache && let Some((path, true)) = cache.get(&settings_key) {
-        return Ok(path);
+    } else if use_global_cache && let Some((cached, true)) = cache.get(&settings_key) {
+        return cached.ok_or_else(|| DetectError::not_found(kind));
     }
 
     let deadline = Instant::now() + timeout;
@@ -299,16 +320,84 @@ pub(super) async fn detect_native_with_snapshot(
     }
 
     let Some(resolved) = found else {
-        return Err(if timed_out {
-            DetectError::timeout(kind)
-        } else {
-            DetectError::not_found(kind)
-        });
+        if timed_out {
+            return Err(DetectError::timeout(kind));
+        }
+        if use_global_cache {
+            cache.set(settings_key, None);
+        }
+        return Err(DetectError::not_found(kind));
     };
 
     if use_global_cache && !lookup.incomplete && !is_network_path(&resolved.to_string_lossy()) {
-        cache.set(settings_key, resolved.clone());
+        cache.set(settings_key, Some(resolved.clone()));
     }
 
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn caches_not_found_within_ttl_until_force_refresh() {
+        let dir = std::env::temp_dir().join(format!("agyrs-py-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let snapshot = EnvSnapshot::from_pairs(
+            dir.clone(),
+            [("PATH".to_string(), dir.to_string_lossy().into_owned())],
+        );
+        let key = snapshot.native_cache_key();
+        invalidate_python_cache();
+
+        let err = detect_native_with_snapshot(
+            RuntimeKind::Python,
+            &snapshot,
+            false,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            true,
+        )
+        .await
+        .expect_err("empty dir must report NotFound");
+        assert!(matches!(
+            err,
+            DetectError::NotFound {
+                kind: RuntimeKind::Python,
+                ..
+            }
+        ));
+        assert_eq!(PYTHON_CACHE.get(&key), Some((None, true)));
+
+        // Creating python.exe on disk still hits the 30s negative cache until force_refresh.
+        let fake_py = dir.join("python.exe");
+        std::fs::write(&fake_py, b"MZ-test").expect("write fake python.exe");
+        let cached_err = detect_native_with_snapshot(
+            RuntimeKind::Python,
+            &snapshot,
+            false,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            true,
+        )
+        .await
+        .expect_err("cached NotFound must bypass rescan");
+        assert!(matches!(cached_err, DetectError::NotFound { .. }));
+
+        // force_refresh clears the negative cache and discovers the new binary.
+        let found = detect_native_with_snapshot(
+            RuntimeKind::Python,
+            &snapshot,
+            true,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+            true,
+        )
+        .await
+        .expect("force_refresh must clear cached NotFound");
+        assert_eq!(found, fake_py);
+        invalidate_python_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

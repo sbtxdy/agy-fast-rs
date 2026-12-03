@@ -10,15 +10,17 @@ pub use agyrs_core::mcp_proto::{
     RequestContext, RpcClientError, RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
 };
 use agyrs_core::paths::{
-    canonicalize_best_effort, file_uri_to_path, find_git_root, infer_common_existing_dir,
-    is_same_dir, normalize_abs_target, resolve_checked_path, should_request_roots_for_args,
+    canonicalize_best_effort, file_uri_to_path, find_git_root, normalize_abs_target,
+    resolve_checked_path, should_request_roots_for_args,
 };
+use agyrs_core::workspace::WorkspaceEngine;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
@@ -45,6 +47,7 @@ pub type BoxToolFuture = Pin<Box<dyn Future<Output = ToolOutput> + Send>>;
 pub type ToolHandler = Arc<
     dyn Fn(Map<String, Value>, Option<PathBuf>, ToolCallOverrides) -> BoxToolFuture + Send + Sync,
 >;
+pub type RootsSyncHook = Arc<dyn Fn(&[PathBuf], &[PathBuf]) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RegisteredTool {
@@ -124,25 +127,62 @@ pub(crate) fn extract_abs_targets_for_tool(
     }
 }
 
-fn extract_candidate_root_for_tool(
+fn canonical_paths_eq(a: &Path, b: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn push_unique_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
+    if seen.insert(path.clone()) {
+        out.push(path);
+    }
+}
+
+fn extract_candidate_roots_for_tool(
     tool_name: &str,
     args: &Map<String, Value>,
     default_root: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
     if let Some(trimmed) = args
         .get("cwd")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && let Some(dir) = normalize_abs_target(args.get("cwd"))
+            .or_else(|| default_root.and_then(|root| resolve_checked_path(trimmed, root).ok()))
     {
-        return normalize_abs_target(args.get("cwd"))
-            .or_else(|| default_root.and_then(|root| resolve_checked_path(trimmed, root).ok()));
+        push_unique_candidate(&mut out, &mut seen, dir);
     }
-    if let Some(root) = default_root {
-        return Some(root.to_path_buf());
+
+    if let Some(targets) = extract_abs_targets_for_tool(tool_name, args) {
+        for target in targets {
+            let candidate = if target.is_dir() {
+                target
+            } else if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
+                parent.to_path_buf()
+            } else {
+                continue;
+            };
+            push_unique_candidate(&mut out, &mut seen, candidate);
+            if out.len() >= MAX_ACTIVE_ROOTS {
+                break;
+            }
+        }
     }
-    let targets = extract_abs_targets_for_tool(tool_name, args)?;
-    infer_common_existing_dir(&targets, None)
+
+    if out.is_empty()
+        && let Some(root) = default_root
+    {
+        out.push(root.to_path_buf());
+    }
+    out
 }
 
 fn format_budget_label(d: Duration) -> String {
@@ -158,8 +198,12 @@ pub struct CodeTools {
     tools: Vec<RegisteredTool>,
     call_budget: Duration,
     command_execution_allowed: bool,
+    track_workspace_engine: bool,
     active_roots: std::sync::Mutex<Vec<PathBuf>>,
+    seen_active_inputs: std::sync::Mutex<HashSet<PathBuf>>,
     active_roots_tx: watch::Sender<Vec<PathBuf>>,
+    ipc_roots_sync: std::sync::RwLock<Option<RootsSyncHook>>,
+    ipc_sync_gate: std::sync::Mutex<()>,
 }
 
 impl CodeTools {
@@ -169,13 +213,29 @@ impl CodeTools {
             tools,
             call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
             command_execution_allowed,
+            track_workspace_engine: false,
             active_roots: std::sync::Mutex::new(Vec::new()),
+            seen_active_inputs: std::sync::Mutex::new(HashSet::new()),
             active_roots_tx,
+            ipc_roots_sync: std::sync::RwLock::new(None),
+            ipc_sync_gate: std::sync::Mutex::new(()),
         }
+    }
+
+    pub fn with_workspace_root_sync(mut self, enabled: bool) -> Self {
+        self.track_workspace_engine = enabled;
+        self
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
         self.tools.iter().any(|tool| tool.name == name)
+    }
+
+    pub fn tool_definition(&self, name: &str) -> Option<&Value> {
+        self.tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| &tool.definition)
     }
 
     pub fn command_execution_allowed(&self) -> bool {
@@ -186,9 +246,55 @@ impl CodeTools {
         self.active_roots_tx.subscribe()
     }
 
+    pub(crate) fn tracked_workspace_roots(&self) -> Vec<PathBuf> {
+        if self.track_workspace_engine {
+            WorkspaceEngine::global().tracked_roots()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn attach_ipc_roots_sync(&self, sync: Option<RootsSyncHook>) {
+        *self
+            .ipc_roots_sync
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sync;
+    }
+
+    pub fn sync_ipc_roots(&self) {
+        let _gate = self
+            .ipc_sync_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sync = self
+            .ipc_roots_sync
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(sync) = sync else {
+            return;
+        };
+        let active = self
+            .active_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let tracked = self.tracked_workspace_roots();
+        sync(&active, &tracked);
+    }
+
     pub(crate) fn record_active_root(&self, path: PathBuf) {
+        {
+            let seen = self
+                .seen_active_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if seen.contains(&path) {
+                return;
+            }
+        }
         let dir = if path.is_dir() {
-            path
+            path.clone()
         } else if path.is_file()
             && let Some(parent) = path.parent().filter(|p| p.is_dir())
         {
@@ -200,11 +306,24 @@ impl CodeTools {
         if !canon.is_dir() {
             return;
         }
+        {
+            let mut seen = self
+                .seen_active_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if seen.len() >= MAX_ACTIVE_ROOTS * 4 {
+                seen.clear();
+            }
+            seen.insert(path);
+        }
         let mut roots = self
             .active_roots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if roots.iter().any(|existing| is_same_dir(existing, &canon)) {
+        if roots
+            .iter()
+            .any(|existing| canonical_paths_eq(existing, &canon))
+        {
             return;
         }
         if roots.len() >= MAX_ACTIVE_ROOTS {
@@ -283,16 +402,17 @@ impl CodeTools {
         default_root: Option<PathBuf>,
         overrides: ToolCallOverrides,
     ) -> ToolOutput {
-        let candidate_root =
-            extract_candidate_root_for_tool(&tool.name, &args, default_root.as_deref());
+        let candidate_roots =
+            extract_candidate_roots_for_tool(&tool.name, &args, default_root.as_deref());
         let output = self
             .run_with_budget(tool, args, default_root, overrides)
             .await;
-        if !output.is_error
-            && let Some(dir) = candidate_root
-        {
-            self.record_active_root(dir);
+        if !output.is_error {
+            for dir in candidate_roots {
+                self.record_active_root(dir);
+            }
         }
+        self.sync_ipc_roots();
         output
     }
 
@@ -322,6 +442,7 @@ struct RootsCache {
 /// Standalone code-engine MCP server backed by the shared `agyrs_core::mcp_proto` transport.
 pub struct McpServer {
     code: Arc<CodeTools>,
+    tools_json_cache: OnceLock<(String, String)>,
     plugin_root: Option<PathBuf>,
     modern_protocol: AtomicBool,
     roots_state: std::sync::Mutex<RootsCache>,
@@ -335,6 +456,7 @@ impl McpServer {
         let (roots_tx, _roots_rx) = watch::channel(Vec::new());
         Self {
             code: Arc::new(CodeTools::new(tools, true)),
+            tools_json_cache: OnceLock::new(),
             plugin_root: None,
             modern_protocol: AtomicBool::new(false),
             roots_state: std::sync::Mutex::new(RootsCache::default()),
@@ -342,6 +464,28 @@ impl McpServer {
             roots_tx,
             roots_timeout: Duration::from_millis(1000),
         }
+    }
+
+    pub fn with_workspace_root_sync(mut self, enabled: bool) -> Self {
+        Arc::get_mut(&mut self.code)
+            .expect("server has not been shared")
+            .track_workspace_engine = enabled;
+        self
+    }
+
+    fn tools_json_pair(&self) -> &(String, String) {
+        self.tools_json_cache.get_or_init(|| {
+            let defs: Vec<&Value> = self.code.tools.iter().map(|t| &t.definition).collect();
+            let legacy = json!({ "tools": defs }).to_string();
+            let modern = json!({
+                "tools": defs,
+                "resultType": "complete",
+                "ttlMs": DEFAULT_CACHE_TTL_MS,
+                "cacheScope": "public",
+            })
+            .to_string();
+            (legacy, modern)
+        })
     }
 
     pub fn with_plugin_root(mut self, plugin_root: Option<PathBuf>) -> Self {
@@ -520,6 +664,14 @@ impl McpHandler for McpServer {
             .collect()
     }
 
+    fn list_tools_raw_json(&self) -> Option<&str> {
+        Some(&self.tools_json_pair().0)
+    }
+
+    fn list_tools_raw_json_2026(&self) -> Option<&str> {
+        Some(&self.tools_json_pair().1)
+    }
+
     fn list_resources(&self) -> Value {
         crate::resources::list_resources_result()
     }
@@ -532,7 +684,7 @@ impl McpHandler for McpServer {
         if !self.code.has_tool(name) {
             return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
         }
-        parse_tool_arguments(name, Some(&arguments))
+        parse_tool_arguments_owned(name, arguments)
             .map(Value::Object)
             .map_err(RpcError::invalid_params)
     }
@@ -622,6 +774,14 @@ pub fn tool_result(out: ToolOutput) -> Value {
         value["structuredContent"] = content;
     }
     value
+}
+
+pub fn parse_tool_arguments_owned(name: &str, raw: Value) -> Result<Map<String, Value>, String> {
+    match raw {
+        Value::Null => Ok(Map::new()),
+        Value::Object(map) => Ok(map),
+        other => parse_tool_arguments(name, Some(&other)),
+    }
 }
 
 pub fn parse_tool_arguments(name: &str, raw: Option<&Value>) -> Result<Map<String, Value>, String> {

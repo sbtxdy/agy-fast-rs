@@ -35,6 +35,35 @@ pub(crate) fn collect_imports_from_root(
     out
 }
 
+/// Fast zero-false-negative prefilter checking whether `clean` can contain any static import
+/// syntax for `lang`, avoiding full Tree-sitter parses on import-free files during `dep_graph`.
+pub(crate) fn source_may_have_imports(lang: FileLang, clean: &str) -> bool {
+    match lang {
+        FileLang::TypeScript
+        | FileLang::Tsx
+        | FileLang::JavaScript
+        | FileLang::Vue
+        | FileLang::Svelte => {
+            clean.contains("import") || clean.contains("export") || clean.contains("require")
+        }
+        FileLang::Rust => clean.contains("use") || clean.contains("mod") || clean.contains("::"),
+        FileLang::Python => clean.contains("import"),
+        FileLang::Go => clean.contains("import"),
+        FileLang::C | FileLang::Cpp => clean.contains("include"),
+        FileLang::Java => clean.contains("import"),
+        FileLang::CSharp => clean.contains("using"),
+        FileLang::Php => {
+            let b = clean.as_bytes();
+            b.windows(3).any(|w| w.eq_ignore_ascii_case(b"use"))
+                || b.windows(7).any(|w| {
+                    w.eq_ignore_ascii_case(b"require") || w.eq_ignore_ascii_case(b"include")
+                })
+        }
+        FileLang::Ruby => clean.contains("require"),
+        _ => false,
+    }
+}
+
 pub(crate) fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule> {
     let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     if clean.is_empty() || clean.len() > MAX_AST_ANALYSIS_BYTES {
@@ -43,6 +72,9 @@ pub(crate) fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule> 
     let Some(lang) = detect_file_lang(path) else {
         return Vec::new();
     };
+    if !source_may_have_imports(lang, clean) {
+        return Vec::new();
+    }
 
     if matches!(lang, FileLang::Vue | FileLang::Svelte) {
         let mut out = Vec::new();
@@ -397,17 +429,26 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
                 .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
                 && is_pure_rust_scoped_path(node)
             {
-                let raw = clean_path_whitespace(node_text(node, src));
-                if is_valid_rust_qualified_path(&raw)
+                let raw_text = node_text(node, src);
+                let raw_cow: std::borrow::Cow<'_, str> =
+                    if raw_text.bytes().any(|b| b.is_ascii_whitespace()) {
+                        std::borrow::Cow::Owned(clean_path_whitespace(raw_text))
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_text)
+                    };
+                if is_valid_rust_qualified_path(&raw_cow)
                     && let Some(normalized) =
-                        normalize_rust_inline_use(&raw, rust_inline_mod_depth(node))
+                        normalize_rust_inline_use(&raw_cow, rust_inline_mod_depth(node))
                     && seen_specs.insert(normalized.clone())
                 {
                     push_import(out, normalized, "path", node, 0, false);
                 }
+                return WalkControl::SkipChildren;
             }
             WalkControl::Continue
         }
+        "line_comment" | "block_comment" | "string_literal" | "raw_string_literal"
+        | "char_literal" | "integer_literal" | "float_literal" => WalkControl::SkipChildren,
         _ => WalkControl::Continue,
     });
 }

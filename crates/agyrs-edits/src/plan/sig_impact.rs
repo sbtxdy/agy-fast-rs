@@ -4,10 +4,14 @@
 //! and zero cross-crate dependency on `agyrs-analyze`). Emits a single-line hint only when an
 //! exported symbol's signature changes or disappears, guiding callers to run `diff_impact`.
 
-use crate::types::{PlanKind, PlannedWrite};
+use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use agyrs_core::lang::is_code_file_for_callers;
-use agyrs_core::{AstAnalyzer, OutlineSymbol};
+use agyrs_core::workspace::{FileAstCache, FileFingerprint};
+use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 const MAX_SIG_IMPACT_FILES: usize = 12;
 const MAX_SIG_IMPACT_FILE_BYTES: usize = 512 * 1024;
@@ -26,70 +30,161 @@ struct ExportedEntry {
     fingerprint: String,
 }
 
-/// Detect exported symbol signature changes or removals across modified code files.
-pub(crate) fn collect_exported_sig_deltas(
+fn fingerprint_from_cas_meta(meta: &CasMetadata) -> FileFingerprint {
+    let mtime_ns = meta
+        .modified
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    FileFingerprint {
+        len: meta.len,
+        mtime_ns,
+    }
+}
+
+fn is_eligible_for_sig_impact(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) -> bool {
+    if plan.kind == PlanKind::Delete || plan.created || plan.is_no_op || plan.hunk_count == 0 {
+        return false;
+    }
+    let target_path = plan
+        .rename_target_path
+        .as_deref()
+        .unwrap_or(&plan.write_target_path);
+    if !is_code_file_for_callers(target_path) || !analyzer.is_supported_path(target_path) {
+        return false;
+    }
+    let (Some(old_text), Some(new_text)) =
+        (plan.diff_old_text.as_deref(), plan.diff_new_text.as_deref())
+    else {
+        return false;
+    };
+    old_text.len() <= MAX_SIG_IMPACT_FILE_BYTES && new_text.len() <= MAX_SIG_IMPACT_FILE_BYTES
+}
+
+/// Snapshots pre-edit cached symbols from `ast_cache` BEFORE `notify_paths_mutated`
+/// invalidates them, avoiding redundant Tree-sitter parses of the unchanged "before" text.
+pub(crate) fn prefetch_cached_old_symbols(
     plans: &[PlannedWrite],
     analyzer: &dyn AstAnalyzer,
-) -> Vec<ExportedSigDelta> {
-    let mut deltas = Vec::new();
-    let mut inspected = 0usize;
-
+    ast_cache: &FileAstCache,
+) -> Vec<Option<Arc<Vec<OutlineSymbol>>>> {
+    let want = AstBundleRequest {
+        symbols: true,
+        noise_spans: false,
+        imports: false,
+    };
+    let mut out = Vec::new();
     for plan in plans {
-        if inspected >= MAX_SIG_IMPACT_FILES {
+        if out.len() >= MAX_SIG_IMPACT_FILES {
             break;
         }
-        if plan.kind == PlanKind::Delete || plan.created || plan.is_no_op || plan.hunk_count == 0 {
+        if !is_eligible_for_sig_impact(plan, analyzer) {
             continue;
         }
         let target_path = plan
             .rename_target_path
             .as_deref()
             .unwrap_or(&plan.write_target_path);
-        if !is_code_file_for_callers(target_path) || !analyzer.is_supported_path(target_path) {
-            continue;
-        }
-        let (Some(old_text), Some(new_text)) =
-            (plan.diff_old_text.as_deref(), plan.diff_new_text.as_deref())
-        else {
-            continue;
-        };
-        if old_text.len() > MAX_SIG_IMPACT_FILE_BYTES || new_text.len() > MAX_SIG_IMPACT_FILE_BYTES
+        let cached = if plan.original_symlink_target.is_none()
+            && plan.write_target_path.extension() == target_path.extension()
+            && let Some(meta) = plan.original_meta.as_ref()
         {
-            continue;
-        }
-        inspected += 1;
+            let fp = fingerprint_from_cas_meta(meta);
+            ast_cache
+                .get_cached_bundle_canonical(&plan.write_target_path, fp, want)
+                .and_then(|b| b.symbols)
+        } else {
+            None
+        };
+        out.push(cached);
+    }
+    out
+}
 
-        let old_syms = analyzer.extract_symbols_from_str(target_path, old_text);
-        let new_syms = analyzer.extract_symbols_from_str(target_path, new_text);
-        let old_map = collect_exported_map(&old_syms, old_text);
-        if old_map.is_empty() {
-            continue;
-        }
-        let new_map = collect_exported_map(&new_syms, new_text);
-        let display_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
+fn compute_plan_sig_deltas(
+    plan: &PlannedWrite,
+    analyzer: &dyn AstAnalyzer,
+    cached_old_syms: Option<&Vec<OutlineSymbol>>,
+) -> Vec<ExportedSigDelta> {
+    let (Some(old_text), Some(new_text)) =
+        (plan.diff_old_text.as_deref(), plan.diff_new_text.as_deref())
+    else {
+        return Vec::new();
+    };
+    if old_text == new_text {
+        return Vec::new();
+    }
+    let target_path = plan
+        .rename_target_path
+        .as_deref()
+        .unwrap_or(&plan.write_target_path);
 
-        for (key, old_sigs) in &old_map {
-            match new_map.get(key) {
-                None => {
-                    deltas.push(ExportedSigDelta {
-                        rel_path: display_path.to_string(),
-                        symbol: key.0.clone(),
-                        kind_tag: "removed",
-                    });
-                }
-                Some(new_sigs) if old_sigs != new_sigs => {
-                    deltas.push(ExportedSigDelta {
-                        rel_path: display_path.to_string(),
-                        symbol: key.0.clone(),
-                        kind_tag: "sig changed",
-                    });
-                }
-                Some(_) => {}
-            }
-        }
+    let owned_old_syms;
+    let old_syms: &[OutlineSymbol] = if let Some(cached) = cached_old_syms {
+        cached.as_slice()
+    } else {
+        owned_old_syms = analyzer.extract_symbols_from_str(target_path, old_text);
+        &owned_old_syms
+    };
+    let old_map = collect_exported_map(old_syms, old_text);
+    if old_map.is_empty() {
+        return Vec::new();
     }
 
+    let new_syms = analyzer.extract_symbols_from_str(target_path, new_text);
+    let new_map = collect_exported_map(&new_syms, new_text);
+
+    let display_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
+    let mut deltas = Vec::new();
+    for (key, old_sigs) in &old_map {
+        match new_map.get(key) {
+            None => {
+                deltas.push(ExportedSigDelta {
+                    rel_path: display_path.to_string(),
+                    symbol: key.0.clone(),
+                    kind_tag: "removed",
+                });
+            }
+            Some(new_sigs) if old_sigs != new_sigs => {
+                deltas.push(ExportedSigDelta {
+                    rel_path: display_path.to_string(),
+                    symbol: key.0.clone(),
+                    kind_tag: "sig changed",
+                });
+            }
+            Some(_) => {}
+        }
+    }
     deltas
+}
+
+/// Detect exported symbol signature changes or removals across modified code files.
+pub(crate) fn collect_exported_sig_deltas(
+    plans: &[PlannedWrite],
+    analyzer: &dyn AstAnalyzer,
+    cached_old_syms: &[Option<Arc<Vec<OutlineSymbol>>>],
+) -> Vec<ExportedSigDelta> {
+    let candidates: Vec<(usize, &PlannedWrite)> = plans
+        .iter()
+        .filter(|plan| is_eligible_for_sig_impact(plan, analyzer))
+        .take(MAX_SIG_IMPACT_FILES)
+        .enumerate()
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let inspect_one = |(idx, plan): &(usize, &PlannedWrite)| -> Vec<ExportedSigDelta> {
+        let cached_old = cached_old_syms.get(*idx).and_then(|opt| opt.as_deref());
+        compute_plan_sig_deltas(plan, analyzer, cached_old)
+    };
+
+    let per_file: Vec<Vec<ExportedSigDelta>> = if candidates.len() >= 4 {
+        candidates.par_iter().map(inspect_one).collect()
+    } else {
+        candidates.iter().map(inspect_one).collect()
+    };
+    per_file.into_iter().flatten().collect()
 }
 
 /// Format a compact single-line API-impact hint if `deltas` is non-empty and fits `max_bytes`.

@@ -19,7 +19,7 @@ use crate::commit::file_lock::acquire_for_plans;
 use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
 use crate::parse::validation::{is_outside_cwd_write_allowed, prepare_request_batch};
 use crate::plan::planner::plan_batch_entries;
-use crate::plan::sig_impact::collect_exported_sig_deltas;
+use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_symbols};
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
@@ -306,70 +306,82 @@ async fn run_transaction(
         }
     }
 
-    // Phase 2: transaction-gated commit with parallel CAS verification, parallel temp staging/cleanup, atomic swap, and reverse rollback.
+    // Phase 2: transaction-gated commit with parallel CAS verification, parallel boundary checks,
+    // parallel temp staging/cleanup, atomic swap, and reverse rollback — executed on a blocking
+    // thread so synchronous disk I/O and Windows sharing retry sleeps never stall Tokio workers.
     let mut commit_receipt: Option<CommitReceipt> = None;
     if !batch.dry_run {
         let _guard = commit_mutex().lock().await;
-        let (plans_back, lock_res) = match tokio::task::spawn_blocking(move || {
-            let res = acquire_for_plans(&active_plans);
-            (active_plans, res)
+        let best_effort = batch.best_effort;
+        let norm_base = batch.norm_base;
+        let canon_base = batch.canon_base;
+        let read_only_dirs = batch.read_only_dirs;
+        let conflicts_bg = conflicts.clone();
+        let phase2_outcome = tokio::task::spawn_blocking(move || {
+            let _file_locks = acquire_for_plans(&active_plans)
+                .map_err(|lock_err| format_abort_result(&[lock_err], best_effort, max_bytes))?;
+
+            let active_plans = apply_lock_check(
+                verify_plans_unchanged_on_disk(active_plans, &conflicts_bg),
+                best_effort,
+                max_bytes,
+                &mut errors,
+                &mut syntax_warnings,
+            )?;
+
+            let boundary_policy = LockBoundaryPolicy {
+                cwd_boundary: (!allow_outside_cwd)
+                    .then_some((norm_base.as_path(), canon_base.as_path())),
+                read_only_dirs: &read_only_dirs,
+            };
+            let active_plans = apply_lock_check(
+                verify_plans_boundaries_under_lock(active_plans, &boundary_policy),
+                best_effort,
+                max_bytes,
+                &mut errors,
+                &mut syntax_warnings,
+            )?;
+
+            let receipt =
+                commit_planned_writes(&active_plans, &conflicts_bg).map_err(|commit_err| {
+                    if let Some(path) = &commit_err.conflicting_path {
+                        conflicts_bg.record(path);
+                    }
+                    clamp_output_to_bytes(
+                        ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
+                        max_bytes,
+                    )
+                })?;
+
+            Ok::<_, ToolOutput>((active_plans, errors, syntax_warnings, receipt))
         })
-        .await
-        {
-            Ok(pair) => pair,
+        .await;
+
+        match phase2_outcome {
+            Ok(Ok((plans_back, errors_back, warnings_back, receipt))) => {
+                active_plans = plans_back;
+                errors = errors_back;
+                syntax_warnings = warnings_back;
+                commit_receipt = Some(receipt);
+            }
+            Ok(Err(abort_or_err)) => return abort_or_err,
             Err(join_err) => {
-                let msg = format!("Failed to join edit lock task: {join_err}");
+                let msg = format!("Failed to join edit commit task: {join_err}");
                 return format_abort_result(&[msg], batch.best_effort, max_bytes);
-            }
-        };
-        active_plans = plans_back;
-        let _file_locks = match lock_res {
-            Ok(locks) => locks,
-            Err(lock_err) => {
-                return format_abort_result(&[lock_err], batch.best_effort, max_bytes);
-            }
-        };
-
-        active_plans = match apply_lock_check(
-            verify_plans_unchanged_on_disk(active_plans, conflicts),
-            batch.best_effort,
-            max_bytes,
-            &mut errors,
-            &mut syntax_warnings,
-        ) {
-            Ok(plans) => plans,
-            Err(abort) => return abort,
-        };
-
-        let boundary_policy = LockBoundaryPolicy {
-            cwd_boundary: (!allow_outside_cwd)
-                .then_some((batch.norm_base.as_path(), batch.canon_base.as_path())),
-            read_only_dirs: &batch.read_only_dirs,
-        };
-        active_plans = match apply_lock_check(
-            verify_plans_boundaries_under_lock(active_plans, &boundary_policy),
-            batch.best_effort,
-            max_bytes,
-            &mut errors,
-            &mut syntax_warnings,
-        ) {
-            Ok(plans) => plans,
-            Err(abort) => return abort,
-        };
-
-        match commit_planned_writes(&active_plans, conflicts) {
-            Ok(receipt) => commit_receipt = Some(receipt),
-            Err(commit_err) => {
-                if let Some(path) = &commit_err.conflicting_path {
-                    conflicts.record(path);
-                }
-                return clamp_output_to_bytes(
-                    ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
-                    max_bytes,
-                );
             }
         }
     }
+
+    let will_compute_sig_deltas =
+        !batch.dry_run && ast_analyzer.is_some() && !(batch.best_effort && !errors.is_empty());
+    let cached_old_syms = if will_compute_sig_deltas
+        && let Some(engine) = workspace_engine
+        && let Some(analyzer) = ast_analyzer.as_ref()
+    {
+        prefetch_cached_old_symbols(&active_plans, analyzer.as_ref(), engine.ast_cache())
+    } else {
+        Vec::new()
+    };
 
     let mutated_paths: Vec<std::path::PathBuf> = if !batch.dry_run && workspace_engine.is_some() {
         let mut paths = Vec::with_capacity(active_plans.len());
@@ -466,7 +478,7 @@ async fn run_transaction(
     let sig_deltas = if !batch.dry_run
         && let Some(analyzer) = ast_analyzer.as_ref()
     {
-        collect_exported_sig_deltas(&active_plans, analyzer.as_ref())
+        collect_exported_sig_deltas(&active_plans, analyzer.as_ref(), &cached_old_syms)
     } else {
         Vec::new()
     };
@@ -490,7 +502,7 @@ async fn run_transaction(
         };
         let deadline = call_started
             + std::time::Duration::from_secs(batch.verify_timeout_sec.min(safe_budget_cap));
-        let out = run_inline_verify(InlineVerifyContext {
+        let verify_outcome = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             base_cwd,
             deadline,
@@ -501,7 +513,7 @@ async fn run_transaction(
             max_verify_chars: batch.max_verify_chars,
             show_diff: batch.show_diff,
             rollback_on_verify_fail: batch.rollback_on_verify_fail,
-            commit_receipt: commit_receipt.as_ref(),
+            commit_receipt,
             plans: &active_plans,
             header: &header,
             applied_full: &applied_full,
@@ -513,13 +525,13 @@ async fn run_transaction(
             max_bytes,
         })
         .await;
-        if batch.rollback_on_verify_fail
+        if verify_outcome.rolled_back
             && let Some(engine) = workspace_engine
             && !mutated_paths.is_empty()
         {
             engine.notify_paths_mutated(&mutated_paths);
         }
-        return out;
+        return verify_outcome.output;
     }
 
     let cleanup_warnings: &[String] = commit_receipt

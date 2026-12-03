@@ -39,13 +39,7 @@ pub(crate) struct ImportResolver {
 
 impl ImportResolver {
     pub(crate) fn build(root: &Path, known_files: HashSet<String>) -> Self {
-        let mut known_files_lower = HashMap::with_capacity(known_files.len());
-        for rel in &known_files {
-            known_files_lower
-                .entry(rel.to_ascii_lowercase())
-                .or_insert_with(|| rel.clone());
-        }
-
+        let known_files_lower = build_known_files_lower(&known_files);
         let dir_go_files = index_go_files(&known_files);
         let ts_config = load_tsconfig_paths(root, &known_files);
         let js_workspaces = discover_js_workspaces(root);
@@ -61,6 +55,27 @@ impl ImportResolver {
             rust_workspace,
             go_modules,
         }
+    }
+
+    /// Reuses parsed manifest metadata (`tsconfig.json`, `package.json`, `Cargo.toml`, `go.mod`)
+    /// when only source file membership changed, avoiding all manifest disk IO.
+    pub(crate) fn with_updated_known_files(&self, known_files: HashSet<String>) -> Self {
+        let known_files_lower = build_known_files_lower(&known_files);
+        let dir_go_files = index_go_files(&known_files);
+        let rust_workspace = self.rust_workspace.with_updated_known_files(&known_files);
+        Self {
+            known_files,
+            known_files_lower,
+            dir_go_files,
+            ts_config: self.ts_config.clone(),
+            js_workspaces: self.js_workspaces.clone(),
+            rust_workspace,
+            go_modules: self.go_modules.clone(),
+        }
+    }
+
+    pub(crate) fn contains_known_file(&self, rel: &str) -> bool {
+        self.known_files.contains(rel)
     }
 
     fn lookup_known(&self, candidate: &str) -> Option<String> {
@@ -87,6 +102,21 @@ impl ImportResolver {
             None => ResolvedImport::External(clean_specifier(&imp.specifier)),
         }
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn build_known_files_lower(known_files: &HashSet<String>) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(known_files.len());
+    for rel in known_files {
+        out.entry(rel.to_ascii_lowercase())
+            .or_insert_with(|| rel.clone());
+    }
+    out
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn build_known_files_lower(_known_files: &HashSet<String>) -> HashMap<String, String> {
+    HashMap::new()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

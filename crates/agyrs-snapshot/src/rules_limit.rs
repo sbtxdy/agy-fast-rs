@@ -51,15 +51,22 @@ pub(crate) fn detect_oversized_workspace_rule_files(
         if !WORKSPACE_RULE_FILES.contains(&lower.as_str()) {
             continue;
         }
-        if let Ok(meta) = std::fs::metadata(workspace_dir.join(name))
-            && meta.is_file()
-            && meta.len() > limit_bytes
+        let file_len = if let Some(&cached_len) = scan.top_rule_file_sizes.get(name) {
+            Some(cached_len)
+        } else {
+            std::fs::metadata(workspace_dir.join(name))
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        };
+        if let Some(bytes) = file_len
+            && bytes > limit_bytes
         {
             let clean = sanitize_snapshot_text(name, Some(80));
             if !clean.is_empty() {
                 oversized.push(OversizedRuleFile {
                     rel_path: clean,
-                    bytes: meta.len(),
+                    bytes,
                 });
             }
         }
@@ -80,34 +87,50 @@ pub(crate) fn detect_oversized_workspace_rule_files(
         let Ok(read_dir) = std::fs::read_dir(&rules_dir) else {
             continue;
         };
-        let mut md_files: Vec<String> = read_dir
+        let mut md_files: Vec<(String, Option<u64>)> = read_dir
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let lower = name.to_ascii_lowercase();
-                lower.ends_with(".md").then_some(name)
+                if !name.to_ascii_lowercase().ends_with(".md") {
+                    return None;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    return Some((name, None));
+                };
+                if ft.is_dir() {
+                    return None;
+                }
+                if ft.is_file() {
+                    return Some((name, entry.metadata().ok().map(|m| m.len())));
+                }
+                Some((name, None))
             })
             .collect();
-        md_files.sort_by(|a, b| {
+        md_files.sort_by(|(a, _), (b, _)| {
             a.to_ascii_lowercase()
                 .cmp(&b.to_ascii_lowercase())
                 .then_with(|| a.cmp(b))
         });
 
         let clean_root = sanitize_snapshot_text(actual_root, Some(32));
-        for fname in md_files.into_iter().take(MAX_RULE_FILES_PER_DIR) {
+        for (fname, cached_len) in md_files.into_iter().take(MAX_RULE_FILES_PER_DIR) {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Ok(meta) = std::fs::metadata(rules_dir.join(&fname))
-                && meta.is_file()
-                && meta.len() > limit_bytes
+            let file_len = cached_len.or_else(|| {
+                std::fs::metadata(rules_dir.join(&fname))
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+            });
+            if let Some(bytes) = file_len
+                && bytes > limit_bytes
             {
                 let clean_name = sanitize_snapshot_text(&fname, Some(80));
                 if !clean_root.is_empty() && !clean_name.is_empty() {
                     oversized.push(OversizedRuleFile {
                         rel_path: format!("{clean_root}/rules/{clean_name}"),
-                        bytes: meta.len(),
+                        bytes,
                     });
                 }
             }

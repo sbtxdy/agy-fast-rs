@@ -30,7 +30,7 @@ fn workspace_sync_pool() -> &'static rayon::ThreadPool {
 /// `ThreadPool::install`. Using `install` from a global Rayon worker thread lets that worker
 /// work-steal queued tasks from the global pool while holding `sync_lock`, causing a same-thread
 /// mutex self-deadlock on low-core machines whenever queued global tasks also call `sync_if_needed`.
-fn run_on_sync_pool<F, R>(f: F) -> R
+pub(super) fn run_on_sync_pool<F, R>(f: F) -> R
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -56,9 +56,11 @@ fn estimate_file_index_bytes(text_len: usize, trigram_count: Option<usize>) -> u
     text_len.saturating_add(tri_est)
 }
 
-type LoadTarget = (usize, PathBuf, String, u64);
+pub(super) type LoadTarget = (usize, PathBuf, String, u64);
 
-fn load_targets_on_sync_pool(targets: Vec<LoadTarget>) -> Vec<(usize, LoadedFileContent)> {
+pub(super) fn load_targets_on_sync_pool(
+    targets: Vec<LoadTarget>,
+) -> Vec<(usize, LoadedFileContent)> {
     if targets.is_empty() {
         return Vec::new();
     }
@@ -91,26 +93,35 @@ impl RepoHandle {
         let in_git_repo = find_git_root(&self.root).is_some();
         let walked = walk_workspace_catalog(&self.root, in_git_repo);
 
-        // Phase 1: read-only snapshot (cloning lightweight `Arc<str>` handles only).
-        let (
-            was_initialized,
-            mut next_file_id,
-            prev_file_count,
-            has_old_trigrams,
-            mut old_by_rel,
-            old_tri_counts,
-        ) = {
+        struct PrevFileEntry {
+            id: u32,
+            abs_path: PathBuf,
+            fingerprint: FileFingerprint,
+            decode_kind: IndexedDecodeKind,
+            text: Option<Arc<str>>,
+            tri_count: Option<usize>,
+        }
+
+        // Phase 1: read-only snapshot (cloning lightweight metadata & `Arc<str>` handles only).
+        let (was_initialized, mut next_file_id, prev_file_count, has_old_trigrams, mut old_by_rel) = {
             let state = self.state.read();
-            let mut map: HashMap<String, IndexedFile> = HashMap::with_capacity(state.files.len());
-            let mut tri_counts: HashMap<u32, usize> = HashMap::new();
-            if let Some(ref tri) = state.trigrams {
-                tri_counts.reserve(state.files.len());
-                for f in &state.files {
-                    tri_counts.insert(f.id, tri.file_trigram_count(f.id));
-                }
-            }
+            let mut map: HashMap<String, PrevFileEntry> = HashMap::with_capacity(state.files.len());
             for f in &state.files {
-                map.insert(f.rel_posix.clone(), f.clone());
+                let tri_count = state
+                    .trigrams
+                    .as_ref()
+                    .map(|tri| tri.file_trigram_count(f.id));
+                map.insert(
+                    f.rel_posix.clone(),
+                    PrevFileEntry {
+                        id: f.id,
+                        abs_path: f.abs_path.clone(),
+                        fingerprint: f.fingerprint,
+                        decode_kind: f.decode_kind,
+                        text: f.text.clone(),
+                        tri_count,
+                    },
+                );
             }
             (
                 state.initialized,
@@ -118,7 +129,6 @@ impl RepoHandle {
                 state.files.len(),
                 state.trigrams.is_some(),
                 map,
-                tri_counts,
             )
         };
 
@@ -134,28 +144,37 @@ impl RepoHandle {
         let mut kept_budget_bytes = 0usize;
 
         for wf in walked.files {
-            if let Some(mut old) = old_by_rel.remove(&wf.rel_posix) {
+            if let Some(old) = old_by_rel.remove(&wf.rel_posix) {
                 if old.fingerprint == wf.fingerprint {
-                    if load_content {
+                    let (decode_kind, text) = if load_content {
                         if let Some(ref t) = old.text {
                             reused_with_text_count += 1;
-                            let tri_count = old_tri_counts.get(&old.id).copied();
                             kept_content_bytes += t.len();
                             kept_budget_bytes = kept_budget_bytes
-                                .saturating_add(estimate_file_index_bytes(t.len(), tri_count));
-                        } else if matches!(
-                            old.decode_kind,
-                            IndexedDecodeKind::Unloaded | IndexedDecodeKind::Unreadable
-                        ) {
-                            to_load_indices.push(new_files.len());
+                                .saturating_add(estimate_file_index_bytes(t.len(), old.tri_count));
+                            (old.decode_kind, old.text)
+                        } else {
+                            if matches!(
+                                old.decode_kind,
+                                IndexedDecodeKind::Unloaded | IndexedDecodeKind::Unreadable
+                            ) {
+                                to_load_indices.push(new_files.len());
+                            }
+                            (old.decode_kind, None)
                         }
                     } else {
-                        old.text = None;
-                        old.decode_kind = IndexedDecodeKind::Unloaded;
-                    }
-                    new_files.push(old);
+                        (IndexedDecodeKind::Unloaded, None)
+                    };
+                    new_files.push(IndexedFile {
+                        id: old.id,
+                        rel_posix: wf.rel_posix,
+                        abs_path: wf.abs_path,
+                        fingerprint: old.fingerprint,
+                        decode_kind,
+                        text,
+                    });
                 } else {
-                    self.ast_cache.invalidate_path(&wf.abs_path);
+                    self.ast_cache.invalidate_canonical_path(&wf.abs_path);
                     prev_content_changed = true;
                     if is_manifest_rel_path(&wf.rel_posix) {
                         prev_manifest_changed = true;
@@ -197,13 +216,13 @@ impl RepoHandle {
             }
         }
 
-        for (_, removed) in old_by_rel {
+        for (rel_posix, removed) in old_by_rel {
             prev_catalog_changed = true;
             prev_content_changed = true;
-            if is_manifest_rel_path(&removed.rel_posix) {
+            if is_manifest_rel_path(&rel_posix) {
                 prev_manifest_changed = true;
             }
-            self.ast_cache.invalidate_path(&removed.abs_path);
+            self.ast_cache.invalidate_canonical_path(&removed.abs_path);
             removed_ids.push(removed.id);
         }
 
@@ -330,12 +349,7 @@ impl RepoHandle {
                     upsert_entries,
                 } => {
                     let tri = if let Some(mut existing) = state.trigrams.take() {
-                        for id in remove_ids {
-                            existing.remove_file(id);
-                        }
-                        for (id, tris) in upsert_entries {
-                            existing.upsert_file(id, tris);
-                        }
+                        existing.batch_update_files(&remove_ids, upsert_entries);
                         existing
                     } else {
                         let all_entries: Vec<(u32, Option<Vec<u32>>)> = new_files
@@ -368,6 +382,15 @@ impl RepoHandle {
         }
 
         let catalog_changed_by_len = was_initialized && prev_file_count != new_files.len();
+        let can_keep_lookups = was_initialized
+            && !prev_catalog_changed
+            && !catalog_changed_by_len
+            && state.files.len() == new_files.len()
+            && state
+                .files
+                .iter()
+                .zip(new_files.iter())
+                .all(|(old, new)| old.id == new.id && old.rel_posix == new.rel_posix);
         state.in_git_repo = in_git_repo;
         state.initialized = true;
         state.watcher_active = watcher_active;
@@ -376,7 +399,12 @@ impl RepoHandle {
         state.next_file_id = next_file_id;
         state.files = new_files;
         state.dirs = walked.dirs;
-        state.rebuild_lookups();
+        if !can_keep_lookups {
+            // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.
+            state.rebuild_lookups_sorted();
+        } else {
+            state.refresh_decode_skip_indices();
+        }
         state.content_loaded = load_content && !content_partial;
         state.content_partial = content_partial;
         state.content_bytes = total_content_bytes;
