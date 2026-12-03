@@ -1,7 +1,7 @@
 //! Phase 1 in-memory batch planning (delete, hunk writes, create/overwrite) and CAS snapshots.
 
 use crate::commit::fs_ops::{
-    CappedReadError, normalize_path_key, read_file_bytes_capped, read_overwrite_original,
+    format_capped_read_error, normalize_path_key, read_file_bytes_capped, read_overwrite_original,
     resolve_actual_disk_path,
 };
 use crate::lock_diagnostics::LockConflicts;
@@ -56,28 +56,17 @@ pub(crate) fn read_and_plan_text_hunks(
     is_rename: bool,
     conflicts: &LockConflicts,
 ) -> Result<PlannedTextHunks, Vec<String>> {
-    let (raw_bytes, meta) = match read_file_bytes_capped(src_path, MAX_EDIT_FILE_BYTES) {
-        Ok(pair) => pair,
-        Err(CappedReadError::IsDir) => {
-            return Err(vec![format!(
-                "{}: target path is a directory",
-                item.rel_path
-            )]);
-        }
-        Err(CappedReadError::TooLarge { actual, limit }) => {
-            return Err(vec![format!(
-                "{}: File exceeds maximum size ({actual} bytes > {limit} bytes)",
-                item.rel_path
-            )]);
-        }
-        Err(CappedReadError::Io(e)) => {
-            return Err(vec![format!(
-                "{}: {}",
-                item.rel_path,
-                conflicts.format(src_path, &e)
-            )]);
-        }
-    };
+    let (raw_bytes, meta) =
+        read_file_bytes_capped(src_path, MAX_EDIT_FILE_BYTES).map_err(|err| {
+            vec![format_capped_read_error(
+                &item.rel_path,
+                src_path,
+                "target path is a directory",
+                "File",
+                err,
+                conflicts,
+            )]
+        })?;
 
     let decoded = match decode_text_buffer(
         &raw_bytes,
@@ -242,22 +231,14 @@ pub(crate) fn plan_delete_entry(
     }
     let (orig_buf, read_meta) = match read_file_bytes_capped(&actual_path, MAX_EDIT_FILE_BYTES) {
         Ok(pair) => pair,
-        Err(CappedReadError::IsDir) => {
-            errors.push(format!("{}: refusing to delete a directory", item.rel_path));
-            return;
-        }
-        Err(CappedReadError::TooLarge { actual, limit }) => {
-            errors.push(format!(
-                "{}: File exceeds maximum size ({actual} bytes > {limit} bytes)",
-                item.rel_path
-            ));
-            return;
-        }
-        Err(CappedReadError::Io(err)) => {
-            errors.push(format!(
-                "{}: {}",
-                item.rel_path,
-                conflicts.format(&actual_path, &err)
+        Err(err) => {
+            errors.push(format_capped_read_error(
+                &item.rel_path,
+                &actual_path,
+                "refusing to delete a directory",
+                "File",
+                err,
+                conflicts,
             ));
             return;
         }
@@ -484,63 +465,41 @@ pub(crate) fn plan_batch_entries(
             conflicts,
         );
     }
-    if hunks.len() >= 2 {
-        let planned_hunks: Vec<Result<PlannedWrite, Vec<String>>> = hunks
-            .par_iter()
-            .map(|item| {
-                read_and_plan_text_hunks(&item.write_target_path, item, false, conflicts).map(
-                    |planned| {
-                        build_write_plan_from_hunks(
-                            item.write_target_path.clone(),
-                            item.rel_path.clone(),
-                            planned,
-                        )
-                    },
-                )
-            })
-            .collect();
-        for outcome in planned_hunks {
-            match outcome {
-                Ok(plan) => plans.push(plan),
-                Err(errs) => errors.extend(errs),
-            }
-        }
+    let plan_hunk = |item: &&MergedEditEntry| {
+        read_and_plan_text_hunks(&item.write_target_path, item, false, conflicts).map(|planned| {
+            build_write_plan_from_hunks(
+                item.write_target_path.clone(),
+                item.rel_path.clone(),
+                planned,
+            )
+        })
+    };
+    let planned_hunks: Vec<Result<PlannedWrite, Vec<String>>> = if hunks.len() >= 2 {
+        hunks.par_iter().map(plan_hunk).collect()
     } else {
-        for item in hunks {
-            match read_and_plan_text_hunks(&item.write_target_path, item, false, conflicts) {
-                Ok(planned) => plans.push(build_write_plan_from_hunks(
-                    item.write_target_path.clone(),
-                    item.rel_path.clone(),
-                    planned,
-                )),
-                Err(errs) => errors.extend(errs),
-            }
+        hunks.iter().map(plan_hunk).collect()
+    };
+    for outcome in planned_hunks {
+        match outcome {
+            Ok(plan) => plans.push(plan),
+            Err(errs) => errors.extend(errs),
         }
     }
-    if creates.len() >= 2 {
-        let planned_creates: Vec<(Vec<PlannedWrite>, Vec<String>)> = creates
-            .par_iter()
-            .map(|item| {
-                let mut p = Vec::with_capacity(1);
-                let mut e = Vec::new();
-                plan_create_entry(item, &mut p, &confirmed_vacated_keys, &mut e, conflicts);
-                (p, e)
-            })
-            .collect();
-        for (p, e) in planned_creates {
-            plans.extend(p);
-            errors.extend(e);
-        }
+
+    let plan_create = |item: &&MergedEditEntry| {
+        let mut p = Vec::with_capacity(1);
+        let mut e = Vec::new();
+        plan_create_entry(item, &mut p, &confirmed_vacated_keys, &mut e, conflicts);
+        (p, e)
+    };
+    let planned_creates: Vec<(Vec<PlannedWrite>, Vec<String>)> = if creates.len() >= 2 {
+        creates.par_iter().map(plan_create).collect()
     } else {
-        for item in creates {
-            plan_create_entry(
-                item,
-                &mut plans,
-                &confirmed_vacated_keys,
-                &mut errors,
-                conflicts,
-            );
-        }
+        creates.iter().map(plan_create).collect()
+    };
+    for (p, e) in planned_creates {
+        plans.extend(p);
+        errors.extend(e);
     }
 
     (plans, errors)

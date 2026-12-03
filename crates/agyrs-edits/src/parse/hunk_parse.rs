@@ -3,7 +3,7 @@
 use crate::parse::diagnostics::{
     collect_unknown_edit_entry_key_errors, collect_unknown_hunk_key_errors, is_flat_hunk_key,
 };
-use crate::parse::validation::{example_error_result, parse_bool_field};
+use crate::parse::validation::{example_error_result, parse_bool_field, parse_positive_u64};
 use crate::render::format::corrupted_edits_error;
 use crate::types::{EditHunk, InsertMode, MAX_EDITS_PER_CALL};
 use agyrs_core::ToolOutput;
@@ -21,23 +21,10 @@ pub(crate) struct ParsedJsonEdit {
 }
 
 fn parse_positive_line_number(val: &Value, field: &str) -> Result<usize, String> {
-    if let Value::Number(n) = val {
-        if let Some(u) = n.as_u64()
-            && u >= 1
-            && let Ok(parsed) = usize::try_from(u)
-        {
-            return Ok(parsed);
-        }
-        if let Some(f) = n.as_f64()
-            && f.is_finite()
-            && f >= 1.0
-            && f.fract() == 0.0
-            && f <= usize::MAX as f64
-        {
-            return Ok(f as usize);
-        }
-    }
-    Err(format!("Invalid {field}: {val} (must be integer >= 1)"))
+    parse_positive_u64(val, field)
+        .ok()
+        .and_then(|u| usize::try_from(u).ok())
+        .ok_or_else(|| format!("Invalid {field}: {val} (must be integer >= 1)"))
 }
 
 fn resolve_hunk_field_with_aliases<'a>(

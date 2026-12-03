@@ -52,6 +52,16 @@ pub(crate) fn render_syntax_warnings_budgeted(
     format_syntax_warnings_section(warnings, warnings_budget)
 }
 
+fn finish_ok_with_sig_hint(
+    mut text: String,
+    sig_deltas: &[ExportedSigDelta],
+    max_bytes: usize,
+) -> ToolOutput {
+    let sig_hint = format_sig_impact_hint(sig_deltas, max_bytes.saturating_sub(text.len()));
+    text.push_str(&sig_hint);
+    clamp_output_to_bytes(ToolOutput::ok(text), max_bytes)
+}
+
 pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) -> ToolOutput {
     let cleanup_section =
         render_cleanup_warnings_budgeted(params.cleanup_warnings, params.max_bytes);
@@ -62,13 +72,11 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     if !params.show_diff {
         if params.syntax_warnings.is_empty() {
             let applied = truncate_with_byte_notice(params.applied_full, body_budget);
-            let mut text = format!("{applied}{cleanup_section}");
-            let sig_hint = format_sig_impact_hint(
+            return finish_ok_with_sig_hint(
+                format!("{applied}{cleanup_section}"),
                 params.sig_deltas,
-                params.max_bytes.saturating_sub(text.len()),
+                params.max_bytes,
             );
-            text.push_str(&sig_hint);
-            return clamp_output_to_bytes(ToolOutput::ok(text), params.max_bytes);
         }
         let header_floor = params.header.len().min(body_budget / 2) + 32;
         let warnings_upper = body_budget.saturating_sub(header_floor);
@@ -92,13 +100,11 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
                 SummaryOmitReason::SyntaxWarnings,
             )
         };
-        let mut full_text = format!("{applied_section}{warnings_section}{cleanup_section}");
-        let sig_hint = format_sig_impact_hint(
+        return finish_ok_with_sig_hint(
+            format!("{applied_section}{warnings_section}{cleanup_section}"),
             params.sig_deltas,
-            params.max_bytes.saturating_sub(full_text.len()),
+            params.max_bytes,
         );
-        full_text.push_str(&sig_hint);
-        return clamp_output_to_bytes(ToolOutput::ok(full_text), params.max_bytes);
     }
 
     let header_floor = params.header.len().min(body_budget / 2) + 32;
@@ -132,11 +138,9 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     } else {
         String::new()
     };
-    let mut full_text = format!("{chosen_applied}{fitted_diff}{warnings_section}{cleanup_section}");
-    let sig_hint = format_sig_impact_hint(
+    finish_ok_with_sig_hint(
+        format!("{chosen_applied}{fitted_diff}{warnings_section}{cleanup_section}"),
         params.sig_deltas,
-        params.max_bytes.saturating_sub(full_text.len()),
-    );
-    full_text.push_str(&sig_hint);
-    clamp_output_to_bytes(ToolOutput::ok(full_text), params.max_bytes)
+        params.max_bytes,
+    )
 }

@@ -12,7 +12,8 @@ mod types;
 mod tests;
 
 use crate::commit::cas::{
-    LockBoundaryPolicy, verify_plans_boundaries_under_lock, verify_plans_unchanged_on_disk,
+    CasVerificationResult, LockBoundaryPolicy, verify_plans_boundaries_under_lock,
+    verify_plans_unchanged_on_disk,
 };
 use crate::commit::file_lock::acquire_for_plans;
 use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
@@ -208,6 +209,28 @@ async fn run_apply_edits_request_inner(
         .await
 }
 
+fn apply_lock_check(
+    check: CasVerificationResult,
+    best_effort: bool,
+    max_bytes: usize,
+    errors: &mut Vec<String>,
+    syntax_warnings: &mut Vec<crate::plan::syntax_check::SyntaxWarningEntry>,
+) -> Result<Vec<crate::types::PlannedWrite>, ToolOutput> {
+    if check.stale_count == 0 {
+        return Ok(check.fresh_plans);
+    }
+    if !best_effort {
+        return Err(format_abort_result(&check.errors, false, max_bytes));
+    }
+    errors.extend(check.errors);
+    if check.fresh_plans.is_empty() {
+        return Err(format_abort_result(errors, true, max_bytes));
+    }
+    *syntax_warnings =
+        retain_warnings_for_plans(std::mem::take(syntax_warnings), &check.fresh_plans);
+    Ok(check.fresh_plans)
+}
+
 async fn run_transaction(
     request: ApplyEditsRequest,
     base_cwd: &Path,
@@ -307,40 +330,32 @@ async fn run_transaction(
             }
         };
 
-        let cas = verify_plans_unchanged_on_disk(active_plans, conflicts);
-        if cas.stale_count > 0 {
-            if !batch.best_effort {
-                return format_abort_result(&cas.errors, false, max_bytes);
-            }
-            errors.extend(cas.errors);
-            active_plans = cas.fresh_plans;
-            if active_plans.is_empty() {
-                return format_abort_result(&errors, true, max_bytes);
-            }
-            syntax_warnings = retain_warnings_for_plans(syntax_warnings, &active_plans);
-        } else {
-            active_plans = cas.fresh_plans;
-        }
+        active_plans = match apply_lock_check(
+            verify_plans_unchanged_on_disk(active_plans, conflicts),
+            batch.best_effort,
+            max_bytes,
+            &mut errors,
+            &mut syntax_warnings,
+        ) {
+            Ok(plans) => plans,
+            Err(abort) => return abort,
+        };
 
         let boundary_policy = LockBoundaryPolicy {
             cwd_boundary: (!allow_outside_cwd)
                 .then_some((batch.norm_base.as_path(), batch.canon_base.as_path())),
             read_only_dirs: &batch.read_only_dirs,
         };
-        let boundary_check = verify_plans_boundaries_under_lock(active_plans, &boundary_policy);
-        if boundary_check.stale_count > 0 {
-            if !batch.best_effort {
-                return format_abort_result(&boundary_check.errors, false, max_bytes);
-            }
-            errors.extend(boundary_check.errors);
-            active_plans = boundary_check.fresh_plans;
-            if active_plans.is_empty() {
-                return format_abort_result(&errors, true, max_bytes);
-            }
-            syntax_warnings = retain_warnings_for_plans(syntax_warnings, &active_plans);
-        } else {
-            active_plans = boundary_check.fresh_plans;
-        }
+        active_plans = match apply_lock_check(
+            verify_plans_boundaries_under_lock(active_plans, &boundary_policy),
+            batch.best_effort,
+            max_bytes,
+            &mut errors,
+            &mut syntax_warnings,
+        ) {
+            Ok(plans) => plans,
+            Err(abort) => return abort,
+        };
 
         match commit_planned_writes(&active_plans, conflicts) {
             Ok(receipt) => commit_receipt = Some(receipt),

@@ -87,23 +87,39 @@ fn describe_cas_mismatch(
     }
 }
 
+fn verify_snapshot_unchanged(
+    path: &Path,
+    orig_symlink: Option<&Path>,
+    existed: bool,
+    orig_bytes: Option<&[u8]>,
+    orig_meta: Option<&CasMetadata>,
+    check_absent: bool,
+) -> io::Result<bool> {
+    if let Some(link) = orig_symlink {
+        verify_symlink_unchanged(path, link)
+    } else if existed && let Some(bytes) = orig_bytes {
+        verify_regular_file_unchanged(path, bytes, orig_meta)
+    } else if check_absent {
+        verify_path_absent(path)
+    } else {
+        Ok(true)
+    }
+}
+
 fn check_single_plan_cas(plan: &PlannedWrite, conflicts: &LockConflicts) -> Option<String> {
     if plan.is_no_op {
         return None;
     }
 
     let path = &plan.write_target_path;
-    let source = if let Some(ref link) = plan.original_symlink_target {
-        verify_symlink_unchanged(path, link)
-    } else if plan.existed
-        && let Some(ref bytes) = plan.original_bytes
-    {
-        verify_regular_file_unchanged(path, bytes, plan.original_meta.as_ref())
-    } else if plan.kind == PlanKind::Write && !plan.existed && !plan.dest_was_vacated_in_batch {
-        verify_path_absent(path)
-    } else {
-        Ok(true)
-    };
+    let source = verify_snapshot_unchanged(
+        path,
+        plan.original_symlink_target.as_deref(),
+        plan.existed,
+        plan.original_bytes.as_deref(),
+        plan.original_meta.as_ref(),
+        plan.kind == PlanKind::Write && !plan.existed && !plan.dest_was_vacated_in_batch,
+    );
     if let Some(error) = describe_cas_mismatch(source, path, &plan.rel_path, conflicts) {
         return Some(error);
     }
@@ -114,17 +130,14 @@ fn check_single_plan_cas(plan: &PlannedWrite, conflicts: &LockConflicts) -> Opti
         && let Some(ref dest_path) = plan.rename_target_path
     {
         let label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
-        let dest = if let Some(ref link) = plan.dest_original_symlink_target {
-            verify_symlink_unchanged(dest_path, link)
-        } else if plan.dest_existed
-            && let Some(ref bytes) = plan.dest_original_bytes
-        {
-            verify_regular_file_unchanged(dest_path, bytes, plan.dest_original_meta.as_ref())
-        } else if !plan.dest_existed {
-            verify_path_absent(dest_path)
-        } else {
-            Ok(true)
-        };
+        let dest = verify_snapshot_unchanged(
+            dest_path,
+            plan.dest_original_symlink_target.as_deref(),
+            plan.dest_existed,
+            plan.dest_original_bytes.as_deref(),
+            plan.dest_original_meta.as_ref(),
+            !plan.dest_existed,
+        );
         return describe_cas_mismatch(dest, dest_path, label, conflicts);
     }
     None
@@ -171,39 +184,37 @@ fn plan_vacator_failed(
     has_failed_vacated_ancestor(dest_path, vacator_by_key, failed_indices)
 }
 
-pub(crate) fn verify_plans_unchanged_on_disk(
+fn filter_plans_with_vacate_propagation<F, E>(
     plans: Vec<PlannedWrite>,
-    conflicts: &LockConflicts,
-) -> CasVerificationResult {
-    let mut stale_indices = HashSet::new();
+    parallel: bool,
+    check_plan: F,
+    vacate_err: E,
+) -> CasVerificationResult
+where
+    F: Fn(&PlannedWrite) -> Option<String> + Sync,
+    E: Fn(&PlannedWrite) -> String,
+{
+    let mut failed_indices = HashSet::new();
     let mut error_by_index: HashMap<usize, String> = HashMap::new();
     let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
 
     for (i, plan) in plans.iter().enumerate() {
-        if plan.is_no_op {
-            continue;
-        }
-        if plan.kind == PlanKind::Delete
-            || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename)
+        if !plan.is_no_op
+            && (plan.kind == PlanKind::Delete
+                || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename))
         {
             vacator_by_key.insert(normalize_path_key(&plan.write_target_path), i);
         }
     }
 
-    let cas_checks: Vec<Option<String>> = if plans.len() >= 2 {
-        plans
-            .par_iter()
-            .map(|plan| check_single_plan_cas(plan, conflicts))
-            .collect()
+    let initial_checks: Vec<Option<String>> = if parallel && plans.len() >= 2 {
+        plans.par_iter().map(&check_plan).collect()
     } else {
-        plans
-            .iter()
-            .map(|plan| check_single_plan_cas(plan, conflicts))
-            .collect()
+        plans.iter().map(&check_plan).collect()
     };
-    for (i, err_opt) in cas_checks.into_iter().enumerate() {
+    for (i, err_opt) in initial_checks.into_iter().enumerate() {
         if let Some(err) = err_opt {
-            stale_indices.insert(i);
+            failed_indices.insert(i);
             error_by_index.insert(i, err);
         }
     }
@@ -211,12 +222,12 @@ pub(crate) fn verify_plans_unchanged_on_disk(
     loop {
         let mut changed = false;
         for (i, plan) in plans.iter().enumerate() {
-            if stale_indices.contains(&i) || plan.is_no_op {
+            if failed_indices.contains(&i) || plan.is_no_op {
                 continue;
             }
-            if plan_vacator_failed(plan, &vacator_by_key, &stale_indices) {
-                stale_indices.insert(i);
-                error_by_index.insert(i, format_cas_conflict(&plan.rel_path));
+            if plan_vacator_failed(plan, &vacator_by_key, &failed_indices) {
+                failed_indices.insert(i);
+                error_by_index.insert(i, vacate_err(plan));
                 changed = true;
             }
         }
@@ -231,7 +242,7 @@ pub(crate) fn verify_plans_unchanged_on_disk(
     let mut stale_count = 0usize;
 
     for (i, plan) in plans.into_iter().enumerate() {
-        if stale_indices.contains(&i) {
+        if failed_indices.contains(&i) {
             stale_count += 1;
             if let Some(msg) = error_by_index.remove(&i)
                 && seen_errors.insert(msg.clone())
@@ -248,6 +259,18 @@ pub(crate) fn verify_plans_unchanged_on_disk(
         stale_count,
         errors,
     }
+}
+
+pub(crate) fn verify_plans_unchanged_on_disk(
+    plans: Vec<PlannedWrite>,
+    conflicts: &LockConflicts,
+) -> CasVerificationResult {
+    filter_plans_with_vacate_propagation(
+        plans,
+        true,
+        |plan| check_single_plan_cas(plan, conflicts),
+        |plan| format_cas_conflict(&plan.rel_path),
+    )
 }
 
 fn check_target_boundary_under_lock(
@@ -334,69 +357,15 @@ pub(crate) fn verify_plans_boundaries_under_lock(
     plans: Vec<PlannedWrite>,
     policy: &LockBoundaryPolicy<'_>,
 ) -> CasVerificationResult {
-    let mut failed_indices = HashSet::new();
-    let mut error_by_index: HashMap<usize, String> = HashMap::new();
-    let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
-
-    for (i, plan) in plans.iter().enumerate() {
-        if plan.is_no_op {
-            continue;
-        }
-        if plan.kind == PlanKind::Delete
-            || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename)
-        {
-            vacator_by_key.insert(normalize_path_key(&plan.write_target_path), i);
-        }
-        if let Some(err) = check_single_plan_boundary_under_lock(plan, policy) {
-            failed_indices.insert(i);
-            error_by_index.insert(i, err);
-        }
-    }
-
-    loop {
-        let mut changed = false;
-        for (i, plan) in plans.iter().enumerate() {
-            if failed_indices.contains(&i) || plan.is_no_op {
-                continue;
-            }
-            if plan_vacator_failed(plan, &vacator_by_key, &failed_indices) {
-                failed_indices.insert(i);
-                error_by_index.insert(
-                    i,
-                    format!(
-                        "{}: aborted because preceding vacate operation failed TOCTOU boundary check",
-                        plan.rel_path
-                    ),
-                );
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut fresh_plans = Vec::with_capacity(plans.len());
-    let mut errors = Vec::new();
-    let mut seen_errors = HashSet::new();
-    let mut stale_count = 0usize;
-
-    for (i, plan) in plans.into_iter().enumerate() {
-        if failed_indices.contains(&i) {
-            stale_count += 1;
-            if let Some(msg) = error_by_index.remove(&i)
-                && seen_errors.insert(msg.clone())
-            {
-                errors.push(msg);
-            }
-        } else {
-            fresh_plans.push(plan);
-        }
-    }
-
-    CasVerificationResult {
-        fresh_plans,
-        stale_count,
-        errors,
-    }
+    filter_plans_with_vacate_propagation(
+        plans,
+        false,
+        |plan| check_single_plan_boundary_under_lock(plan, policy),
+        |plan| {
+            format!(
+                "{}: aborted because preceding vacate operation failed TOCTOU boundary check",
+                plan.rel_path
+            )
+        },
+    )
 }

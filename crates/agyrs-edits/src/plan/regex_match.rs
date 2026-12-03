@@ -35,6 +35,73 @@ pub(crate) fn parse_regex_flags(raw_flags: Option<&str>) -> Result<ParsedRegexFl
     Ok(flags)
 }
 
+pub(crate) fn build_regex(pattern: &str, flags: ParsedRegexFlags) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(flags.case_insensitive)
+        .multi_line(flags.multi_line)
+        .dot_matches_new_line(flags.dot_matches_new_line)
+        .size_limit(MAX_REGEX_COMPILED_BYTES)
+        .build()
+}
+
+enum DollarRef<'a> {
+    LiteralDollar,
+    WholeMatch,
+    BeforeMatch,
+    AfterMatch,
+    Named(&'a str),
+    Index(usize),
+}
+
+fn parse_dollar_ref<'a>(
+    template: &'a str,
+    i: usize,
+    declared_names: &HashSet<&str>,
+    captures_len: usize,
+) -> Option<(DollarRef<'a>, usize)> {
+    let bytes = template.as_bytes();
+    if i + 1 >= bytes.len() || bytes[i] != b'$' {
+        return None;
+    }
+    let next = bytes[i + 1];
+    match next {
+        b'$' => Some((DollarRef::LiteralDollar, 2)),
+        b'&' => Some((DollarRef::WholeMatch, 2)),
+        b'`' => Some((DollarRef::BeforeMatch, 2)),
+        b'\'' => Some((DollarRef::AfterMatch, 2)),
+        b'<' | b'{' => {
+            let close_ch = if next == b'<' { '>' } else { '}' };
+            let rel_close = template[i + 2..].find(close_ch)?;
+            let group_name = &template[i + 2..i + 2 + rel_close];
+            let advance = 2 + rel_close + 1;
+            if declared_names.contains(group_name) {
+                Some((DollarRef::Named(group_name), advance))
+            } else if !group_name.is_empty()
+                && group_name.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(num) = group_name.parse::<usize>()
+                && num < captures_len
+            {
+                Some((DollarRef::Index(num), advance))
+            } else {
+                None
+            }
+        }
+        b'0'..=b'9' => {
+            let two_digit = (i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit())
+                .then(|| template[i + 1..i + 3].parse::<usize>().ok())
+                .flatten();
+            if let Some(num) = two_digit
+                && (1..captures_len).contains(&num)
+            {
+                return Some((DollarRef::Index(num), 3));
+            }
+            let one_digit = (next - b'0') as usize;
+            (one_digit < captures_len).then_some((DollarRef::Index(one_digit), 2))
+        }
+        _ => None,
+    }
+}
+
 fn has_dollar_capture_ref(
     template: &str,
     declared_names: &HashSet<&str>,
@@ -43,44 +110,10 @@ fn has_dollar_capture_ref(
     let bytes = template.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] != b'$' || i + 1 >= bytes.len() {
-            i += 1;
-            continue;
-        }
-        let next = bytes[i + 1];
-        match next {
-            b'$' => i += 2,
-            b'&' | b'`' | b'\'' => return true,
-            b'<' | b'{' => {
-                let close_ch = if next == b'<' { '>' } else { '}' };
-                if let Some(rel_close) = template[i + 2..].find(close_ch) {
-                    let group_name = &template[i + 2..i + 2 + rel_close];
-                    if declared_names.contains(group_name)
-                        || (!group_name.is_empty()
-                            && group_name.bytes().all(|b| b.is_ascii_digit())
-                            && group_name
-                                .parse::<usize>()
-                                .is_ok_and(|num| num < captures_len))
-                    {
-                        return true;
-                    }
-                }
-                i += 1;
-            }
-            b'0'..=b'9' => {
-                let two_digit = (i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit())
-                    .then(|| template[i + 1..i + 3].parse::<usize>().ok())
-                    .flatten();
-                if two_digit.is_some_and(|num| (1..captures_len).contains(&num)) {
-                    return true;
-                }
-                let one_digit = (next - b'0') as usize;
-                if one_digit < captures_len {
-                    return true;
-                }
-                i += 1;
-            }
-            _ => i += 1,
+        match parse_dollar_ref(template, i, declared_names, captures_len) {
+            Some((DollarRef::LiteralDollar, adv)) => i += adv,
+            Some(_) => return true,
+            None => i += 1,
         }
     }
     false
@@ -159,77 +192,20 @@ fn expand_regex_replacement(
             out.push_str(&template[bs_start..i]);
             continue;
         }
-        if ch != '$' || i + 1 >= bytes.len() {
-            out.push(ch);
-            i += ch_len;
+        if let Some((dref, adv)) = parse_dollar_ref(template, i, declared_names, captures_len) {
+            match dref {
+                DollarRef::LiteralDollar => out.push('$'),
+                DollarRef::WholeMatch => out.push_str(match_text),
+                DollarRef::BeforeMatch => out.push_str(&full_input[..match_start]),
+                DollarRef::AfterMatch => out.push_str(&full_input[match_end..]),
+                DollarRef::Named(name) => out.push_str(caps.name(name).map_or("", |m| m.as_str())),
+                DollarRef::Index(num) => out.push_str(caps.get(num).map_or("", |m| m.as_str())),
+            }
+            i += adv;
             continue;
         }
-        let next = bytes[i + 1];
-        match next {
-            b'$' => {
-                out.push('$');
-                i += 2;
-            }
-            b'&' => {
-                out.push_str(match_text);
-                i += 2;
-            }
-            b'`' => {
-                out.push_str(&full_input[..match_start]);
-                i += 2;
-            }
-            b'\'' => {
-                out.push_str(&full_input[match_end..]);
-                i += 2;
-            }
-            b'<' | b'{' => {
-                let close_ch = if next == b'<' { '>' } else { '}' };
-                if let Some(rel_close) = template[i + 2..].find(close_ch) {
-                    let group_name = &template[i + 2..i + 2 + rel_close];
-                    if declared_names.contains(group_name) {
-                        out.push_str(caps.name(group_name).map_or("", |m| m.as_str()));
-                        i += 2 + rel_close + 1;
-                    } else if !group_name.is_empty()
-                        && group_name.bytes().all(|b| b.is_ascii_digit())
-                        && let Ok(num) = group_name.parse::<usize>()
-                        && num < captures_len
-                    {
-                        out.push_str(caps.get(num).map_or("", |m| m.as_str()));
-                        i += 2 + rel_close + 1;
-                    } else {
-                        out.push('$');
-                        i += 1;
-                    }
-                } else {
-                    out.push('$');
-                    i += 1;
-                }
-            }
-            b'0'..=b'9' => {
-                let two_digit = (i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit())
-                    .then(|| template[i + 1..i + 3].parse::<usize>().ok())
-                    .flatten();
-                if let Some(num) = two_digit
-                    && (1..captures_len).contains(&num)
-                {
-                    out.push_str(caps.get(num).map_or("", |m| m.as_str()));
-                    i += 3;
-                } else {
-                    let one_digit = (next - b'0') as usize;
-                    if one_digit < captures_len {
-                        out.push_str(caps.get(one_digit).map_or("", |m| m.as_str()));
-                        i += 2;
-                    } else {
-                        out.push('$');
-                        i += 1;
-                    }
-                }
-            }
-            _ => {
-                out.push('$');
-                i += 1;
-            }
-        }
+        out.push(ch);
+        i += ch_len;
     }
     out
 }
@@ -244,12 +220,13 @@ fn build_regex_not_found_error(
 
     if !flags.multi_line
         && (ctx.norm_target.contains('^') || ctx.norm_target.contains('$'))
-        && let Ok(ml_re) = RegexBuilder::new(ctx.norm_target)
-            .case_insensitive(flags.case_insensitive)
-            .multi_line(true)
-            .dot_matches_new_line(flags.dot_matches_new_line)
-            .size_limit(MAX_REGEX_COMPILED_BYTES)
-            .build()
+        && let Ok(ml_re) = build_regex(
+            ctx.norm_target,
+            ParsedRegexFlags {
+                multi_line: true,
+                ..flags
+            },
+        )
         && let Some(m) = ml_re
             .find_iter(&ctx.normalized_content[ctx.window_start..ctx.window_end])
             .find(|m| !m.is_empty())
@@ -335,13 +312,7 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
         }
     };
 
-    let compiled = match RegexBuilder::new(ctx.norm_target)
-        .case_insensitive(flags.case_insensitive)
-        .multi_line(flags.multi_line)
-        .dot_matches_new_line(flags.dot_matches_new_line)
-        .size_limit(MAX_REGEX_COMPILED_BYTES)
-        .build()
-    {
+    let compiled = match build_regex(ctx.norm_target, flags) {
         Ok(re) => re,
         Err(err) => {
             return SingleHunkOutcome::Error(format!(
