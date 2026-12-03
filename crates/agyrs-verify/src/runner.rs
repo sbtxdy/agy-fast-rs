@@ -186,13 +186,25 @@ pub async fn execute_and_prepare_verify(
     max_bytes: usize,
 ) -> ExecutedVerify {
     let (output, duration_ms) = execute_verify_shell(command, cwd, timeout_ms).await;
-    prepare_executed_verify(command, output, duration_ms, max_bytes)
+    prepare_executed_verify_in_dir(command, Some(cwd), output, duration_ms, max_bytes)
 }
 
 /// Prepare a capture supplied by a caller's executor using the same status and log rules as
 /// the standalone verification command.
 pub fn prepare_executed_verify(
     command: &str,
+    output: ExecOutput,
+    duration_ms: u128,
+    max_bytes: usize,
+) -> ExecutedVerify {
+    prepare_executed_verify_in_dir(command, None, output, duration_ms, max_bytes)
+}
+
+/// Prepare a capture supplied by a caller's executor and optionally attach workspace-bounded
+/// first-error source context when `cwd` is provided.
+pub fn prepare_executed_verify_in_dir(
+    command: &str,
+    cwd: Option<&Path>,
     output: ExecOutput,
     duration_ms: u128,
     max_bytes: usize,
@@ -210,6 +222,9 @@ pub fn prepare_executed_verify(
         output.timed_out,
         output.error.as_deref(),
     );
+    if let Some(dir) = cwd {
+        prepared.attach_source_context(dir);
+    }
     if output.timed_out
         && let Some(hint) = detect_watch_mode_hint(command)
     {

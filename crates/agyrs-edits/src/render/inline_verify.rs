@@ -6,6 +6,7 @@ use crate::commit::file_lock::{
 };
 use crate::commit::transaction::{CommitReceipt, commit_mutex, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
+use crate::plan::sig_impact::{ExportedSigDelta, format_sig_impact_hint};
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
@@ -37,6 +38,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) summary_lines: &'a [String],
     pub(crate) no_op_count: usize,
     pub(crate) syntax_warnings: &'a [SyntaxWarningEntry],
+    pub(crate) sig_deltas: &'a [ExportedSigDelta],
     pub(crate) conflicts: &'a LockConflicts,
     pub(crate) max_bytes: usize,
 }
@@ -133,7 +135,8 @@ pub(crate) async fn run_inline_verify(ctx: InlineVerifyContext<'_>) -> ToolOutpu
                 let body =
                     render_prepared_to_bytes(&executed.prepared, ctx.max_verify_chars, body_budget);
                 let combined = format!("{rollback_header}{verify_prefix}{body}");
-                let clipped = body != executed.prepared.body_text || combined.len() > budget;
+                let clipped =
+                    !executed.prepared.is_unclipped_render(&body) || combined.len() > budget;
                 (
                     clamp_output_to_bytes(ToolOutput::err(combined), budget),
                     clipped,
@@ -274,7 +277,10 @@ fn render_forward_result(
         }
     }
 
-    let clipped = formatted != prepared.body_text || combined.len() > max_bytes;
+    let sig_hint = format_sig_impact_hint(ctx.sig_deltas, max_bytes.saturating_sub(combined.len()));
+    combined.push_str(&sig_hint);
+
+    let clipped = !prepared.is_unclipped_render(&formatted) || combined.len() > max_bytes;
 
     // Edits have already committed atomically; report verify status inline with is_error = false
     // so callers never misinterpret a failed check as an aborted edit and retry blindly.

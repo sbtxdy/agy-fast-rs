@@ -739,3 +739,162 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
     .expect("null maxVerifyChars treated as omitted");
     assert_eq!(null_val.max_verify_chars, None);
 }
+
+#[tokio::test]
+async fn flat_single_hunk_shorthand_and_conflict_guards() {
+    let dir = TestDir::new("flat-shorthand");
+    let file = dir.path().join("demo.rs");
+    let orig = "fn a() -> i32 {\n    let x = 1;\n    let y = 1;\n    x + y\n}\n";
+    fs::write(&file, orig).expect("seed demo.rs");
+
+    // 1. Flat single-hunk shorthand with startLine disambiguation & null hunks omitted.
+    let ok = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "target": "let y = 1;",
+                "replacement": "let y = 42;",
+                "startLine": 3,
+                "hunks": null
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!ok.is_error, "flat shorthand should succeed: {}", ok.text);
+    assert!(
+        fs::read_to_string(&file)
+            .expect("read updated")
+            .contains("let y = 42;")
+    );
+
+    // 2. Duplicate flat entries on same file merge cleanly, and legacy aliases work.
+    let merged = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "demo.rs", "old_string": "let x = 1;", "new_string": "let x = 10;" },
+                { "path": "demo.rs", "target": "x + y", "replacement": "x * y" }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !merged.is_error,
+        "merged flat entries should succeed: {}",
+        merged.text
+    );
+    let content = fs::read_to_string(&file).expect("read merged");
+    assert!(content.contains("let x = 10;") && content.contains("x * y"));
+
+    // 3. Flat shorthand composes with renameTo.
+    let renamed = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "target": "fn a()",
+                "replacement": "fn b()",
+                "renameTo": "demo_b.rs"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !renamed.is_error,
+        "flat shorthand + renameTo should succeed: {}",
+        renamed.text
+    );
+    assert!(!file.exists());
+    let renamed_path = dir.path().join("demo_b.rs");
+    let before_err = fs::read_to_string(&renamed_path).expect("read renamed");
+    assert!(before_err.contains("fn b()"));
+
+    // 3b. Explicit null flat fields alongside hunks or create are treated as omitted.
+    let null_flat_with_hunks = run_apply_edits(
+        json!({
+            "edits": [
+                {
+                    "path": "demo_b.rs",
+                    "hunks": [{ "target": "fn b()", "replacement": "fn c()" }],
+                    "target": null,
+                    "replacement": null
+                },
+                {
+                    "path": "fresh.txt",
+                    "create": "hello\n",
+                    "target": null
+                }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !null_flat_with_hunks.is_error,
+        "explicit null flat keys must be ignored alongside hunks/create: {}",
+        null_flat_with_hunks.text
+    );
+    let before_err = fs::read_to_string(&renamed_path).expect("read updated renamed");
+    assert!(before_err.contains("fn c()"));
+
+    // 4. Combining flat hunk fields with `hunks`, `create`, or `delete` fails with [effects: none].
+    let mix_hunks = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo_b.rs",
+                "target": "fn b()",
+                "replacement": "fn c()",
+                "hunks": [{ "target": "fn b()", "replacement": "fn c()" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(mix_hunks.is_error);
+    assert!(
+        mix_hunks.text.contains("[effects: none]")
+            && mix_hunks.text.contains("cannot combine flat hunk fields"),
+        "unexpected mix_hunks error: {}",
+        mix_hunks.text
+    );
+
+    let mix_create = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "new.rs",
+                "create": "fn n() {}\n",
+                "target": "fn n()",
+                "replacement": "fn m()"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(mix_create.is_error && mix_create.text.contains("[effects: none]"));
+
+    let mix_delete = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo_b.rs",
+                "delete": true,
+                "target": "fn b()",
+                "replacement": "fn c()"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(mix_delete.is_error && mix_delete.text.contains("[effects: none]"));
+    assert_eq!(
+        fs::read_to_string(&renamed_path).expect("unchanged after conflicts"),
+        before_err
+    );
+}

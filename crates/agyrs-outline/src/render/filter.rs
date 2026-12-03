@@ -144,10 +144,18 @@ pub(crate) fn format_available_kinds(kinds: &BTreeSet<String>) -> Option<String>
     }
 }
 
+pub const MAX_SYMBOLS_FILTER: usize = 40;
+
+pub(crate) enum ExactSymbolSpec {
+    Name(String),
+    Qualified(Vec<String>),
+}
+
 pub(crate) enum SymbolFilter {
     Regex(Regex),
     Substring(String),
     AnySubstring(Vec<String>),
+    ExactList(Vec<ExactSymbolSpec>),
     QualifiedPath {
         raw_lower: String,
         segments: Vec<String>,
@@ -164,6 +172,50 @@ enum MatchRank {
 }
 
 impl SymbolFilter {
+    pub(crate) fn compile_request(
+        raw_filter: Option<&str>,
+        raw_symbols: Option<&[String]>,
+    ) -> Result<(Option<String>, Option<Self>), String> {
+        let trimmed_filter = raw_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let cleaned_symbols: Vec<String> = raw_symbols
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if trimmed_filter.is_some() && !cleaned_symbols.is_empty() {
+            return Err(
+                "do not combine 'symbols' with 'filter'; use 'symbols' for exact multi-symbol selection or 'filter' for substring/regex matching."
+                    .to_string(),
+            );
+        }
+        if !cleaned_symbols.is_empty() {
+            if cleaned_symbols.len() > MAX_SYMBOLS_FILTER {
+                return Err(format!(
+                    "'symbols' must contain 1 to {MAX_SYMBOLS_FILTER} non-empty symbol names."
+                ));
+            }
+            let specs = cleaned_symbols
+                .iter()
+                .map(|item| {
+                    if let Some(segments) = parse_qualified_path(item) {
+                        ExactSymbolSpec::Qualified(segments)
+                    } else {
+                        ExactSymbolSpec::Name(item.clone())
+                    }
+                })
+                .collect();
+            let display = cleaned_symbols.join(", ");
+            return Ok((Some(display), Some(Self::ExactList(specs))));
+        }
+        let matcher = Self::compile(trimmed_filter.as_deref())?;
+        Ok((trimmed_filter, matcher))
+    }
+
     pub(crate) fn compile(raw: Option<&str>) -> Result<Option<Self>, String> {
         let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
@@ -225,6 +277,18 @@ impl SymbolFilter {
                     name_lower.contains(needle)
                         || combined_lower.contains(needle)
                         || detail_lower.as_deref().is_some_and(|d| d.contains(needle))
+                }) {
+                    MatchRank::ExactBoth
+                } else {
+                    MatchRank::None
+                }
+            }
+            Self::ExactList(specs) => {
+                if specs.iter().any(|spec| match spec {
+                    ExactSymbolSpec::Name(exact) => exact_leaf_name_matches(&sym.name, exact),
+                    ExactSymbolSpec::Qualified(segments) => {
+                        rank_qualified_match(ancestors, sym, "", segments) == MatchRank::ExactBoth
+                    }
                 }) {
                     MatchRank::ExactBoth
                 } else {
@@ -686,6 +750,16 @@ fn strip_generic_and_last_path_seg(lower: &str) -> &str {
         .trim()
 }
 
+fn exact_leaf_name_matches(candidate: &str, exact: &str) -> bool {
+    let parts = split_symbol_path_parts(candidate);
+    let leaf = parts.last().copied().unwrap_or(candidate);
+    if leaf == exact {
+        return true;
+    }
+    let no_gen = leaf.split('<').next().unwrap_or(leaf).trim();
+    no_gen == exact
+}
+
 fn seg_matches_exact(candidate: &str, needle_lower: &str) -> bool {
     let lower = candidate.to_lowercase();
     if lower == needle_lower {
@@ -770,10 +844,11 @@ fn rank_qualified_match(
         return MatchRank::SubstrBoth;
     }
 
-    if sym
-        .detail
-        .as_deref()
-        .is_some_and(|d| d.to_lowercase().contains(raw_lower))
+    if !raw_lower.is_empty()
+        && sym
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.to_lowercase().contains(raw_lower))
     {
         return MatchRank::SubstrBoth;
     }

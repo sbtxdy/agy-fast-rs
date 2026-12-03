@@ -5,12 +5,14 @@ use crate::log_rules::{
     is_failure_noise_line, is_summary_line, normalize_terminal_output,
     parse_cargo_test_result_line,
 };
+use crate::source_context::extract_first_error_source_context;
 use agyrs_core::budget::{
     slice_safe_chars, slice_safe_chars_tail, truncate_head_tail_with_byte_notice,
     truncate_head_tail_with_char_notice, truncate_with_char_notice,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::path::Path;
 
 const PASS_VERBATIM_MAX_LINES: usize = 20;
 const PASS_VERBATIM_MAX_CHARS: usize = 2_000;
@@ -34,6 +36,36 @@ pub struct PreparedCommandOutput {
     pub kind: PreparedKind,
     pub body_text: String,
     pub folded_lines: Vec<String>,
+    pub source_context: Option<String>,
+}
+
+impl PreparedCommandOutput {
+    /// Attach a workspace-bounded source context snippet around the first diagnostic location
+    /// when this prepared output represents failing command lines.
+    pub fn attach_source_context(&mut self, cwd: &Path) {
+        if self.kind == PreparedKind::FailLines && self.source_context.is_none() {
+            self.source_context = extract_first_error_source_context(&self.body_text, cwd);
+        }
+    }
+
+    /// Returns `true` when `rendered` contains the full prepared diagnostic without truncation
+    /// (with or without the optional trailing source context block).
+    pub fn is_unclipped_render(&self, rendered: &str) -> bool {
+        if rendered == self.body_text {
+            return true;
+        }
+        if let Some(ref ctx) = self.source_context {
+            let expected_len = self.body_text.len() + 2 + ctx.len();
+            if rendered.len() == expected_len
+                && rendered.starts_with(&self.body_text)
+                && rendered[self.body_text.len()..].starts_with("\n\n")
+                && rendered.ends_with(ctx)
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn format_omitted_lines_marker(omitted: usize) -> String {
@@ -466,6 +498,7 @@ pub fn prepare_compact_command_output(
             kind: PreparedKind::Error,
             body_text: format!("spawn error: {spawn_err}"),
             folded_lines: Vec::new(),
+            source_context: None,
         };
     }
 
@@ -484,6 +517,7 @@ pub fn prepare_compact_command_output(
                 format!("TIMED OUT\n{tail}")
             },
             folded_lines: Vec::new(),
+            source_context: None,
         };
     }
 
@@ -493,6 +527,7 @@ pub fn prepare_compact_command_output(
                 kind: PreparedKind::PassEmpty,
                 body_text: "OK".to_string(),
                 folded_lines: Vec::new(),
+                source_context: None,
             };
         }
         let line_count = combined.split('\n').count();
@@ -503,12 +538,14 @@ pub fn prepare_compact_command_output(
                 kind: PreparedKind::PassVerbatim,
                 body_text: combined,
                 folded_lines: Vec::new(),
+                source_context: None,
             };
         }
         return PreparedCommandOutput {
             kind: PreparedKind::PassSummary,
             body_text: summarize_passing_output(&combined),
             folded_lines: Vec::new(),
+            source_context: None,
         };
     }
 
@@ -525,6 +562,7 @@ pub fn prepare_compact_command_output(
             kind: PreparedKind::FailEmpty,
             body_text: body,
             folded_lines: Vec::new(),
+            source_context: None,
         };
     }
 
@@ -545,6 +583,7 @@ pub fn prepare_compact_command_output(
         kind: PreparedKind::FailLines,
         body_text,
         folded_lines,
+        source_context: None,
     }
 }
 
@@ -586,11 +625,28 @@ pub fn render_prepared_to_bytes(
     if max_chars == 0 || max_bytes == 0 {
         return String::new();
     }
-    let mut target_chars = max_chars.min(max_bytes).max(1);
+    let ctx_block = prepared.source_context.as_deref().filter(|ctx| {
+        let needed_bytes = ctx.len().saturating_add(2);
+        let needed_chars = ctx.chars().count().saturating_add(2);
+        // Only reserve space for source context when ample room remains for primary diagnostics.
+        max_bytes >= needed_bytes.saturating_add(240)
+            && max_chars >= needed_chars.saturating_add(240)
+            && needed_bytes <= (max_bytes / 2)
+    });
+    let main_max_bytes = match ctx_block {
+        Some(ctx) => max_bytes.saturating_sub(ctx.len() + 2),
+        None => max_bytes,
+    };
+    let main_max_chars = match ctx_block {
+        Some(ctx) => max_chars.saturating_sub(ctx.chars().count() + 2),
+        None => max_chars,
+    };
+
+    let mut target_chars = main_max_chars.min(main_max_bytes).max(1);
     let mut text = render_prepared_to_chars(prepared, target_chars);
     for _ in 0..4 {
         let cur_bytes = text.len();
-        if cur_bytes <= max_bytes || target_chars <= 1 {
+        if cur_bytes <= main_max_bytes || target_chars <= 1 {
             break;
         }
         let basis_chars = target_chars.min(text.chars().count());
@@ -598,15 +654,23 @@ pub fn render_prepared_to_bytes(
             text = render_prepared_to_chars(prepared, 1);
             break;
         }
-        let scaled = ((basis_chars as f64) * (max_bytes as f64 / cur_bytes as f64) * 0.98) as usize;
+        let scaled =
+            ((basis_chars as f64) * (main_max_bytes as f64 / cur_bytes as f64) * 0.98) as usize;
         target_chars = scaled.min(basis_chars - 1).max(1);
         text = render_prepared_to_chars(prepared, target_chars);
     }
-    if text.len() > max_bytes {
-        truncate_head_tail_with_byte_notice(&text, max_bytes)
-    } else {
-        text
+    if text.len() > main_max_bytes {
+        text = truncate_head_tail_with_byte_notice(&text, main_max_bytes);
     }
+    if let Some(ctx) = ctx_block
+        && !text.is_empty()
+        && text.len() + 2 + ctx.len() <= max_bytes
+        && text.chars().count() + 2 + ctx.chars().count() <= max_chars
+    {
+        text.push_str("\n\n");
+        text.push_str(ctx);
+    }
+    text
 }
 
 #[cfg(test)]

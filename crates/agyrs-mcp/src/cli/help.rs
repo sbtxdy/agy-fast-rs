@@ -72,6 +72,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --view <VIEW>            Output view: auto (default: standard for files, names for dirs) | names | standard\n\
                -k, --kinds <KINDS>      Filter by comma-separated symbol kinds (alias: --type; e.g. struct,enum,fn,method)\n\
                -f, --filter <STR>       Filter by name/detail, Parent.member/Parent::member, or /regex/\n\
+               -s, --symbol <NAMES>     Exact symbol filter (repeatable/CSV; supports Parent::member; mutually exclusive with --filter)\n\
                --start-line <N>         Filter symbols overlapping lines >= N (1-based; files only)\n\
                --end-line <N>           Filter symbols overlapping lines <= N (1-based; files only)\n\
                -e, --exported           Show exported/public symbols only\n\
@@ -132,6 +133,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Applies 1..=50 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
+             Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: endTarget replaces a whole-line range; insert=before|after inserts whole lines.\n\
              Writes and verify.cwd are confined to workspace --cwd by default (set AGYRS_ALLOW_OUTSIDE_CWD=1 to opt out).\n\

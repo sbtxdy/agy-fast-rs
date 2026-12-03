@@ -5,6 +5,7 @@
 pub mod compactor;
 pub mod log_rules;
 pub mod runner;
+pub mod source_context;
 
 pub use compactor::{
     PreparedCommandOutput, PreparedKind, compact_long_failure_lines, describe_fatal_exit_code,
@@ -13,5 +14,6 @@ pub use compactor::{
 pub use runner::{
     ExecutedVerify, StandaloneVerifyConfig, VERIFY_MAX_CAPTURE_BYTES, cap_verify_command_display,
     detect_watch_mode_hint, execute_and_prepare_verify, execute_verify_shell, format_status_badge,
-    prepare_executed_verify, run_standalone_verify,
+    prepare_executed_verify, prepare_executed_verify_in_dir, run_standalone_verify,
 };
+pub use source_context::extract_first_error_source_context;

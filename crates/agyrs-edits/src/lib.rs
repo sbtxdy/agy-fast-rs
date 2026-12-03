@@ -18,6 +18,7 @@ use crate::commit::file_lock::acquire_for_plans;
 use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
 use crate::parse::validation::{is_outside_cwd_write_allowed, prepare_request_batch};
 use crate::plan::planner::plan_batch_entries;
+use crate::plan::sig_impact::collect_exported_sig_deltas;
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
@@ -447,6 +448,13 @@ async fn run_transaction(
         format!("Applied edits to {} file(s):", active_plans.len())
     };
     let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
+    let sig_deltas = if !batch.dry_run
+        && let Some(analyzer) = ast_analyzer.as_ref()
+    {
+        collect_exported_sig_deltas(&active_plans, analyzer.as_ref())
+    } else {
+        Vec::new()
+    };
 
     // Phase 3: optional inline verify (only when not dryRun and all writes succeeded).
     // Reserve cleanup/rollback headroom inside `MCP_CALL_BUDGET_SEC` so process-tree teardown
@@ -485,6 +493,7 @@ async fn run_transaction(
             summary_lines: &summary_lines,
             no_op_count,
             syntax_warnings: &syntax_warnings,
+            sig_deltas: &sig_deltas,
             conflicts,
             max_bytes,
         })
@@ -511,6 +520,7 @@ async fn run_transaction(
         summary_lines: &summary_lines,
         no_op_count,
         syntax_warnings: &syntax_warnings,
+        sig_deltas: &sig_deltas,
         cleanup_warnings,
         max_bytes,
     })

@@ -18,6 +18,7 @@ pub(crate) async fn run_outline_cli(
 ) -> Result<CliOutcome, CliOutcome> {
     let mut paths: Vec<String> = Vec::new();
     let mut filter: Option<String> = None;
+    let mut symbols: Vec<String> = Vec::new();
     let mut kinds: Vec<String> = Vec::new();
     let mut view: Option<OutlineRenderMode> = None;
     let mut start_line: Option<usize> = None;
@@ -50,6 +51,22 @@ pub(crate) async fn run_outline_cli(
                 ));
             }
             "-f" | "--filter" => filter = Some(take_value(args, &mut i, inline_val, flag)?),
+            "-s" | "--symbol" | "--symbols" => {
+                let raw = take_value(args, &mut i, inline_val, flag)?;
+                let mut parsed_any = false;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        symbols.push(trimmed.to_string());
+                        parsed_any = true;
+                    }
+                }
+                if !parsed_any {
+                    return Err(CliOutcome::usage_err(format!(
+                        "Error: '{flag}' requires at least one symbol name (e.g. 'Session::dispatch,main')."
+                    )));
+                }
+            }
             "-k" | "--kinds" | "--type" => {
                 let raw = take_value(args, &mut i, inline_val, flag)?;
                 let mut parsed_any = false;
@@ -140,6 +157,7 @@ pub(crate) async fn run_outline_cli(
             QuickOutlineRequest {
                 paths,
                 filter: None,
+                symbols: None,
                 kinds: None,
                 start_line: None,
                 end_line: None,
@@ -157,6 +175,10 @@ pub(crate) async fn run_outline_cli(
     if let Some(f) = filter {
         ipc_payload.insert("filter".to_string(), json!(f));
         request.filter = Some(f);
+    }
+    if !symbols.is_empty() {
+        ipc_payload.insert("symbols".to_string(), json!(symbols));
+        request.symbols = Some(symbols);
     }
     if !kinds.is_empty() {
         ipc_payload.insert("kinds".to_string(), json!(kinds.join(",")));
