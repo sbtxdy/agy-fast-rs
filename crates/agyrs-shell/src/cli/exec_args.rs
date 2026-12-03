@@ -73,6 +73,9 @@ pub struct ExecArgs {
     /// Maximum head preview bytes per stream (1-65536)
     #[arg(long, value_name = "N")]
     pub max_output_bytes: Option<usize>,
+    /// Compact noisy build/test logs with first-error source context (excludes --filter-regex/--tail-*)
+    #[arg(long)]
+    pub verify_compact: bool,
 }
 
 impl ExecArgs {
@@ -95,6 +98,7 @@ impl ExecArgs {
             || self.context_lines.is_some()
             || self.case_insensitive
             || self.max_output_bytes.is_some()
+            || self.verify_compact
     }
 }
 
@@ -203,7 +207,7 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
         case_insensitive: args.case_insensitive.then_some(true),
         strip_ansi: args.no_strip_ansi.then_some(false),
         merge_stderr: args.merge_stderr.then_some(true),
-        verify_compact: None,
+        verify_compact: args.verify_compact.then_some(true),
     };
 
     let req = ExecuteRequest {
@@ -529,5 +533,82 @@ mod tests {
             .unwrap_err()
             .contains("16 MiB")
         );
+    }
+
+    #[test]
+    fn verify_compact_flag_sets_option_and_rejects_conflicting_filters() {
+        let only_flag = ExecArgs {
+            verify_compact: true,
+            ..ExecArgs::default()
+        };
+        assert!(only_flag.has_named_exec_args());
+        assert!(
+            resolve_exec_input(&only_flag)
+                .unwrap_err()
+                .contains("--command")
+        );
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                stdin_json: true,
+                verify_compact: true,
+                ..ExecArgs::default()
+            })
+            .is_err()
+        );
+
+        let named_args = ExecArgs {
+            command: Some("cargo test".to_string()),
+            verify_compact: true,
+            ..ExecArgs::default()
+        };
+        let ResolvedExecInput::Ready(named_req) = resolve_exec_input(&named_args).unwrap() else {
+            panic!("expected Ready request");
+        };
+        assert_eq!(named_req.options.verify_compact, Some(true));
+
+        let pos_args = ExecArgs {
+            input: Some(
+                json!({
+                    "command": "cargo test",
+                    "options": { "verify_compact": true }
+                })
+                .to_string(),
+            ),
+            ..ExecArgs::default()
+        };
+        let ResolvedExecInput::Ready(pos_req) = resolve_exec_input(&pos_args).unwrap() else {
+            panic!("expected Ready request");
+        };
+        assert_eq!(
+            serde_json::to_value(&named_req).unwrap(),
+            serde_json::to_value(&pos_req).unwrap()
+        );
+
+        for conflicting in [
+            ExecArgs {
+                command: Some("cargo test".to_string()),
+                verify_compact: true,
+                tail_lines: Some(20),
+                ..ExecArgs::default()
+            },
+            ExecArgs {
+                command: Some("cargo test".to_string()),
+                verify_compact: true,
+                tail_bytes: Some(512),
+                ..ExecArgs::default()
+            },
+            ExecArgs {
+                command: Some("cargo test".to_string()),
+                verify_compact: true,
+                filter_regex: Some("error".to_string()),
+                ..ExecArgs::default()
+            },
+        ] {
+            let err = resolve_exec_input(&conflicting).unwrap_err();
+            assert!(
+                err.contains("verify_compact"),
+                "expected verify_compact conflict error, got: {err}"
+            );
+        }
     }
 }

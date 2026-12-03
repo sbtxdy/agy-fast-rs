@@ -6,8 +6,8 @@ use super::exec_args::{
 use crate::jobs::AuditTarget;
 use crate::output::RawByteTap;
 use crate::session::{
-    ExecuteRequest, ExecutionService, ExecutionServiceConfig, StaticWorkspaceProvider,
-    base_result_map,
+    BuildOutputCompactor, ExecuteRequest, ExecutionService, ExecutionServiceConfig,
+    StaticWorkspaceProvider, base_result_map,
 };
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_CLI_REQUEST_BYTES;
@@ -275,17 +275,23 @@ fn format_ordered_cli_outcome(
     (json_text, exit_code_cli)
 }
 
-async fn run_exec_request(
-    req: ExecuteRequest,
-    log_dir: Option<&str>,
+struct ExecRunContext<'a> {
+    log_dir: Option<&'a str>,
     pretty: bool,
     cwd: PathBuf,
     audit_target: AuditTarget,
+    output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
     cancel: CancellationToken,
     interrupted: Arc<Mutex<Option<&'static str>>>,
+}
+
+async fn run_exec_request(
+    req: ExecuteRequest,
+    ctx: ExecRunContext<'_>,
 ) -> Result<(String, i32), String> {
-    let shared_logs = log_dir
-        .map(|dir| RawLogFiles::create(dir, &cwd).map(|f| Arc::new(Mutex::new(f))))
+    let shared_logs = ctx
+        .log_dir
+        .map(|dir| RawLogFiles::create(dir, &ctx.cwd).map(|f| Arc::new(Mutex::new(f))))
         .transpose()?;
 
     let make_tap = |stream: &'static str| {
@@ -300,15 +306,16 @@ async fn run_exec_request(
     };
 
     let service = ExecutionService::with_config(ExecutionServiceConfig {
-        workspace: Arc::new(StaticWorkspaceProvider::new(cwd)),
-        audit_target,
+        workspace: Arc::new(StaticWorkspaceProvider::new(ctx.cwd)),
+        audit_target: ctx.audit_target,
         stdout_tap: make_tap("stdout"),
         stderr_tap: make_tap("stderr"),
         one_shot: true,
+        output_compactor: ctx.output_compactor,
         ..ExecutionServiceConfig::default()
     });
 
-    let outcome_res = service.execute(req, cancel, None, None).await;
+    let outcome_res = service.execute(req, ctx.cancel, None, None).await;
     service.close().await;
 
     if let Some(ref logs) = shared_logs {
@@ -316,7 +323,7 @@ async fn run_exec_request(
     }
 
     let outcome_val = outcome_res?;
-    let sig = *interrupted.lock().unwrap_or_else(|e| e.into_inner());
+    let sig = *ctx.interrupted.lock().unwrap_or_else(|e| e.into_inner());
     let map = match outcome_val {
         Value::Object(m) => m,
         _ => base_result_map(),
@@ -328,8 +335,30 @@ async fn run_exec_request(
         map,
         sig,
         logs_guard.as_deref(),
-        pretty,
+        ctx.pretty,
     ))
+}
+
+#[cfg(test)]
+async fn run_exec_with_context(
+    args: &ExecArgs,
+    stdin_bytes: Option<&[u8]>,
+    ctx: ExecRunContext<'_>,
+) -> (String, i32) {
+    let pretty = ctx.pretty;
+    let prepared = match resolve_exec_input(args) {
+        Ok(ResolvedExecInput::Ready(req)) => Ok(*req),
+        Ok(ResolvedExecInput::StdinJson) => {
+            parse_request_bytes(stdin_bytes.unwrap_or_default(), JsonOrigin::Stdin)
+        }
+        Err(msg) => Err(msg),
+    };
+    match prepared {
+        Ok(req) => run_exec_request(req, ctx)
+            .await
+            .unwrap_or_else(|msg| (format_error_json(&msg, pretty), 1)),
+        Err(msg) => (format_error_json(&msg, pretty), 1),
+    }
 }
 
 /// Core testable one-shot runner accepting full [`ExecArgs`] and optional caller-supplied stdin bytes.
@@ -342,27 +371,20 @@ pub(crate) async fn run_exec_with_args(
     cancel: CancellationToken,
     interrupted: Arc<Mutex<Option<&'static str>>>,
 ) -> (String, i32) {
-    let prepared = match resolve_exec_input(args) {
-        Ok(ResolvedExecInput::Ready(req)) => Ok(*req),
-        Ok(ResolvedExecInput::StdinJson) => {
-            parse_request_bytes(stdin_bytes.unwrap_or_default(), JsonOrigin::Stdin)
-        }
-        Err(msg) => Err(msg),
-    };
-    match prepared {
-        Ok(req) => run_exec_request(
-            req,
-            args.log_dir.as_deref(),
-            args.pretty,
+    run_exec_with_context(
+        args,
+        stdin_bytes,
+        ExecRunContext {
+            log_dir: args.log_dir.as_deref(),
+            pretty: args.pretty,
             cwd,
             audit_target,
+            output_compactor: None,
             cancel,
             interrupted,
-        )
-        .await
-        .unwrap_or_else(|msg| (format_error_json(&msg, args.pretty), 1)),
-        Err(msg) => (format_error_json(&msg, args.pretty), 1),
-    }
+        },
+    )
+    .await
 }
 
 async fn wait_for_interrupt_signal() -> &'static str {
@@ -371,7 +393,10 @@ async fn wait_for_interrupt_signal() -> &'static str {
 }
 
 /// CLI entrypoint for `agyrs-shell exec` (alias `run`).
-pub async fn run_exec(args: ExecArgs) -> Result<i32, String> {
+pub async fn run_exec(
+    args: ExecArgs,
+    output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
+) -> Result<i32, String> {
     let req = match resolve_exec_input(&args)? {
         ResolvedExecInput::Ready(req) => *req,
         ResolvedExecInput::StdinJson => {
@@ -399,12 +424,15 @@ pub async fn run_exec(args: ExecArgs) -> Result<i32, String> {
 
     let (json_out, exit_code) = run_exec_request(
         req,
-        args.log_dir.as_deref(),
-        args.pretty,
-        cwd,
-        AuditTarget::Default,
-        cancel,
-        interrupted,
+        ExecRunContext {
+            log_dir: args.log_dir.as_deref(),
+            pretty: args.pretty,
+            cwd,
+            audit_target: AuditTarget::Default,
+            output_compactor,
+            cancel,
+            interrupted,
+        },
     )
     .await
     .unwrap_or_else(|msg| (format_error_json(&msg, args.pretty), 1));

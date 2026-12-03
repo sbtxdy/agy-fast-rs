@@ -85,6 +85,7 @@ pub(crate) async fn run_dep_graph_cli(
                 "Error: `dep-graph` JSON input must be an object ({paths,...}) or array of paths.",
             )
             .await?;
+        common.raise_default_max_bytes_for_json_max_chars(&payload);
         let req = match parse_dep_graph_from_json(&Value::Object(payload)) {
             Ok(req) => req,
             Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),

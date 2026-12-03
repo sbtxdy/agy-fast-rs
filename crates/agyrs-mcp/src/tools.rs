@@ -1,19 +1,18 @@
 //! Public MCP tool schema definitions, single-source tool registry, and unified dispatch wiring.
 
 use crate::edit_services::EditServices;
-use crate::protocol::{RegisteredTool, ToolCallOverrides};
+use crate::protocol::{RegisteredTool, ToolCallOverrides, extract_abs_targets_for_tool};
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
     MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, run_dep_graph, run_diff_impact,
 };
-use agyrs_core::args::{parse_maybe_json_array, parse_maybe_string_or_json_array};
 use agyrs_core::limits::{
     DEFAULT_ANALYZE_MIN_MAX_CHARS, DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS,
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MCP_CALL_BUDGET_SEC,
     MIN_VERIFY_MAX_CHARS, compute_default_max_chars, compute_max_verify_chars_upper,
     resolve_inline_max_bytes,
 };
-use agyrs_core::paths::{normalize_abs_target, resolve_tool_cwd};
+use agyrs_core::paths::resolve_tool_cwd;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::MAX_EDITS_PER_CALL;
 use agyrs_outline::{
@@ -69,73 +68,19 @@ fn mutating_annotations() -> Value {
 }
 
 fn extract_batch_search_abs_targets(args: &Map<String, Value>) -> Option<Vec<PathBuf>> {
-    let items = parse_maybe_json_array(args.get("queries")).ok()?;
-    if items.is_empty() {
-        return None;
-    }
-    items
-        .iter()
-        .map(|v| normalize_abs_target(v.as_object()?.get("path")))
-        .collect()
+    extract_abs_targets_for_tool("batch_search", args)
 }
 
 fn extract_apply_edits_abs_targets(args: &Map<String, Value>) -> Option<Vec<PathBuf>> {
-    let items = parse_maybe_json_array(args.get("edits")).ok()?;
-    if items.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for entry in &items {
-        let obj = entry.as_object()?;
-        out.push(normalize_abs_target(obj.get("path"))?);
-        if let Some(ren) = obj.get("renameTo")
-            && !ren.is_null()
-        {
-            out.push(normalize_abs_target(Some(ren))?);
-        }
-    }
-    if args.get("dryRun") != Some(&Value::Bool(true))
-        && let Some(verify) = args.get("verify")
-    {
-        match verify {
-            Value::String(s) if !s.trim().is_empty() => {
-                out.push(normalize_abs_target(args.get("verifyCwd"))?);
-            }
-            Value::Object(obj) => {
-                let cwd_val = obj
-                    .get("cwd")
-                    .filter(|v| !v.is_null())
-                    .or_else(|| args.get("verifyCwd"));
-                out.push(normalize_abs_target(cwd_val)?);
-            }
-            Value::Null => {}
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-fn extract_abs_targets_from_raw(raw: Option<&Value>) -> Option<Vec<PathBuf>> {
-    let items = parse_maybe_string_or_json_array(Some(raw?)).ok()?;
-    if items.is_empty() {
-        return None;
-    }
-    items
-        .iter()
-        .map(|v| normalize_abs_target(Some(v)))
-        .collect()
+    extract_abs_targets_for_tool("apply_edits", args)
 }
 
 fn extract_quick_outline_abs_targets(args: &Map<String, Value>) -> Option<Vec<PathBuf>> {
-    extract_abs_targets_from_raw(
-        args.get("paths")
-            .or_else(|| args.get("outlines"))
-            .or_else(|| args.get("files")),
-    )
+    extract_abs_targets_for_tool("quick_outline", args)
 }
 
 fn extract_paths_field_abs_targets(args: &Map<String, Value>) -> Option<Vec<PathBuf>> {
-    extract_abs_targets_from_raw(args.get("paths"))
+    extract_abs_targets_for_tool("diff_impact", args)
 }
 
 macro_rules! tool_dispatch {
@@ -860,5 +805,127 @@ mod api_impact_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agyrs_core::paths::normalize_lexical;
+
+    #[test]
+    fn apply_edits_abs_targets_allow_omitted_verify_cwd() {
+        let base = normalize_lexical(
+            &std::env::temp_dir().join(format!("agyrs-verify-cwd-infer-{}", std::process::id())),
+        );
+        let pkg_a = base.join("pkg-a");
+        let pkg_b = base.join("pkg-b");
+        let plugin_dir = base.join("plugin-install");
+        std::fs::create_dir_all(&pkg_a).expect("mkdir pkg_a");
+        std::fs::create_dir_all(&pkg_b).expect("mkdir pkg_b");
+        std::fs::create_dir_all(&plugin_dir).expect("mkdir plugin_dir");
+        let file_a = pkg_a.join("a.rs");
+        std::fs::write(&file_a, "fn a() {}\n").expect("write a.rs");
+
+        // 1. String `verify` without `verifyCwd` returns edit paths and infers workspace cwd.
+        let omitted = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": "cargo test"
+        });
+        let omitted_map = omitted.as_object().expect("obj");
+        assert_eq!(
+            extract_apply_edits_abs_targets(omitted_map),
+            Some(vec![file_a.clone()])
+        );
+        let inferred = resolve_tool_cwd(
+            omitted_map,
+            None,
+            &plugin_dir,
+            Some(&plugin_dir),
+            extract_apply_edits_abs_targets,
+        )
+        .expect("omitted verifyCwd must infer cwd from edits");
+        assert_eq!(inferred, pkg_a);
+
+        // 2. String `verify` with explicit `verifyCwd: null` also returns edit paths.
+        let null_cwd = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": "cargo test",
+            "verifyCwd": null
+        });
+        assert_eq!(
+            extract_apply_edits_abs_targets(null_cwd.as_object().expect("obj")),
+            Some(vec![file_a.clone()])
+        );
+
+        // 3. Object `verify: {"command": "..."}` omitting `cwd` (or `cwd: null`) returns edit paths.
+        let obj_omitted = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": { "command": "cargo test" }
+        });
+        assert_eq!(
+            extract_apply_edits_abs_targets(obj_omitted.as_object().expect("obj")),
+            Some(vec![file_a.clone()])
+        );
+        let obj_null = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": { "command": "cargo test", "cwd": null },
+            "verifyCwd": null
+        });
+        assert_eq!(
+            extract_apply_edits_abs_targets(obj_null.as_object().expect("obj")),
+            Some(vec![file_a.clone()])
+        );
+
+        // 4. Relative `verifyCwd` (string or object `verify.cwd`) still returns `None`.
+        let rel_top = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": "cargo test",
+            "verifyCwd": "sub"
+        });
+        assert_eq!(
+            extract_apply_edits_abs_targets(rel_top.as_object().expect("obj")),
+            None
+        );
+        let rel_obj = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": { "command": "cargo test", "cwd": "sub" }
+        });
+        assert_eq!(
+            extract_apply_edits_abs_targets(rel_obj.as_object().expect("obj")),
+            None
+        );
+
+        // 5. Explicit absolute `verifyCwd` (and object `verify.cwd`) is included in targets.
+        let abs_top = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": "cargo test",
+            "verifyCwd": pkg_b
+        });
+        let abs_top_map = abs_top.as_object().expect("obj");
+        assert_eq!(
+            extract_apply_edits_abs_targets(abs_top_map),
+            Some(vec![file_a.clone(), pkg_b.clone()])
+        );
+        let inferred_both = resolve_tool_cwd(
+            abs_top_map,
+            None,
+            &plugin_dir,
+            Some(&plugin_dir),
+            extract_apply_edits_abs_targets,
+        )
+        .expect("absolute verifyCwd should infer common ancestor");
+        assert_eq!(inferred_both, base);
+
+        let abs_obj = json!({
+            "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
+            "verify": { "command": "cargo test", "cwd": pkg_b }
+        });
+        assert_eq!(
+            extract_apply_edits_abs_targets(abs_obj.as_object().expect("obj")),
+            Some(vec![file_a, pkg_b])
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

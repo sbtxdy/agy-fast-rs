@@ -548,7 +548,6 @@ function checkMarkdownLinksAndSpecs(members) {
 
   // Build crate function index for spec anchor checks (including generic functions).
   const crateFns = new Map();
-  const allFns = new Set();
   for (const member of members) {
     const crateName = path.basename(member);
     const fnSet = new Set();
@@ -556,7 +555,6 @@ function checkMarkdownLinksAndSpecs(members) {
       const txt = readUtf8(rs);
       for (const m of txt.matchAll(/\bfn\s+([a-zA-Z0-9_]+)\s*(?:<|\()/g)) {
         fnSet.add(m[1]);
-        allFns.add(m[1]);
       }
     }
     crateFns.set(crateName, fnSet);
@@ -565,6 +563,7 @@ function checkMarkdownLinksAndSpecs(members) {
 
   const knownNonTestPaths = new Set([
     "tokio::spawn",
+    "tokio::time::timeout",
     "std::process::exit",
     "std::env::temp_dir",
     "gix_odb::Store",
@@ -594,12 +593,28 @@ function checkMarkdownLinksAndSpecs(members) {
       const leaf = parts[parts.length - 1];
       if (/^[A-Z]/.test(leaf)) continue;
       const head = parts[0];
-      const exists = crateFns.has(head) ? crateFns.get(head).has(leaf) : allFns.has(leaf);
-      if (!exists) {
+      if (crateFns.has(head)) {
+        if (!crateFns.get(head).has(leaf)) {
+          addError(
+            "DANGLING_SPEC_ANCHOR",
+            `${rel} references missing symbol \`${anchor}\` in crate ${head}`,
+            `Point ${rel} to a real test function name in crate ${head} or mark it explicitly as [待补测试].`
+          );
+        }
+      } else if (rel.startsWith("specs/shell/")) {
+        const shellFns = crateFns.get("agyrs-shell");
+        if (!shellFns || !shellFns.has(leaf)) {
+          addError(
+            "DANGLING_SPEC_ANCHOR",
+            `${rel} references missing symbol \`${anchor}\` in implicit crate agyrs-shell`,
+            `If \`${anchor}\` lives in another crate (e.g. agyrs_win32 or agyrs_app), add an explicit crate prefix; otherwise point ${rel} to a real function in agyrs-shell.`
+          );
+        }
+      } else {
         addError(
-          "DANGLING_SPEC_ANCHOR",
-          `${rel} references missing symbol \`${anchor}\``,
-          `Point ${rel} to a real test function name or mark it explicitly as [待补测试].`
+          "UNQUALIFIED_SPEC_ANCHOR",
+          `${rel} references \`${anchor}\` without an explicit workspace crate prefix`,
+          `Prefix \`${anchor}\` with its workspace crate name (e.g. agyrs-mcp::...) or register external non-test paths in scripts/check-hygiene.mjs.`
         );
       }
     }

@@ -1568,3 +1568,142 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
         "discovery file must be cleaned up on host exit"
     );
 }
+
+#[test]
+fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
+    let ws = TempDirGuard::new("json-max-chars");
+    let root = ws.path();
+    run_git_sync(root, &["init"]);
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::write(
+        root.join("src/impact.rs"),
+        "pub fn seed_fn() -> i32 { 0 }\n",
+    )
+    .expect("write seed impact.rs");
+    run_git_sync(root, &["add", "."]);
+    run_git_sync(root, &["commit", "-m", "init"]);
+
+    // 1. Seed large Rust file for `outline` and `search`.
+    let mut big_symbols = String::new();
+    for i in 0..400 {
+        big_symbols.push_str(&format!(
+            "pub fn generated_budget_symbol_{i:03}(value: i32) -> i32 {{ value + {i} }}\n"
+        ));
+    }
+    std::fs::write(root.join("src/big_symbols.rs"), big_symbols).expect("write big_symbols.rs");
+
+    // 2. Expand `src/impact.rs` with 350 newly added functions for `diff-impact`.
+    let mut big_impact = String::from("pub fn seed_fn() -> i32 { 0 }\n");
+    for i in 0..350 {
+        big_impact.push_str(&format!(
+            "pub fn added_diff_impact_budget_fn_{i:03}(input_val: i32) -> i32 {{ input_val + {i} }}\n"
+        ));
+    }
+    std::fs::write(root.join("src/impact.rs"), big_impact).expect("write big impact.rs");
+
+    // 3. Seed 350 TypeScript modules imported by `src/entry.ts` for `dep-graph`.
+    let mut entry_ts = String::new();
+    for i in 0..350 {
+        let mod_name = format!("dep_graph_budget_module_{i:03}");
+        std::fs::write(
+            root.join(format!("src/{mod_name}.ts")),
+            format!("export const v = {i};\n"),
+        )
+        .expect("write ts module");
+        entry_ts.push_str(&format!(
+            "import {{ v as v_{i:03} }} from './{mod_name}';\n"
+        ));
+    }
+    entry_ts.push_str("export const total = v_000;\n");
+    std::fs::write(root.join("src/entry.ts"), entry_ts).expect("write entry.ts");
+
+    let cases: [(&str, String); 4] = [
+        (
+            "search",
+            json!({
+                "queries": [{
+                    "type": "text",
+                    "pattern": "generated_budget_symbol_",
+                    "path": "src/big_symbols.rs",
+                    "maxResults": 200
+                }],
+                "maxChars": 20000
+            })
+            .to_string(),
+        ),
+        (
+            "outline",
+            json!({
+                "paths": ["src/big_symbols.rs"],
+                "maxChars": 20000
+            })
+            .to_string(),
+        ),
+        (
+            "diff-impact",
+            json!({
+                "base": "HEAD",
+                "paths": ["src/impact.rs"],
+                "withCallers": false,
+                "maxChars": 20000
+            })
+            .to_string(),
+        ),
+        (
+            "dep-graph",
+            json!({
+                "paths": ["src/entry.ts"],
+                "direction": "deps",
+                "detectCycles": false,
+                "maxChars": 20000
+            })
+            .to_string(),
+        ),
+    ];
+
+    for (subcmd, payload) in &cases {
+        let raised = run_bin_with_env(
+            &[subcmd, "--json-stdin", "--no-ipc"],
+            Some(root),
+            Some(payload.as_bytes()),
+            &[],
+            &["AGYRS_MAX_INLINE_BYTES"],
+        );
+        assert_eq!(
+            raised.status.code(),
+            Some(0),
+            "{subcmd} raised stderr: {}",
+            stderr_str(&raised)
+        );
+        let raised_out = stdout_str(&raised);
+        let raised_len = raised_out.trim_end_matches(['\r', '\n']).len();
+        assert!(
+            raised_len > 11_000,
+            "{subcmd} JSON maxChars=20000 should exceed default 9800B cap (got {raised_len}B)"
+        );
+        assert!(
+            raised_len <= 20_000,
+            "{subcmd} JSON maxChars=20000 must stay within 20000B budget (got {raised_len}B)"
+        );
+
+        let capped = run_bin_with_env(
+            &[subcmd, "--json-stdin", "--no-ipc", "--max-bytes", "9800"],
+            Some(root),
+            Some(payload.as_bytes()),
+            &[],
+            &["AGYRS_MAX_INLINE_BYTES"],
+        );
+        assert_eq!(
+            capped.status.code(),
+            Some(0),
+            "{subcmd} capped stderr: {}",
+            stderr_str(&capped)
+        );
+        let capped_out = stdout_str(&capped);
+        let capped_len = capped_out.trim_end_matches(['\r', '\n']).len();
+        assert!(
+            capped_len <= 9_800,
+            "{subcmd} explicit --max-bytes 9800 must cap output (got {capped_len}B)"
+        );
+    }
+}

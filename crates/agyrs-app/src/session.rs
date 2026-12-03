@@ -99,6 +99,14 @@ impl UnifiedSession {
             .filter(|root| root.configured || root.fallback_reason.is_none())
             .map(|root| root.path)
     }
+
+    fn has_code(&self) -> bool {
+        !self.registry.code_names().is_empty()
+    }
+
+    fn has_shell(&self) -> bool {
+        !self.registry.shell_filter().enabled_tools().is_empty()
+    }
 }
 
 impl McpHandler for UnifiedSession {
@@ -131,10 +139,10 @@ impl McpHandler for UnifiedSession {
         Some(&self.tools_json)
     }
     fn instructions(&self) -> Cow<'_, str> {
-        if self.registry.code_names().is_empty() {
+        if !self.has_code() {
             return self.shell.instructions();
         }
-        if self.registry.shell_filter().enabled_tools().is_empty() {
+        if !self.has_shell() {
             return Cow::Borrowed(
                 "Inspect and edit source in the current workspace. Use the listed tools and embedded guides.",
             );
@@ -146,25 +154,39 @@ impl McpHandler for UnifiedSession {
     }
 
     fn list_prompts(&self) -> Value {
-        self.shell.list_prompts()
+        if self.has_shell() {
+            self.shell.list_prompts()
+        } else {
+            json!({ "prompts": [] })
+        }
     }
     fn get_prompt(&self, name: &str) -> Result<Value, RpcError> {
+        if !self.has_shell() {
+            return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
+        }
         self.shell.get_prompt(name)
     }
 
     fn list_resources(&self) -> Value {
-        let mut result = resources::list_resources_result();
-        let shell = self.shell.list_resources();
-        if let (Some(items), Some(extra)) = (
-            result["resources"].as_array_mut(),
-            shell["resources"].as_array(),
-        ) {
-            items.extend(extra.iter().cloned());
+        let mut items = Vec::new();
+        if self.has_code()
+            && let Some(code_items) = resources::list_resources_result()["resources"].as_array()
+        {
+            items.extend(code_items.iter().cloned());
         }
-        result
+        if self.has_shell()
+            && let Some(shell_items) = self.shell.list_resources()["resources"].as_array()
+        {
+            items.extend(shell_items.iter().cloned());
+        }
+        json!({ "resources": items })
     }
     fn list_resource_templates(&self) -> Value {
-        self.shell.list_resource_templates()
+        if self.has_shell() {
+            self.shell.list_resource_templates()
+        } else {
+            json!({ "resourceTemplates": [] })
+        }
     }
     fn read_resource_async<'a>(
         &'a self,
@@ -173,7 +195,17 @@ impl McpHandler for UnifiedSession {
     ) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send + 'a>> {
         Box::pin(async move {
             if uri.starts_with("agyrs-shell://") || uri == "skill://agyrs-shell/SKILL.md" {
+                if !self.has_shell() {
+                    return Err(RpcError::resource_not_found(format!(
+                        "Resource not found: {uri}"
+                    )));
+                }
                 return self.shell.read_resource(uri);
+            }
+            if !self.has_code() {
+                return Err(RpcError::resource_not_found(format!(
+                    "Resource not found: {uri}"
+                )));
             }
             let root = if resources::is_snapshot_uri(uri) {
                 self.workspace_for(&ctx, true).await
@@ -243,7 +275,7 @@ impl McpHandler for UnifiedSession {
 pub async fn serve(registry: Registry, workspace: Option<PathBuf>, ipc: bool) -> io::Result<()> {
     let (peer, driver) = create_peer();
     let session = Arc::new(UnifiedSession::new(peer.clone(), registry, workspace));
-    let listener = if ipc {
+    let listener = if ipc && session.has_code() {
         let options = IpcServerOptions {
             plugin_root: session.plugin_root.clone(),
             ..Default::default()
@@ -298,4 +330,142 @@ pub async fn serve(registry: Registry, workspace: Option<PathBuf>, ipc: bool) ->
     }
     signal_task.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Profile;
+    use agyrs_shell::mcp::JSONRPC_RESOURCE_NOT_FOUND;
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    fn test_session(profile: Profile) -> (UnifiedSession, RequestContext) {
+        let (peer, _driver) = create_peer();
+        let registry = Registry::select(profile, None, None, false).expect("valid profile");
+        let session = UnifiedSession::new(peer.clone(), registry, Some(std::env::temp_dir()));
+        let ctx = RequestContext {
+            cancel: CancellationToken::new(),
+            progress_token: None,
+            peer,
+            modern_2026: true,
+            entered_at: Instant::now(),
+        };
+        (session, ctx)
+    }
+
+    fn resource_uris(val: &Value) -> Vec<&str> {
+        val["resources"]
+            .as_array()
+            .expect("resources array")
+            .iter()
+            .filter_map(|item| item["uri"].as_str())
+            .collect()
+    }
+
+    fn prompt_names(val: &Value) -> Vec<&str> {
+        val["prompts"]
+            .as_array()
+            .expect("prompts array")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect()
+    }
+
+    fn template_uris(val: &Value) -> Vec<&str> {
+        val["resourceTemplates"]
+            .as_array()
+            .expect("resourceTemplates array")
+            .iter()
+            .filter_map(|item| item["uriTemplate"].as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unified_session_scopes_prompts_and_resources_by_profile() {
+        let (all, all_ctx) = test_session(Profile::All);
+        assert!(prompt_names(&all.list_prompts()).contains(&"agyrs-shell-guide"));
+        assert!(all.get_prompt("agyrs-shell-guide").is_ok());
+        let all_res = all.list_resources();
+        let all_uris = resource_uris(&all_res);
+        assert!(all_uris.contains(&"agyrs://snapshot"));
+        assert!(all_uris.contains(&"skill://agyrs-recon/SKILL.md"));
+        assert!(all_uris.contains(&"skill://agyrs-atomic-refactor/SKILL.md"));
+        assert!(all_uris.contains(&"skill://agyrs-cli/SKILL.md"));
+        assert!(all_uris.contains(&"skill://agyrs-shell/SKILL.md"));
+        assert!(template_uris(&all.list_resource_templates()).contains(&"agyrs-shell://logs/{id}"));
+        assert!(
+            all.read_resource_async("skill://agyrs-shell/SKILL.md", all_ctx.clone())
+                .await
+                .is_ok()
+        );
+        assert!(
+            all.read_resource_async("skill://agyrs-recon/SKILL.md", all_ctx)
+                .await
+                .is_ok()
+        );
+        all.shell.close().await;
+
+        let (code, code_ctx) = test_session(Profile::Code);
+        assert!(prompt_names(&code.list_prompts()).is_empty());
+        let prompt_err = code
+            .get_prompt("agyrs-shell-guide")
+            .expect_err("Profile::Code must reject shell prompt");
+        assert_eq!(prompt_err.code, -32602);
+        let code_res = code.list_resources();
+        let code_uris = resource_uris(&code_res);
+        assert!(code_uris.contains(&"agyrs://snapshot"));
+        assert!(code_uris.contains(&"skill://agyrs-recon/SKILL.md"));
+        assert!(code_uris.contains(&"skill://agyrs-atomic-refactor/SKILL.md"));
+        assert!(code_uris.contains(&"skill://agyrs-cli/SKILL.md"));
+        assert!(!code_uris.contains(&"skill://agyrs-shell/SKILL.md"));
+        assert!(template_uris(&code.list_resource_templates()).is_empty());
+        let shell_skill_err = code
+            .read_resource_async("skill://agyrs-shell/SKILL.md", code_ctx.clone())
+            .await
+            .expect_err("Profile::Code must reject shell skill resource");
+        assert_eq!(shell_skill_err.code, JSONRPC_RESOURCE_NOT_FOUND);
+        let shell_log_err = code
+            .read_resource_async("agyrs-shell://logs/log-1", code_ctx.clone())
+            .await
+            .expect_err("Profile::Code must reject shell log resource");
+        assert_eq!(shell_log_err.code, JSONRPC_RESOURCE_NOT_FOUND);
+        assert!(
+            code.read_resource_async("skill://agyrs-recon/SKILL.md", code_ctx)
+                .await
+                .is_ok()
+        );
+        code.shell.close().await;
+
+        let (shell, shell_ctx) = test_session(Profile::Shell);
+        assert!(prompt_names(&shell.list_prompts()).contains(&"agyrs-shell-guide"));
+        assert!(shell.get_prompt("agyrs-shell-guide").is_ok());
+        let shell_res = shell.list_resources();
+        let shell_uris = resource_uris(&shell_res);
+        assert!(shell_uris.contains(&"skill://agyrs-shell/SKILL.md"));
+        assert!(!shell_uris.contains(&"agyrs://snapshot"));
+        assert!(!shell_uris.contains(&"skill://agyrs-recon/SKILL.md"));
+        assert!(!shell_uris.contains(&"skill://agyrs-atomic-refactor/SKILL.md"));
+        assert!(!shell_uris.contains(&"skill://agyrs-cli/SKILL.md"));
+        assert!(
+            template_uris(&shell.list_resource_templates()).contains(&"agyrs-shell://logs/{id}")
+        );
+        let snap_err = shell
+            .read_resource_async("agyrs://snapshot", shell_ctx.clone())
+            .await
+            .expect_err("Profile::Shell must reject snapshot resource");
+        assert_eq!(snap_err.code, JSONRPC_RESOURCE_NOT_FOUND);
+        let code_skill_err = shell
+            .read_resource_async("skill://agyrs-recon/SKILL.md", shell_ctx.clone())
+            .await
+            .expect_err("Profile::Shell must reject code skill resource");
+        assert_eq!(code_skill_err.code, JSONRPC_RESOURCE_NOT_FOUND);
+        assert!(
+            shell
+                .read_resource_async("skill://agyrs-shell/SKILL.md", shell_ctx)
+                .await
+                .is_ok()
+        );
+        shell.shell.close().await;
+    }
 }

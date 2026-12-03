@@ -167,7 +167,9 @@ function collectSourceManagedFiles(repoRoot, mode) {
   const ruleSrc =
     mode === "unified"
       ? path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md")
-      : path.join(repoRoot, "plugin", "rules", "AGENTS.unix.md");
+      : process.platform === "win32"
+        ? path.join(repoRoot, "plugin", "rules", "AGENTS.windows-code.md")
+        : path.join(repoRoot, "plugin", "rules", "AGENTS.unix.md");
   addFile("rules/AGENTS.md", ruleSrc);
 
   const assetsDir = path.join(repoRoot, "plugin", "assets");

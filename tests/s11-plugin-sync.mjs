@@ -273,8 +273,10 @@ export async function s11PluginPackagingAndSync({
 
   const targetRulesPath = path.join(pluginDir, "rules", "AGENTS.md");
   const rulesManifestPath = path.join(pluginDir, ".rules-sha256");
-  const unixRuleRaw = fs.readFileSync(
-    path.join(repoRoot, "plugin", "rules", "AGENTS.unix.md"),
+  const codeOnlyRuleFile =
+    process.platform === "win32" ? "AGENTS.windows-code.md" : "AGENTS.unix.md";
+  const codeOnlyRuleRaw = fs.readFileSync(
+    path.join(repoRoot, "plugin", "rules", codeOnlyRuleFile),
     "utf8",
   );
 
@@ -331,8 +333,8 @@ export async function s11PluginPackagingAndSync({
     assert.ok(fs.existsSync(targetRulesPath), "Missing rules/AGENTS.md");
     assert.equal(
       fs.readFileSync(targetRulesPath, "utf8"),
-      unixRuleRaw,
-      "Code-only install should install plugin/rules/AGENTS.unix.md",
+      codeOnlyRuleRaw,
+      `Code-only install should install plugin/rules/${codeOnlyRuleFile}`,
     );
     assert.ok(fs.existsSync(rulesManifestPath), "Missing .rules-sha256 manifest in plugin root");
     assert.equal(
@@ -355,6 +357,15 @@ export async function s11PluginPackagingAndSync({
     assert.ok(!mcpRaw.includes("__AGYRS_BIN__"), "Unrendered __AGYRS_BIN__ placeholder");
     assert.equal(mcpJson.mcpServers[serviceName].command, targetBin);
     assert.equal(mcpJson.mcpServers.shell, undefined);
+    if (process.platform === "win32") {
+      const codeOnlyEnv = mcpJson.mcpServers[serviceName].env || {};
+      assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "9800");
+      assert.deepEqual(
+        Object.keys(codeOnlyEnv).filter((k) => k.startsWith("AGYRS_SHELL_")),
+        [],
+        `Windows -SkipShell mcp_config.json must not contain AGYRS_SHELL_* env vars: ${JSON.stringify(codeOnlyEnv)}`,
+      );
+    }
 
     const { raw: hooksRaw, parsed: hooksJson } = readJsonNoBom(hooksConfigPath);
     assert.ok(!hooksRaw.includes("__AGYRS_BIN_CMD__"), "Unrendered __AGYRS_BIN_CMD__ placeholder");
@@ -475,7 +486,7 @@ export async function s11PluginPackagingAndSync({
     );
     assert.equal(
       fs.readFileSync(targetRulesPath, "utf8"),
-      unixRuleRaw,
+      codeOnlyRuleRaw,
       "force-rules must restore rules/AGENTS.md to the repository default",
     );
 
@@ -690,7 +701,9 @@ export async function s11PluginPackagingAndSync({
         assert.equal(new Set(enabled).size, 12);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
+        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "9800");
         assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
+        assert.equal(server.env.AGYRS_SHELL_STRUCTURED_CONTENT, "0");
         assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
         assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
 
@@ -860,6 +873,65 @@ export async function s11PluginPackagingAndSync({
         assert.equal(
           resyncedRo.mcpServers.agyrs.args[resyncedRo.mcpServers.agyrs.args.indexOf("--tools") + 1].includes("exec"),
           false,
+        );
+
+        // Preserved older unified mcp_config.json (missing --ipc and using legacy 4096 preview bytes)
+        // must remain untouched on disk without -ForceTemplates while emitting a non-destructive NOTICE.
+        const staleUnifiedRaw =
+          JSON.stringify(
+            {
+              mcpServers: {
+                agyrs: {
+                  command: unifiedCodeBin,
+                  args: [
+                    "--profile",
+                    "all",
+                    "--tools",
+                    "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+                    "--eager-tools",
+                    "batch_search,apply_edits,exec",
+                  ],
+                  env: {
+                    AGYRS_MAX_INLINE_BYTES: "9800",
+                    AGYRS_SHELL_COMPACT_DEFAULT: "1",
+                    AGYRS_SHELL_STRUCTURED_CONTENT: "0",
+                    AGYRS_SHELL_REQUIRE_CWD: "1",
+                    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "4096",
+                  },
+                  tools: {
+                    batch_search: { eager: true },
+                    apply_edits: { eager: true },
+                    exec: { eager: true },
+                  },
+                },
+              },
+            },
+            null,
+            2,
+          ) + "\n";
+        fs.writeFileSync(unifiedMcpPath, staleUnifiedRaw, "utf8");
+        const staleNoticeOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(
+          fs.readFileSync(unifiedMcpPath, "utf8"),
+          staleUnifiedRaw,
+          "Preserved legacy unified mcp_config.json must not be overwritten without -ForceTemplates",
+        );
+        assert.ok(
+          staleNoticeOut.includes("NOTICE:") &&
+            staleNoticeOut.includes("--ipc") &&
+            staleNoticeOut.includes("4096") &&
+            staleNoticeOut.includes("9216") &&
+            staleNoticeOut.includes("-ForceTemplates"),
+          `Expected non-destructive upgrade NOTICE for missing --ipc and 4096 preview bytes, got:\n${staleNoticeOut}`,
+        );
+
+        // Up-to-date unified mcp_config.json must not emit the upgrade NOTICE.
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, forceTemplates: true });
+        const freshResyncOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(
+          freshResyncOut.includes("NOTICE:"),
+          false,
+          `Up-to-date unified mcp_config.json should not emit upgrade NOTICE, got:\n${freshResyncOut}`,
         );
 
         windowsUnifiedTested = true;

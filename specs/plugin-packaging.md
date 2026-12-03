@@ -9,7 +9,7 @@
 ## 2. 可量化达标标准（Success Metrics）
 
 - **三方版本号 100% 对齐**：`Cargo.toml`（`[workspace.package].version`）、`plugin/plugin.json`（`version`）以及发布时的 Git Tag（`v<version>`）必须完全一致，不一致直接阻断同步与发版。
-- **规则与技能轻量预算**：根目录 `AGENTS.md`、`plugin/rules/AGENTS.unix.md`、`plugin/rules/AGENTS.windows.md` 与 4 份 `skills/agyrs-*/SKILL.md` 单文件均须远低于 Antigravity 的 `24,000 B` 规则截断上限且为 UTF-8 无 BOM。
+- **规则与技能轻量预算**：根目录 `AGENTS.md`、`plugin/rules/AGENTS.unix.md`、`plugin/rules/AGENTS.windows.md`、`plugin/rules/AGENTS.windows-code.md` 与 4 份 `skills/agyrs-*/SKILL.md` 单文件均须远低于 Antigravity 的 `24,000 B` 规则截断上限且为 UTF-8 无 BOM。
 - **Windows 交付形态**：标签发布生成 Windows x86_64 ZIP 和 SHA-256 校验文件。插件有一个 `bin/agyrs.exe` 和一个 `mcpServers.agyrs` 注册项，默认 12 个工具、3 个 eager。Linux 与 macOS 的代码引擎继续从源码构建与安装。
 
 ## 3. 使用场景（User Stories）
@@ -25,9 +25,9 @@
 - **Windows 单二进制安装与迁移**
   - 默认安装目录为 `~/.gemini/config/plugins/agyrs`。源码安装构建 `agyrs-app`。发行目录自动采用同级 `agyrs.exe`。`-BinaryPath` 可以指定产物，复制前核验其版本与所选工具。支持 `-SkipChecks`、`-DryRun`、相对安装目录及带空格、方括号、美元符号的路径。
   - 迁移合并旧 `code` 和 `shell` 条目，保留第三方注册、工具过滤、附加参数、用户环境及工具元数据。`AGYRS_BASH` 为首选变量，旧 `AGYRS_SHELL_BASH` 作为兼容别名。旧服务显式指定不同工作区时，在替换前报告冲突。
-  - 默认 eager 为 `batch_search`、`apply_edits`、`exec`。四个诊断默认走 CLI，也可通过 `-ShellTools` 开启。显式 `-ShellEagerTools`、`-ShellBashPath` 或 `-SkipShell` 可以更新已有配置。
+  - 默认 eager 为 `batch_search`、`apply_edits`、`exec`。四个诊断默认走 CLI，也可通过 `-ShellTools` 开启。显式 `-ShellEagerTools`、`-ShellBashPath` 或 `-SkipShell` 可以更新已有配置。Windows `-SkipShell`（`code` profile）安装专用路由规则 `plugin/rules/AGENTS.windows-code.md` 至 `rules/AGENTS.md`（不引导受限 profile 下禁用的内联或 CLI `verify`），并在合并模板环境时跳过 `AGYRS_SHELL_*` 变量以避免污染 code-only 配置（`verify-install.mjs --check-source` 在 Windows `code-only` 模式下同步对账 `AGENTS.windows-code.md`）。
   - 热替换通过在目标目录改名保留旧映像，复制失败恢复原程序。配置采用同目录临时文件原子替换，配置更新失败恢复原程序。迁移后移除旧 `agyrs-shell.exe`；占用中的旧映像暂存为 `*.old.*`，下次同步或 Windows `agyrs mcp` 启动时静默 best-effort 清理已解锁残留（挂钩测试 `agyrs-app::windows::tests::startup_cleanup_removes_only_unlocked_old_agyrs_binaries`）。
-  - 插件默认配置模板（`plugin/mcp_config.template.json` 与 `plugin/mcp_config.unix.template.json`）默认启用 `--ipc`（由 `sync-plugin.ps1` 在全新安装及 `-ForceTemplates` 时继承，不覆盖用户既有定制配置）。
+  - 插件默认配置模板（`plugin/mcp_config.template.json` 与 `plugin/mcp_config.unix.template.json`）默认启用 `--ipc`；其中 `plugin/mcp_config.template.json` 完整收口 5 项默认预算环境变量（`AGYRS_MAX_INLINE_BYTES` 与 4 项 `AGYRS_SHELL_*`），由 `sync-plugin.ps1` 在全新安装及 `-ForceTemplates` 时继承。升级保留既有统一 `mcp_config.json`（未传 `-ForceTemplates`）时，若缺失 `--ipc` 或启用终端但 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` 缺失/仍为旧默认值 `4096`，输出醒目非破坏性 `NOTICE` 升级提示且绝不覆写磁盘配置。
   - 原地同步技能与资源，保留自定义规则与 hooks。内容清单记录版本、构建指纹、单二进制字节 SHA-256 和 LF 归一化的托管文件指纹。已安装产物需通过 `--version`、`--build-info` 和 `snapshot`。
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，覆盖旧配置迁移、受限工具名单、代码 profile、路径转义、锁定映像热替换、内容指纹与失败恢复）。
 - **macOS / Linux 原子安装与同步（`scripts/install-plugin.sh`）**：
@@ -38,8 +38,8 @@
   - 独立零依赖校验已装插件目录（`--plugin-dir`、`--mode auto|unified|code-only`、`--check-source`、`--strict-source`、`--json`）：核对 `.install-manifest.json` 与磁盘 LF 归一化 `managed_files`/`bundle_sha256`、核对二进制字节 SHA-256 并实跑 `--version`/`--build-info` ，并以安装参数检查 MCP 握手与 `tools/list`、放行 `rules_customized: true` 用户规则并预警残留 `.old.*` 锁文件；`--check-source` 同步对账仓库源码树与本地 Release 产物漂移。
   - 挂钩测试：`node tests/run-blackbox-stress.mjs`（`S11`，`tests/s11-plugin-sync.mjs`）
 - **配置模板、工具名单、出口可达性与配套规则防漂移**：
-  - Windows 模板 `plugin/mcp_config.template.json` 的公开工具与 `agyrs-app` 注册表一致。Unix 使用 `plugin/mcp_config.unix.template.json`；快照钩子命令为 `__AGYRS_BIN_CMD__ session-start`。
-  - 根规则与技能保留 24,000 B 上限。Windows 路由对接统一插件服务 `mcpServers.agyrs`（Antigravity 运行时按 `<plugin>_<server>` 展开为 `agyrs_agyrs`），诊断 CLI 为 `agyrs file-locks`、`agyrs port-listeners` 等。默认代码/终端单域 Schema 的既有约束仍通过自动测试。
+  - Windows 模板 `plugin/mcp_config.template.json` 的公开工具与 `agyrs-app` 注册表一致，且其 `env` 包含全部 5 项默认环境变量。Unix 使用 `plugin/mcp_config.unix.template.json`；快照钩子命令为 `__AGYRS_BIN_CMD__ session-start`。
+  - 根规则与技能保留 24,000 B 上限。Windows 统一路由对接 `mcpServers.agyrs`（Antigravity 运行时按 `<plugin>_<server>` 展开为 `agyrs_agyrs`），诊断 CLI 为 `agyrs file-locks`、`agyrs port-listeners` 等；Windows `-SkipShell` 专用规则 `plugin/rules/AGENTS.windows-code.md` 同样受 24,000 B / UTF-8 无 BOM 与禁用令牌校验。默认代码/终端单域 Schema 的既有约束仍通过自动测试。
   - Windows 配置挂钩测试：`agyrs-app::registry::tests::windows_plugin_template_matches_the_public_default_surface`。
   - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`
 

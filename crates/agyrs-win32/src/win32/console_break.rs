@@ -21,6 +21,12 @@ use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcessI
 /// Internal CLI sentinel argument handled at the top of `main.rs` via [`run_console_break_helper`].
 pub const CONSOLE_BREAK_HELPER_ARG: &str = "__win32-console-break";
 
+/// Helper exit code when arguments are malformed.
+const INVALID_ARGS_EXIT: i32 = 2;
+
+/// Helper exit code when no target process had an attachable console to receive `CTRL_BREAK_EVENT`.
+const NO_CONSOLE_ATTACHED_EXIT: i32 = 3;
+
 static BREAK_SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 
 unsafe extern "system" fn observe_break_handler(ctrl_type: u32) -> i32 {
@@ -56,10 +62,36 @@ fn parse_helper_args(args: &[String]) -> Option<(u64, Vec<u32>)> {
     Some((grace_ms, pids))
 }
 
+#[cfg(not(test))]
+fn configure_helper_command(cmd: &mut Command, grace_ms: u64, unique_pids: &[u32]) {
+    cmd.arg(CONSOLE_BREAK_HELPER_ARG)
+        .arg(grace_ms.to_string())
+        .args(unique_pids.iter().map(u32::to_string));
+}
+
+#[cfg(test)]
+fn configure_helper_command(cmd: &mut Command, grace_ms: u64, unique_pids: &[u32]) {
+    let pids_csv = unique_pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    cmd.arg("--exact")
+        .arg("win32::console_break::tests::console_break_helper_subprocess")
+        .arg("--nocapture")
+        .env("AGYRS_WIN32_TEST_BREAK_HELPER", "1")
+        .env("AGYRS_WIN32_TEST_BREAK_GRACE_MS", grace_ms.to_string())
+        .env("AGYRS_WIN32_TEST_BREAK_PIDS", pids_csv);
+}
+
 /// Spawns `current_exe()` in helper mode (`__win32-console-break`) with a hidden window and null stdio.
-pub(crate) fn send_ctrl_break_via_helper(target_pids: &[u32], grace_ms: u64) -> io::Result<()> {
+///
+/// Returns `Ok(true)` when at least one `CTRL_BREAK_EVENT` was sent, `Ok(false)` when no target
+/// process had an attachable console (or `grace_ms == 0` / no valid PIDs), and `Err(...)` if the
+/// helper failed to spawn, timed out, or exited unexpectedly.
+pub(crate) fn send_ctrl_break_via_helper(target_pids: &[u32], grace_ms: u64) -> io::Result<bool> {
     if grace_ms == 0 || target_pids.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut unique_pids = Vec::with_capacity(target_pids.len());
     for &pid in target_pids {
@@ -68,15 +100,13 @@ pub(crate) fn send_ctrl_break_via_helper(target_pids: &[u32], grace_ms: u64) -> 
         }
     }
     if unique_pids.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
-    cmd.arg(CONSOLE_BREAK_HELPER_ARG)
-        .arg(grace_ms.to_string())
-        .args(unique_pids.iter().map(u32::to_string))
-        .stdin(Stdio::null())
+    configure_helper_command(&mut cmd, grace_ms, &unique_pids);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
@@ -85,7 +115,8 @@ pub(crate) fn send_ctrl_break_via_helper(target_pids: &[u32], grace_ms: u64) -> 
     let deadline = Instant::now() + Duration::from_millis(grace_ms.saturating_add(500));
     loop {
         match child.try_wait()? {
-            Some(status) if status.success() => return Ok(()),
+            Some(status) if status.success() => return Ok(true),
+            Some(status) if status.code() == Some(NO_CONSOLE_ATTACHED_EXIT) => return Ok(false),
             Some(status) => {
                 return Err(io::Error::other(format!(
                     "console break helper exited with {status}"
@@ -132,15 +163,16 @@ fn console_process_list() -> Option<Vec<u32>> {
 /// Entrypoint invoked by `main.rs` when spawned with [`CONSOLE_BREAK_HELPER_ARG`].
 ///
 /// Expects `["__win32-console-break", "<grace_ms>", "<pid1>", ...]`.
-/// Returns `0` on completion and `2` on invalid arguments.
+/// Returns `0` when at least one `CTRL_BREAK_EVENT` was dispatched, `3` when no target had an
+/// attachable console, and `2` on invalid arguments.
 pub fn run_console_break_helper(args: &[String]) -> i32 {
     let Some((grace_ms, mut pending)) = parse_helper_args(args) else {
-        return 2;
+        return INVALID_ARGS_EXIT;
     };
 
     super::suppress_wer_dialogs();
     if grace_ms == 0 || pending.is_empty() {
-        return 0;
+        return NO_CONSOLE_ATTACHED_EXIT;
     }
 
     let (lock, cvar) = BREAK_SIGNAL.get_or_init(|| (Mutex::new(0u64), Condvar::new()));
@@ -148,6 +180,7 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
     let self_pid = unsafe { GetCurrentProcessId() };
     let start = Instant::now();
     let budget = Duration::from_millis(grace_ms);
+    let mut any_sent = false;
 
     while !pending.is_empty() && start.elapsed() < budget {
         let pid = pending.remove(0);
@@ -173,6 +206,7 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
         // SAFETY: `CTRL_BREAK_EVENT` targets process group 0 on the attached child console.
         let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) };
         if sent != 0 {
+            any_sent = true;
             if let Some(members) = members {
                 pending.retain(|p| !members.contains(p));
             }
@@ -199,7 +233,11 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
     unsafe {
         FreeConsole();
     }
-    0
+    if any_sent {
+        0
+    } else {
+        NO_CONSOLE_ATTACHED_EXIT
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +288,27 @@ mod tests {
             ]),
             None
         );
-        assert_eq!(run_console_break_helper(&[]), 2);
+        assert_eq!(run_console_break_helper(&[]), INVALID_ARGS_EXIT);
+        assert_eq!(
+            run_console_break_helper(&[CONSOLE_BREAK_HELPER_ARG.to_string(), "0".to_string()]),
+            NO_CONSOLE_ATTACHED_EXIT
+        );
+    }
+
+    #[test]
+    fn console_break_helper_subprocess() {
+        if std::env::var_os("AGYRS_WIN32_TEST_BREAK_HELPER").is_none() {
+            return;
+        }
+        let grace_ms = std::env::var("AGYRS_WIN32_TEST_BREAK_GRACE_MS").unwrap_or_default();
+        let mut args = vec![CONSOLE_BREAK_HELPER_ARG.to_string(), grace_ms];
+        if let Ok(pids) = std::env::var("AGYRS_WIN32_TEST_BREAK_PIDS") {
+            args.extend(
+                pids.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        std::process::exit(run_console_break_helper(&args));
     }
 }

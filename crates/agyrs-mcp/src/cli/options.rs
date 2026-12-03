@@ -89,6 +89,18 @@ impl CommonCliFlags {
         }
     }
 
+    pub(crate) fn raise_default_max_bytes_for_json_max_chars(
+        &mut self,
+        payload: &Map<String, Value>,
+    ) {
+        if self.max_chars.is_none()
+            && let Some(mc) = extract_json_positive_usize(payload.get("maxChars"))
+            && mc <= CLI_MAX_BYTES_CEILING
+        {
+            self.raise_default_max_bytes(mc);
+        }
+    }
+
     pub(crate) fn runtime_config(&self) -> ToolRuntimeConfig {
         let effective_max_bytes = if self.max_bytes_explicit {
             self.max_bytes
@@ -218,6 +230,26 @@ impl CommonCliFlags {
         let json_cwd = map.get("cwd").and_then(Value::as_str).map(str::to_string);
         Ok((map, json_cwd))
     }
+}
+
+fn extract_json_positive_usize(val: Option<&Value>) -> Option<usize> {
+    let Value::Number(n) = val? else {
+        return None;
+    };
+    if let Some(u) = n.as_u64()
+        && u >= 1
+    {
+        return usize::try_from(u).ok();
+    }
+    if let Some(f) = n.as_f64()
+        && f.is_finite()
+        && f >= 1.0
+        && f.fract() == 0.0
+        && f <= usize::MAX as f64
+    {
+        return Some(f as usize);
+    }
+    None
 }
 
 pub(crate) fn unknown_option_error(subcmd: &str, flag: &str) -> CliOutcome {
@@ -653,5 +685,53 @@ mod tests {
             idx2 += 1;
         }
         assert_eq!(explicit.runtime_config().inline_max_bytes, 12_000);
+    }
+
+    #[test]
+    fn json_max_chars_raises_default_max_bytes_unless_overridden() {
+        use serde_json::{Map, json};
+
+        let mut payload = Map::new();
+        payload.insert("maxChars".to_string(), json!(20_000));
+
+        let mut implicit = super::CommonCliFlags::new();
+        implicit.raise_default_max_bytes_for_json_max_chars(&payload);
+        assert_eq!(implicit.runtime_config().inline_max_bytes, 20_000);
+
+        let mut explicit_bytes = super::CommonCliFlags::new();
+        let bytes_args = vec_s(&["--max-bytes", "9800"]);
+        let mut idx = 0;
+        assert!(
+            explicit_bytes
+                .try_parse_flag("--max-bytes", None, &bytes_args, &mut idx, true, false)
+                .expect("parse max-bytes")
+        );
+        explicit_bytes.raise_default_max_bytes_for_json_max_chars(&payload);
+        assert_eq!(explicit_bytes.runtime_config().inline_max_bytes, 9_800);
+
+        let mut explicit_chars = super::CommonCliFlags::new();
+        let chars_args = vec_s(&["--max-chars", "12000"]);
+        let mut idx2 = 0;
+        assert!(
+            explicit_chars
+                .try_parse_flag("--max-chars", None, &chars_args, &mut idx2, true, false)
+                .expect("parse max-chars")
+        );
+        explicit_chars.raise_default_max_bytes_for_json_max_chars(&payload);
+        assert_eq!(explicit_chars.runtime_config().inline_max_bytes, 12_000);
+
+        for bad in [
+            json!(0),
+            json!(-10),
+            json!("20000"),
+            json!(super::CLI_MAX_BYTES_CEILING + 1),
+        ] {
+            let mut flags = super::CommonCliFlags::new();
+            let baseline = flags.runtime_config().inline_max_bytes;
+            let mut bad_payload = Map::new();
+            bad_payload.insert("maxChars".to_string(), bad);
+            flags.raise_default_max_bytes_for_json_max_chars(&bad_payload);
+            assert_eq!(flags.runtime_config().inline_max_bytes, baseline);
+        }
     }
 }

@@ -1,12 +1,16 @@
 //! MCP JSON-RPC 2.0 protocol dispatcher and `roots/list` coordinator.
 
 use agyrs_core::ToolOutput;
+use agyrs_core::args::{parse_maybe_json_array, parse_maybe_string_or_json_array};
 use agyrs_core::limits::MCP_CALL_BUDGET_SEC;
-use agyrs_core::paths::{file_uri_to_path, should_request_roots_for_args};
+use agyrs_core::paths::{
+    canonicalize_best_effort, file_uri_to_path, find_git_root, infer_common_existing_dir,
+    is_same_dir, normalize_abs_target, resolve_checked_path, should_request_roots_for_args,
+};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,19 +82,124 @@ struct RootsState {
     default_root: Option<PathBuf>,
 }
 
+const MAX_ACTIVE_ROOTS: usize = 32;
+
+fn extract_abs_targets_from_raw(raw: Option<&Value>) -> Option<Vec<PathBuf>> {
+    let items = parse_maybe_string_or_json_array(Some(raw?)).ok()?;
+    (!items.is_empty()).then(|| {
+        items
+            .iter()
+            .map(|v| normalize_abs_target(Some(v)))
+            .collect()
+    })?
+}
+
+pub(crate) fn extract_abs_targets_for_tool(
+    tool_name: &str,
+    args: &Map<String, Value>,
+) -> Option<Vec<PathBuf>> {
+    match tool_name {
+        "batch_search" => {
+            let items = parse_maybe_json_array(args.get("queries")).ok()?;
+            (!items.is_empty()).then(|| {
+                items
+                    .iter()
+                    .map(|v| normalize_abs_target(v.as_object()?.get("path")))
+                    .collect()
+            })?
+        }
+        "apply_edits" => {
+            let items = parse_maybe_json_array(args.get("edits")).ok()?;
+            if items.is_empty() {
+                return None;
+            }
+            let mut out = Vec::new();
+            for entry in &items {
+                let obj = entry.as_object()?;
+                out.push(normalize_abs_target(obj.get("path"))?);
+                if let Some(ren) = obj.get("renameTo")
+                    && !ren.is_null()
+                {
+                    out.push(normalize_abs_target(Some(ren))?);
+                }
+            }
+            if args.get("dryRun") != Some(&Value::Bool(true))
+                && let Some(verify) = args.get("verify")
+            {
+                let cwd_val = match verify {
+                    Value::String(s) if !s.trim().is_empty() => args.get("verifyCwd"),
+                    Value::String(_) | Value::Null => None,
+                    Value::Object(obj) => obj
+                        .get("cwd")
+                        .filter(|v| !v.is_null())
+                        .or_else(|| args.get("verifyCwd")),
+                    _ => return None,
+                };
+                if let Some(v) = cwd_val.filter(|v| {
+                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
+                }) {
+                    out.push(normalize_abs_target(Some(v))?);
+                }
+            }
+            Some(out)
+        }
+        "quick_outline" => extract_abs_targets_from_raw(
+            args.get("paths")
+                .or_else(|| args.get("outlines"))
+                .or_else(|| args.get("files")),
+        ),
+        "diff_impact" | "dep_graph" => extract_abs_targets_from_raw(args.get("paths")),
+        _ => None,
+    }
+}
+
+fn extract_candidate_root_for_tool(
+    tool_name: &str,
+    args: &Map<String, Value>,
+    default_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(trimmed) = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return normalize_abs_target(args.get("cwd"))
+            .or_else(|| default_root.and_then(|root| resolve_checked_path(trimmed, root).ok()));
+    }
+    if let Some(root) = default_root {
+        return Some(root.to_path_buf());
+    }
+    let targets = extract_abs_targets_for_tool(tool_name, args)?;
+    infer_common_existing_dir(&targets, None)
+}
+
+fn format_budget_label(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
 /// Code dispatch shared by stdio and authorized IPC clients, independent of transport or roots.
 pub struct CodeTools {
     tools: Vec<RegisteredTool>,
     call_budget: Duration,
     command_execution_allowed: bool,
+    active_roots: std::sync::Mutex<Vec<PathBuf>>,
+    active_roots_tx: watch::Sender<Vec<PathBuf>>,
 }
 
 impl CodeTools {
     pub fn new(tools: Vec<RegisteredTool>, command_execution_allowed: bool) -> Self {
+        let (active_roots_tx, _active_roots_rx) = watch::channel(Vec::new());
         Self {
             tools,
             call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
             command_execution_allowed,
+            active_roots: std::sync::Mutex::new(Vec::new()),
+            active_roots_tx,
         }
     }
 
@@ -102,7 +211,41 @@ impl CodeTools {
         self.command_execution_allowed
     }
 
-    async fn execute_registered_tool(
+    pub fn subscribe_active_roots(&self) -> watch::Receiver<Vec<PathBuf>> {
+        self.active_roots_tx.subscribe()
+    }
+
+    pub(crate) fn record_active_root(&self, path: PathBuf) {
+        let dir = if path.is_dir() {
+            path
+        } else if path.is_file()
+            && let Some(parent) = path.parent().filter(|p| p.is_dir())
+        {
+            parent.to_path_buf()
+        } else {
+            return;
+        };
+        let canon = canonicalize_best_effort(&find_git_root(&dir).unwrap_or(dir));
+        if !canon.is_dir() {
+            return;
+        }
+        let mut roots = self
+            .active_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if roots.iter().any(|existing| is_same_dir(existing, &canon)) {
+            return;
+        }
+        if roots.len() >= MAX_ACTIVE_ROOTS {
+            roots.remove(0);
+        }
+        roots.push(canon);
+        let snapshot = roots.clone();
+        drop(roots);
+        self.active_roots_tx.send_replace(snapshot);
+    }
+
+    async fn run_with_budget(
         &self,
         tool: &RegisteredTool,
         args: Map<String, Value>,
@@ -134,17 +277,11 @@ impl CodeTools {
                     cancel.cancel();
                     match timeout(MUTATING_ROLLBACK_GRACE, &mut future).await {
                         Ok(output) => output,
-                        Err(_) => {
-                            let budget_label = if base_budget.subsec_nanos() == 0 {
-                                format!("{}s", base_budget.as_secs())
-                            } else {
-                                format!("{}ms", base_budget.as_millis())
-                            };
-                            ToolOutput::err(format!(
-                                "Error: tool '{}' timed out after {budget_label} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]",
-                                tool.name
-                            ))
-                        }
+                        Err(_) => ToolOutput::err(format!(
+                            "Error: tool '{}' timed out after {} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]",
+                            tool.name,
+                            format_budget_label(base_budget),
+                        )),
                     }
                 }
             };
@@ -162,18 +299,32 @@ impl CodeTools {
         .await
         {
             Ok(out) => out,
-            Err(_) => {
-                let budget_label = if base_budget.subsec_nanos() == 0 {
-                    format!("{}s", base_budget.as_secs())
-                } else {
-                    format!("{}ms", base_budget.as_millis())
-                };
-                ToolOutput::err(format!(
-                    "Error: tool '{}' timed out after {budget_label} call budget.",
-                    tool.name
-                ))
-            }
+            Err(_) => ToolOutput::err(format!(
+                "Error: tool '{}' timed out after {} call budget.",
+                tool.name,
+                format_budget_label(base_budget),
+            )),
         }
+    }
+
+    async fn execute_registered_tool(
+        &self,
+        tool: &RegisteredTool,
+        args: Map<String, Value>,
+        default_root: Option<PathBuf>,
+        overrides: ToolCallOverrides,
+    ) -> ToolOutput {
+        let candidate_root =
+            extract_candidate_root_for_tool(&tool.name, &args, default_root.as_deref());
+        let output = self
+            .run_with_budget(tool, args, default_root, overrides)
+            .await;
+        if !output.is_error
+            && let Some(dir) = candidate_root
+        {
+            self.record_active_root(dir);
+        }
+        output
     }
 
     pub async fn call(

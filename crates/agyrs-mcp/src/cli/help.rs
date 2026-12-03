@@ -93,6 +93,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs search --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              In-process ripgrep text/regex/glob/read-only-git search. Supports 1..=20 parallel queries via JSON.\n\
+             For `-t git`, place options before <GIT_SUBCOMMAND> (or pass `--` to forward everything verbatim;\n\
+             trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
              \n\
              Options:\n\
                -t, --type <KIND>        text (default) | regex | glob | git\n\

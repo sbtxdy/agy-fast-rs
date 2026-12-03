@@ -7,6 +7,7 @@ mod exec_args;
 mod exec_cmd;
 mod schema_cmd;
 
+use crate::session::BuildOutputCompactor;
 use crate::shared::tools::ToolFilter;
 use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION, build_info_json};
 use audit_cmd::{AuditQueryArgs, run_audit_clean, run_audit_query};
@@ -20,6 +21,7 @@ use exec_cmd::run_exec;
 use schema_cmd::{SchemaArgs, run_schema};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const VERSION_STR: &str = PACKAGE_VERSION;
 
@@ -204,7 +206,17 @@ pub async fn run_cli(args: Vec<String>) -> CliAction {
 
 /// Run shell subcommands with the invoking executable's public name in generated help.
 pub async fn run_cli_as(program: &'static str, args: Vec<String>) -> CliAction {
-    let argv = std::iter::once(program.to_string()).chain(args.iter().cloned());
+    run_cli_as_with_compactor(program, args, None).await
+}
+
+/// Run shell subcommands with the invoking executable's public name and an optional
+/// host-injected [`BuildOutputCompactor`] for `exec --verify-compact`.
+pub async fn run_cli_as_with_compactor(
+    bin_name: &str,
+    args: Vec<String>,
+    output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
+) -> CliAction {
+    let argv = std::iter::once(bin_name.to_string()).chain(args.iter().cloned());
     let parsed = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
@@ -268,7 +280,7 @@ pub async fn run_cli_as(program: &'static str, args: Vec<String>) -> CliAction {
     }
 
     let outcome: Result<i32, String> = match command {
-        CliCommand::Exec(exec_args) => run_exec(exec_args).await,
+        CliCommand::Exec(exec_args) => run_exec(exec_args, output_compactor).await,
         CliCommand::Schema(schema_args) => run_schema(schema_args),
         CliCommand::Doctor(doctor_args) => run_doctor(doctor_args).await,
         CliCommand::WslDoctor(wsl_args) => run_wsl_doctor(wsl_args).await,
@@ -416,6 +428,15 @@ mod tests {
                 assert_eq!(a.log_dir.as_deref(), Some("logs"));
             }
             other => panic!("unexpected for named exec: {other:?}"),
+        }
+
+        let c_compact = parse(&["exec", "--command", "cargo test", "--verify-compact"]).unwrap();
+        match c_compact.command {
+            Some(CliCommand::Exec(a)) => {
+                assert_eq!(a.command.as_deref(), Some("cargo test"));
+                assert!(a.verify_compact);
+            }
+            other => panic!("unexpected for exec --verify-compact: {other:?}"),
         }
 
         // schema subcommand

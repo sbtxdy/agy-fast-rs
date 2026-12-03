@@ -109,6 +109,10 @@ struct AcceptLoopContext {
     token: Arc<str>,
     sem: Arc<Semaphore>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
+    active_roots_rx: watch::Receiver<Vec<PathBuf>>,
+    explicit_initial_roots: Option<Vec<String>>,
+    fallback_initial_roots: Vec<String>,
+    plugin_root: Option<PathBuf>,
     discovery_path: PathBuf,
     record: SessionDiscoveryRecord,
     shutdown_rx: oneshot::Receiver<()>,
@@ -139,24 +143,53 @@ fn format_existing_roots(roots: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-fn collect_initial_roots(options: &IpcServerOptions, server_roots: &[PathBuf]) -> Vec<String> {
-    if let Some(explicit) = &options.initial_roots {
-        return format_existing_roots(explicit);
+fn push_unique_root(out: &mut Vec<String>, candidate: String) {
+    let exists = out.iter().any(|existing| {
+        if cfg!(any(windows, target_os = "macos")) {
+            existing.eq_ignore_ascii_case(&candidate)
+        } else {
+            existing == &candidate
+        }
+    });
+    if !exists {
+        out.push(candidate);
     }
-    let from_server = format_existing_roots(server_roots);
-    if !from_server.is_empty() {
-        return from_server;
+}
+
+fn format_safe_active_roots(roots: &[PathBuf], plugin_root: Option<&Path>) -> Vec<String> {
+    roots
+        .iter()
+        .filter(|p| is_safe_initial_root(p, plugin_root))
+        .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
+        .collect()
+}
+
+fn merge_discovery_roots(
+    explicit_initial_roots: Option<&[String]>,
+    fallback_initial_roots: &[String],
+    server_roots: &[PathBuf],
+    active_roots: &[PathBuf],
+    plugin_root: Option<&Path>,
+) -> Vec<String> {
+    let mut merged = Vec::new();
+    let formatted_server = format_existing_roots(server_roots);
+    if let Some(explicit) = explicit_initial_roots {
+        for root in explicit {
+            push_unique_root(&mut merged, root.clone());
+        }
     }
-    if let Ok(cwd) = std::env::current_dir()
-        && is_safe_initial_root(&cwd, options.plugin_root.as_deref())
-    {
-        return vec![
-            canonicalize_best_effort(&cwd)
-                .to_string_lossy()
-                .into_owned(),
-        ];
+    for root in &formatted_server {
+        push_unique_root(&mut merged, root.clone());
     }
-    Vec::new()
+    if explicit_initial_roots.is_none() && formatted_server.is_empty() {
+        for root in fallback_initial_roots {
+            push_unique_root(&mut merged, root.clone());
+        }
+    }
+    for root in format_safe_active_roots(active_roots, plugin_root) {
+        push_unique_root(&mut merged, root);
+    }
+    merged
 }
 
 /// Starts the opt-in local IPC listener backed by `server` using default runtime discovery dir.
@@ -206,9 +239,33 @@ pub async fn start_ipc_server_for_tools(
     let pid = std::process::id();
     let discovery_path = runtime_dir.join(format!("session-{pid}.json"));
     let created_at_ms = now_unix_ms();
+    let active_roots_rx = server.subscribe_active_roots();
+    let explicit_initial_roots = options.initial_roots.as_deref().map(format_existing_roots);
+    let fallback_initial_roots = if explicit_initial_roots.is_none() {
+        std::env::current_dir()
+            .ok()
+            .filter(|cwd| is_safe_initial_root(cwd, options.plugin_root.as_deref()))
+            .map(|cwd| {
+                vec![
+                    canonicalize_best_effort(&cwd)
+                        .to_string_lossy()
+                        .into_owned(),
+                ]
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let initial_roots = {
         let server_roots = roots_rx.borrow();
-        collect_initial_roots(&options, &server_roots)
+        let active_roots = active_roots_rx.borrow();
+        merge_discovery_roots(
+            explicit_initial_roots.as_deref(),
+            &fallback_initial_roots,
+            &server_roots,
+            &active_roots,
+            options.plugin_root.as_deref(),
+        )
     };
 
     #[cfg(windows)]
@@ -257,6 +314,10 @@ pub async fn start_ipc_server_for_tools(
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
     let ctx = AcceptLoopContext {
         roots_rx,
+        active_roots_rx,
+        explicit_initial_roots,
+        fallback_initial_roots,
+        plugin_root: options.plugin_root,
         server,
         token: Arc::from(token.as_str()),
         sem: Arc::clone(&sem),
@@ -288,10 +349,17 @@ pub async fn start_ipc_server_for_tools(
 }
 
 fn update_discovery_roots(ctx: &mut AcceptLoopContext) {
-    let latest = ctx.roots_rx.borrow_and_update().clone();
-    let formatted = format_existing_roots(&latest);
-    if ctx.record.roots != formatted {
-        ctx.record.roots = formatted;
+    let server_roots = ctx.roots_rx.borrow_and_update().clone();
+    let active_roots = ctx.active_roots_rx.borrow_and_update().clone();
+    let merged = merge_discovery_roots(
+        ctx.explicit_initial_roots.as_deref(),
+        &ctx.fallback_initial_roots,
+        &server_roots,
+        &active_roots,
+        ctx.plugin_root.as_deref(),
+    );
+    if ctx.record.roots != merged {
+        ctx.record.roots = merged;
         let _ = write_discovery_file_atomic(&ctx.discovery_path, &ctx.record);
     }
 }
@@ -332,12 +400,24 @@ async fn run_windows_accept_loop(
 ) {
     use tokio::net::windows::named_pipe::ServerOptions;
 
+    let mut roots_open = true;
+    let mut active_roots_open = true;
+
     loop {
         tokio::select! {
             _ = &mut ctx.shutdown_rx => break,
-            changed = ctx.roots_rx.changed() => {
+            changed = ctx.roots_rx.changed(), if roots_open => {
                 if changed.is_ok() {
                     update_discovery_roots(&mut ctx);
+                } else {
+                    roots_open = false;
+                }
+            }
+            changed = ctx.active_roots_rx.changed(), if active_roots_open => {
+                if changed.is_ok() {
+                    update_discovery_roots(&mut ctx);
+                } else {
+                    active_roots_open = false;
                 }
             }
             connect_res = current_pipe.connect() => {
@@ -385,12 +465,24 @@ async fn run_windows_accept_loop(
 
 #[cfg(unix)]
 async fn run_unix_accept_loop(listener: tokio::net::UnixListener, mut ctx: AcceptLoopContext) {
+    let mut roots_open = true;
+    let mut active_roots_open = true;
+
     loop {
         tokio::select! {
             _ = &mut ctx.shutdown_rx => break,
-            changed = ctx.roots_rx.changed() => {
+            changed = ctx.roots_rx.changed(), if roots_open => {
                 if changed.is_ok() {
                     update_discovery_roots(&mut ctx);
+                } else {
+                    roots_open = false;
+                }
+            }
+            changed = ctx.active_roots_rx.changed(), if active_roots_open => {
+                if changed.is_ok() {
+                    update_discovery_roots(&mut ctx);
+                } else {
+                    active_roots_open = false;
                 }
             }
             accept_res = listener.accept() => {

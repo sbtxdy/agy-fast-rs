@@ -978,4 +978,219 @@ mod tests {
         handle.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn ipc_server_publishes_warmed_code_tool_roots_without_roots_list() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::{McpServer, RegisteredTool, ToolCallOverrides};
+        use agyrs_core::ToolOutput;
+        use agyrs_core::paths::find_git_root;
+        use std::sync::Arc;
+        use tokio::time::{Duration, Instant};
+
+        let base = short_ipc_test_base("warm-root");
+        let ipc_dir = base.join("runtime");
+        let repo1 = base.join("repo-one");
+        let repo1_sub = repo1.join("src");
+        let repo2 = base.join("repo-two");
+        let repo2_sub = repo2.join("pkg");
+        let repo2_file = repo2_sub.join("mod.rs");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+        fs::create_dir_all(repo1.join(".git")).expect("mkdir repo1 .git");
+        fs::create_dir_all(&repo1_sub).expect("mkdir repo1_sub");
+        fs::create_dir_all(repo2.join(".git")).expect("mkdir repo2 .git");
+        fs::create_dir_all(&repo2_sub).expect("mkdir repo2_sub");
+        fs::write(&repo2_file, "pub fn ok() {}\n").expect("write repo2 file");
+
+        let search_tool = RegisteredTool {
+            name: "batch_search".to_string(),
+            definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|args, _root, _overrides| {
+                Box::pin(async move {
+                    if args.get("fail") == Some(&json!(true)) {
+                        ToolOutput::err("simulated failure")
+                    } else {
+                        ToolOutput::ok("WARMED_SEARCH_IPC_HIT")
+                    }
+                })
+            }),
+        };
+        let outline_tool = RegisteredTool {
+            name: "quick_outline".to_string(),
+            definition: json!({ "name": "quick_outline", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, _root, _overrides| {
+                Box::pin(async { ToolOutput::ok("WARMED_OUTLINE_IPC_HIT") })
+            }),
+        };
+
+        // Simulate default plugin launch: no `--workspace`, no `initial_roots`, no `roots/list`,
+        // and process cwd inside `plugin_root` so initial discovery roots start empty.
+        let proc_cwd = std::env::current_dir().expect("process cwd");
+        let plugin_guard = find_git_root(&proc_cwd).unwrap_or_else(|| proc_cwd.clone());
+        let server = Arc::new(McpServer::new(vec![search_tool, outline_tool]));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: None,
+                plugin_root: Some(plugin_guard),
+            },
+        )
+        .await
+        .expect("start ipc server without initial roots");
+
+        let read_roots = || -> Vec<String> {
+            let raw = fs::read_to_string(handle.discovery_path()).expect("read discovery");
+            SessionDiscoveryRecord::from_json_str(&raw)
+                .expect("parse discovery")
+                .roots
+        };
+        assert!(
+            read_roots().is_empty(),
+            "expected empty initial discovery roots, got {:?}",
+            read_roots()
+        );
+
+        let mut forward_search_args = serde_json::Map::new();
+        forward_search_args.insert(
+            "queries".to_string(),
+            json!([{ "type": "text", "pattern": "needle" }]),
+        );
+        assert!(
+            try_forward_tool_in_dir(
+                "batch_search",
+                &forward_search_args,
+                &repo1_sub,
+                9_800,
+                30,
+                Some(&ipc_dir),
+            )
+            .await
+            .is_none(),
+            "unwarmed server with empty roots must not match before a tool call"
+        );
+
+        // Failed tool call and unsafe `plugin_root` call must never be advertised.
+        let mut fail_args = serde_json::Map::new();
+        fail_args.insert("cwd".to_string(), json!(repo1_sub));
+        fail_args.insert("fail".to_string(), json!(true));
+        let fail_out = server
+            .code_tools()
+            .call(
+                "batch_search",
+                fail_args,
+                None,
+                ToolCallOverrides::default(),
+            )
+            .await
+            .expect("call registered");
+        assert!(fail_out.is_error);
+
+        let mut unsafe_args = serde_json::Map::new();
+        unsafe_args.insert("cwd".to_string(), json!(proc_cwd));
+        let unsafe_out = server
+            .code_tools()
+            .call(
+                "batch_search",
+                unsafe_args,
+                None,
+                ToolCallOverrides::default(),
+            )
+            .await
+            .expect("call registered");
+        assert!(!unsafe_out.is_error);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            read_roots().is_empty(),
+            "failed or unsafe plugin_root calls must not populate discovery roots: {:?}",
+            read_roots()
+        );
+
+        // 1. Successful tool call with explicit absolute `cwd` under `repo1/src` publishes `repo1` root.
+        let mut warm1_args = serde_json::Map::new();
+        warm1_args.insert("cwd".to_string(), json!(repo1_sub));
+        warm1_args.insert(
+            "queries".to_string(),
+            json!([{ "type": "text", "pattern": "needle" }]),
+        );
+        let warm1_out = server
+            .code_tools()
+            .call(
+                "batch_search",
+                warm1_args,
+                None,
+                ToolCallOverrides::default(),
+            )
+            .await
+            .expect("warm1 call");
+        assert!(!warm1_out.is_error);
+
+        let expected_repo1 = canonicalize_best_effort(&repo1)
+            .to_string_lossy()
+            .into_owned();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !read_roots().contains(&expected_repo1) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let roots_after_1 = read_roots();
+        assert_eq!(
+            roots_after_1,
+            vec![expected_repo1.clone()],
+            "expected discovery roots to publish canonical git root of repo1"
+        );
+
+        let hit1 = try_forward_tool_in_dir(
+            "batch_search",
+            &forward_search_args,
+            &repo1_sub,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("CLI should match IPC session via warmed repo1 root");
+        assert!(!hit1.is_error);
+        assert_eq!(hit1.text, "WARMED_SEARCH_IPC_HIT");
+
+        // 2. Successful tool call omitting `cwd` with absolute file path publishes `repo2` root too.
+        let mut warm2_args = serde_json::Map::new();
+        warm2_args.insert("paths".to_string(), json!([repo2_file]));
+        let warm2_out = server
+            .code_tools()
+            .call(
+                "quick_outline",
+                warm2_args.clone(),
+                None,
+                ToolCallOverrides::default(),
+            )
+            .await
+            .expect("warm2 call");
+        assert!(!warm2_out.is_error);
+
+        let expected_repo2 = canonicalize_best_effort(&repo2)
+            .to_string_lossy()
+            .into_owned();
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while !read_roots().contains(&expected_repo2) && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(read_roots(), vec![expected_repo1, expected_repo2]);
+
+        let hit2 = try_forward_tool_in_dir(
+            "quick_outline",
+            &warm2_args,
+            &repo2_sub,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("CLI should match IPC session via warmed repo2 root");
+        assert!(!hit2.is_error);
+        assert_eq!(hit2.text, "WARMED_OUTLINE_IPC_HIT");
+
+        handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

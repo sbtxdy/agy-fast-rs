@@ -241,7 +241,7 @@ impl CommandJob {
             let helper_sent = match self.job_pids() {
                 Ok(pids) if !pids.is_empty() => {
                     match super::console_break::send_ctrl_break_via_helper(&pids, grace_ms) {
-                        Ok(()) => true,
+                        Ok(sent) => sent,
                         Err(err) => {
                             eprintln!("[agyrs-shell] graceful CTRL_BREAK helper failed: {err}");
                             false
@@ -321,6 +321,50 @@ mod tests {
         assert_eq!(outcome, StopOutcome::Forced);
 
         let _ = wait_process_handle(&spawned.process_handle).unwrap();
+        assert_eq!(job.active_processes().unwrap(), 0);
+    }
+
+    #[test]
+    fn graceful_stop_skips_grace_wait_for_no_console_process() {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+
+        let job = CommandJob::create().expect("CommandJob::create should succeed");
+        let mut child = Command::new(system_exe("ping.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+            .expect("spawn detached ping should succeed");
+
+        // SAFETY: Both `job.handle` and `child.as_raw_handle()` are valid live OS handles.
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.handle.as_raw(), child.as_raw_handle()) };
+        if assigned == 0 {
+            let err = last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("AssignProcessToJobObject should succeed: {err}");
+        }
+        assert!(job.active_processes().unwrap() >= 1);
+
+        let started = Instant::now();
+        let outcome = job
+            .graceful_stop(5_000)
+            .expect("graceful_stop should escalate immediately for no-console child");
+        let elapsed = started.elapsed();
+
+        let _ = child.wait();
+        assert_eq!(outcome, StopOutcome::Forced);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected no-console graceful_stop to skip grace_ms wait, took {elapsed:?}"
+        );
         assert_eq!(job.active_processes().unwrap(), 0);
     }
 }

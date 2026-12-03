@@ -790,13 +790,31 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     let (win_mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.template.json");
     let win_mcp_tpl: Value =
         serde_json::from_str(&win_mcp_tpl_raw).expect("plugin/mcp_config.template.json valid JSON");
-    let win_args = win_mcp_tpl["mcpServers"]["agyrs"]["args"]
+    let win_srv = &win_mcp_tpl["mcpServers"]["agyrs"];
+    let win_args = win_srv["args"]
         .as_array()
         .expect("mcp_config.template.json args array");
     assert!(
         win_args.iter().any(|v| v.as_str() == Some("--ipc")),
         "plugin/mcp_config.template.json must enable --ipc by default"
     );
+    let win_env = win_srv["env"]
+        .as_object()
+        .expect("mcp_config.template.json env object");
+    let expected_max_inline = DEFAULT_INLINE_MAX_BYTES.to_string();
+    for (key, expected) in [
+        ("AGYRS_MAX_INLINE_BYTES", expected_max_inline.as_str()),
+        ("AGYRS_SHELL_COMPACT_DEFAULT", "1"),
+        ("AGYRS_SHELL_STRUCTURED_CONTENT", "0"),
+        ("AGYRS_SHELL_REQUIRE_CWD", "1"),
+        ("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", "9216"),
+    ] {
+        assert_eq!(
+            win_env.get(key).and_then(Value::as_str),
+            Some(expected),
+            "plugin/mcp_config.template.json env.{key} drifted"
+        );
+    }
 
     let spec_names: BTreeSet<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
     let eager_tools: BTreeSet<&str> = code_srv["tools"]
@@ -839,11 +857,12 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "plugin/hooks.template.json SessionStart timeout must be >= 1"
     );
 
-    // 4. Root AGENTS.md, plugin/rules/AGENTS.{unix,windows}.md, and all skills/*/SKILL.md stay under 24,000 B.
+    // 4. Root AGENTS.md, plugin/rules/AGENTS.{unix,windows,windows-code}.md, and all skills/*/SKILL.md stay under 24,000 B.
     for rel in [
         "AGENTS.md",
         "plugin/rules/AGENTS.unix.md",
         "plugin/rules/AGENTS.windows.md",
+        "plugin/rules/AGENTS.windows-code.md",
     ] {
         let (_, bytes) = read_utf8_no_bom(rel);
         assert!(
@@ -879,6 +898,38 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         assert!(
             !win_rule.contains(removed),
             "plugin/rules/AGENTS.windows.md must not reference removed/legacy token '{removed}'"
+        );
+    }
+
+    let (win_code_rule, _) = read_utf8_no_bom("plugin/rules/AGENTS.windows-code.md");
+    for required in [
+        "mcpServers.agyrs",
+        "agyrs_agyrs",
+        "`batch_search`",
+        "`apply_edits`",
+        "`quick_outline`",
+        "`diff_impact`",
+        "`dep_graph`",
+    ] {
+        assert!(
+            win_code_rule.contains(required),
+            "plugin/rules/AGENTS.windows-code.md missing expected routing token '{required}'"
+        );
+    }
+    for forbidden in [
+        "agyrs verify",
+        "apply_edits(verify)",
+        "agyrs_code",
+        "agyrs_shell",
+        "compact_mode",
+        "request_status",
+        "request_id",
+        "agy-fast",
+        "gitbash-mcp",
+    ] {
+        assert!(
+            !win_code_rule.contains(forbidden),
+            "plugin/rules/AGENTS.windows-code.md must not reference forbidden/legacy token '{forbidden}'"
         );
     }
 

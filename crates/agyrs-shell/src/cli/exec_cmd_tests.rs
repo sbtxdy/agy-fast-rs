@@ -504,3 +504,72 @@ async fn real_git_bash_named_flags_tail_bytes_and_per_stream_encodings() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+struct StubVerifyCompactor;
+
+impl crate::session::BuildOutputCompactor for StubVerifyCompactor {
+    fn compact(&self, input: &crate::session::CompactCommandInput<'_>) -> Option<String> {
+        let err_line = input
+            .stderr
+            .lines()
+            .find(|line| line.contains("ROOT_CAUSE"))
+            .unwrap_or("NO_MATCH");
+        Some(format!("CLI_COMPACT({:?}): {err_line}", input.exit_code))
+    }
+}
+
+#[tokio::test]
+async fn exec_cli_injects_output_compactor_for_verify_compact() {
+    if !has_git_bash().await {
+        return;
+    }
+    let work = std::env::temp_dir().join(format!("agyrs-cli-compact-{}", Uuid::new_v4()));
+    fs::create_dir_all(&work).expect("create temp dir");
+
+    let args = ExecArgs {
+        command: Some(
+            "printf 'Compiling noise\\n'; printf 'ROOT_CAUSE: missing symbol\\n' >&2; exit 2"
+                .to_string(),
+        ),
+        verify_compact: true,
+        ..ExecArgs::default()
+    };
+
+    let (out, code) = run_exec_with_context(
+        &args,
+        None,
+        ExecRunContext {
+            log_dir: None,
+            pretty: false,
+            cwd: work.clone(),
+            audit_target: AuditTarget::Disabled,
+            output_compactor: Some(Arc::new(StubVerifyCompactor)),
+            cancel: CancellationToken::new(),
+            interrupted: Arc::new(Mutex::new(None)),
+        },
+    )
+    .await;
+    assert_eq!(code, 2, "out={out}");
+    let v: Value = serde_json::from_str(&out).expect("valid JSON output");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["exit_code"], 2);
+    assert_eq!(
+        v["verify_summary"].as_str(),
+        Some("CLI_COMPACT(Some(2)): ROOT_CAUSE: missing symbol")
+    );
+    assert_eq!(v["stdout"], "");
+    assert_eq!(v["stderr"], "");
+    let has_unavailable_warning = v
+        .get("warnings")
+        .and_then(Value::as_array)
+        .is_some_and(|ws| {
+            ws.iter()
+                .any(|w| w.as_str().unwrap_or("").contains("verify_compact"))
+        });
+    assert!(
+        !has_unavailable_warning,
+        "injected compactor must not emit compactor-unavailable warning: {out}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}

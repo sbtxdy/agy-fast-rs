@@ -384,6 +384,13 @@ fn is_dep_graph_source_path(path: &Path, ast_analyzer: &dyn AstAnalyzer) -> bool
         && ast_analyzer.is_supported_path(path)
 }
 
+fn is_rel_under_dir(rel: &str, dir_rel: &str) -> bool {
+    dir_rel.is_empty()
+        || rel
+            .strip_prefix(dir_rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>) -> ToolOutput {
     // Step 1: Collect repository file index (filenames only — fast metadata pass).
     let walked = walk_repo_files(
@@ -394,22 +401,25 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
         |_, _| true,
     );
 
+    let walked_truncated = walked.truncated;
     let mut known_files: HashSet<String> = HashSet::with_capacity(walked.files.len());
     let mut supported_abs_map: HashMap<String, PathBuf> = HashMap::new();
+    let mut step1_supported_rels: Vec<String> = Vec::new();
     let mut supported_list: Vec<(String, PathBuf)> = Vec::new();
-    let mut scan_truncated = walked.truncated;
+    let mut scan_truncated = walked_truncated;
 
     for wf in walked.files {
         known_files.insert(wf.rel_path.clone());
         if is_dep_graph_source_path(&wf.abs_path, ast_analyzer.as_ref()) {
-            supported_abs_map.insert(wf.rel_path.clone(), wf.abs_path.clone());
             if opts.direction != DepDirection::Deps {
                 if supported_list.len() < MAX_SCAN_FILES {
-                    supported_list.push((wf.rel_path, wf.abs_path));
+                    supported_list.push((wf.rel_path.clone(), wf.abs_path.clone()));
                 } else {
                     scan_truncated = true;
                 }
             }
+            supported_abs_map.insert(wf.rel_path.clone(), wf.abs_path);
+            step1_supported_rels.push(wf.rel_path);
         }
     }
 
@@ -450,34 +460,51 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
                 }
             }
         } else if meta.is_dir() {
-            if rel_posix_under(&opts.root, &canon).is_none() {
+            let Some(dir_rel) = rel_posix_under(&opts.root, &canon) else {
                 return ToolOutput::err(format!(
                     "Error: directory '{raw}' is outside workspace root ({}). Pass 'cwd' pointing to the target repository root.",
                     opts.root.display()
                 ));
+            };
+            let mut dir_matches: Vec<String> = step1_supported_rels
+                .iter()
+                .filter(|rel| is_rel_under_dir(rel, &dir_rel))
+                .cloned()
+                .collect();
+            // Re-walk the target directory when Step 1 was truncated (large repo / deadline)
+            // or when an explicit hidden/ignored subdirectory was skipped by the root walk.
+            if walked_truncated || (dir_matches.is_empty() && !dir_rel.is_empty()) {
+                let dir_walk = walk_repo_files(
+                    &canon,
+                    &opts.root,
+                    MAX_KNOWN_FILES,
+                    opts.deadline,
+                    |p, _| is_dep_graph_source_path(p, ast_analyzer.as_ref()),
+                );
+                for wf in dir_walk.files {
+                    known_files.insert(wf.rel_path.clone());
+                    supported_abs_map
+                        .entry(wf.rel_path.clone())
+                        .or_insert(wf.abs_path);
+                    dir_matches.push(wf.rel_path);
+                }
+                if dir_walk.truncated {
+                    focus_truncated = true;
+                }
             }
-            let dir_walk = walk_repo_files(
-                &canon,
-                &opts.root,
-                MAX_FOCUS_FILES + 1,
-                opts.deadline,
-                |p, _| is_dep_graph_source_path(p, ast_analyzer.as_ref()),
-            );
-            for wf in dir_walk.files {
-                known_files.insert(wf.rel_path.clone());
-                supported_abs_map
-                    .entry(wf.rel_path.clone())
-                    .or_insert(wf.abs_path);
-                if focus_seen.insert(wf.rel_path.clone()) {
+            dir_matches.sort_unstable();
+            dir_matches.dedup();
+            if dir_matches.len() > MAX_FOCUS_FILES {
+                focus_truncated = true;
+            }
+            for rel in dir_matches {
+                if focus_seen.insert(rel.clone()) {
                     if focus_files.len() >= MAX_FOCUS_FILES {
                         focus_truncated = true;
                         break;
                     }
-                    focus_files.push(wf.rel_path);
+                    focus_files.push(rel);
                 }
-            }
-            if dir_walk.truncated {
-                focus_truncated = true;
             }
         } else {
             return ToolOutput::err(format!(
@@ -754,5 +781,141 @@ mod strict_arg_tests {
         }))
         .unwrap_err();
         assert!(bad_depth.text.contains("'depth'"), "{}", bad_depth.text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DepDirection, DepGraphOpts, MAX_FOCUS_FILES, execute_dep_graph_sync};
+    use agyrs_core::AstAnalyzer;
+    use agyrs_core::paths::canonicalize_best_effort;
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct TempDirCleanup(PathBuf);
+
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn extract_focus_headings(output: &str) -> Vec<String> {
+        output
+            .lines()
+            .filter(|line| line.starts_with("### "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn dep_graph_cold_directory_focus_is_deterministic_beyond_60_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "agyrs-depgraph-cold-dir-{}-{nanos}",
+            std::process::id()
+        ));
+        let _cleanup = TempDirCleanup(root.clone());
+        let sub_dir = root.join("sub");
+        let sibling_dir = root.join("sub2");
+        fs::create_dir_all(&sub_dir).expect("create sub dir");
+        fs::create_dir_all(&sibling_dir).expect("create sibling dir");
+
+        for i in 0..75 {
+            fs::write(
+                sub_dir.join(format!("f_{i:02}.ts")),
+                format!("export const v{i} = {i};\n"),
+            )
+            .expect("write ts fixture");
+        }
+        // Sibling directory sharing the `sub` prefix must not match `paths: ["sub"]`.
+        fs::write(sibling_dir.join("z_other.ts"), "export const other = 1;\n")
+            .expect("write sibling fixture");
+
+        let canon_root = canonicalize_best_effort(&root);
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+        let expected_headings: Vec<String> = (0..MAX_FOCUS_FILES)
+            .map(|i| format!("### sub/f_{i:02}.ts"))
+            .collect();
+
+        // Verify both `Both` and `Deps` directions on a >60-file subdirectory across repeated runs.
+        for direction in [DepDirection::Both, DepDirection::Deps] {
+            let mut baseline: Option<String> = None;
+            for _ in 0..5 {
+                let opts = DepGraphOpts {
+                    root: canon_root.clone(),
+                    input_cwd: canon_root.clone(),
+                    raw_paths: vec!["sub".to_string()],
+                    direction,
+                    depth: 1,
+                    detect_cycles: false,
+                    include_external: false,
+                    max_chars: 16_000,
+                    max_bytes: 16_000,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                };
+                let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));
+                assert!(!out.is_error, "unexpected error: {}", out.text);
+                assert!(
+                    out.text.contains("focus capped at 60"),
+                    "expected truncation note in output:\n{}",
+                    out.text
+                );
+                assert_eq!(extract_focus_headings(&out.text), expected_headings);
+                for i in MAX_FOCUS_FILES..75 {
+                    assert!(
+                        !out.text.contains(&format!("f_{i:02}.ts")),
+                        "unexpected truncated file f_{i:02}.ts in output"
+                    );
+                }
+                assert!(
+                    !out.text.contains("z_other.ts"),
+                    "sibling prefix directory file must not be included"
+                );
+                match &baseline {
+                    Some(first) => assert_eq!(&out.text, first),
+                    None => baseline = Some(out.text),
+                }
+            }
+        }
+
+        // Verify repo-root directory (`.`, where `dir_rel` is empty) is also deterministic.
+        let mut root_baseline: Option<String> = None;
+        for _ in 0..3 {
+            let opts = DepGraphOpts {
+                root: canon_root.clone(),
+                input_cwd: canon_root.clone(),
+                raw_paths: vec![".".to_string()],
+                direction: DepDirection::Deps,
+                depth: 1,
+                detect_cycles: false,
+                include_external: false,
+                max_chars: 16_000,
+                max_bytes: 16_000,
+                deadline: Instant::now() + Duration::from_secs(10),
+            };
+            let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));
+            assert!(!out.is_error, "unexpected error: {}", out.text);
+            assert!(
+                out.text.contains("focus capped at 60"),
+                "expected truncation note in root output:\n{}",
+                out.text
+            );
+            assert_eq!(extract_focus_headings(&out.text), expected_headings);
+            for i in MAX_FOCUS_FILES..75 {
+                assert!(!out.text.contains(&format!("f_{i:02}.ts")));
+            }
+            assert!(!out.text.contains("z_other.ts"));
+            match &root_baseline {
+                Some(first) => assert_eq!(&out.text, first),
+                None => root_baseline = Some(out.text),
+            }
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! Fast-path CLI and protocol startup for the unified Windows executable.
-use crate::edit_backend::windows_edit_services;
+use crate::edit_backend::{windows_edit_services, windows_output_compactor};
 use crate::options::Options;
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
@@ -8,7 +8,7 @@ use agyrs_mcp::cli::{
     run_verify_with_services,
 };
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
-use agyrs_shell::cli::{CliAction, run_cli_as};
+use agyrs_shell::cli::{CliAction, run_cli_as_with_compactor};
 use agyrs_shell::session::ExecutionService;
 use agyrs_win32::win32;
 use std::io::Write;
@@ -187,7 +187,11 @@ pub fn run(args: Vec<String>) -> ! {
 fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     args.insert(0, sub);
     let runtime = build_cli_runtime();
-    let outcome = runtime.block_on(run_cli_as("agyrs", args));
+    let outcome = runtime.block_on(run_cli_as_with_compactor(
+        "agyrs",
+        args,
+        Some(windows_output_compactor()),
+    ));
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     match outcome {

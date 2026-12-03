@@ -83,6 +83,7 @@ pub(crate) async fn run_diff_impact_cli(
                 "Error: `diff-impact` JSON input must be an object ({base?,staged?,paths?,...}).",
             )
             .await?;
+        common.raise_default_max_bytes_for_json_max_chars(&map);
         let req = match parse_diff_impact_from_json(&Value::Object(map)) {
             Ok(req) => req,
             Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),

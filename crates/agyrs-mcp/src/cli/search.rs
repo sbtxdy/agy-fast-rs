@@ -15,10 +15,45 @@ use agyrs_search::{
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-pub(crate) async fn run_search_cli(
-    args: &[String],
-    stdin_override: Option<&str>,
-) -> Result<CliOutcome, CliOutcome> {
+struct ParsedSearchCli {
+    query_type: Option<String>,
+    path_filter: Option<String>,
+    globs: Vec<String>,
+    kind: Option<String>,
+    file_type: Option<String>,
+    output_mode: Option<String>,
+    sort_by: Option<String>,
+    case_sensitive: Option<bool>,
+    multiline: bool,
+    context_lines: Option<usize>,
+    max_results: Option<usize>,
+    max_line_chars: Option<usize>,
+    max_depth: Option<usize>,
+    include_ignored: bool,
+    with_stats: bool,
+    encoding: Option<String>,
+    word_boundary: bool,
+    enclosing: bool,
+    enclosing_role: Option<String>,
+    exclude_comments: bool,
+    exclude_strings: bool,
+    common: CommonCliFlags,
+    positionals: Vec<String>,
+}
+
+enum SearchCliParseOutcome {
+    Ready(Box<ParsedSearchCli>),
+    Immediate(CliOutcome),
+}
+
+fn is_git_trailing_global_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--cwd" | "--max-chars" | "--max-bytes" | "--timeout" | "--no-ipc"
+    )
+}
+
+fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOutcome> {
     let mut query_type: Option<String> = None;
     let mut path_filter: Option<String> = None;
     let mut globs: Vec<String> = Vec::new();
@@ -47,12 +82,28 @@ pub(crate) async fn run_search_cli(
     let mut i = 0;
 
     while i < args.len() {
-        if after_double_dash
-            || (query_type
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("git"))
-                && !positionals.is_empty())
-        {
+        if after_double_dash {
+            positionals.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        let in_git_tail = query_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("git"))
+            && !positionals.is_empty();
+        if in_git_tail {
+            if args[i] == "--" {
+                positionals.push(args[i].clone());
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            let (flag, inline_val) = split_flag(&args[i]);
+            if is_git_trailing_global_flag(flag) {
+                common.try_parse_flag(flag, inline_val, args, &mut i, true, true)?;
+                i += 1;
+                continue;
+            }
             positionals.push(args[i].clone());
             i += 1;
             continue;
@@ -66,7 +117,9 @@ pub(crate) async fn run_search_cli(
         let (flag, inline_val) = split_flag(&args[i]);
         match flag {
             "-h" | "--help" => {
-                return Ok(CliOutcome::ok(subcommand_help_text("search").unwrap_or("")));
+                return Ok(SearchCliParseOutcome::Immediate(CliOutcome::ok(
+                    subcommand_help_text("search").unwrap_or(""),
+                )));
             }
             "-t" | "--type" => query_type = Some(take_value(args, &mut i, inline_val, flag)?),
             "-p" | "--path" => path_filter = Some(take_value(args, &mut i, inline_val, flag)?),
@@ -138,7 +191,66 @@ pub(crate) async fn run_search_cli(
         i += 1;
     }
 
-    let config = common.runtime_config();
+    Ok(SearchCliParseOutcome::Ready(Box::new(ParsedSearchCli {
+        query_type,
+        path_filter,
+        globs,
+        kind,
+        file_type,
+        output_mode,
+        sort_by,
+        case_sensitive,
+        multiline,
+        context_lines,
+        max_results,
+        max_line_chars,
+        max_depth,
+        include_ignored,
+        with_stats,
+        encoding,
+        word_boundary,
+        enclosing,
+        enclosing_role,
+        exclude_comments,
+        exclude_strings,
+        common,
+        positionals,
+    })))
+}
+
+pub(crate) async fn run_search_cli(
+    args: &[String],
+    stdin_override: Option<&str>,
+) -> Result<CliOutcome, CliOutcome> {
+    let ParsedSearchCli {
+        query_type,
+        path_filter,
+        globs,
+        kind,
+        file_type,
+        output_mode,
+        sort_by,
+        case_sensitive,
+        multiline,
+        context_lines,
+        max_results,
+        max_line_chars,
+        max_depth,
+        include_ignored,
+        with_stats,
+        encoding,
+        word_boundary,
+        enclosing,
+        enclosing_role,
+        exclude_comments,
+        exclude_strings,
+        mut common,
+        positionals,
+    } = match parse_search_cli_args(args)? {
+        SearchCliParseOutcome::Immediate(out) => return Ok(out),
+        SearchCliParseOutcome::Ready(parsed) => *parsed,
+    };
+
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
 
     let has_query_flags = query_type.is_some()
@@ -183,9 +295,11 @@ pub(crate) async fn run_search_cli(
                 "Error: `search` JSON input must be {queries:[...]}, a query array, or a single query object.",
             )
             .await?;
+        common.raise_default_max_bytes_for_json_max_chars(&payload);
         if let Some(mc) = common.max_chars {
             payload.insert("maxChars".to_string(), json!(mc));
         }
+        let config = common.runtime_config();
         let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
         payload.insert(
             "cwd".to_string(),
@@ -287,6 +401,7 @@ pub(crate) async fn run_search_cli(
     query.exclude_comments = exclude_comments;
     query.exclude_strings = exclude_strings;
 
+    let config = common.runtime_config();
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), None)?;
     if !common.no_ipc {
         let mut q_obj = Map::new();
@@ -389,4 +504,90 @@ pub(crate) async fn run_search_cli(
     };
     let out = run_batch_search_request(req, &base_cwd, config, analyzer).await;
     Ok(CliOutcome::from_tool_output(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn expect_ready(args: &[&str]) -> ParsedSearchCli {
+        match parse_search_cli_args(&vec_s(args)).expect("parse ok") {
+            SearchCliParseOutcome::Ready(parsed) => *parsed,
+            SearchCliParseOutcome::Immediate(out) => {
+                panic!("unexpected immediate outcome: {out:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn search_cli_git_accepts_trailing_global_flags_before_double_dash() {
+        // 1. Trailing `--cwd` after git subcommand is parsed as global option.
+        let p1 = expect_ready(&["-t", "git", "status", "--cwd", "/repo/demo"]);
+        assert_eq!(p1.common.cwd.as_deref(), Some("/repo/demo"));
+        assert_eq!(p1.positionals, vec_s(&["status"]));
+        assert_eq!(join_git_tokens(&p1.positionals), "status");
+
+        // 2. Trailing `--max-chars` + `--cwd` after git flags are parsed while git flags stay intact.
+        let p2 = expect_ready(&[
+            "-t",
+            "git",
+            "log",
+            "-n",
+            "2",
+            "--oneline",
+            "--max-chars",
+            "5000",
+            "--cwd",
+            "/repo/demo",
+        ]);
+        assert_eq!(p2.common.max_chars, Some(5_000));
+        assert_eq!(p2.common.cwd.as_deref(), Some("/repo/demo"));
+        assert_eq!(p2.positionals, vec_s(&["log", "-n", "2", "--oneline"]));
+        assert_eq!(join_git_tokens(&p2.positionals), "log -n 2 --oneline");
+
+        // 3. Git pathspec separator `--` is preserved verbatim in positionals.
+        let p3 = expect_ready(&["-t", "git", "log", "--", "Cargo.toml"]);
+        assert_eq!(p3.common.cwd, None);
+        assert_eq!(p3.positionals, vec_s(&["log", "--", "Cargo.toml"]));
+        assert_eq!(join_git_tokens(&p3.positionals), "log -- Cargo.toml");
+
+        // 4. Tokens after `--` (even ones resembling global flags) pass straight through to git.
+        let p4 = expect_ready(&["-t", "git", "log", "--", "--cwd", "not-a-flag"]);
+        assert_eq!(p4.common.cwd, None);
+        assert_eq!(p4.positionals, vec_s(&["log", "--", "--cwd", "not-a-flag"]));
+
+        // 5. Explicit `--` before git subcommand is consumed and forwards everything verbatim.
+        let p5 = expect_ready(&["-t", "git", "--", "status", "--cwd", "literal"]);
+        assert_eq!(p5.common.cwd, None);
+        assert_eq!(p5.positionals, vec_s(&["status", "--cwd", "literal"]));
+
+        // 6. All supported trailing global flags (including `=` form) work alongside git short flags.
+        let p6 = expect_ready(&[
+            "-t",
+            "GIT",
+            "status",
+            "-s",
+            "--no-ipc",
+            "--max-bytes=12000",
+            "--timeout=45",
+            "--cwd=/repo/demo",
+        ]);
+        assert_eq!(p6.positionals, vec_s(&["status", "-s"]));
+        assert!(p6.common.no_ipc);
+        assert_eq!(p6.common.max_bytes, 12_000);
+        assert!(p6.common.max_bytes_explicit);
+        assert_eq!(p6.common.timeout_secs, 45);
+        assert_eq!(p6.common.cwd.as_deref(), Some("/repo/demo"));
+
+        // 7. Trailing global flag missing its value returns usage error (exit 2).
+        let missing_val = parse_search_cli_args(&vec_s(&["-t", "git", "status", "--cwd"]))
+            .err()
+            .expect("missing --cwd value must fail");
+        assert_eq!(missing_val.exit_code, 2);
+        assert!(missing_val.stderr.contains("--cwd"));
+    }
 }

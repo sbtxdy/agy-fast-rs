@@ -40,17 +40,19 @@
   - `audit::query::tests::queries_across_rotated_generations_filters_and_excludes_start_handoff_from_errors`
   - `audit::query::tests::reverse_tail_query_spans_multiple_chunks_and_unicode_escapes`
 - [x] **Win32 作用域绑定句柄白名单（`ScopedAttrList<'a>`）、并发防管道泄露、深路径与 CommandJob 回收**：
-  - `win32::spawn::tests::spawn_process_does_not_inherit_unrelated_inheritable_handles`
-  - `win32::spawn::tests::spawn_process_concurrent_mixed_outcomes_do_not_leak_pipe_handles`
-  - `win32::spawn::tests::resolve_working_directory_handles_short_extended_and_long_paths`
-  - `win32::job::tests::command_job_tracks_and_terminates_spawned_process`
-  - `win32::console_break::tests::parses_helper_args_with_sentinel`
+  - `agyrs_win32::win32::spawn::tests::spawn_process_does_not_inherit_unrelated_inheritable_handles`
+  - `agyrs_win32::win32::spawn::tests::spawn_process_concurrent_mixed_outcomes_do_not_leak_pipe_handles`
+  - `agyrs_win32::win32::spawn::tests::resolve_working_directory_handles_short_extended_and_long_paths`
+  - `agyrs_win32::win32::job::tests::command_job_tracks_and_terminates_spawned_process`
+  - `agyrs_win32::win32::console_break::tests::parses_helper_args_with_sentinel`
+- [x] **无控制台子进程优雅中断快速升级强杀（`CommandJob::graceful_stop`）**：当全部目标子进程均无控制台时，自调用中断助手以专用退出码标识无控制台状态，`CommandJob::graceful_stop` 识别后直接升级强杀、不空等满额 `grace_ms`：
+  - `agyrs_win32::win32::job::tests::graceful_stop_skips_grace_wait_for_no_console_process`
 - [x] **Win32 Named Pipe 锁、TCP、文件锁、重解析点与注册表展开**：
-  - `win32::pipe_lock::tests::named_pipe_lock_enforces_mutual_exclusion_and_releases_on_drop`
-  - `win32::file_locks::tests::queries_locks_on_open_temp_file`
-  - `win32::tcp::tests::enumerates_and_identifies_ephemeral_loopback_listener`
-  - `win32::reparse::tests::parses_v3_app_exec_link_payload`
-  - `win32::registry::tests::expands_environment_strings_and_preserves_plain_paths`
+  - `agyrs_win32::win32::pipe_lock::tests::named_pipe_lock_enforces_mutual_exclusion_and_releases_on_drop`
+  - `agyrs_win32::win32::file_locks::tests::queries_locks_on_open_temp_file`
+  - `agyrs_win32::win32::tcp::tests::enumerates_and_identifies_ephemeral_loopback_listener`
+  - `agyrs_win32::win32::reparse::tests::parses_v3_app_exec_link_payload`
+  - `agyrs_win32::win32::registry::tests::expands_environment_strings_and_preserves_plain_paths`
 - [x] **全局设置布尔解析、凭据名白名单、URL 内嵌凭据值脱敏、错误码与路径词法边界**：
   - `shared::settings::tests::parses_bools_symmetrically`
   - `shared::credentials::tests::filters_known_secret_patterns_and_allows_safe_cloud_config`

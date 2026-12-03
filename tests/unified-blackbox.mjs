@@ -1,5 +1,6 @@
 // Windows integration contracts across code tools, the execution service and the plugin's one MCP connection.
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,7 +16,7 @@ const options = { skip: process.platform !== 'win32', timeout: 45_000 }
 const original = 'original\n'
 const edited = 'edited\n'
 
-async function connect(testContext) {
+async function connect(testContext, extraArgs = []) {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-test-'))
   const state = join(dir, 'state')
   mkdirSync(state)
@@ -28,7 +29,7 @@ async function connect(testContext) {
   })
   await client.connect({
     command: executable,
-    args: ['mcp', '--workspace', dir],
+    args: ['mcp', '--workspace', dir, ...extraArgs],
     cwd: dir,
     env: {
       ...process.env,
@@ -223,4 +224,69 @@ test('EOF reaps the live job subtree within two seconds and a fresh session has 
   const list = await shell(fresh.client, 'job_list', { status: 'running' })
   assert.equal(list.running_total, 0)
   assert.deepEqual(list.jobs, [])
+})
+
+test('CLI exec --verify-compact compacts noisy build logs with the injected compactor', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-cli-compact-'))
+  const state = join(dir, 'state')
+  mkdirSync(state)
+  mkdirSync(join(dir, 'src'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
+  writeFileSync(
+    join(dir, 'src', 'main.rs'),
+    'fn main() {\n    let ok = 1;\n    missing_fn();\n}\n',
+  )
+  writeFileSync(join(dir, 'noisy.cjs'), [
+    'for (let i = 0; i < 60; i++) process.stderr.write(`   Compiling dep-${i} v0.1.0\\n`)',
+    "process.stderr.write('error[E0425]: cannot find function `missing_fn`\\n --> src/main.rs:3:5\\n')",
+    'process.exitCode = 101',
+  ].join('\n'))
+
+  const proc = spawnSync(
+    executable,
+    ['exec', '--shell', 'bash', '--cwd', dir, '--verify-compact', '--command', 'node noisy.cjs'],
+    {
+      cwd: dir,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20_000,
+      env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+    },
+  )
+  assert.equal(proc.error, undefined)
+  assert.equal(proc.status, 101, proc.stdout + proc.stderr)
+  const payload = JSON.parse(proc.stdout)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.exit_code, 101)
+  assert.equal(typeof payload.verify_summary, 'string', proc.stdout)
+  assert.ok(payload.verify_summary.includes('missing_fn'), payload.verify_summary)
+  assert.ok(payload.verify_summary.includes('Source context (src/main.rs:3):'), payload.verify_summary)
+  assert.ok(!payload.verify_summary.includes('Compiling dep-30'), payload.verify_summary)
+  assert.equal(payload.stdout, '')
+  assert.equal(payload.stderr, '')
+  assert.ok(
+    !(payload.warnings || []).some(w => w.includes('verify_compact') || w.includes('unified agyrs')),
+    proc.stdout,
+  )
+})
+
+test('mcp --profile code scopes prompts, resources, and resource templates away from agyrs-shell', options, async t => {
+  const { client } = await connect(t, ['--profile', 'code'])
+  const prompts = await client.listPrompts()
+  assert.deepEqual(prompts.prompts, [])
+  await assert.rejects(
+    () => client.getPrompt({ name: 'agyrs-shell-guide' }),
+    err => err.code === -32602,
+  )
+  const resList = await client.request('resources/list', {})
+  const uris = resList.resources.map(r => r.uri)
+  assert.ok(uris.includes('agyrs://snapshot'), JSON.stringify(uris))
+  assert.ok(uris.includes('skill://agyrs-recon/SKILL.md'), JSON.stringify(uris))
+  assert.ok(!uris.some(u => u.includes('agyrs-shell')), JSON.stringify(uris))
+  const templates = await client.request('resources/templates/list', {})
+  assert.deepEqual(templates.resourceTemplates, [])
+  await assert.rejects(
+    () => client.request('resources/read', { uri: 'skill://agyrs-shell/SKILL.md' }),
+    err => err.code === -32002,
+  )
 })

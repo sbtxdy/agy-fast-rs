@@ -1,6 +1,6 @@
 # agyrs Plugin Bundle
 
-This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`assets/logo.svg`), OS-specific tool routing rules (`rules/AGENTS.unix.md`, `rules/AGENTS.windows.md`), and path-independent config templates (`mcp_config.template.json`, `mcp_config.unix.template.json`, `hooks.template.json`).
+This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`assets/logo.svg`), OS-specific tool routing rules (`rules/AGENTS.unix.md`, `rules/AGENTS.windows.md`, `rules/AGENTS.windows-code.md`), and path-independent config templates (`mcp_config.template.json`, `mcp_config.unix.template.json`, `hooks.template.json`).
 
 ## Installing the Plugin
 

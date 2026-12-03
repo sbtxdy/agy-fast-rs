@@ -90,6 +90,7 @@ $SourceHooksTemplate = Join-Path $SourcePluginDir "hooks.template.json"
 $SourceRulesDir = Join-Path $SourcePluginDir "rules"
 $SourceUnixRulePath = Join-Path $SourceRulesDir "AGENTS.unix.md"
 $SourceWindowsRulePath = Join-Path $SourceRulesDir "AGENTS.windows.md"
+$SourceWindowsCodeRulePath = Join-Path $SourceRulesDir "AGENTS.windows-code.md"
 $SourceLicensePath = Join-Path $RepoRoot "LICENSE"
 $SiblingReleaseExe = Join-Path $RepoRoot "agyrs.exe"
 
@@ -604,9 +605,22 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
         $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "9216"
     }
-    foreach ($entry in (@($base) + $sourceEntries)) {
+    if ($null -ne (Get-ConfigField $base env)) {
+        foreach ($property in $base.env.PSObject.Properties) {
+            if ($profile -eq "code" -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
+                continue
+            }
+            $envMap[$property.Name] = $property.Value
+        }
+    }
+    foreach ($entry in $sourceEntries) {
         if ($null -ne (Get-ConfigField $entry env)) {
-            foreach ($property in $entry.env.PSObject.Properties) { $envMap[$property.Name] = $property.Value }
+            foreach ($property in $entry.env.PSObject.Properties) {
+                if ($profile -eq "code" -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
+                    continue
+                }
+                $envMap[$property.Name] = $property.Value
+            }
         }
     }
     if ($envMap.Contains("AGYRS_SHELL_BASH")) {
@@ -649,6 +663,32 @@ function Render-McpConfigJson {
     $servers.PSObject.Properties.Remove("shell")
     $servers | Add-Member -NotePropertyName agyrs -NotePropertyValue $server -Force
     return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
+}
+
+function Get-PreservedMcpUpgradeHints {
+    param($ConfigDoc, [bool]$ShellEnabled)
+    $hints = @()
+    $servers = Get-ConfigField $ConfigDoc mcpServers
+    $agyrsEntry = Get-ConfigField $servers agyrs
+    if ($null -eq $agyrsEntry) {
+        return $hints
+    }
+    $existingArgs = @((Get-ConfigField $agyrsEntry args) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    $existingEnv = Get-ConfigField $agyrsEntry env
+    $ipcEnvRaw = Get-ConfigField $existingEnv AGYRS_SESSION_IPC
+    $ipcEnabledByEnv = ($null -ne $ipcEnvRaw) -and (([string]$ipcEnvRaw).Trim().ToLowerInvariant() -in @("1", "true", "yes", "on"))
+    if (($existingArgs -cnotcontains "--ipc") -and (-not $ipcEnabledByEnv)) {
+        $hints += "missing --ipc"
+    }
+    if ($ShellEnabled) {
+        $previewBytes = Get-ConfigField $existingEnv AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
+        if ($null -eq $previewBytes -or [string]::IsNullOrWhiteSpace([string]$previewBytes)) {
+            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216"
+        } elseif (([string]$previewBytes).Trim() -eq "4096") {
+            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096 (default is now 9216)"
+        }
+    }
+    return $hints
 }
 
 function Retire-ShellBinary {
@@ -706,6 +746,8 @@ try {
 
     $EffectiveRulePath = if ($HasShell -and (Test-Path -LiteralPath $SourceWindowsRulePath -PathType Leaf)) {
         $SourceWindowsRulePath
+    } elseif (Test-Path -LiteralPath $SourceWindowsCodeRulePath -PathType Leaf) {
+        $SourceWindowsCodeRulePath
     } else {
         $SourceUnixRulePath
     }
@@ -731,6 +773,11 @@ try {
         if ($null -ne $renderedConfig) {
             $modeNote = if ($HasShell) { " (unified)" } else { " (code only)" }
             Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
+        } elseif ($null -ne $existingConfig -and -not $ForceTemplates) {
+            $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
+            if ($upgradeHints.Count -gt 0) {
+                Write-Host "[DryRun] NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Pass -ForceTemplates or update mcp_config.json manually to enable." -ForegroundColor Yellow
+            }
         }
         if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)) {
             Write-Host "[DryRun] Would render $SourceHooksTemplate -> $TargetHooksConfig" -ForegroundColor Yellow
@@ -844,6 +891,11 @@ try {
             if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
         }
         if (Test-Path -LiteralPath $savedConfig) { Remove-Item -LiteralPath $savedConfig -Force }
+    } elseif ($null -ne $existingConfig -and -not $ForceTemplates) {
+        $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
+        if ($upgradeHints.Count -gt 0) {
+            Write-Host "NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Pass -ForceTemplates or update mcp_config.json manually to enable." -ForegroundColor Yellow
+        }
     }
     if ($previousExe) { Remove-Item -LiteralPath $previousExe -Force -ErrorAction SilentlyContinue }
     Retire-ShellBinary

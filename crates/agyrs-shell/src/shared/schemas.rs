@@ -231,7 +231,7 @@ fn exec_options_schema(compact_override: bool) -> Value {
         .bool("merge_stderr", pick(DESC_MERGE_STDERR))
         .bool(
             "verify_compact",
-            pick("Compact build/test logs with first-error source context (keeps log_id)."),
+            pick("Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*)."),
         )
         .encodings(compact_override)
         .build_desc(&desc)
