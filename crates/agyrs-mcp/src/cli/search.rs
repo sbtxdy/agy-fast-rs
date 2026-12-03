@@ -2,8 +2,9 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, join_git_tokens, parse_encoding_flag, parse_enum_flag,
-    parse_int_flag, resolve_cli_cwd, split_flag, take_value, unknown_option_error,
+    CliOutcome, CommonCliFlags, insert_if_true, insert_opt, join_git_tokens, parse_encoding_flag,
+    parse_enum_flag, resolve_cli_cwd, split_flag, take_int_flag, take_value, try_forward_cli_ipc,
+    unknown_option_error,
 };
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_outline::TreeSitterAstAnalyzer;
@@ -15,6 +16,7 @@ use agyrs_search::{
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
+#[derive(Default)]
 struct ParsedSearchCli {
     query_type: Option<String>,
     path_filter: Option<String>,
@@ -41,6 +43,32 @@ struct ParsedSearchCli {
     positionals: Vec<String>,
 }
 
+impl ParsedSearchCli {
+    fn has_query_flags(&self) -> bool {
+        self.query_type.is_some()
+            || self.path_filter.is_some()
+            || !self.globs.is_empty()
+            || self.kind.is_some()
+            || self.file_type.is_some()
+            || self.output_mode.is_some()
+            || self.sort_by.is_some()
+            || self.case_sensitive.is_some()
+            || self.multiline
+            || self.context_lines.is_some()
+            || self.max_results.is_some()
+            || self.max_line_chars.is_some()
+            || self.max_depth.is_some()
+            || self.include_ignored
+            || self.with_stats
+            || self.encoding.is_some()
+            || self.word_boundary
+            || self.enclosing
+            || self.enclosing_role.is_some()
+            || self.exclude_comments
+            || self.exclude_strings
+    }
+}
+
 enum SearchCliParseOutcome {
     Ready(Box<ParsedSearchCli>),
     Immediate(CliOutcome),
@@ -54,57 +82,37 @@ fn is_git_trailing_global_flag(flag: &str) -> bool {
 }
 
 fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOutcome> {
-    let mut query_type: Option<String> = None;
-    let mut path_filter: Option<String> = None;
-    let mut globs: Vec<String> = Vec::new();
-    let mut kind: Option<String> = None;
-    let mut file_type: Option<String> = None;
-    let mut output_mode: Option<String> = None;
-    let mut sort_by: Option<String> = None;
-    let mut case_sensitive: Option<bool> = None;
-    let mut multiline = false;
-    let mut context_lines: Option<usize> = None;
-    let mut max_results: Option<usize> = None;
-    let mut max_line_chars: Option<usize> = None;
-    let mut max_depth: Option<usize> = None;
-    let mut include_ignored = false;
-    let mut with_stats = false;
-    let mut encoding: Option<String> = None;
-    let mut word_boundary = false;
-    let mut enclosing = false;
-    let mut enclosing_role: Option<String> = None;
-    let mut exclude_comments = false;
-    let mut exclude_strings = false;
-
-    let mut common = CommonCliFlags::new();
-    let mut positionals: Vec<String> = Vec::new();
+    let mut parsed = ParsedSearchCli::default();
     let mut after_double_dash = false;
     let mut i = 0;
 
     while i < args.len() {
         if after_double_dash {
-            positionals.push(args[i].clone());
+            parsed.positionals.push(args[i].clone());
             i += 1;
             continue;
         }
-        let in_git_tail = query_type
+        let in_git_tail = parsed
+            .query_type
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case("git"))
-            && !positionals.is_empty();
+            && !parsed.positionals.is_empty();
         if in_git_tail {
             if args[i] == "--" {
-                positionals.push(args[i].clone());
+                parsed.positionals.push(args[i].clone());
                 after_double_dash = true;
                 i += 1;
                 continue;
             }
             let (flag, inline_val) = split_flag(&args[i]);
             if is_git_trailing_global_flag(flag) {
-                common.try_parse_flag(flag, inline_val, args, &mut i, true, true)?;
+                parsed
+                    .common
+                    .try_parse_flag(flag, inline_val, args, &mut i, true, true)?;
                 i += 1;
                 continue;
             }
-            positionals.push(args[i].clone());
+            parsed.positionals.push(args[i].clone());
             i += 1;
             continue;
         }
@@ -121,107 +129,157 @@ fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOu
                     subcommand_help_text("search").unwrap_or(""),
                 )));
             }
-            "-t" | "--type" => query_type = Some(take_value(args, &mut i, inline_val, flag)?),
-            "-p" | "--path" => path_filter = Some(take_value(args, &mut i, inline_val, flag)?),
-            "-g" | "--glob" => globs.push(take_value(args, &mut i, inline_val, flag)?),
-            "--kind" => kind = Some(take_value(args, &mut i, inline_val, "--kind")?),
+            "-t" | "--type" => {
+                parsed.query_type = Some(take_value(args, &mut i, inline_val, flag)?);
+            }
+            "-p" | "--path" => {
+                parsed.path_filter = Some(take_value(args, &mut i, inline_val, flag)?);
+            }
+            "-g" | "--glob" => parsed
+                .globs
+                .push(take_value(args, &mut i, inline_val, flag)?),
+            "--kind" => parsed.kind = Some(take_value(args, &mut i, inline_val, "--kind")?),
             "--file-type" => {
-                file_type = Some(take_value(args, &mut i, inline_val, "--file-type")?);
+                parsed.file_type = Some(take_value(args, &mut i, inline_val, "--file-type")?);
             }
             "-m" | "--mode" | "--output-mode" => {
-                output_mode = Some(take_value(args, &mut i, inline_val, flag)?);
+                parsed.output_mode = Some(take_value(args, &mut i, inline_val, flag)?);
             }
             "--sort" | "--sort-by" => {
-                sort_by = Some(take_value(args, &mut i, inline_val, flag)?);
+                parsed.sort_by = Some(take_value(args, &mut i, inline_val, flag)?);
             }
-            "-i" | "--ignore-case" => case_sensitive = Some(false),
-            "-s" | "--case-sensitive" => case_sensitive = Some(true),
-            "-U" | "--multiline" => multiline = true,
+            "-i" | "--ignore-case" => parsed.case_sensitive = Some(false),
+            "-s" | "--case-sensitive" => parsed.case_sensitive = Some(true),
+            "-U" | "--multiline" => parsed.multiline = true,
             "-C" | "--context" | "--context-lines" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                context_lines = Some(parse_int_flag(&raw, flag, 0, MAX_CONTEXT_LINES)?);
+                parsed.context_lines = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    flag,
+                    0,
+                    MAX_CONTEXT_LINES,
+                )?);
             }
             "--max-results" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-results")?;
-                max_results = Some(parse_int_flag(
-                    &raw,
+                parsed.max_results = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--max-results",
                     MIN_MAX_RESULTS,
                     MAX_MAX_RESULTS,
                 )?);
             }
             "--max-line-chars" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-line-chars")?;
-                max_line_chars = Some(parse_int_flag(
-                    &raw,
+                parsed.max_line_chars = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--max-line-chars",
                     MIN_MAX_LINE_CHARS,
                     MAX_MAX_LINE_CHARS,
                 )?);
             }
             "--max-depth" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-depth")?;
-                max_depth = Some(parse_int_flag(
-                    &raw,
+                parsed.max_depth = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--max-depth",
                     MIN_MAX_DEPTH,
                     MAX_MAX_DEPTH,
                 )?);
             }
-            "--include-ignored" => include_ignored = true,
-            "--with-stats" => with_stats = true,
-            "--encoding" => encoding = Some(take_value(args, &mut i, inline_val, "--encoding")?),
-            "-w" | "--word" | "--word-boundary" => word_boundary = true,
-            "--enclosing" => enclosing = true,
+            "--include-ignored" => parsed.include_ignored = true,
+            "--with-stats" => parsed.with_stats = true,
+            "--encoding" => {
+                parsed.encoding = Some(take_value(args, &mut i, inline_val, "--encoding")?);
+            }
+            "-w" | "--word" | "--word-boundary" => parsed.word_boundary = true,
+            "--enclosing" => parsed.enclosing = true,
             "--role" | "--enclosing-role" => {
-                enclosing_role = Some(take_value(args, &mut i, inline_val, flag)?);
+                parsed.enclosing_role = Some(take_value(args, &mut i, inline_val, flag)?);
             }
-            "--no-comments" | "--exclude-comments" => exclude_comments = true,
-            "--no-strings" | "--exclude-strings" => exclude_strings = true,
+            "--no-comments" | "--exclude-comments" => parsed.exclude_comments = true,
+            "--no-strings" | "--exclude-strings" => parsed.exclude_strings = true,
             "--code-only" => {
-                exclude_comments = true;
-                exclude_strings = true;
+                parsed.exclude_comments = true;
+                parsed.exclude_strings = true;
             }
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
+            _ if parsed
+                .common
+                .try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
             other if other.starts_with('-') => {
                 return Err(unknown_option_error("search", other));
             }
-            pos => positionals.push(pos.to_string()),
+            pos => parsed.positionals.push(pos.to_string()),
         }
         i += 1;
     }
 
-    Ok(SearchCliParseOutcome::Ready(Box::new(ParsedSearchCli {
-        query_type,
-        path_filter,
-        globs,
-        kind,
-        file_type,
-        output_mode,
-        sort_by,
-        case_sensitive,
-        multiline,
-        context_lines,
-        max_results,
-        max_line_chars,
-        max_depth,
-        include_ignored,
-        with_stats,
-        encoding,
-        word_boundary,
-        enclosing,
-        enclosing_role,
-        exclude_comments,
-        exclude_strings,
-        common,
-        positionals,
-    })))
+    Ok(SearchCliParseOutcome::Ready(Box::new(parsed)))
+}
+
+fn search_query_to_ipc_value(query: &SearchQuery) -> Value {
+    let kind_str = match query.kind {
+        GlobKind::File => "file",
+        GlobKind::Directory => "directory",
+        GlobKind::All => "all",
+    };
+    let mode_str = match query.output_mode {
+        OutputMode::Content => "content",
+        OutputMode::FilesWithMatches => "files_with_matches",
+        OutputMode::Count => "count",
+        OutputMode::Summary => "summary",
+    };
+    let sort_str = match query.sort_by {
+        SortBy::Path => "path",
+        SortBy::Mtime => "mtime",
+    };
+    let role_str = match query.enclosing_role {
+        EnclosingRole::All => "all",
+        EnclosingRole::Def => "def",
+        EnclosingRole::Ref => "ref",
+    };
+    let mut q_obj = Map::from_iter([
+        ("type".to_string(), json!(query.query_type.as_str())),
+        ("pattern".to_string(), json!(query.pattern)),
+        ("kind".to_string(), json!(kind_str)),
+        ("outputMode".to_string(), json!(mode_str)),
+        ("sortBy".to_string(), json!(sort_str)),
+        ("caseSensitive".to_string(), json!(query.case_sensitive)),
+        ("contextLines".to_string(), json!(query.context_lines)),
+        ("maxResults".to_string(), json!(query.max_results)),
+        ("maxLineChars".to_string(), json!(query.max_line_chars)),
+    ]);
+    insert_opt(&mut q_obj, "path", query.path.as_deref());
+    insert_opt(&mut q_obj, "glob", query.glob.as_deref());
+    insert_opt(&mut q_obj, "maxDepth", query.max_depth);
+    insert_opt(&mut q_obj, "fileType", query.file_type.as_deref());
+    insert_opt(&mut q_obj, "encoding", query.encoding_label.as_deref());
+    insert_if_true(&mut q_obj, "multiline", query.multiline);
+    insert_if_true(&mut q_obj, "includeIgnored", query.include_ignored);
+    insert_if_true(&mut q_obj, "withStats", query.with_stats);
+    insert_if_true(&mut q_obj, "wordBoundary", query.word_boundary);
+    insert_if_true(&mut q_obj, "enclosing", query.enclosing);
+    if query.enclosing || query.enclosing_role != EnclosingRole::All {
+        q_obj.insert("enclosingRole".to_string(), json!(role_str));
+    }
+    insert_if_true(&mut q_obj, "excludeComments", query.exclude_comments);
+    insert_if_true(&mut q_obj, "excludeStrings", query.exclude_strings);
+    Value::Object(q_obj)
 }
 
 pub(crate) async fn run_search_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
+    let parsed = match parse_search_cli_args(args)? {
+        SearchCliParseOutcome::Immediate(out) => return Ok(out),
+        SearchCliParseOutcome::Ready(parsed) => *parsed,
+    };
+    let has_query_flags = parsed.has_query_flags();
     let ParsedSearchCli {
         query_type,
         path_filter,
@@ -246,34 +304,9 @@ pub(crate) async fn run_search_cli(
         exclude_strings,
         mut common,
         positionals,
-    } = match parse_search_cli_args(args)? {
-        SearchCliParseOutcome::Immediate(out) => return Ok(out),
-        SearchCliParseOutcome::Ready(parsed) => *parsed,
-    };
+    } = parsed;
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
-
-    let has_query_flags = query_type.is_some()
-        || path_filter.is_some()
-        || !globs.is_empty()
-        || kind.is_some()
-        || file_type.is_some()
-        || output_mode.is_some()
-        || sort_by.is_some()
-        || case_sensitive.is_some()
-        || multiline
-        || context_lines.is_some()
-        || max_results.is_some()
-        || max_line_chars.is_some()
-        || max_depth.is_some()
-        || include_ignored
-        || with_stats
-        || encoding.is_some()
-        || word_boundary
-        || enclosing
-        || enclosing_role.is_some()
-        || exclude_comments
-        || exclude_strings;
 
     if common.wants_json(!positionals.is_empty(), stdin_override) {
         if !positionals.is_empty() {
@@ -296,26 +329,19 @@ pub(crate) async fn run_search_cli(
             )
             .await?;
         common.raise_default_max_bytes_for_json_max_chars(&payload);
-        if let Some(mc) = common.max_chars {
-            payload.insert("maxChars".to_string(), json!(mc));
-        }
+        insert_opt(&mut payload, "maxChars", common.max_chars);
         let config = common.runtime_config();
         let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
-        payload.insert(
-            "cwd".to_string(),
-            Value::String(base_cwd.to_string_lossy().into_owned()),
-        );
-        if let Some(out) = crate::ipc::try_forward_tool(
+        if let Some(out) = try_forward_cli_ipc(
             "batch_search",
-            &payload,
+            &mut payload,
             &base_cwd,
-            config.inline_max_bytes,
-            config.call_timeout_secs,
+            &config,
             common.no_ipc,
         )
         .await
         {
-            return Ok(CliOutcome::from_tool_output(out));
+            return Ok(out);
         }
         let out = run_batch_search(Value::Object(payload), &base_cwd, config, analyzer).await;
         return Ok(CliOutcome::from_tool_output(out));
@@ -404,98 +430,21 @@ pub(crate) async fn run_search_cli(
     let config = common.runtime_config();
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), None)?;
     if !common.no_ipc {
-        let mut q_obj = Map::new();
-        q_obj.insert("type".to_string(), json!(query.query_type.as_str()));
-        q_obj.insert("pattern".to_string(), json!(query.pattern));
-        if let Some(ref p) = query.path {
-            q_obj.insert("path".to_string(), json!(p));
-        }
-        if let Some(ref g) = query.glob {
-            q_obj.insert("glob".to_string(), json!(g));
-        }
-        let kind_str = match query.kind {
-            GlobKind::File => "file",
-            GlobKind::Directory => "directory",
-            GlobKind::All => "all",
-        };
-        q_obj.insert("kind".to_string(), json!(kind_str));
-        if let Some(d) = query.max_depth {
-            q_obj.insert("maxDepth".to_string(), json!(d));
-        }
-        if query.multiline {
-            q_obj.insert("multiline".to_string(), json!(true));
-        }
-        let mode_str = match query.output_mode {
-            OutputMode::Content => "content",
-            OutputMode::FilesWithMatches => "files_with_matches",
-            OutputMode::Count => "count",
-            OutputMode::Summary => "summary",
-        };
-        q_obj.insert("outputMode".to_string(), json!(mode_str));
-        if let Some(ref ft) = query.file_type {
-            q_obj.insert("fileType".to_string(), json!(ft));
-        }
-        let sort_str = match query.sort_by {
-            SortBy::Path => "path",
-            SortBy::Mtime => "mtime",
-        };
-        q_obj.insert("sortBy".to_string(), json!(sort_str));
-        q_obj.insert("caseSensitive".to_string(), json!(query.case_sensitive));
-        q_obj.insert("contextLines".to_string(), json!(query.context_lines));
-        q_obj.insert("maxResults".to_string(), json!(query.max_results));
-        q_obj.insert("maxLineChars".to_string(), json!(query.max_line_chars));
-        if query.include_ignored {
-            q_obj.insert("includeIgnored".to_string(), json!(true));
-        }
-        if query.with_stats {
-            q_obj.insert("withStats".to_string(), json!(true));
-        }
-        if let Some(ref enc) = query.encoding_label {
-            q_obj.insert("encoding".to_string(), json!(enc));
-        }
-        if query.word_boundary {
-            q_obj.insert("wordBoundary".to_string(), json!(true));
-        }
-        if query.enclosing {
-            q_obj.insert("enclosing".to_string(), json!(true));
-        }
-        let role_str = match query.enclosing_role {
-            EnclosingRole::All => "all",
-            EnclosingRole::Def => "def",
-            EnclosingRole::Ref => "ref",
-        };
-        if query.enclosing || query.enclosing_role != EnclosingRole::All {
-            q_obj.insert("enclosingRole".to_string(), json!(role_str));
-        }
-        if query.exclude_comments {
-            q_obj.insert("excludeComments".to_string(), json!(true));
-        }
-        if query.exclude_strings {
-            q_obj.insert("excludeStrings".to_string(), json!(true));
-        }
-        let mut ipc_args = Map::new();
-        ipc_args.insert(
-            "cwd".to_string(),
-            Value::String(base_cwd.to_string_lossy().into_owned()),
-        );
-        ipc_args.insert(
+        let mut ipc_args = Map::from_iter([(
             "queries".to_string(),
-            Value::Array(vec![Value::Object(q_obj)]),
-        );
-        if let Some(mc) = common.max_chars {
-            ipc_args.insert("maxChars".to_string(), json!(mc));
-        }
-        if let Some(out) = crate::ipc::try_forward_tool(
+            Value::Array(vec![search_query_to_ipc_value(&query)]),
+        )]);
+        insert_opt(&mut ipc_args, "maxChars", common.max_chars);
+        if let Some(out) = try_forward_cli_ipc(
             "batch_search",
-            &ipc_args,
+            &mut ipc_args,
             &base_cwd,
-            config.inline_max_bytes,
-            config.call_timeout_secs,
+            &config,
             common.no_ipc,
         )
         .await
         {
-            return Ok(CliOutcome::from_tool_output(out));
+            return Ok(out);
         }
     }
     let req = BatchSearchRequest {

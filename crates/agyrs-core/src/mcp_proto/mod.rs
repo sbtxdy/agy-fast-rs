@@ -385,14 +385,14 @@ impl PeerHandle {
 
         tokio::select! {
             biased;
-            () = self.shutdown.cancelled() => Err(RpcClientError::Closed),
-            () = cancel.cancelled() => Err(RpcClientError::Cancelled),
-            () = tokio::time::sleep(timeout) => Err(RpcClientError::Timeout),
             res = resp_rx => match res {
                 Ok(Ok(val)) => Ok(val),
                 Ok(Err(err_val)) => Err(RpcClientError::RemoteError(err_val)),
                 Err(_) => Err(RpcClientError::Closed),
             },
+            () = self.shutdown.cancelled() => Err(RpcClientError::Closed),
+            () = cancel.cancelled() => Err(RpcClientError::Cancelled),
+            () = tokio::time::sleep(timeout) => Err(RpcClientError::Timeout),
         }
     }
 }

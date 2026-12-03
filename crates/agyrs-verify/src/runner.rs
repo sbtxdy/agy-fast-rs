@@ -11,16 +11,12 @@ use agyrs_core::process::{
     ExecOutput, exec_binary_async, find_windows_git_bash, windows_git_bash_path_env,
     windows_refreshed_path_env,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 /// Capture up to 8 MiB per stream so 2+ MB noisy build/test logs are preserved in full
 /// before smart failure-line extraction compacts them into `maxVerifyChars`.
 pub const VERIFY_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
-
-fn has_env_ci(key: &str) -> bool {
-    std::env::vars_os().any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
-}
 
 pub fn cap_verify_command_display(cmd: &str, max_chars: usize, max_bytes: usize) -> String {
     if cmd.chars().count() <= max_chars && cmd.len() <= max_bytes {
@@ -34,23 +30,19 @@ pub fn cap_verify_command_display(cmd: &str, max_chars: usize, max_bytes: usize)
 
 pub fn format_status_badge(res: &ExecOutput) -> String {
     if res.error.is_some() {
-        return "ERROR".to_string();
+        "ERROR".to_string()
+    } else if res.timed_out {
+        "TIMEOUT".to_string()
+    } else if res.exit_code == Some(0) {
+        "PASS".to_string()
+    } else {
+        format!("FAIL ({})", format_exit_failure_label(res.exit_code))
     }
-    if res.timed_out {
-        return "TIMEOUT".to_string();
-    }
-    if res.exit_code == Some(0) {
-        return "PASS".to_string();
-    }
-    format!("FAIL ({})", format_exit_failure_label(res.exit_code))
 }
 
 pub fn detect_watch_mode_hint(command: &str) -> Option<&'static str> {
     let lower = command.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
     if tokens.contains(&"--watch") || tokens.contains(&"--watchall") {
         return Some(
             "Hint: command uses watch flag; disable watch mode for one-shot verification.",
@@ -70,66 +62,46 @@ pub fn detect_watch_mode_hint(command: &str) -> Option<&'static str> {
             "Hint: `vitest` defaults to watch mode; use `vitest run` or pass `--run` for one-shot verification.",
         );
     }
-    if tokens.contains(&"nodemon") {
-        return Some(
-            "Hint: `nodemon` runs in continuous watch mode; use a one-shot command instead.",
-        );
-    }
-    None
+    tokens
+        .contains(&"nodemon")
+        .then_some("Hint: `nodemon` runs in continuous watch mode; use a one-shot command instead.")
 }
 
-fn build_verify_shell_invocation<H, B, R>(
+fn build_verify_shell_invocation(
     command: &str,
     is_windows: bool,
-    has_env: H,
-    windows_bash: Option<PathBuf>,
-    bash_path_env: B,
-    refreshed_path_env: R,
-) -> (String, Vec<String>, Vec<(&'static str, String)>)
-where
-    H: Fn(&str) -> bool,
-    B: FnOnce(&Path) -> Option<String>,
-    R: FnOnce() -> Option<String>,
-{
-    let mut env_pairs: Vec<(&'static str, String)> = Vec::new();
-    if !has_env("CI") {
-        env_pairs.push(("CI", "1".to_string()));
+    has_env: impl Fn(&str) -> bool,
+    windows_bash: Option<&Path>,
+    path_env: impl FnOnce(Option<&Path>) -> Option<String>,
+) -> (String, Vec<String>, Vec<(&'static str, String)>) {
+    let mut env_pairs: Vec<(&'static str, String)> = [("CI", "1"), ("NO_COLOR", "1")]
+        .into_iter()
+        .filter(|(k, _)| !has_env(k))
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+    if !is_windows {
+        return (
+            "sh".to_string(),
+            Vec::from(["-c", "--", command].map(str::to_owned)),
+            env_pairs,
+        );
     }
-    if !has_env("NO_COLOR") {
-        env_pairs.push(("NO_COLOR", "1".to_string()));
+    if !has_env("PYTHONUTF8") {
+        env_pairs.push(("PYTHONUTF8", "1".to_string()));
     }
-
-    let mut augmented_path: Option<String> = None;
-    let (program, args) = if is_windows {
-        if !has_env("PYTHONUTF8") {
-            env_pairs.push(("PYTHONUTF8", "1".to_string()));
-        }
-        if let Some(bash_path) = windows_bash {
-            env_pairs.push(("MSYS_NO_PATHCONV", "1".to_string()));
-            augmented_path = bash_path_env(&bash_path);
-            (
-                bash_path.to_string_lossy().into_owned(),
-                vec!["-c".to_string(), "--".to_string(), command.to_string()],
-            )
-        } else {
-            augmented_path = refreshed_path_env();
-            (
-                "cmd.exe".to_string(),
-                vec![
-                    "/d".to_string(),
-                    "/s".to_string(),
-                    "/c".to_string(),
-                    command.to_string(),
-                ],
-            )
-        }
+    let (program, args) = if let Some(bash_path) = windows_bash {
+        env_pairs.push(("MSYS_NO_PATHCONV", "1".to_string()));
+        (
+            bash_path.to_string_lossy().into_owned(),
+            Vec::from(["-c", "--", command].map(str::to_owned)),
+        )
     } else {
         (
-            "sh".to_string(),
-            vec!["-c".to_string(), "--".to_string(), command.to_string()],
+            "cmd.exe".to_string(),
+            Vec::from(["/d", "/s", "/c", command].map(str::to_owned)),
         )
     };
-    if let Some(path_val) = augmented_path {
+    if let Some(path_val) = path_env(windows_bash) {
         env_pairs.push(("PATH", path_val));
     }
     (program, args, env_pairs)
@@ -141,20 +113,15 @@ pub async fn execute_verify_shell(
     timeout_ms: u64,
 ) -> (ExecOutput, u128) {
     let started = Instant::now();
+    let windows_bash = cfg!(windows).then(find_windows_git_bash).flatten();
     let (program, args, owned_env) = build_verify_shell_invocation(
         command,
         cfg!(windows),
-        has_env_ci,
-        if cfg!(windows) {
-            find_windows_git_bash()
-        } else {
-            None
-        },
-        windows_git_bash_path_env,
-        windows_refreshed_path_env,
+        |key| std::env::vars_os().any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key)),
+        windows_bash.as_deref(),
+        |bash| bash.map_or_else(windows_refreshed_path_env, windows_git_bash_path_env),
     );
     let env_pairs: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-
     let res = exec_binary_async(
         &program,
         &args,
@@ -252,11 +219,10 @@ pub struct StandaloneVerifyConfig {
 
 impl Default for StandaloneVerifyConfig {
     fn default() -> Self {
-        let max_bytes = agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES;
         Self {
             timeout_sec: agyrs_core::limits::DEFAULT_VERIFY_TIMEOUT_SEC,
             max_chars: agyrs_core::limits::DEFAULT_VERIFY_MAX_CHARS,
-            max_bytes,
+            max_bytes: agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES,
         }
     }
 }
@@ -386,9 +352,11 @@ mod tests {
             "pytest -q",
             true,
             |_| false,
-            Some(PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe")),
-            |_| Some(r"C:\proc;C:\reg;C:\Program Files\Git\usr\bin".to_string()),
-            || Some(r"C:\should_not_use".to_string()),
+            Some(Path::new(r"C:\Program Files\Git\usr\bin\bash.exe")),
+            |bash| {
+                assert!(bash.is_some());
+                Some(r"C:\proc;C:\reg;C:\Program Files\Git\usr\bin".to_string())
+            },
         );
         assert_eq!(prog_bash, r"C:\Program Files\Git\usr\bin\bash.exe");
         assert_eq!(args_bash, vec!["-c", "--", "pytest -q"]);
@@ -407,8 +375,10 @@ mod tests {
             true,
             |k| k.eq_ignore_ascii_case("CI"),
             None,
-            |_| Some(r"C:\unused".to_string()),
-            || Some(r"C:\proc;C:\reg".to_string()),
+            |bash| {
+                assert!(bash.is_none());
+                Some(r"C:\proc;C:\reg".to_string())
+            },
         );
         assert_eq!(prog_cmd, "cmd.exe");
         assert_eq!(args_cmd, vec!["/d", "/s", "/c", "python -c \"print(1)\""]);
@@ -425,7 +395,6 @@ mod tests {
             |k| k.eq_ignore_ascii_case("PYTHONUTF8"),
             None,
             |_| None,
-            || None,
         );
         assert!(!env_keep_py.iter().any(|(k, _)| *k == "PYTHONUTF8"));
 
@@ -434,8 +403,7 @@ mod tests {
             false,
             |_| false,
             None,
-            |_| None,
-            || Some("unused".to_string()),
+            |_| Some("unused".to_string()),
         );
         assert_eq!(prog_unix, "sh");
         assert_eq!(args_unix, vec!["-c", "--", "echo hi"]);

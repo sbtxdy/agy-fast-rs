@@ -2,8 +2,8 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, parse_int_flag, resolve_cli_cwd, split_flag, take_value,
-    unknown_option_error,
+    CliOutcome, CommonCliFlags, insert_if_true, insert_opt, resolve_cli_cwd, split_flag,
+    take_int_flag, take_value, try_forward_cli_ipc, unknown_option_error,
 };
 use agyrs_analyze::{
     DiffImpactRequest, MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json,
@@ -50,9 +50,10 @@ pub(crate) async fn run_diff_impact_cli(
             "--with-callers" => with_callers = Some(true),
             "--no-callers" => with_callers = Some(false),
             "--max-callers" => {
-                let raw = take_value(args, &mut i, inline_val, "--max-callers")?;
-                max_callers = Some(parse_int_flag(
-                    &raw,
+                max_callers = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
                     "--max-callers",
                     MIN_CALLERS_PER_SYMBOL,
                     MAX_CALLERS_PER_SYMBOL,
@@ -115,39 +116,29 @@ pub(crate) async fn run_diff_impact_cli(
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let runtime_cfg = common.runtime_config();
     if !common.no_ipc {
-        let mut ipc_args = Map::new();
-        ipc_args.insert(
-            "cwd".to_string(),
-            Value::String(base_cwd.to_string_lossy().into_owned()),
-        );
-        if let Some(ref b) = request.base {
-            ipc_args.insert("base".to_string(), json!(b));
-        }
-        if request.staged {
-            ipc_args.insert("staged".to_string(), json!(true));
-        }
+        let mut ipc_args = Map::from_iter([
+            ("withCallers".to_string(), json!(request.with_callers)),
+            (
+                "maxCallersPerSymbol".to_string(),
+                json!(request.max_callers_per_symbol),
+            ),
+        ]);
+        insert_opt(&mut ipc_args, "base", request.base.as_deref());
+        insert_if_true(&mut ipc_args, "staged", request.staged);
         if !request.paths.is_empty() {
             ipc_args.insert("paths".to_string(), json!(request.paths));
         }
-        ipc_args.insert("withCallers".to_string(), json!(request.with_callers));
-        ipc_args.insert(
-            "maxCallersPerSymbol".to_string(),
-            json!(request.max_callers_per_symbol),
-        );
-        if let Some(mc) = request.max_chars {
-            ipc_args.insert("maxChars".to_string(), json!(mc));
-        }
-        if let Some(out) = crate::ipc::try_forward_tool(
+        insert_opt(&mut ipc_args, "maxChars", request.max_chars);
+        if let Some(out) = try_forward_cli_ipc(
             "diff_impact",
-            &ipc_args,
+            &mut ipc_args,
             &base_cwd,
-            runtime_cfg.inline_max_bytes,
-            runtime_cfg.call_timeout_secs,
+            &runtime_cfg,
             common.no_ipc,
         )
         .await
         {
-            return Ok(CliOutcome::from_tool_output(out));
+            return Ok(out);
         }
     }
     let out = run_diff_impact_request(

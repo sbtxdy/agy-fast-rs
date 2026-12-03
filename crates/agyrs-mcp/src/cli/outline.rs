@@ -2,8 +2,8 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, parse_encoding_flag, parse_int_flag, resolve_cli_cwd, split_flag,
-    take_value, unknown_option_error,
+    CliOutcome, CommonCliFlags, parse_encoding_flag, resolve_cli_cwd, split_flag, take_int_flag,
+    take_value, try_forward_cli_ipc, unknown_option_error,
 };
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_outline::{
@@ -11,6 +11,28 @@ use agyrs_outline::{
     run_quick_outline_request,
 };
 use serde_json::{Map, Value, json};
+
+fn push_csv_items(
+    out: &mut Vec<String>,
+    raw: &str,
+    flag: &str,
+    noun: &str,
+    example: &str,
+) -> Result<(), CliOutcome> {
+    let before = out.len();
+    out.extend(
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    );
+    if out.len() == before {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: '{flag}' requires at least one {noun} (e.g. '{example}')."
+        )));
+    }
+    Ok(())
+}
 
 pub(crate) async fn run_outline_cli(
     args: &[String],
@@ -53,35 +75,17 @@ pub(crate) async fn run_outline_cli(
             "-f" | "--filter" => filter = Some(take_value(args, &mut i, inline_val, flag)?),
             "-s" | "--symbol" | "--symbols" => {
                 let raw = take_value(args, &mut i, inline_val, flag)?;
-                let mut parsed_any = false;
-                for part in raw.split(',') {
-                    let trimmed = part.trim();
-                    if !trimmed.is_empty() {
-                        symbols.push(trimmed.to_string());
-                        parsed_any = true;
-                    }
-                }
-                if !parsed_any {
-                    return Err(CliOutcome::usage_err(format!(
-                        "Error: '{flag}' requires at least one symbol name (e.g. 'Session::dispatch,main')."
-                    )));
-                }
+                push_csv_items(
+                    &mut symbols,
+                    &raw,
+                    flag,
+                    "symbol name",
+                    "Session::dispatch,main",
+                )?;
             }
             "-k" | "--kinds" | "--type" => {
                 let raw = take_value(args, &mut i, inline_val, flag)?;
-                let mut parsed_any = false;
-                for part in raw.split(',') {
-                    let trimmed = part.trim();
-                    if !trimmed.is_empty() {
-                        kinds.push(trimmed.to_string());
-                        parsed_any = true;
-                    }
-                }
-                if !parsed_any {
-                    return Err(CliOutcome::usage_err(format!(
-                        "Error: '{flag}' requires at least one symbol kind (e.g. 'struct,enum,fn')."
-                    )));
-                }
+                push_csv_items(&mut kinds, &raw, flag, "symbol kind", "struct,enum,fn")?;
             }
             "--view" => {
                 let raw = take_value(args, &mut i, inline_val, "--view")?;
@@ -97,12 +101,24 @@ pub(crate) async fn run_outline_cli(
                 });
             }
             "--start-line" => {
-                let raw = take_value(args, &mut i, inline_val, "--start-line")?;
-                start_line = Some(parse_int_flag(&raw, "--start-line", 1usize, usize::MAX)?);
+                start_line = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--start-line",
+                    1usize,
+                    usize::MAX,
+                )?);
             }
             "--end-line" => {
-                let raw = take_value(args, &mut i, inline_val, "--end-line")?;
-                end_line = Some(parse_int_flag(&raw, "--end-line", 1usize, usize::MAX)?);
+                end_line = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--end-line",
+                    1usize,
+                    usize::MAX,
+                )?);
             }
             "-e" | "--exported" | "--exported-only" => exported_only = Some(true),
             "--no-exported" => exported_only = Some(false),
@@ -237,21 +253,16 @@ pub(crate) async fn run_outline_cli(
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let runtime_cfg = common.runtime_config();
-    ipc_payload.insert(
-        "cwd".to_string(),
-        Value::String(base_cwd.to_string_lossy().into_owned()),
-    );
-    if let Some(out) = crate::ipc::try_forward_tool(
+    if let Some(out) = try_forward_cli_ipc(
         "quick_outline",
-        &ipc_payload,
+        &mut ipc_payload,
         &base_cwd,
-        runtime_cfg.inline_max_bytes,
-        runtime_cfg.call_timeout_secs,
+        &runtime_cfg,
         common.no_ipc,
     )
     .await
     {
-        return Ok(CliOutcome::from_tool_output(out));
+        return Ok(out);
     }
     let out = run_quick_outline_request(request, &base_cwd, runtime_cfg).await;
     Ok(CliOutcome::from_tool_output(out))

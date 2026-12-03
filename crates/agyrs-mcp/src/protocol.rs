@@ -1,45 +1,31 @@
-//! MCP JSON-RPC 2.0 protocol dispatcher and `roots/list` coordinator.
+//! MCP JSON-RPC 2.0 session adapter over shared `agyrs_core::mcp_proto` and `CodeTools` registry.
 
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{parse_maybe_json_array, parse_maybe_string_or_json_array};
 use agyrs_core::limits::MCP_CALL_BUDGET_SEC;
+pub use agyrs_core::mcp_proto::{
+    ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
+    JSONRPC_UNSUPPORTED_PROTOCOL_VERSION as UNSUPPORTED_PROTOCOL_VERSION_CODE,
+    META_PROTOCOL_VERSION_KEY, META_SERVER_INFO_KEY, McpHandler, PROTOCOL_VERSION_2026, PeerHandle,
+    RequestContext, RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
+};
 use agyrs_core::paths::{
     canonicalize_best_effort, file_uri_to_path, find_git_root, infer_common_existing_dir,
     is_same_dir, normalize_abs_target, resolve_checked_path, should_request_roots_for_args,
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
+use tokio_util::sync::CancellationToken;
 
 pub const SERVER_NAME: &str = "agyrs";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PROTOCOL_VERSION_2026: &str = "2026-07-28";
-pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-pub const ALL_SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
-    PROTOCOL_VERSION_2026,
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
-pub const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32022;
-pub const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
-pub const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
-pub const DEFAULT_CACHE_TTL_MS: u64 = 3_600_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProtocolEra {
-    Legacy2025,
-    Modern2026,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallOverrides {
@@ -47,7 +33,7 @@ pub struct ToolCallOverrides {
     pub call_timeout_secs: Option<u64>,
     pub entered_at: Option<std::time::Instant>,
     #[cfg(windows)]
-    pub cancel: Option<tokio_util::sync::CancellationToken>,
+    pub cancel: Option<CancellationToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,21 +51,6 @@ pub struct RegisteredTool {
     pub name: String,
     pub definition: Value,
     pub handler: ToolHandler,
-}
-
-#[derive(Debug, Clone)]
-pub struct OutboundFrame {
-    pub payload: Value,
-    pub use_content_length: bool,
-}
-
-struct RootsState {
-    client_supports_roots: bool,
-    roots_dirty: bool,
-    last_applied_seq: u64,
-    pending: HashMap<String, u64>,
-    known_ids: HashMap<String, u64>,
-    default_root: Option<PathBuf>,
 }
 
 const MAX_ACTIVE_ROOTS: usize = 32;
@@ -272,8 +243,6 @@ impl CodeTools {
                 biased;
                 output = &mut future => output,
                 () = tokio::time::sleep(base_budget.saturating_sub(elapsed)) => {
-                    // An edit may already have committed. Signal its runner and allow a bounded
-                    // grace window for process-tree teardown and rollback before reporting timeout.
                     cancel.cancel();
                     match timeout(MUTATING_ROLLBACK_GRACE, &mut future).await {
                         Ok(output) => output,
@@ -343,16 +312,21 @@ impl CodeTools {
     }
 }
 
+#[derive(Default)]
+struct RootsCache {
+    client_supports_roots: bool,
+    roots_dirty: bool,
+    default_root: Option<PathBuf>,
+}
+
+/// Standalone code-engine MCP server backed by the shared `agyrs_core::mcp_proto` transport.
 pub struct McpServer {
     code: Arc<CodeTools>,
     plugin_root: Option<PathBuf>,
     modern_protocol: AtomicBool,
-    roots_state: Mutex<RootsState>,
+    roots_state: std::sync::Mutex<RootsCache>,
+    roots_fetch_lock: tokio::sync::Mutex<()>,
     roots_tx: watch::Sender<Vec<PathBuf>>,
-    roots_seq: AtomicU64,
-    roots_notify: Notify,
-    stdin_ended: AtomicBool,
-    outbound_tx: RwLock<Option<mpsc::UnboundedSender<OutboundFrame>>>,
     roots_timeout: Duration,
 }
 
@@ -363,19 +337,9 @@ impl McpServer {
             code: Arc::new(CodeTools::new(tools, true)),
             plugin_root: None,
             modern_protocol: AtomicBool::new(false),
-            roots_state: Mutex::new(RootsState {
-                client_supports_roots: false,
-                roots_dirty: false,
-                last_applied_seq: 0,
-                pending: HashMap::new(),
-                known_ids: HashMap::new(),
-                default_root: None,
-            }),
+            roots_state: std::sync::Mutex::new(RootsCache::default()),
+            roots_fetch_lock: tokio::sync::Mutex::new(()),
             roots_tx,
-            roots_seq: AtomicU64::new(0),
-            roots_notify: Notify::new(),
-            stdin_ended: AtomicBool::new(false),
-            outbound_tx: RwLock::new(None),
             roots_timeout: Duration::from_millis(1000),
         }
     }
@@ -387,9 +351,12 @@ impl McpServer {
 
     pub fn with_default_root(self, default_root: Option<PathBuf>) -> Self {
         if let Some(root) = default_root {
-            if let Ok(mut st) = self.roots_state.try_lock() {
-                st.default_root = Some(root.clone());
-            }
+            let mut st = self
+                .roots_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.default_root = Some(root.clone());
+            drop(st);
             self.roots_tx.send_replace(vec![root]);
         }
         self
@@ -411,490 +378,219 @@ impl McpServer {
         self
     }
 
-    pub async fn attach_outbound(&self, tx: mpsc::UnboundedSender<OutboundFrame>) {
-        *self.outbound_tx.write().await = Some(tx);
+    pub fn default_workspace_root(&self) -> Option<PathBuf> {
+        self.roots_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .default_root
+            .clone()
     }
 
-    pub async fn mark_stdin_ended(&self) {
-        self.stdin_ended.store(true, Ordering::SeqCst);
-        *self.outbound_tx.write().await = None;
-        let mut st = self.roots_state.lock().await;
-        st.pending.clear();
-        drop(st);
-        self.roots_notify.notify_waiters();
-    }
-
-    pub async fn default_workspace_root(&self) -> Option<PathBuf> {
-        self.roots_state.lock().await.default_root.clone()
-    }
-
-    pub async fn handle_message(&self, raw: Value, use_content_length: bool) -> Option<Value> {
-        let Some(obj) = raw.as_object() else {
-            return Some(json_rpc_error(Value::Null, -32600, "Invalid Request"));
-        };
-
-        let has_id = obj.contains_key("id");
-        let id = match obj.get("id") {
-            Some(v @ (Value::String(_) | Value::Number(_))) => v.clone(),
-            _ => Value::Null,
-        };
-        let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
-
-        // Handle responses to server-initiated `roots/list` requests.
-        if method.is_empty()
-            && let Value::String(ref str_id) = id
-            && self.try_handle_roots_response(str_id, obj).await
-        {
-            return None;
+    async fn ensure_roots_if_needed(&self, peer: &PeerHandle, cancel: CancellationToken) {
+        if peer.is_closed() {
+            return;
         }
-
-        if method.is_empty() {
-            return Some(json_rpc_error(
-                id,
-                -32600,
-                "Invalid Request: missing method",
-            ));
-        }
-
-        // Notifications must not produce a response.
-        if !has_id {
-            self.handle_notification(method).await;
-            return None;
-        }
-
-        let raw_params = obj.get("params");
-        let params = raw_params.and_then(Value::as_object);
-        let era = match self.resolve_request_era(&id, method, params) {
-            Ok(era) => era,
-            Err(err_resp) => return Some(err_resp),
-        };
-
-        match method {
-            "initialize" => Some(self.handle_initialize(id, params).await),
-            "server/discover" => {
-                if raw_params.is_some_and(|v| !v.is_null() && !v.is_object()) {
-                    return Some(json_rpc_error(
-                        id,
-                        -32602,
-                        "Invalid params: 'params' for 'server/discover' must be an object",
-                    ));
-                }
-                Some(self.handle_server_discover(id).await)
+        let _fetch_guard = self.roots_fetch_lock.lock().await;
+        let should_fetch = {
+            let mut st = self
+                .roots_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.client_supports_roots || !st.roots_dirty {
+                false
+            } else {
+                st.roots_dirty = false;
+                true
             }
-            "ping" => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": decorate_result(json!({}), era, None)
-            })),
-            "tools/list" => Some(self.handle_tools_list(id, era)),
-            "resources/list" => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": decorate_result(
-                    crate::resources::list_resources_result(),
-                    era,
-                    Some((DEFAULT_CACHE_TTL_MS, "public")),
-                )
-            })),
-            "resources/templates/list" => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": decorate_result(
-                    crate::resources::list_resource_templates_result(),
-                    era,
-                    Some((DEFAULT_CACHE_TTL_MS, "public")),
-                )
-            })),
-            "resources/read" => Some(
-                self.handle_resources_read(id, params, era, use_content_length)
-                    .await,
-            ),
-            "prompts/list" => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": decorate_result(
-                    json!({ "prompts": [] }),
-                    era,
-                    Some((DEFAULT_CACHE_TTL_MS, "public")),
-                )
-            })),
-            "tools/call" => Some(
-                self.handle_tools_call(id, params, era, use_content_length)
-                    .await,
-            ),
-            _ => Some(json_rpc_error(
-                id,
-                -32601,
-                &format!("Method not found: {method}"),
-            )),
-        }
-    }
-
-    fn resolve_request_era(
-        &self,
-        id: &Value,
-        method: &str,
-        params: Option<&Map<String, Value>>,
-    ) -> Result<ProtocolEra, Value> {
-        let meta_version = params
-            .and_then(|p| p.get("_meta"))
-            .and_then(Value::as_object)
-            .and_then(|m| m.get(META_PROTOCOL_VERSION_KEY));
-
-        match meta_version {
-            Some(Value::String(raw)) => {
-                let ver = raw.trim();
-                if ver == PROTOCOL_VERSION_2026 {
-                    Ok(ProtocolEra::Modern2026)
-                } else if SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) {
-                    Ok(ProtocolEra::Legacy2025)
-                } else {
-                    Err(json_rpc_error_with_data(
-                        id.clone(),
-                        UNSUPPORTED_PROTOCOL_VERSION_CODE,
-                        &format!("Unsupported protocol version: {ver}"),
-                        json!({
-                            "supported": ALL_SUPPORTED_PROTOCOL_VERSIONS,
-                            "requested": ver
-                        }),
-                    ))
-                }
-            }
-            Some(_) => Err(json_rpc_error(
-                id.clone(),
-                -32602,
-                "Invalid params: _meta['io.modelcontextprotocol/protocolVersion'] must be a string",
-            )),
-            None => {
-                if method == "server/discover" {
-                    self.modern_protocol.store(true, Ordering::Release);
-                    Ok(ProtocolEra::Modern2026)
-                } else if method == "initialize" {
-                    Ok(ProtocolEra::Legacy2025)
-                } else if self.modern_protocol.load(Ordering::Acquire) {
-                    Ok(ProtocolEra::Modern2026)
-                } else {
-                    Ok(ProtocolEra::Legacy2025)
-                }
-            }
-        }
-    }
-
-    async fn handle_notification(&self, method: &str) {
-        if matches!(
-            method,
-            "notifications/initialized" | "notifications/roots/list_changed"
-        ) {
-            let mut st = self.roots_state.lock().await;
-            if st.client_supports_roots {
-                st.roots_dirty = true;
-            }
-        }
-    }
-
-    async fn handle_initialize(&self, id: Value, params: Option<&Map<String, Value>>) -> Value {
-        self.modern_protocol.store(false, Ordering::Release);
-        let requested = params
-            .and_then(|p| p.get("protocolVersion"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let protocol_version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
-            requested
-        } else {
-            DEFAULT_PROTOCOL_VERSION
         };
-
-        let supports_roots = params
-            .and_then(|p| p.get("capabilities"))
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("roots"))
-            .is_some_and(Value::is_object);
-        {
-            let mut st = self.roots_state.lock().await;
-            st.client_supports_roots = supports_roots;
-            st.roots_dirty = supports_roots;
+        if !should_fetch {
+            return;
         }
+        let Ok(result) = peer
+            .send_request("roots/list", json!({}), self.roots_timeout, cancel)
+            .await
+        else {
+            return;
+        };
+        if let Some(roots) = result.get("roots").and_then(Value::as_array) {
+            let valid_roots: Vec<PathBuf> = roots
+                .iter()
+                .filter_map(|entry| {
+                    let uri = entry.as_object()?.get("uri")?.as_str()?;
+                    let path = file_uri_to_path(uri)?;
+                    path.is_dir().then_some(path)
+                })
+                .collect();
+            {
+                let mut st = self
+                    .roots_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.default_root = valid_roots.first().cloned();
+            }
+            self.roots_tx.send_replace(valid_roots);
+        }
+    }
+}
 
+impl McpHandler for McpServer {
+    fn on_initialize(&self, client_supports_roots: bool, _client_roots_list_changed: bool) {
+        let mut st = self
+            .roots_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.client_supports_roots = client_supports_roots;
+        st.roots_dirty = client_supports_roots;
+    }
+
+    fn on_initialized(&self) {
+        let mut st = self
+            .roots_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.client_supports_roots {
+            st.roots_dirty = true;
+        }
+    }
+
+    fn on_roots_list_changed(&self) {
+        self.on_initialized();
+    }
+
+    fn on_protocol_era(&self, modern_2026: bool) {
+        self.modern_protocol.store(modern_2026, Ordering::Release);
+    }
+
+    fn is_modern_2026(&self) -> bool {
+        self.modern_protocol.load(Ordering::Acquire)
+    }
+
+    fn require_initialize_object_params(&self) -> bool {
+        false
+    }
+
+    fn supports_2026_on_initialize(&self) -> bool {
+        false
+    }
+
+    fn initialize_capabilities(&self) -> Value {
         json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": protocol_version,
-                "capabilities": {
-                    "tools": {},
-                    "resources": {
-                        "subscribe": false,
-                        "listChanged": false
-                    }
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION,
-                }
+            "tools": {},
+            "resources": {
+                "subscribe": false,
+                "listChanged": false
             }
         })
     }
 
-    async fn handle_server_discover(&self, id: Value) -> Value {
-        // MCP 2026-07-28 stdio servers MUST NOT emit server-initiated requests (`roots/list`).
-        self.modern_protocol.store(true, Ordering::Release);
-        {
-            let mut st = self.roots_state.lock().await;
-            st.client_supports_roots = false;
-            st.roots_dirty = false;
-        }
-
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "resultType": "complete",
-                "supportedVersions": [PROTOCOL_VERSION_2026],
-                "capabilities": {
-                    "tools": {},
-                    "resources": {
-                        "subscribe": false,
-                        "listChanged": false
-                    }
-                },
-                "_meta": {
-                    META_SERVER_INFO_KEY: {
-                        "name": SERVER_NAME,
-                        "version": SERVER_VERSION,
-                    }
-                },
-                "ttlMs": DEFAULT_CACHE_TTL_MS,
-                "cacheScope": "public"
-            }
-        })
+    fn list_resources_cache(&self) -> Option<(u64, &'static str)> {
+        Some((DEFAULT_CACHE_TTL_MS, "public"))
     }
 
-    fn handle_tools_list(&self, id: Value, era: ProtocolEra) -> Value {
-        let defs: Vec<Value> = self
-            .code
+    fn is_public_resource(&self, uri: &str) -> bool {
+        !crate::resources::is_snapshot_uri(uri)
+    }
+
+    fn server_name(&self) -> &'static str {
+        SERVER_NAME
+    }
+
+    fn server_version(&self) -> &'static str {
+        SERVER_VERSION
+    }
+
+    fn list_tools(&self) -> Vec<Value> {
+        self.code
             .tools
             .iter()
             .map(|t| t.definition.clone())
-            .collect();
-        let result = decorate_result(
-            json!({ "tools": defs }),
-            era,
-            Some((DEFAULT_CACHE_TTL_MS, "public")),
-        );
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result
-        })
+            .collect()
     }
 
-    async fn handle_resources_read(
-        &self,
-        id: Value,
-        params: Option<&Map<String, Value>>,
-        era: ProtocolEra,
-        use_content_length: bool,
-    ) -> Value {
-        let Some(params) = params else {
-            return json_rpc_error(
-                id,
-                -32602,
-                "Invalid params: 'params' must be an object with a non-empty string 'uri'",
-            );
-        };
-        let Some(uri) = params
-            .get("uri")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return json_rpc_error(
-                id,
-                -32602,
-                "Invalid params: 'uri' must be a non-empty string",
-            );
-        };
-
-        let is_snapshot = crate::resources::is_snapshot_uri(uri);
-        let default_root = if is_snapshot {
-            if era == ProtocolEra::Legacy2025 {
-                self.ensure_roots_if_needed(use_content_length).await;
-            }
-            self.default_workspace_root().await
-        } else {
-            None
-        };
-
-        match crate::resources::read_resource(
-            uri,
-            default_root.as_deref(),
-            self.plugin_root.as_deref(),
-        )
-        .await
-        {
-            Ok(result) => {
-                let cache = if is_snapshot {
-                    Some((0, "private"))
-                } else {
-                    Some((DEFAULT_CACHE_TTL_MS, "public"))
-                };
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": decorate_result(result, era, cache)
-                })
-            }
-            Err((code, msg)) => json_rpc_error(id, code, &msg),
-        }
+    fn list_resources(&self) -> Value {
+        crate::resources::list_resources_result()
     }
 
-    async fn handle_tools_call(
-        &self,
-        id: Value,
-        params: Option<&Map<String, Value>>,
-        era: ProtocolEra,
-        use_content_length: bool,
-    ) -> Value {
-        let name = params
-            .and_then(|p| p.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let Some(tool) = self.code.tools.iter().find(|t| t.name == name) else {
-            return json_rpc_error(id, -32602, &format!("Unknown tool: {name}"));
-        };
-
-        let args = match parse_tool_arguments(name, params.and_then(|p| p.get("arguments"))) {
-            Ok(map) => map,
-            Err(msg) => return json_rpc_error(id, -32602, &msg),
-        };
-
-        if era == ProtocolEra::Legacy2025 && should_request_roots_for_args(&args) {
-            self.ensure_roots_if_needed(use_content_length).await;
-        }
-        let default_root = self.default_workspace_root().await;
-        let out = self
-            .code
-            .execute_registered_tool(tool, args, default_root, ToolCallOverrides::default())
-            .await;
-
-        let result = decorate_result(tool_result(out), era, None);
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result
-        })
+    fn list_resource_templates(&self) -> Value {
+        crate::resources::list_resource_templates_result()
     }
 
-    async fn ensure_roots_if_needed(&self, use_content_length: bool) {
-        if self.stdin_ended.load(Ordering::SeqCst) {
-            return;
+    fn prepare_arguments(&self, name: &str, arguments: Value) -> Result<Value, RpcError> {
+        if !self.code.has_tool(name) {
+            return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
         }
-        let maybe_req = {
-            let mut st = self.roots_state.lock().await;
-            if !st.client_supports_roots {
-                return;
-            }
-            if st.roots_dirty {
-                st.roots_dirty = false;
-                let seq = self.roots_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let req_id = format!("agyrs-roots-{seq}");
-                st.pending.insert(req_id.clone(), seq);
-                st.known_ids.insert(req_id.clone(), seq);
-                Some((req_id, seq))
-            } else if st.pending.is_empty() {
-                return;
+        parse_tool_arguments(name, Some(&arguments))
+            .map(Value::Object)
+            .map_err(RpcError::invalid_params)
+    }
+
+    fn read_resource_async<'a>(
+        &'a self,
+        uri: &'a str,
+        ctx: RequestContext,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send + 'a>> {
+        Box::pin(async move {
+            let is_snapshot = crate::resources::is_snapshot_uri(uri);
+            let default_root = if is_snapshot {
+                if !ctx.modern_2026 {
+                    self.ensure_roots_if_needed(&ctx.peer, ctx.cancel).await;
+                }
+                self.default_workspace_root()
             } else {
                 None
-            }
-        };
-
-        let sent_req_id = if let Some((req_id, _seq)) = maybe_req {
-            let sent = if let Some(tx) = self.outbound_tx.read().await.as_ref() {
-                tx.send(OutboundFrame {
-                    payload: json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "roots/list"
-                    }),
-                    use_content_length,
-                })
-                .is_ok()
-            } else {
-                false
             };
-            if !sent {
-                let mut st = self.roots_state.lock().await;
-                st.pending.remove(&req_id);
-                st.known_ids.remove(&req_id);
-                st.roots_dirty = true;
-                return;
-            }
-            Some(req_id)
-        } else {
-            None
-        };
-
-        let waited = timeout(self.roots_timeout, async {
-            loop {
-                let notified = self.roots_notify.notified();
-                tokio::pin!(notified);
-                // Register waiter BEFORE checking state and releasing the lock to prevent lost wakeups.
-                notified.as_mut().enable();
-                {
-                    let st = self.roots_state.lock().await;
-                    if st.pending.is_empty() || self.stdin_ended.load(Ordering::SeqCst) {
-                        return;
-                    }
-                }
-                notified.await;
-            }
+            crate::resources::read_resource(
+                uri,
+                default_root.as_deref(),
+                self.plugin_root.as_deref(),
+            )
+            .await
+            .map_err(|(code, message)| RpcError {
+                code,
+                message,
+                data: None,
+            })
         })
-        .await;
-
-        if waited.is_err() {
-            let mut st = self.roots_state.lock().await;
-            if let Some(ref req_id) = sent_req_id {
-                st.pending.remove(req_id);
-            } else {
-                st.pending.clear();
-            }
-            drop(st);
-            self.roots_notify.notify_waiters();
-        }
     }
 
-    async fn try_handle_roots_response(&self, id: &str, msg: &Map<String, Value>) -> bool {
-        let mut st = self.roots_state.lock().await;
-        let Some(seq) = st.known_ids.remove(id) else {
-            return false;
-        };
-        st.pending.remove(id);
-        let has_error = msg.get("error").is_some_and(|v| !v.is_null());
-        if !has_error && seq >= st.last_applied_seq {
-            st.last_applied_seq = seq;
-            st.pending.retain(|_, &mut s| s >= seq);
-            if let Some(roots) = msg
-                .get("result")
-                .and_then(Value::as_object)
-                .and_then(|r| r.get("roots"))
-                .and_then(Value::as_array)
+    fn call_tool(
+        &self,
+        name: String,
+        arguments: Value,
+        ctx: RequestContext,
+    ) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
+        Box::pin(async move {
+            let args = match arguments {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            if !ctx.modern_2026 && should_request_roots_for_args(&args) {
+                self.ensure_roots_if_needed(&ctx.peer, ctx.cancel).await;
+            }
+            let default_root = self.default_workspace_root();
+            let out = match self
+                .code
+                .call(&name, args, default_root, ToolCallOverrides::default())
+                .await
             {
-                let valid_roots: Vec<PathBuf> = roots
-                    .iter()
-                    .filter_map(|entry| {
-                        let uri = entry.as_object()?.get("uri")?.as_str()?;
-                        let path = file_uri_to_path(uri)?;
-                        if path.is_dir() { Some(path) } else { None }
-                    })
-                    .collect();
-                st.default_root = valid_roots.first().cloned();
-                self.roots_tx.send_replace(valid_roots);
-            }
-        }
-        drop(st);
-        self.roots_notify.notify_waiters();
-        true
+                Ok(out) => out,
+                Err(IpcDispatchRejection::ToolNotEnabled) => {
+                    ToolOutput::err(format!("Unknown tool: {name}"))
+                }
+            };
+            tool_result(out)
+        })
     }
+}
+
+/// Runs `McpServer` over any async stdio/duplex pair using the shared bidirectional MCP transport.
+pub async fn serve_stdio<R, W>(server: Arc<McpServer>, input: R, output: W)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (_peer, driver) = create_peer();
+    let _ = driver.run(BufReader::new(input), output, server).await;
 }
 
 pub fn tool_result(out: ToolOutput) -> Value {
@@ -940,55 +636,57 @@ pub fn parse_tool_arguments(name: &str, raw: Option<&Value>) -> Result<Map<Strin
     }
 }
 
-fn decorate_result(
-    mut result: Value,
-    era: ProtocolEra,
-    cache: Option<(u64, &'static str)>,
-) -> Value {
-    if era == ProtocolEra::Modern2026
-        && let Value::Object(ref mut map) = result
-    {
-        map.insert("resultType".to_string(), json!("complete"));
-        if let Some((ttl_ms, scope)) = cache {
-            map.insert("ttlMs".to_string(), json!(ttl_ms));
-            map.insert("cacheScope".to_string(), json!(scope));
-        }
-    }
-    result
-}
-
-pub fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message
-        }
-    })
-}
-
-pub fn json_rpc_error_with_data(id: Value, code: i64, message: &str, data: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message,
-            "data": data
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn exchange_ndjson(server: Arc<McpServer>, requests: &[Value]) -> Vec<Value> {
+        let mut wire = String::new();
+        for req in requests {
+            wire.push_str(&req.to_string());
+            wire.push('\n');
+        }
+        let (mut out_reader, out_writer) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(async move {
+            serve_stdio(server, Cursor::new(wire.into_bytes()), out_writer).await;
+        });
+        let mut raw = Vec::new();
+        out_reader.read_to_end(&mut raw).await.expect("read output");
+        serve_task.await.expect("serve_stdio finished");
+        String::from_utf8(raw)
+            .expect("utf8 output")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json frame"))
+            .collect()
+    }
+
+    fn reply_by_id(frames: &[Value], id: i64) -> &Value {
+        frames
+            .iter()
+            .find(|f| f.get("id") == Some(&json!(id)))
+            .unwrap_or_else(|| panic!("missing response for id {id} in {frames:?}"))
+    }
 
     #[tokio::test]
     async fn initialize_negotiates_version_and_tracks_roots_lifecycle() {
-        let server = McpServer::new(Vec::new());
-        let init = server
-            .handle_message(
+        let echo_tool = RegisteredTool {
+            name: "echo_root".to_string(),
+            definition: json!({ "name": "echo_root", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, root, _overrides| {
+                Box::pin(async move {
+                    ToolOutput::ok(
+                        root.map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "none".to_string()),
+                    )
+                })
+            }),
+        };
+        let server = Arc::new(McpServer::new(vec![echo_tool]));
+        let frames = exchange_ndjson(
+            Arc::clone(&server),
+            &[
                 json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -998,29 +696,25 @@ mod tests {
                         "capabilities": { "roots": { "listChanged": true } }
                     }
                 }),
-                false,
-            )
-            .await
-            .expect("initialize response");
-        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
-
-        let fallback = server
-            .handle_message(
                 json!({
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "initialize",
                     "params": { "protocolVersion": "1999-01-01", "capabilities": { "roots": {} } }
                 }),
-                false,
-            )
-            .await
-            .expect("fallback response");
+            ],
+        )
+        .await;
         assert_eq!(
-            fallback["result"]["protocolVersion"],
+            reply_by_id(&frames, 1)["result"]["protocolVersion"],
+            "2025-11-25"
+        );
+        assert_eq!(
+            reply_by_id(&frames, 2)["result"]["protocolVersion"],
             DEFAULT_PROTOCOL_VERSION
         );
 
+        // Live bidirectional roots update + empty-roots clearing over duplex streams.
         let dir = std::env::temp_dir().join(format!("agyrs-mcp-proto-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let uri = format!(
@@ -1030,72 +724,89 @@ mod tests {
                 .trim_start_matches('/')
         );
 
-        // Simulate two pending roots requests (seq 1 and seq 2) to verify ordering and empty-roots clearing.
-        {
-            let mut st = server.roots_state.lock().await;
-            st.known_ids.insert("agyrs-roots-1".to_string(), 1);
-            st.pending.insert("agyrs-roots-1".to_string(), 1);
-            st.known_ids.insert("agyrs-roots-2".to_string(), 2);
-            st.pending.insert("agyrs-roots-2".to_string(), 2);
+        let (mut in_writer, in_reader) = tokio::io::duplex(16 * 1024);
+        let (out_reader, out_writer) = tokio::io::duplex(16 * 1024);
+        let srv = Arc::clone(&server);
+        let serve_task = tokio::spawn(async move {
+            serve_stdio(srv, in_reader, out_writer).await;
+        });
+
+        let mut reader = BufReader::new(out_reader);
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+
+        in_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"roots\":{\"listChanged\":true}}}}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_root\",\"arguments\":{}}}\n",
+            )
+            .await
+            .expect("write init + call");
+
+        // Read initialize response + server->client roots/list request.
+        let mut responded_roots = false;
+        let mut call_reply: Option<Value> = None;
+        for _ in 0..5 {
+            line.clear();
+            reader.read_line(&mut line).await.expect("read line");
+            let v: Value = serde_json::from_str(&line).expect("json");
+            if v.get("method").and_then(Value::as_str) == Some("roots/list") {
+                let req_id = v["id"].clone();
+                let resp = format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"roots":[{"uri":uri}]}})
+                );
+                in_writer
+                    .write_all(resp.as_bytes())
+                    .await
+                    .expect("write roots");
+                responded_roots = true;
+            } else if v.get("id") == Some(&json!(2)) {
+                call_reply = Some(v);
+                break;
+            }
         }
-        assert!(
-            server
-                .handle_message(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": "agyrs-roots-2",
-                        "result": { "roots": [{ "uri": uri }] }
-                    }),
-                    false,
-                )
-                .await
-                .is_none()
-        );
+        assert!(responded_roots);
         assert_eq!(
-            server.default_workspace_root().await.as_deref(),
+            server.default_workspace_root().as_deref(),
             Some(dir.as_path())
         );
-
-        // Stale seq 1 arriving late with empty roots must NOT overwrite newer seq 2.
-        assert!(
-            server
-                .handle_message(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": "agyrs-roots-1",
-                        "result": { "roots": [] }
-                    }),
-                    false,
-                )
-                .await
-                .is_none()
-        );
         assert_eq!(
-            server.default_workspace_root().await.as_deref(),
-            Some(dir.as_path())
+            call_reply.expect("call 2")["result"]["content"][0]["text"],
+            dir.to_string_lossy().as_ref()
         );
 
-        // Newer seq 3 returning empty `roots: []` MUST clear stale `default_root`.
-        {
-            let mut st = server.roots_state.lock().await;
-            st.known_ids.insert("agyrs-roots-3".to_string(), 3);
-            st.pending.insert("agyrs-roots-3".to_string(), 3);
+        // Notify roots changed -> server re-fetches and empty roots clears default_root.
+        in_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo_root\",\"arguments\":{}}}\n",
+            )
+            .await
+            .expect("write roots_changed + call 3");
+        for _ in 0..5 {
+            line.clear();
+            reader.read_line(&mut line).await.expect("read line");
+            let v: Value = serde_json::from_str(&line).expect("json");
+            if v.get("method").and_then(Value::as_str) == Some("roots/list") {
+                let req_id = v["id"].clone();
+                let resp = format!(
+                    "{}\n",
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"roots":[]}})
+                );
+                in_writer
+                    .write_all(resp.as_bytes())
+                    .await
+                    .expect("write empty roots");
+            } else if v.get("id") == Some(&json!(3)) {
+                assert_eq!(v["result"]["content"][0]["text"], "none");
+                break;
+            }
         }
-        assert!(
-            server
-                .handle_message(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": "agyrs-roots-3",
-                        "result": { "roots": [] }
-                    }),
-                    false,
-                )
-                .await
-                .is_none()
-        );
-        assert_eq!(server.default_workspace_root().await, None);
+        assert_eq!(server.default_workspace_root(), None);
 
+        drop(in_writer);
+        serve_task.await.expect("serve_stdio exit");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1110,28 +821,22 @@ mod tests {
         assert!(parse_tool_arguments("t", Some(&json!([1, 2]))).is_err());
         assert!(parse_tool_arguments("t", Some(&json!("{bad"))).is_err());
 
-        let server = McpServer::new(Vec::new());
-        let unk_method = server
-            .handle_message(json!({"jsonrpc": "2.0", "id": 5, "method": "nope"}), false)
-            .await
-            .expect("error");
-        assert_eq!(unk_method["error"]["code"], -32601);
-
-        let unk_tool = server
-            .handle_message(
+        let server = Arc::new(McpServer::new(Vec::new()));
+        let frames = exchange_ndjson(
+            server,
+            &[
+                json!({"jsonrpc": "2.0", "id": 5, "method": "nope"}),
                 json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "ghost"}}),
-                false,
-            )
-            .await
-            .expect("error");
-        assert_eq!(unk_tool["error"]["code"], -32602);
+            ],
+        )
+        .await;
+        assert_eq!(reply_by_id(&frames, 5)["error"]["code"], -32601);
+        assert_eq!(reply_by_id(&frames, 6)["error"]["code"], -32602);
     }
 
     #[tokio::test]
     async fn tools_call_enforces_call_budget_timeout_and_keeps_serving() {
-        use crate::framing::serve_stdio;
         use std::time::Instant;
-        use tokio::io::AsyncReadExt;
 
         let default_server = McpServer::new(Vec::new());
         assert_eq!(
@@ -1161,28 +866,24 @@ mod tests {
         );
 
         let started = Instant::now();
-        let timed_out = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 10,
-                    "method": "tools/call",
-                    "params": { "name": "slow_tool", "arguments": {} }
-                }),
-                false,
-            )
-            .await
-            .expect("timeout response");
+        let frames = exchange_ndjson(
+            Arc::clone(&server),
+            &[
+                json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":22,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"fast_tool","arguments":{}}}),
+            ],
+        )
+        .await;
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "slow tool must time out promptly"
         );
-        assert!(
-            timed_out.get("error").is_none(),
-            "timeout should return MCP tool result frame, got: {timed_out}"
-        );
-        assert_eq!(timed_out["result"]["isError"], json!(true));
-        let timeout_text = timed_out["result"]["content"][0]["text"]
+        assert_eq!(frames.len(), 3, "expected 3 responses, got: {frames:?}");
+        let f_slow = reply_by_id(&frames, 21);
+        assert!(f_slow.get("error").is_none(), "got: {f_slow}");
+        assert_eq!(f_slow["result"]["isError"], json!(true));
+        let timeout_text = f_slow["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("");
         assert!(
@@ -1191,74 +892,14 @@ mod tests {
                 && timeout_text.contains("80ms"),
             "unexpected timeout message: {timeout_text}"
         );
-
-        // Subsequent tools/list and fast tools/call continue succeeding immediately.
-        let listed = server
-            .handle_message(
-                json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}),
-                false,
-            )
-            .await
-            .expect("tools/list response");
         assert_eq!(
-            listed["result"]["tools"].as_array().expect("tools").len(),
+            reply_by_id(&frames, 22)["result"]["tools"]
+                .as_array()
+                .expect("tools")
+                .len(),
             2
         );
-
-        let fast = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 12,
-                    "method": "tools/call",
-                    "params": { "name": "fast_tool", "arguments": {} }
-                }),
-                false,
-            )
-            .await
-            .expect("fast_tool response");
-        assert_eq!(fast["result"]["isError"], json!(false));
-        assert_eq!(fast["result"]["content"][0]["text"], json!("fast-ok"));
-
-        // Verify over stdio framing that a timed-out call does not break the session stream.
-        let wire = concat!(
-            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":22,"method":"tools/list"}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"fast_tool","arguments":{}}}"#,
-            "\n"
-        );
-        let (mut out_reader, out_writer) = tokio::io::duplex(8192);
-        serve_stdio(Arc::clone(&server), wire.as_bytes(), out_writer).await;
-        let mut raw_out = Vec::new();
-        out_reader
-            .read_to_end(&mut raw_out)
-            .await
-            .expect("read stdio output");
-        let frames: Vec<Value> = String::from_utf8(raw_out)
-            .expect("utf8 output")
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("valid json frame"))
-            .collect();
-        assert_eq!(frames.len(), 3, "expected 3 responses, got: {frames:?}");
-        let f_slow = frames
-            .iter()
-            .find(|f| f["id"] == json!(21))
-            .expect("slow response");
-        assert_eq!(f_slow["result"]["isError"], json!(true));
-        let f_list = frames
-            .iter()
-            .find(|f| f["id"] == json!(22))
-            .expect("list response");
-        assert_eq!(
-            f_list["result"]["tools"].as_array().expect("tools").len(),
-            2
-        );
-        let f_fast = frames
-            .iter()
-            .find(|f| f["id"] == json!(23))
-            .expect("fast response");
+        let f_fast = reply_by_id(&frames, 23);
         assert_eq!(f_fast["result"]["isError"], json!(false));
         assert_eq!(f_fast["result"]["content"][0]["text"], json!("fast-ok"));
     }
@@ -1266,38 +907,42 @@ mod tests {
     #[tokio::test]
     async fn resources_capability_list_templates_and_read_contracts() {
         use agyrs_core::limits::MAX_SNAPSHOT_BYTES;
-        use std::path::Path;
 
-        let server = McpServer::new(Vec::new());
+        let ws = std::env::temp_dir().join(format!("agyrs-mcp-res-snap-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::write(ws.join("README.md"), "# Snapshot Test\n").expect("write readme");
 
-        let init = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": { "roots": {} }
-                    }
-                }),
-                false,
-            )
-            .await
-            .expect("initialize response");
+        let server = Arc::new(McpServer::new(Vec::new()).with_default_root(Some(ws.clone())));
+        let mut reqs = vec![
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/templates/list" }),
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "resources/read", "params": { "uri": "skill://agyrs-recon/SKILL.md" } }),
+            json!({ "jsonrpc": "2.0", "id": 11, "method": "resources/read", "params": { "uri": "skill://agyrs-atomic-refactor/SKILL.md" } }),
+            json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": "skill://agyrs-cli/SKILL.md" } }),
+            json!({ "jsonrpc": "2.0", "id": 20, "method": "resources/read", "params": { "uri": "agyrs://snapshot" } }),
+            json!({ "jsonrpc": "2.0", "id": 30, "method": "resources/read", "params": { "uri": "skill://missing/SKILL.md" } }),
+            json!({ "jsonrpc": "2.0", "id": 31, "method": "resources/read", "params": { "uri": "file:///etc/passwd" } }),
+            json!({ "jsonrpc": "2.0", "id": 32, "method": "resources/read", "params": { "uri": "skill://../AGENTS.md" } }),
+            json!({ "jsonrpc": "2.0", "id": 40, "method": "resources/read" }),
+            json!({ "jsonrpc": "2.0", "id": 41, "method": "resources/read", "params": [] }),
+            json!({ "jsonrpc": "2.0", "id": 42, "method": "resources/read", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 43, "method": "resources/read", "params": { "uri": "" } }),
+            json!({ "jsonrpc": "2.0", "id": 44, "method": "resources/read", "params": { "uri": "   " } }),
+            json!({ "jsonrpc": "2.0", "id": 45, "method": "resources/read", "params": { "uri": 123 } }),
+        ];
+        let frames = exchange_ndjson(server, &std::mem::take(&mut reqs)).await;
+
         assert_eq!(
-            init["result"]["capabilities"]["resources"],
+            reply_by_id(&frames, 1)["result"]["capabilities"]["resources"],
             json!({ "subscribe": false, "listChanged": false })
         );
-
-        let listed = server
-            .handle_message(
-                json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }),
-                false,
-            )
-            .await
-            .expect("resources/list response");
-        let resources = listed["result"]["resources"]
+        let resources = reply_by_id(&frames, 2)["result"]["resources"]
             .as_array()
             .expect("resources array");
         assert_eq!(resources.len(), 4);
@@ -1320,77 +965,41 @@ mod tests {
             assert_eq!(sha.len(), 64);
             assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         }
-
-        let templates = server
-            .handle_message(
-                json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/templates/list" }),
-                false,
-            )
-            .await
-            .expect("resources/templates/list response");
-        assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+        assert_eq!(
+            reply_by_id(&frames, 3)["result"]["resourceTemplates"],
+            json!([])
+        );
 
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("crates")
             .parent()
             .expect("repo root");
-        for (idx, (uri, rel)) in [
+        for (id, uri, rel) in [
             (
+                10,
                 "skill://agyrs-recon/SKILL.md",
                 "skills/agyrs-recon/SKILL.md",
             ),
             (
+                11,
                 "skill://agyrs-atomic-refactor/SKILL.md",
                 "skills/agyrs-atomic-refactor/SKILL.md",
             ),
-            ("skill://agyrs-cli/SKILL.md", "skills/agyrs-cli/SKILL.md"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let read = server
-                .handle_message(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 10 + idx,
-                        "method": "resources/read",
-                        "params": { "uri": uri }
-                    }),
-                    false,
-                )
-                .await
-                .expect("skill read response");
-            let content = &read["result"]["contents"][0];
-            assert_eq!(content["uri"], *uri);
+            (
+                12,
+                "skill://agyrs-cli/SKILL.md",
+                "skills/agyrs-cli/SKILL.md",
+            ),
+        ] {
+            let content = &reply_by_id(&frames, id)["result"]["contents"][0];
+            assert_eq!(content["uri"], uri);
             assert_eq!(content["mimeType"], "text/markdown");
             let expected = std::fs::read_to_string(repo_root.join(rel)).expect("read skill");
             assert_eq!(content["text"].as_str(), Some(expected.as_str()));
         }
 
-        // Negotiate a real temp directory as default_root and read `agyrs://snapshot`.
-        let ws = std::env::temp_dir().join(format!("agyrs-mcp-res-snap-{}", std::process::id()));
-        std::fs::create_dir_all(&ws).expect("mkdir ws");
-        std::fs::write(ws.join("README.md"), "# Snapshot Test\n").expect("write readme");
-        {
-            let mut st = server.roots_state.lock().await;
-            st.client_supports_roots = false;
-            st.roots_dirty = false;
-            st.default_root = Some(ws.clone());
-        }
-        let snap = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 20,
-                    "method": "resources/read",
-                    "params": { "uri": "agyrs://snapshot" }
-                }),
-                false,
-            )
-            .await
-            .expect("snapshot read response");
-        let snap_content = &snap["result"]["contents"][0];
+        let snap_content = &reply_by_id(&frames, 20)["result"]["contents"][0];
         assert_eq!(snap_content["uri"], "agyrs://snapshot");
         assert_eq!(snap_content["mimeType"], "text/plain");
         let snap_text = snap_content["text"].as_str().expect("snapshot text");
@@ -1398,48 +1007,14 @@ mod tests {
         assert!(snap_text.contains("Docs: README.md"), "snap: {snap_text}");
         let _ = std::fs::remove_dir_all(&ws);
 
-        // Unknown / arbitrary / traversal URIs must return -32002.
-        for (idx, bad_uri) in [
-            "skill://missing/SKILL.md",
-            "file:///etc/passwd",
-            "skill://../AGENTS.md",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let err = server
-                .handle_message(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 30 + idx,
-                        "method": "resources/read",
-                        "params": { "uri": bad_uri }
-                    }),
-                    false,
-                )
-                .await
-                .expect("not found error");
+        for id in [30, 31, 32] {
             assert_eq!(
-                err["error"]["code"],
+                reply_by_id(&frames, id)["error"]["code"],
                 crate::resources::RESOURCE_NOT_FOUND_CODE
             );
         }
-
-        // Missing/invalid params or empty uri must return -32602.
-        let invalid_cases = [
-            json!({ "jsonrpc": "2.0", "id": 40, "method": "resources/read" }),
-            json!({ "jsonrpc": "2.0", "id": 41, "method": "resources/read", "params": [] }),
-            json!({ "jsonrpc": "2.0", "id": 42, "method": "resources/read", "params": {} }),
-            json!({ "jsonrpc": "2.0", "id": 43, "method": "resources/read", "params": { "uri": "" } }),
-            json!({ "jsonrpc": "2.0", "id": 44, "method": "resources/read", "params": { "uri": "   " } }),
-            json!({ "jsonrpc": "2.0", "id": 45, "method": "resources/read", "params": { "uri": 123 } }),
-        ];
-        for req in invalid_cases {
-            let err = server
-                .handle_message(req, false)
-                .await
-                .expect("invalid params error");
-            assert_eq!(err["error"]["code"], -32602, "unexpected reply: {err}");
+        for id in [40, 41, 42, 43, 44, 45] {
+            assert_eq!(reply_by_id(&frames, id)["error"]["code"], -32602);
         }
     }
 
@@ -1461,13 +1036,11 @@ mod tests {
                 })
             }),
         };
-        let server = McpServer::new(vec![echo_tool]).with_default_root(Some(ws.clone()));
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-        server.attach_outbound(out_tx).await;
+        let server = Arc::new(McpServer::new(vec![echo_tool]).with_default_root(Some(ws.clone())));
 
-        // 1. server/discover enters Modern2026 and returns complete discovery payload.
-        let disc = server
-            .handle_message(
+        let frames = exchange_ndjson(
+            server,
+            &[
                 json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -1479,10 +1052,28 @@ mod tests {
                         }
                     }
                 }),
-                false,
-            )
-            .await
-            .expect("discover response");
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": "skill://agyrs-cli/SKILL.md" } }),
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": { "uri": "agyrs://snapshot" } }),
+                json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "echo_root", "arguments": {} } }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/list",
+                    "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } }
+                }),
+            ],
+        )
+        .await;
+
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.get("method").and_then(Value::as_str) != Some("roots/list")),
+            "2026-07-28 stdio mode must never emit server->client requests: {frames:?}"
+        );
+
+        let disc = reply_by_id(&frames, 1);
         assert_eq!(disc["result"]["resultType"], "complete");
         assert_eq!(disc["result"]["supportedVersions"], json!(["2026-07-28"]));
         assert_eq!(
@@ -1492,90 +1083,29 @@ mod tests {
         assert_eq!(disc["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
         assert_eq!(disc["result"]["cacheScope"], "public");
 
-        // 2. tools/list & resources/read carry resultType + appropriate cacheScope/ttlMs.
-        let tools_resp = server
-            .handle_message(
-                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-                false,
-            )
-            .await
-            .expect("tools/list");
+        let tools_resp = reply_by_id(&frames, 2);
         assert_eq!(tools_resp["result"]["resultType"], "complete");
         assert_eq!(tools_resp["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
         assert_eq!(tools_resp["result"]["cacheScope"], "public");
 
-        let skill_resp = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "resources/read",
-                    "params": { "uri": "skill://agyrs-cli/SKILL.md" }
-                }),
-                false,
-            )
-            .await
-            .expect("skill read");
+        let skill_resp = reply_by_id(&frames, 3);
         assert_eq!(skill_resp["result"]["resultType"], "complete");
         assert_eq!(skill_resp["result"]["cacheScope"], "public");
         assert_eq!(skill_resp["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
 
-        let snap_resp = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "resources/read",
-                    "params": { "uri": "agyrs://snapshot" }
-                }),
-                false,
-            )
-            .await
-            .expect("snapshot read");
+        let snap_resp = reply_by_id(&frames, 4);
         assert_eq!(snap_resp["result"]["resultType"], "complete");
         assert_eq!(snap_resp["result"]["cacheScope"], "private");
         assert_eq!(snap_resp["result"]["ttlMs"], json!(0));
 
-        // 3. tools/call uses --workspace default_root and MUST NOT emit server->client roots/list.
-        let call_resp = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": { "name": "echo_root", "arguments": {} }
-                }),
-                false,
-            )
-            .await
-            .expect("tools/call");
+        let call_resp = reply_by_id(&frames, 5);
         assert_eq!(call_resp["result"]["resultType"], "complete");
         assert_eq!(
             call_resp["result"]["content"][0]["text"],
             ws.to_string_lossy().as_ref()
         );
-        assert!(
-            out_rx.try_recv().is_err(),
-            "2026-07-28 stdio mode must never emit server->client requests"
-        );
 
-        // 4. Unsupported protocol version in _meta returns -32022 with supported/requested data.
-        let unsup = server
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 6,
-                    "method": "tools/list",
-                    "params": {
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": "2099-01-01"
-                        }
-                    }
-                }),
-                false,
-            )
-            .await
-            .expect("unsupported version error");
+        let unsup = reply_by_id(&frames, 6);
         assert_eq!(
             unsup["error"]["code"],
             json!(UNSUPPORTED_PROTOCOL_VERSION_CODE)
@@ -1587,27 +1117,177 @@ mod tests {
                 .is_some_and(|arr| arr.iter().any(|v| v == "2026-07-28"))
         );
 
-        // 5. Stateless 2026 call without prior server/discover works directly via _meta.
-        let fresh = McpServer::new(Vec::new());
-        let stateless = fresh
-            .handle_message(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 7,
-                    "method": "ping",
-                    "params": {
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": "2026-07-28"
-                        }
-                    }
-                }),
-                false,
-            )
-            .await
-            .expect("stateless ping");
-        assert_eq!(stateless["result"], json!({ "resultType": "complete" }));
+        // Stateless 2026 call without prior server/discover works directly via _meta.
+        let fresh = Arc::new(McpServer::new(Vec::new()));
+        let stateless = exchange_ndjson(
+            fresh,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "ping",
+                "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }
+            })],
+        )
+        .await;
+        assert_eq!(
+            reply_by_id(&stateless, 7)["result"],
+            json!({ "resultType": "complete" })
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn isolates_tool_panic_and_keeps_serving_subsequent_requests() {
+        let panicking_tool = RegisteredTool {
+            name: "boom".to_string(),
+            definition: json!({ "name": "boom", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, _root, _overrides| {
+                Box::pin(async {
+                    panic!("simulated tool panic");
+                })
+            }),
+        };
+        let server = Arc::new(McpServer::new(vec![panicking_tool]));
+        let frames = exchange_ndjson(
+            server,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"boom","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            ],
+        )
+        .await;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(reply_by_id(&frames, 1)["error"]["code"], json!(-32603));
+        assert_eq!(reply_by_id(&frames, 2)["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn pipelined_initialize_completes_before_following_tool_call() {
+        let echo_tool = RegisteredTool {
+            name: "echo_root".to_string(),
+            definition: json!({ "name": "echo_root", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, root, _overrides| {
+                Box::pin(async move {
+                    ToolOutput::ok(
+                        root.map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "none".to_string()),
+                    )
+                })
+            }),
+        };
+        let server = Arc::new(McpServer::new(vec![echo_tool]));
+        let (mut in_writer, in_reader) = tokio::io::duplex(8192);
+        let (mut out_reader, out_writer) = tokio::io::duplex(8192);
+
+        let srv = Arc::clone(&server);
+        let serve_task = tokio::spawn(async move {
+            serve_stdio(srv, in_reader, out_writer).await;
+        });
+
+        let pipelined = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{}}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo_root","arguments":{}}}"#,
+            "\n"
+        );
+        in_writer
+            .write_all(pipelined.as_bytes())
+            .await
+            .expect("write");
+
+        let mut collected = String::new();
+        let mut buf = [0u8; 2048];
+        let mut saw_roots_req = false;
+        for _ in 0..10 {
+            let n = tokio::time::timeout(Duration::from_secs(2), out_reader.read(&mut buf))
+                .await
+                .expect("timeout")
+                .expect("read");
+            if n == 0 {
+                break;
+            }
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+            for line in collected.lines() {
+                if let Ok(v) = serde_json::from_str::<Value>(line)
+                    && v.get("method").and_then(Value::as_str) == Some("roots/list")
+                {
+                    let req_id = v["id"].clone();
+                    let dir = std::env::temp_dir();
+                    let uri = format!(
+                        "file:///{}",
+                        dir.to_string_lossy()
+                            .replace('\\', "/")
+                            .trim_start_matches('/')
+                    );
+                    let resp = format!(
+                        "{}\n",
+                        json!({"jsonrpc": "2.0", "id": req_id, "result": {"roots": [{"uri": uri}]}})
+                    );
+                    in_writer
+                        .write_all(resp.as_bytes())
+                        .await
+                        .expect("write roots resp");
+                    saw_roots_req = true;
+                    break;
+                }
+            }
+            if saw_roots_req {
+                break;
+            }
+        }
+        assert!(
+            saw_roots_req,
+            "expected roots/list request, got: {collected}"
+        );
+        drop(in_writer);
+        let mut rest = Vec::new();
+        out_reader.read_to_end(&mut rest).await.expect("read rest");
+        collected.push_str(&String::from_utf8_lossy(&rest));
+        serve_task.await.expect("serve_stdio");
+
+        let tool_resp = collected
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("id") == Some(&json!(2)))
+            .expect("tool response");
+        let text = tool_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert_ne!(
+            text, "none",
+            "pipelined tools/call should have observed roots from initialize"
+        );
+    }
+
+    #[tokio::test]
+    async fn ndjson_skips_whitespace_only_lines_without_stalling_buffered_frames() {
+        let server = Arc::new(McpServer::new(Vec::new()));
+        let input = concat!(
+            "\n\r\n   \n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            "\n   \t \r\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n"
+        );
+        let (mut out_reader, out_writer) = tokio::io::duplex(4096);
+        serve_stdio(server, Cursor::new(input.as_bytes().to_vec()), out_writer).await;
+        let mut out = Vec::new();
+        out_reader.read_to_end(&mut out).await.expect("read output");
+        let frames: Vec<Value> = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(
+            frames.len(),
+            2,
+            "expected 2 ping responses, got: {frames:?}"
+        );
+        assert!(frames.iter().any(|f| f["id"] == json!(1)));
+        assert!(frames.iter().any(|f| f["id"] == json!(2)));
     }
 
     #[cfg(windows)]
