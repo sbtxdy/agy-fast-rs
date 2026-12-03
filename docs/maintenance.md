@@ -41,7 +41,7 @@
 - 7 层严格单向无环 DAG（`shared(T0) 与外部 agyrs-win32(T1) ← env/output/audit(T2) ← exec(T3) ← jobs/diag(T4) ← session(T5) ← mcp/cli(T6) ← main`）、仅独立 `agyrs-win32/src/win32/` FFI 模块允许 `unsafe`、生产文件 ≤700 行与 `crates/agyrs-shell/docs/REPO_MAP.md` 1:1 映射，均由 `crates/agyrs-shell/tests/architecture.rs` 强守卫。
 - 所有 Win32 句柄必须 RAII 封装，`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 经 `ScopedAttrList<'a>` 守护；命令一律干净冷启（零常驻 shell 池）；`ServerJob` 存进程全局 `OUTER_SERVER_JOB`；主进程严禁 `FreeConsole`/`AttachConsole`（优雅中断走 `__win32-console-break`）；关闭移交竞态由单锁 `TrackedHandles` 保护。
 - 审计与诊断命令行经 `audit::redaction` 脱敏，所有异步审计必须经 `audit::spawn_audit_append` 先登记刷盘屏障再 spawn。
-- 11 工具手写内联 Schema（SSOT 在 `src/shared/schemas.rs`，零 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`，强制 `additionalProperties: false`，守住 `8,500 B / 16,500 B` 预算），支持 `--tools`/`--eager-tools`/`--read-only`/`--workspace`（默认统一插件包注册 5 个代码工具及 7 个执行/作业工具，4 个无状态诊断走 CLI）并在 `tools/call` 拦截隐藏工具；全部 13 个 `AGYRS_SHELL_*` 设置对称解析，严禁在 `#[serde(flatten)]` 上叠加 `#[serde(deny_unknown_fields)]`。
+- 11 工具手写内联 Schema（SSOT 在 `src/shared/schemas.rs`，零 `$ref`/`$defs`/`anyOf`/`oneOf`/`outputSchema`，强制 `additionalProperties: false`，守住 `9,200 B / 18,000 B` 预算），支持 `--tools`/`--eager-tools`/`--read-only`/`--workspace`（默认统一插件包注册 5 个代码工具及 7 个执行/作业工具，4 个无状态诊断走 CLI）并在 `tools/call` 拦截隐藏工具；全部 13 个 `AGYRS_SHELL_*` 设置对称解析，严禁在 `#[serde(flatten)]` 上叠加 `#[serde(deny_unknown_fields)]`。
 
 ---
 

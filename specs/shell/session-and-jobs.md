@@ -16,7 +16,7 @@
 
 1. **公平排队与前台移交**：多条前台命令按先来先服务排队；长耗时命令超过前台预算或被取消时，原地移交同一活动句柄为后台 `job_id`（不重启、不丢输出，可经 `job_list` 找回），仅清除默认 60 秒超时、保留显式剩余超时；一次性 CLI 到点直接强杀不移交。
 2. **多命令批处理与门禁流水线**：`exec_batch` 支持并发执行或串行校验门禁（`concurrency: 1`、`fail_fast: true`、`omit_passing_output: true`），共享前台预算，未调度项清晰标记 `BATCH_FAIL_FAST`。
-3. **后台就绪等待与进程树清理**：`job_start` / `job_wait` 支持按字面量/正则文本（含 `abort_on_text` 仲裁与断点续扫）或回环 TCP 端口（IPv4/IPv6 内核表归属确认，拒绝把外部进程监听的端口误判为就绪）等待；`job_list` 分页展示并在 `active_total` 中计入未清空后代；`job_kill` 终止整棵进程树并可释放句柄。
+3. **后台就绪等待、首错早退与进程树清理**：`job_start` / `job_wait` 支持按字面量/正则文本（含 `abort_on_text` / `abort_on_error` 仲裁与断点续扫）、纯早退模式（仅设 `abort_on_text` 或 `abort_on_error: true`，正常等退出、首错毫秒唤醒并附诊断尾屏）或回环 TCP 端口（IPv4/IPv6 内核表归属确认，拒绝把外部进程监听的端口误判为就绪）等待；`job_list` 分页展示并在 `active_total` 中计入未清空后代；`job_kill` 终止整棵进程树并可释放句柄。
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 
@@ -51,10 +51,17 @@
   - `jobs::registry::tests::evicts_oldest_retained_jobs_logs_and_enforces_spill_budget`
   - `jobs::registry::tests::retains_evicted_control_when_windows_job_descendants_outlive_shell`
   - `jobs::registry::tests::naturally_exited_wsl_jobs_do_not_leak_evicted_controls_or_exhaust_quota`
-- [x] **文本就绪/`abort_on_text` 仲裁与跨调用断点续扫**：
+- [x] **文本就绪/`abort_on_text` 与 `abort_on_error` 纯早退仲裁与跨调用断点续扫**：
   - `jobs::text_wait::tests::ready_and_abort_arbitration_same_stream_and_cross_stream`
   - `jobs::text_wait::tests::literal_timeout_search_resume_finds_split_marker_across_calls`
   - `jobs::text_wait::tests::abort_on_text_aborts_live_job_wait`
+  - `jobs::text_wait::error_abort::tests::error_abort_regex_catches_common_failures_and_skips_green_summaries`
+  - `jobs::text_wait::tests::abort_on_error_wakes_immediately_on_first_error_and_ignores_green_lines`
+  - `jobs::read::tests::validate_readiness_supports_pure_abort_only_and_rejects_empty_or_both`
+  - `jobs::read::tests::pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason`
+- [x] **`exec` / `exec_batch` 依赖反转 `options.verify_compact` 构建压噪（保留 `log_id`、无跨引擎反向依赖）**：
+  - `session::service::tests::verify_compact_uses_injected_compactor_and_retains_log_id`
+  - `agyrs-app::edit_backend::tests::windows_verify_compactor_renders_compact_summary_and_source_context`
 - [x] **双栈回环端口归属校验（防外部端口误判）与并发 `abort_on_text`**：
   - `jobs::port_wait::tests::detects_owned_tcp_listener_inside_command_job`
   - `jobs::port_wait::tests::ignores_foreign_listener_and_times_out_with_owner_diagnostics`

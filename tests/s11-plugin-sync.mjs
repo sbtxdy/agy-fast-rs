@@ -688,6 +688,7 @@ export async function s11PluginPackagingAndSync({
         const server = unifiedMcp.mcpServers.agyrs;
         const enabled = server.args[server.args.indexOf("--tools") + 1].split(",");
         assert.equal(new Set(enabled).size, 12);
+        assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
         assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
         assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
