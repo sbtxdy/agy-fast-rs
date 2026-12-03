@@ -1,6 +1,6 @@
 //! Single-hunk matching primitives: `startLine` disambiguation, trailing-ws tolerance, and `ignoreIndentation`.
 
-use crate::plan::diagnostics::offset_to_line;
+use crate::plan::diagnostics::{format_ambiguous_match_snippets, offset_to_line};
 use crate::plan::reindent::{
     detect_file_indent_step, get_leading_whitespace, measure_indent_cols, reindent_replacement,
 };
@@ -428,14 +428,17 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
     }
 
     if matches.len() > 1 {
-        let lines = matches
+        let match_lines: Vec<usize> = matches.iter().map(|im| im.line_num).collect();
+        let lines = match_lines
             .iter()
             .take(10)
-            .map(|im| im.line_num.to_string())
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        let snippets =
+            format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
         return IgnoreIndentOutcome::Error(format!(
-            "{} hunk #{}: ignoreIndentation matched {} locations (lines: {lines}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.",
+            "{} hunk #{}: ignoreIndentation matched {} locations (lines: {lines}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             matches.len()

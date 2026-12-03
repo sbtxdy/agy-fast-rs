@@ -2,8 +2,8 @@
 
 use crate::plan::closest_region::{MAX_NEARBY_LINES, format_nearby_lines};
 use crate::plan::diagnostics::{
-    find_best_line_for_regex_pattern, format_match_line_range, get_content_line_count,
-    offset_to_line, split_content_lines,
+    find_best_line_for_regex_pattern, format_ambiguous_match_snippets, format_match_line_range,
+    get_content_line_count, offset_to_line, split_content_lines,
 };
 use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome, disambiguate_by_start_line_only};
 use crate::types::MatchSpan;
@@ -391,8 +391,10 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
             .map(|sp| format_match_line_range(ctx.line_starts, sp.start, sp.end - sp.start, ""))
             .collect::<Vec<_>>()
             .join(", ");
+        let snippets =
+            format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: regex matched {} times (lines: {lines}). Provide startLine/endLine, narrow the pattern, or set replaceAll: true.",
+            "{} hunk #{}: regex matched {} times (lines: {lines}). Provide startLine/endLine, narrow the pattern, or set replaceAll: true.{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             spans.len()

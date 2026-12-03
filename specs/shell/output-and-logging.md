@@ -10,7 +10,7 @@
 
 - **三层流缓冲与转存上限**：单流内存保留前 `512 KiB`（`CHANNEL_MEMORY_CAP_BYTES`）+ 环形真尾（默认 `16 KiB`）+ 单流磁盘转存 `64 MiB`（`SPILL_CAP_BYTES`，全局配额 `512 MiB`）；一次性 CLI `--log-dir` 经直通通道落盘不受 `64 MiB` 截断。
 - **首屏预算与单页边界**：紧凑纯文本首屏在 `compact` 启用、`structuredContent` 关闭且 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` 处于 `1,024..=9,800` UTF-8 字节（`MIN_PREVIEW_BYTES..=MAX_COMPACT_SCREEN_BYTES`；Windows 统一插件默认 `9,216 B` / 9 KiB，历史 `4,096 B` / 4 KiB 保持 100% 兼容，未设该变量时保持 `16 KiB` 常规预览不启用控屏）时严格控制在配置字节预算内；单流 API 预览/分页与 GB18030 行首回溯对齐上限 `64 KiB`（`OUTPUT_CAP_BYTES`）；跨页 ANSI/OSC 状态恢复有界回看 `2 KiB`（`ANSI_RECOVERY_LOOKBACK_BYTES`）。
-- **静默探测阈值**：连续无输出达 `4 s` 且末尾命中交互式提示模式时给出只读静默提示（不终止进程）。
+- **静默探测阈值**：连续无输出达 `4 s` 且末尾命中交互式提示（含 SSH / npm / PowerShell / 中文 / `[Y,N]?`）、锁等待（Cargo/Git/包管理器锁）或全程 0 输出长时间静默时，给出只读诊断并附带活跃作业进程树紧凑摘要（不终止进程）。
 
 ## 3. 核心使用场景（Scenarios）
 
@@ -58,10 +58,15 @@
   - `jobs::read::tests::default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint`
   - `jobs::read::tests::default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint`
   - `jobs::read::tests::heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly`
-- [x] **致命退出码识别、静默交互提示只读探测、Windows 抢锁删除重试与多会话自动孤儿转存 GC**：
+- [x] **致命退出码识别、展示层裸 `\r` 进度条折叠与二进制/NUL 防污染、扩展静默/锁等待/0 输出与活跃进程树诊断、Windows 抢锁删除重试与多会话自动孤儿转存 GC**：
   - `output::tests::describes_known_posix_and_windows_fatal_exit_codes`
+  - `output::sanitize::tests::property_collapse_bare_cr_idempotent_non_expanding_and_zero_bare_cr`
+  - `output::sanitize::tests::property_binary_detection_spares_valid_text_and_catches_nul_across_encodings`
+  - `output::window_read::tests::preview_and_window_collapse_progress_bars_and_guard_binary_streams_while_preserving_raw_bytes`
   - `output::silence::tests::matches_all_expected_interactive_prompt_patterns`
+  - `output::silence::tests::matches_ssh_npm_powershell_chinese_lock_wait_and_zero_output_silence`
   - `output::silence::tests::selects_latest_channel_by_sequence_and_enforces_silence_threshold`
+  - `session::service::tests::real_git_bash_progress_collapse_binary_guard_and_silent_handoff_process_tree`
   - `output::spill::tests::clean_spill_dir_enforces_multi_session_global_cap_protecting_live_owners`
   - `output::spill::tests::remove_file_with_retry_recovers_from_transient_windows_sharing_lock`
   - `output::spill::tests::background_orphan_spill_gc_skips_current_pid_and_reclaims_dead_owner`

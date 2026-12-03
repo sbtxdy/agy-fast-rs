@@ -259,6 +259,75 @@ pub(crate) fn resolve_direct_metadata(
     }
 }
 
+fn query_image_basename(handle: &OwnedHandle) -> String {
+    let mut stack_buf = [0u16; 512];
+    let mut len = stack_buf.len() as u32;
+    // SAFETY: `handle` is a valid process handle and `stack_buf` is writable for `len` UTF-16 units.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle.as_raw(),
+            PROCESS_NAME_WIN32,
+            stack_buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    let full = if ok != 0 {
+        let count = (len as usize).min(stack_buf.len());
+        String::from_utf16_lossy(&stack_buf[..count])
+    } else {
+        query_image_path(handle)
+    };
+    Path::new(&full)
+        .file_name()
+        .map(|file| file.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Lightweight batch lookup of executable basenames for `pids`.
+///
+/// Avoids per-PID `NtQueryInformationProcess(ProcessCommandLineInformation)` allocations and
+/// takes at most one lazy Toolhelp snapshot across the entire batch when any PID is access-denied.
+pub fn query_process_names(pids: &[u32]) -> Vec<(u32, Option<String>)> {
+    let mut results: Vec<(u32, Option<String>)> = Vec::with_capacity(pids.len());
+    let mut fallback_indices: Vec<usize> = Vec::new();
+
+    for &pid in pids {
+        if pid == 0 {
+            results.push((pid, None));
+            continue;
+        }
+        let name = if let Some(handle) = open_process_query(pid) {
+            let base = query_image_basename(&handle);
+            if base.is_empty() {
+                fallback_indices.push(results.len());
+                None
+            } else {
+                Some(base)
+            }
+        } else {
+            if last_error_code() == ERROR_ACCESS_DENIED {
+                fallback_indices.push(results.len());
+            }
+            None
+        };
+        results.push((pid, name));
+    }
+
+    if !fallback_indices.is_empty() {
+        let snap = snapshot_process_names();
+        for idx in fallback_indices {
+            let pid = results[idx].0;
+            if let Some(name) = snap.get(&pid)
+                && !name.is_empty()
+            {
+                results[idx].1 = Some(name.clone());
+            }
+        }
+    }
+
+    results
+}
+
 /// Queries process image name, full path, and command line for `pid`, falling back to a Toolhelp
 /// snapshot for image name when `OpenProcess` is denied (e.g. elevated or SYSTEM services).
 pub fn query_process_metadata(pid: u32) -> Option<ProcessMetadata> {
@@ -282,6 +351,12 @@ mod tests {
 
         assert!(query_process_metadata_with_filetime(pid, Some(1)).is_none());
         assert!(query_process_metadata(0).is_none());
+
+        let batch = query_process_names(&[pid, 0]);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].0, pid);
+        assert_eq!(batch[0].1.as_deref(), Some(meta.name.as_str()));
+        assert_eq!(batch[1], (0, None));
     }
 
     #[test]

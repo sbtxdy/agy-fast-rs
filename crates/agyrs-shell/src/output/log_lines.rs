@@ -14,6 +14,9 @@ use crate::output::log_lines_fast::{
     no_overlong_lines, push_tail_context_lines,
 };
 pub use crate::output::log_lines_fast::{LineSelectParams, LineSelectResult, compile_log_pattern};
+use crate::output::sanitize::{
+    BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
+};
 use crate::output::window_read::ansi_state_at_with_fallback;
 use crate::shared::limits::{MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
@@ -303,6 +306,23 @@ pub fn select_log_lines_with_fallback(
     };
 
     let encoding = channel.encoding();
+    let total_bytes = channel.total_bytes();
+    if params.strip_ansi
+        && total_bytes > 0
+        && let Some(report) =
+            detect_binary_stream(&channel.memory_head_range(0, BINARY_PROBE_BYTES), encoding)
+    {
+        return LineSelectResult {
+            text: format_binary_placeholder(total_bytes, report),
+            offset: params.offset.unwrap_or(0).min(total_bytes),
+            next_offset: total_bytes,
+            match_count: 0,
+            selection_truncated: true,
+            long_lines_skipped: 0,
+            clipped_line_start: None,
+            spill_error: channel.spill_error(),
+        };
+    }
     let wide = encoding == StreamEncoding::Utf16Le;
     let unit = if wide { 2usize } else { 1usize };
 
@@ -473,12 +493,18 @@ pub fn select_log_lines_with_fallback(
     } else {
         0
     };
-    let text: String = ctx.selection.output.into_iter().collect();
-    let selection_truncated = ctx.selection.clipped
+    let mut text: String = ctx.selection.output.into_iter().collect();
+    let mut selection_truncated = ctx.selection.clipped
         || missing_bytes
         || channel.log_truncated()
         || ctx.long_lines_skipped > 0
         || reader.error().is_some();
+    if params.strip_ansi
+        && let Some(report) = detect_binary_decoded_text(&text)
+    {
+        text = format_binary_placeholder(channel.total_bytes(), report);
+        selection_truncated = true;
+    }
 
     LineSelectResult {
         text,

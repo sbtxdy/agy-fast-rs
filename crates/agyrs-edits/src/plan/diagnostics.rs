@@ -8,6 +8,8 @@ use std::cmp::Reverse;
 const MAX_CONTEXT_CHARS: usize = 30;
 const MAX_DIFF_SEGMENT_CHARS: usize = 80;
 const MAX_WS_MISMATCH_SCAN_LINES: usize = 5_000;
+const MAX_AMBIGUOUS_SNIPPETS: usize = 6;
+const MAX_AMBIGUOUS_LINE_CHARS: usize = 100;
 
 pub(crate) fn clip_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -76,6 +78,72 @@ pub(crate) fn format_match_line_range(
     } else {
         format!("{prefix}{start_line}-{prefix}{end_line}")
     }
+}
+
+/// Formats compact single-line previews for ambiguous multi-match errors so callers can
+/// disambiguate with `startLine`/`endLine` or extra context without an extra file read.
+pub(crate) fn format_ambiguous_match_snippets(
+    normalized_content: &str,
+    line_starts: &[usize],
+    match_lines: &[usize],
+) -> String {
+    if match_lines.is_empty() || line_starts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut shown = 0usize;
+    let mut last_line = 0usize;
+    for &line_num in match_lines {
+        if line_num == 0 || line_num > line_starts.len() || line_num == last_line {
+            continue;
+        }
+        if shown >= MAX_AMBIGUOUS_SNIPPETS {
+            break;
+        }
+        last_line = line_num;
+        let idx = line_num - 1;
+        let start = line_starts[idx];
+        let full_end = if idx + 1 < line_starts.len() {
+            line_starts[idx + 1]
+        } else {
+            normalized_content.len()
+        };
+        let end = if full_end > start && normalized_content.as_bytes()[full_end - 1] == b'\n' {
+            full_end - 1
+        } else {
+            full_end
+        };
+        let raw_line = normalized_content[start..end].trim_end_matches('\r');
+        let rendered = if raw_line.contains('\t') {
+            Cow::Owned(raw_line.replace('\t', "→"))
+        } else {
+            Cow::Borrowed(raw_line)
+        };
+        let clipped = clip_chars_with_ellipsis(&rendered, MAX_AMBIGUOUS_LINE_CHARS);
+        out.push_str(&format!("\n  L{line_num}: {clipped}"));
+        shown += 1;
+    }
+    let distinct_total = {
+        let mut prev = 0usize;
+        match_lines
+            .iter()
+            .filter(|&&ln| {
+                if ln == 0 || ln > line_starts.len() || ln == prev {
+                    false
+                } else {
+                    prev = ln;
+                    true
+                }
+            })
+            .count()
+    };
+    if distinct_total > shown {
+        out.push_str(&format!(
+            "\n  ... (+{} more match lines)",
+            distinct_total - shown
+        ));
+    }
+    out
 }
 
 pub(crate) fn get_line_window_offsets(

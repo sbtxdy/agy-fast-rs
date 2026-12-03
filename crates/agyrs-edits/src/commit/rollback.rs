@@ -2,7 +2,8 @@
 
 use super::RollbackFailure;
 use super::transaction::{
-    CommittedStep, make_sibling_temp_path, restore_casing_on_windows, restore_regular_file_bytes,
+    CommittedStep, make_sibling_temp_path, preserve_recovery_backup, restore_casing_on_windows,
+    restore_regular_file_bytes,
 };
 use crate::commit::fs_ops::{create_file_symlink, remove_file_ignore_not_found, rename_with_retry};
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
@@ -223,6 +224,64 @@ fn record_step_lock_conflict(
     }
 }
 
+fn maybe_preserve_step_recovery_backup(
+    step: &CommittedStep,
+    plans: &[PlannedWrite],
+) -> Option<PathBuf> {
+    if let Some(bak) = step.backup_path()
+        && fs::symlink_metadata(bak).is_ok()
+    {
+        return Some(bak.to_path_buf());
+    }
+    let (target, bytes, meta) = match step {
+        CommittedStep::DirCreated { .. } => return None,
+        CommittedStep::Written { plan_idx, .. } => {
+            let p = &plans[*plan_idx];
+            if !p.existed || p.dest_was_vacated_in_batch || p.original_symlink_target.is_some() {
+                return None;
+            }
+            (
+                p.write_target_path.as_path(),
+                p.original_bytes.as_deref()?,
+                p.original_meta.as_ref(),
+            )
+        }
+        CommittedStep::RenameWritten { plan_idx, .. } => {
+            let p = &plans[*plan_idx];
+            if !p.dest_existed
+                || p.dest_was_vacated_in_batch
+                || p.dest_original_symlink_target.is_some()
+            {
+                return None;
+            }
+            let dest = p
+                .rename_target_path
+                .as_deref()
+                .unwrap_or(&p.write_target_path);
+            let restore_dest = p.dest_original_path.as_deref().unwrap_or(dest);
+            (
+                restore_dest,
+                p.dest_original_bytes.as_deref()?,
+                p.dest_original_meta.as_ref(),
+            )
+        }
+        CommittedStep::Deleted { plan_idx, .. }
+        | CommittedStep::RenameVacated { plan_idx, .. }
+        | CommittedStep::CaseRenamed { plan_idx, .. } => {
+            let p = &plans[*plan_idx];
+            if p.original_symlink_target.is_some() {
+                return None;
+            }
+            (
+                p.write_target_path.as_path(),
+                p.original_bytes.as_deref()?,
+                p.original_meta.as_ref(),
+            )
+        }
+    };
+    preserve_recovery_backup(target, bytes, meta)
+}
+
 pub(super) fn rollback_committed_steps(
     committed: &[CommittedStep],
     plans: &[PlannedWrite],
@@ -235,13 +294,13 @@ pub(super) fn rollback_committed_steps(
             if is_lock_conflict(&err) {
                 record_step_lock_conflict(step, plans, conflicts);
             }
-            let reason = match step.backup_path() {
-                Some(bak) if fs::symlink_metadata(bak).is_ok() => format!(
+            let reason = match maybe_preserve_step_recovery_backup(step, plans) {
+                Some(bak) => format!(
                     "{} (backup preserved at {})",
                     format_io_error(&err),
                     bak.display()
                 ),
-                _ => format_io_error(&err),
+                None => format_io_error(&err),
             };
             failures.push(RollbackFailure {
                 path: step.label(plans),

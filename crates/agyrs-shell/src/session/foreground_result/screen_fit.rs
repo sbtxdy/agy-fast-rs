@@ -277,7 +277,7 @@ pub(in crate::session) fn render_head_tail_streams(
         {
             errs.set(stream, err);
         }
-        if total > budget as u64 || prev.log_truncated {
+        if prev.truncated || total > budget as u64 || prev.log_truncated {
             render.exceeded_streams.push(stream);
         }
         let has_gap = prev.log_truncated

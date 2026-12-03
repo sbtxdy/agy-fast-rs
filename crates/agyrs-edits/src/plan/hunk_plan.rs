@@ -7,8 +7,8 @@ use crate::plan::closest_region::{
 };
 use crate::plan::diagnostics::{
     compute_line_starts, detect_eof_trailing_newline_mismatch_hint,
-    detect_whitespace_mismatch_hint, format_match_line_range, get_content_line_count,
-    get_line_window_offsets, offset_to_line,
+    detect_whitespace_mismatch_hint, format_ambiguous_match_snippets, format_match_line_range,
+    get_content_line_count, get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, disambiguate_by_start_line_only,
@@ -263,8 +263,10 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
             .map(|&o| format_match_line_range(ctx.line_starts, o, ctx.norm_target.len(), ""))
             .collect::<Vec<_>>()
             .join(", ");
+        let snippets =
+            format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: target matched {} times (lines: {lines}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.",
+            "{} hunk #{}: target matched {} times (lines: {lines}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             found_offsets.len()

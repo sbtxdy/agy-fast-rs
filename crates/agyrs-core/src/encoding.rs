@@ -310,6 +310,33 @@ pub fn encode_text_buffer(
     }
 }
 
+/// Strict encoder that preserves the target encoding and fails closed if any Unicode scalar
+/// cannot be represented without loss (for example, `U+E5E5` in WHATWG GB18030).
+pub fn encode_text_buffer_strict(
+    text_without_bom: &str,
+    encoding: DetectedEncoding,
+    has_bom: bool,
+    file_path: &str,
+) -> Result<Vec<u8>, TextEncodingError> {
+    let body = text_without_bom
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(text_without_bom);
+    match encoding {
+        DetectedEncoding::Utf8 | DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be => {
+            Ok(encode_text_buffer(body, encoding, has_bom))
+        }
+        DetectedEncoding::Gb18030 => {
+            let (cow, _, had_unmappable) = encoding_rs::GB18030.encode(body);
+            if had_unmappable {
+                return Err(TextEncodingError::Encoding(format!(
+                    "Failed to encode GB18030 file without data loss (contains unmappable Unicode characters): {file_path}"
+                )));
+            }
+            Ok(cow.into_owned())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundedTextRead {
     Ok(DecodedText),
@@ -438,6 +465,43 @@ pub fn decode_text_vec_with_gb_fallback(
     fatal_non_utf8: bool,
 ) -> Result<DecodedText, TextEncodingError> {
     decode_text_vec_core(buf, file_path, requested, true, fatal_non_utf8).map(|(d, _)| d)
+}
+
+/// Borrowed-slice variant of [`decode_text_vec_with_gb_fallback`] for callers that retain the
+/// original raw byte buffer (such as `agyrs-edits` CAS planning and syntax preflight).
+pub fn decode_text_buffer_with_gb_fallback(
+    buf: &[u8],
+    file_path: &str,
+    requested: RequestedEncoding,
+    fatal_non_utf8: bool,
+) -> Result<DecodedText, TextEncodingError> {
+    if !matches!(requested, RequestedEncoding::Auto) || detect_utf16_bom(buf).is_some() {
+        return decode_text_buffer(buf, file_path, requested, fatal_non_utf8);
+    }
+    if is_likely_binary(buf) {
+        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+    }
+    let utf8_bom = has_utf8_bom(buf);
+    let utf8_slice = if utf8_bom { &buf[3..] } else { buf };
+    if let Ok(s) = std::str::from_utf8(utf8_slice) {
+        return Ok(DecodedText {
+            encoding: DetectedEncoding::Utf8,
+            has_bom: utf8_bom,
+            raw_content: s.to_string(),
+        });
+    }
+    match decode_text_buffer(buf, file_path, RequestedEncoding::Gb18030, true) {
+        Ok(decoded) => Ok(decoded),
+        Err(TextEncodingError::BinaryFile(p)) => Err(TextEncodingError::BinaryFile(p)),
+        Err(_) if fatal_non_utf8 => Err(TextEncodingError::Encoding(format!(
+            "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
+        ))),
+        Err(_) => Ok(DecodedText {
+            encoding: DetectedEncoding::Utf8,
+            has_bom: false,
+            raw_content: String::from_utf8_lossy(utf8_slice).into_owned(),
+        }),
+    }
 }
 
 pub fn read_text_file(
@@ -714,5 +778,95 @@ mod tests {
         assert_eq!(not_reg, BoundedTextRead::NotRegularFile);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn property_encoding_roundtrip_and_strict_unmappable_invariants() {
+        const ALPHABET: &[&str] = &[
+            "a", "Z", "0", "_", " ", "\t", "\n", "\r\n", "中文", "测试", "函数", "配置", "🚀", "é",
+            "—", "{}", "[]",
+        ];
+        let mut seed: u64 = 0x5EED_C0DE_1803_0001;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for case in 0..400 {
+            let len = (next_u64() % 24) as usize + 1;
+            let mut text = String::new();
+            for _ in 0..len {
+                let idx = (next_u64() as usize) % ALPHABET.len();
+                text.push_str(ALPHABET[idx]);
+            }
+            // Always guarantee at least one non-ASCII CJK chunk on half of cases so GB18030 auto-detection is exercised.
+            if case % 2 == 0 {
+                text.push_str("国标");
+            }
+
+            let modes = [
+                (DetectedEncoding::Utf8, false),
+                (DetectedEncoding::Utf8, true),
+                (DetectedEncoding::Utf16Le, true),
+                (DetectedEncoding::Utf16Be, true),
+                (DetectedEncoding::Gb18030, false),
+            ];
+            for (enc, has_bom) in modes {
+                let encoded = encode_text_buffer_strict(&text, enc, has_bom, "prop.txt")
+                    .unwrap_or_else(|e| {
+                        panic!("case={case} enc={enc:?} bom={has_bom} failed: {e}")
+                    });
+                let decoded = decode_text_buffer_with_gb_fallback(
+                    &encoded,
+                    "prop.txt",
+                    RequestedEncoding::Auto,
+                    true,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("case={case} enc={enc:?} bom={has_bom} decode failed: {e}")
+                });
+                assert_eq!(
+                    decoded.raw_content, text,
+                    "round-trip text mismatch on case={case} enc={enc:?} bom={has_bom}"
+                );
+                let is_ascii = text.is_ascii();
+                if enc == DetectedEncoding::Gb18030 && is_ascii {
+                    assert_eq!(decoded.encoding, DetectedEncoding::Utf8);
+                    assert!(!decoded.has_bom);
+                } else {
+                    assert_eq!(
+                        decoded.encoding, enc,
+                        "detected encoding mismatch on case={case} text={text:?}"
+                    );
+                    assert_eq!(decoded.has_bom, has_bom);
+                }
+            }
+        }
+
+        // Strict GB18030 encoder must fail closed on unmappable U+E5E5 rather than writing `&#58853;`.
+        let err = encode_text_buffer_strict(
+            "前缀\u{E5E5}后缀",
+            DetectedEncoding::Gb18030,
+            false,
+            "gb.txt",
+        )
+        .expect_err("U+E5E5 must be rejected by strict GB18030 encoder");
+        assert!(
+            matches!(err, TextEncodingError::Encoding(_)),
+            "unexpected error variant: {err:?}"
+        );
+
+        // UTF-8 BOM followed by invalid UTF-8 tail must fail closed under strict auto+GB fallback.
+        assert!(matches!(
+            decode_text_buffer_with_gb_fallback(
+                &[0xEF, 0xBB, 0xBF, 0x80, 0xFF],
+                "bad-bom.txt",
+                RequestedEncoding::Auto,
+                true,
+            ),
+            Err(TextEncodingError::Encoding(_))
+        ));
     }
 }

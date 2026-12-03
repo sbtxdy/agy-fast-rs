@@ -3,7 +3,7 @@
 
 use super::{KillReason, LifecycleState, ProcessHandle, StopResult};
 use crate::shared::limits::{KILL_GRACE_MS, MAX_GRACEFUL_MS};
-use crate::win32::StopOutcome;
+use crate::win32::{StopOutcome, query_process_names};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -35,6 +35,44 @@ impl ProcessHandle {
             return job.active_processes().is_ok_and(|count| count > 0);
         }
         false
+    }
+
+    /// Formats a bounded single-line summary of live processes inside this handle's Windows
+    /// Job Object (up to 5 entries) to aid stall and handoff diagnosis.
+    pub fn active_process_tree_summary(&self) -> Option<String> {
+        const MAX_SHOWN: usize = 5;
+        let mut pids: Vec<u32> = match self.job.as_ref() {
+            Some(job) => match job.job_pids() {
+                Ok(found) => found.into_iter().filter(|&pid| pid != 0).collect(),
+                Err(_) if !self.is_exited() && self.pid != 0 => vec![self.pid],
+                Err(_) => Vec::new(),
+            },
+            None if !self.is_exited() && self.pid != 0 => vec![self.pid],
+            None => Vec::new(),
+        };
+        if pids.is_empty() {
+            return None;
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        let total = pids.len();
+        let shown: Vec<u32> = pids.into_iter().take(MAX_SHOWN).collect();
+        let labels: Vec<String> = query_process_names(&shown)
+            .into_iter()
+            .map(|(pid, name)| match name {
+                Some(exe) if !exe.is_empty() => format!("{exe} ({pid})"),
+                _ => format!("pid {pid}"),
+            })
+            .collect();
+        let overflow = if total > MAX_SHOWN {
+            format!(", +{} more", total - MAX_SHOWN)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Active processes ({total}): {}{overflow}",
+            labels.join(", ")
+        ))
     }
 
     pub fn is_kill_pending(&self) -> bool {

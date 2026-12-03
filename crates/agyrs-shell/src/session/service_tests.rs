@@ -1610,3 +1610,114 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_git_bash_progress_collapse_binary_guard_and_silent_handoff_process_tree() {
+    use crate::jobs::{ReadJobRequest, ReadOptions, read_job};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-hardening-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // 1. Real progress-bar storm collapses >90% under default strip_ansi: true.
+    let progress_cmd = "for i in $(seq 1 200); do printf 'Fetching crate %03d/200\\r' \"$i\"; done; printf 'Fetching crate 200/200 COMPLETE\\n'";
+    let prog_clean = svc
+        .execute(
+            ExecuteRequest {
+                command: progress_cmd.to_string(),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prog_clean["exit_code"], 0, "{prog_clean}");
+    let clean_out = prog_clean["stdout"].as_str().unwrap_or("");
+    assert!(
+        clean_out.contains("Fetching crate 200/200 COMPLETE"),
+        "clean output missing final frame: {clean_out:?}"
+    );
+    assert!(
+        !clean_out.contains('\r'),
+        "clean output kept bare CR: {clean_out:?}"
+    );
+    assert!(
+        clean_out.len() < 80,
+        "expected dramatic progress-bar collapse, got {} bytes: {clean_out:?}",
+        clean_out.len()
+    );
+
+    // 2. Real binary output (PNG header + NUL bytes) is guarded and retains log_id for raw read.
+    let bin_res = svc
+        .execute(
+            ExecuteRequest {
+                command:
+                    "printf '\\211PNG\\r\\n\\032\\n\\000\\000\\000\\rIHDR\\000\\001\\002\\003'"
+                        .to_string(),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bin_res["exit_code"], 0, "{bin_res}");
+    let bin_out = bin_res["stdout"].as_str().unwrap_or("");
+    assert!(
+        bin_out.starts_with("[binary output omitted:"),
+        "binary stream must emit safe placeholder: {bin_res}"
+    );
+    assert!(!bin_out.contains('\0'));
+    let log_id = bin_res["log_id"]
+        .as_str()
+        .expect("binary output must retain log_id for raw inspection");
+    let raw_read = read_job(
+        &ReadJobRequest {
+            log_id: Some(log_id.to_string()),
+            offset_bytes: Some(0),
+            options: ReadOptions {
+                strip_ansi: Some(false),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        svc.jobs(),
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let raw_out = raw_read["stdout"].as_str().unwrap_or("");
+    assert!(raw_out.contains("PNG") && raw_out.contains("IHDR") && raw_out.contains('\0'));
+
+    // 3. Real silent process handed off after short foreground_wait_ms includes live process tree.
+    let handoff = svc
+        .execute(
+            ExecuteRequest {
+                command: "sleep 15".to_string(),
+                foreground_wait_ms: Some(300),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff["still_running"], true, "{handoff}");
+    let hint = handoff["hint"].as_str().unwrap_or("");
+    assert!(
+        hint.contains("Active processes ("),
+        "handoff hint must report live Windows Job Object process tree: {handoff}"
+    );
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

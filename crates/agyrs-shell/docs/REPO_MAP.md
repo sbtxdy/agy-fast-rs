@@ -87,7 +87,8 @@
 | `src/output/line_scan.rs` | 单句柄 `RawReader`、正反向换行查找、行尾剥离、行首回退与字符边界二分映射（`log_lines` 与 `text_wait` 共用） |
 | `src/output/log_lines.rs` | 完整行扫描、RE2 正则行过滤、`context_lines` 去重、`tail_lines` 与 `clipped_line_start` 行首直跳 |
 | `src/output/log_lines_fast.rs` | `log_lines` 块级 SIMD 正则预筛、超长行步进证明与零分配复用前驱上下文环 |
-| `src/output/silence.rs` | 静默时长与 4 秒交互提示统一只读探针（`probe_silence` / `SilenceDiagnosis`，含 Windows `choice` `[Y,N]?`，不终止进程） |
+| `src/output/silence.rs` | 静默时长、4 秒交互提示（含 SSH / npm / 中文 / `[Y,N]?`）、锁等待与 0 输出静默统一只读探针（`probe_silence` / `probe_silence_with_elapsed` / `SilenceDiagnosis`，不终止进程） |
+| `src/output/sanitize.rs` | 展示层裸 `\r` 进度条折叠（`collapse_bare_cr`，零分配快路径）与 UTF-16 感知的二进制/NUL 流检测占位（`detect_binary_stream` / `format_binary_placeholder`） |
 | `src/output/read_hint.rs` | 紧凑首屏 `log_read` 续读提示生成，以及基于 4 KiB 采样实测 UTF-8 / UTF-16LE 的 JSON 转义膨胀率 + 8% 安全余量按屏宽动态估算安全页大小（未落定流、单字节未对齐 UTF-16LE 或非 UTF-8 流回退保守 2 倍估算） |
 
 #### `src/audit/`（脱敏、轮转存储与查询）
@@ -114,7 +115,7 @@
 | `src/exec/wsl_session_guard.rs` | 会话级复用 WSL 2 systemd 守卫守护进程（内嵌 `assets/wsl-session-guard.py`，单 `wsl.exe` 管道复用 `CWD`/`WATCH`/`STATE`/`GRACE`/`STOP` 与 `BindsTo` 崩溃自清） |
 | `src/exec/wsl_spawn.rs` | WSL 2 命令启动分发（消费 `WSL_COMMAND_PY`，复用会话守卫单 `wsl.exe` 快路径与独立 per-job guard 回退） |
 | `src/exec/process_handle/mod.rs` | `ProcessHandle` 生命周期状态机、管道排空、`stdin` 写入、超时定时、临时脚本回收与 `RawByteTap` 接入 |
-| `src/exec/process_handle/stop.rs` | `ProcessHandle::stop` 整树终止编排（Windows `CommandJob` 与 WSL scope 清理）与后代存活检查 |
+| `src/exec/process_handle/stop.rs` | `ProcessHandle::stop` 整树终止编排（Windows `CommandJob` 与 WSL scope 清理）、后代存活检查与活跃进程树紧凑摘要（`active_process_tree_summary`） |
 | `src/exec/failure_hint/mod.rs` | 启动失败（`describe_spawn_failure`，含 `ENOENT` 缓存失效复检）、非零退出（含 Windows 负值 NTSTATUS 崩溃码）智能提示主流程（`diagnose_failure_hint` / `diagnose_handle_failure_hint`）与 `is_long_standalone_sleep` 重导出 |
 | `src/exec/failure_hint/rules.rs` | 预编译高信号故障匹配规则（`0xC0000142` / `CreateFileMapping ... Win32 error 5`、`apply_patch`、文件锁、10013/10048 监听冲突、权限/长路径、WSL CRLF、商店 Python 别名、MSYS 路径与 GB18030 `U+FFFD` 编码提示）与孤立长睡眠判定（`is_long_standalone_sleep`） |
 | `src/exec/runner.rs` | 唯一统一启动原语 `launch()`、`Heartbeat` trait、`format_heartbeat_detail()` 与前台预算/取消移交控制 `run_with_foreground_budget()` |
@@ -167,6 +168,7 @@
 | `src/session/admission/mod.rs` | 启动前准入编排（运行时探测、WSL 优先借 `probe_wsl_cwd_via_session_guard` 暖通道校验目录、借 `effective_process_path` 统一探测 `WindowsApps` 与真实 Python、子进程环境构造、原生开关告警）、取消包装、会话审计委托（`spawn_session_audit` 经 `audit::spawn_audit_append` 统一刷盘屏障）与准入拒绝响应构建 |
 | `src/session/admission/workspace.rs` | 协议无关 `WorkspaceProvider` trait、`StaticWorkspaceProvider` 与 Windows / MSYS2 / WSL 工作目录预检解析（含新鲜校验本地默认根 `freshly_verified`/`cwd_verified` 标记传递） |
 | `src/session/foreground_result/mod.rs` | 前台完成与移交（保持 `timed_out: false`）结果组装、预览/行过滤渲染、静默提示、失败/崩溃副作用边界与活跃后台作业孤立长 `sleep` 提示，以及委托 `screen_fit` 完成紧凑首屏拟合与延迟留档 |
+| `src/session/foreground_result/handoff_hint.rs` | 移交提示与活跃进程树紧凑摘要组装（`build_handoff_hint`，含强杀失败恢复、静默/锁诊断与可达出口路由） |
 | `src/session/foreground_result/screen_fit.rs` | 紧凑首屏头尾预览二分拟合（`fit_outcome_to_compact_screen`）、共享头尾流渲染、延迟留档（`DeferredScreenLog`）与防重放/EOF 偏移计算（`effective_head_end_offset`、`deferred_head_offset`） |
 | `src/session/batch.rs` | `exec_batch` 并行引擎（1–8 项前置校验、共享前台期限、`fail_fast`、`omit_passing_output` 未截断干净成功项仅留 `log_id` 省 `read_hint`、紧凑摘要与超屏留档） |
 | `src/session/batch_fit.rs` | `exec_batch` 紧凑首屏拟合（延迟留档、单项头尾重拟合、成功项收口与失败项尾段预算裁剪） |

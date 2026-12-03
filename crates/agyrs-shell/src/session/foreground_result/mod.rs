@@ -1,6 +1,7 @@
 //! Foreground completion and handoff result assembly: preview rendering, line selection,
 //! failure diagnostics, 4 KiB compact-screen log retention, and silence/prompt reporting.
 
+mod handoff_hint;
 mod screen_fit;
 
 pub use screen_fit::DeferredScreenLog;
@@ -16,7 +17,7 @@ use crate::exec::{
 use crate::jobs::{JobRecord, JobRegistry, ReadTarget, StreamPair, suggested_log_page_bytes};
 use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint, decode_bytes,
-    describe_fatal_exit_code, probe_silence, read_retained_tail_text, read_window,
+    describe_fatal_exit_code, probe_silence_with_elapsed, read_retained_tail_text, read_window,
     select_log_lines, strip_ansi,
 };
 use crate::session::admission::{AdmittedLaunch, elapsed_ms_since};
@@ -26,11 +27,12 @@ use crate::session::validate::ExecuteRequest;
 use crate::session::verify_compact::{BuildOutputCompactor, apply_verify_compact};
 use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
+use handoff_hint::{HandoffHintArgs, build_handoff_hint};
 use screen_fit::{
     DeferredScreenSpec, exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
     retain_completed_log, tighten_handoff_to_compact_screen,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::sync::Arc;
 
 /// Canonical empty/failure base fields for foreground execution responses (`docs/CONTRACT.md` §4).
@@ -331,7 +333,11 @@ pub(crate) fn assemble_completed_result(
                 if let Some(err) = win.spill_error {
                     spill_errors.set(stream, err);
                 }
-                if ch.total_bytes() > tb as u64 || win.offset > 0 || win.log_truncated {
+                if win.truncated
+                    || ch.total_bytes() > tb as u64
+                    || win.offset > 0
+                    || win.log_truncated
+                {
                     unread_streams.push(stream);
                 }
             }
@@ -566,10 +572,17 @@ pub(crate) fn assemble_handoff_result(
 
     let mut silence_diag = None;
     if still_running {
-        let (age_ms, diag) = probe_silence(handle.stdout(), Some(handle.stderr()), merge_stderr);
+        let (age_ms, diag) = probe_silence_with_elapsed(
+            handle.stdout(),
+            Some(handle.stderr()),
+            merge_stderr,
+            Some(handle.elapsed_ms()),
+        );
         outcome.last_output_age_ms = age_ms;
         if let Some(diag) = diag {
-            outcome.interactive_prompt = Some(diag.kind.to_string());
+            if diag.is_interactive_prompt() {
+                outcome.interactive_prompt = Some(diag.kind.to_string());
+            }
             silence_diag = Some(diag);
         }
         if reachable_exits.log_read {
@@ -591,71 +604,18 @@ pub(crate) fn assemble_handoff_result(
         }
     }
 
-    let wait_call = format!("job_wait {}", json!({ "job_id": job.job_id }));
-    let read_call = format!("log_read {}", json!({ "job_id": job.job_id }));
-    let hint = if kill_failed {
-        let mut actions = Vec::new();
-        if reachable_exits.log_read {
-            actions.push("read it with log_read");
-        }
-        if reachable_exits.job_kill {
-            actions.push("retry job_kill");
-        }
-        let follow_up = if actions.is_empty() {
-            "stop the process by its pid".to_string()
-        } else {
-            format!("{}, or stop the process by its pid", actions.join(" and "))
-        };
-        format!(
-            "the command outlived its {}ms timeout_ms, but the tree kill could not stop it (kill_failed: true), so it keeps running as {}. Its process may still be alive: {follow_up}.",
-            admitted.requested_timeout_ms, job.job_id
-        )
-    } else if let Some(diag) = silence_diag {
-        let diag_text = if reachable_exits.log_read {
-            diag.hint
-        } else {
-            diag.hint
-                .replace(" Check subsequent output with log_read.", "")
-        };
-        format!("{diag_text} Use job_id {}.", job.job_id)
-    } else {
-        let trigger = if cancelled {
-            "The request was cancelled".to_string()
-        } else {
-            format!("Foreground wait reached {foreground_wait_ms}ms")
-        };
-        if still_running {
-            let lifetime = if timeout_ms > 0 {
-                format!(" Job lifetime is {timeout_ms}ms from launch.")
-            } else {
-                " Job has no time limit.".to_string()
-            };
-            let wait_clause = if reachable_exits.job_wait {
-                format!(" Wait for completion with {wait_call} instead of rerunning.")
-            } else {
-                String::new()
-            };
-            let tail_clause = match (reachable_exits.log_read, reachable_exits.job_kill) {
-                (true, true) => " Inspect with log_read or stop with job_kill.".to_string(),
-                (true, false) => " Inspect with log_read.".to_string(),
-                (false, true) => " Stop with job_kill.".to_string(),
-                (false, false) => format!(" Track via job_id {}.", job.job_id),
-            };
-            format!(
-                "{trigger}; the command is still running in the background.{wait_clause}{lifetime}{tail_clause}"
-            )
-        } else if reachable_exits.log_read {
-            format!(
-                "{trigger}, and the command has since finished. Read the final result with {read_call}."
-            )
-        } else {
-            format!(
-                "{trigger}, and the command has since finished (job_id: {}).",
-                job.job_id
-            )
-        }
-    };
-    outcome.hint = Some(hint);
+    outcome.hint = Some(build_handoff_hint(HandoffHintArgs {
+        handle,
+        job_id: &job.job_id,
+        requested_timeout_ms: admitted.requested_timeout_ms,
+        timeout_ms,
+        foreground_wait_ms,
+        still_running,
+        cancelled,
+        kill_failed,
+        reachable_exits,
+        silence_diag,
+    }));
     if !line_selection
         && req.compact != Some(false)
         && let Some(screen_budget) = compact_screen_budget
@@ -1030,8 +990,7 @@ mod tests {
             "single-stream handoff must fit <= 4096 B, got {wire1}"
         );
 
-        // 2. Extreme JSON escaping (2000 NUL bytes -> 6x JSON expansion):
-        //    safety tightening guarantees the serialized handoff stays <= 4096 B.
+        // 2. Binary NUL stream is guarded cleanly and stays <= 4096 B.
         let handle2 = make_handle().await;
         handle2.stdout().push(&vec![0u8; 2_000]);
         let job2 = registry
@@ -1055,12 +1014,54 @@ mod tests {
         let wire2 = compact_wire_len(&res2, false);
         assert!(
             wire2 <= COMPACT_SCREEN_BYTES,
-            "extreme-escape handoff must tighten to <= 4096 B, got {wire2}"
+            "binary handoff must fit <= 4096 B, got {wire2}"
         );
         assert_eq!(res2["truncated"], true);
+        assert!(
+            res2["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("[binary output omitted:")
+        );
         assert_eq!(res2["job_id"], job2.job_id);
         assert!(res2["read_hint"].as_str().is_some());
         assert!(res2["hint"].as_str().is_some());
+
+        // 3. Extreme JSON escaping on non-binary text (quotes/backslashes -> 2x expansion):
+        //    safety tightening still enforces <= 4096 B wire size.
+        let handle3 = make_handle().await;
+        handle3.stdout().push(&"\\\"".repeat(1_500).into_bytes());
+        let job3 = registry
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: Some("aud-handoff-n1-c".to_string()),
+                runtime: Runtime::Bash,
+                distro: None,
+                command: "sleep 30".to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                handle: Arc::clone(&handle3),
+                requested_timeout_ms: 60_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+
+        let res3 =
+            assemble_handoff_result(&handle3, &job3, &admitted, &req, &fg_opts, false, false);
+        let wire3 = compact_wire_len(&res3, false);
+        assert!(
+            wire3 <= COMPACT_SCREEN_BYTES,
+            "extreme-escape handoff must tighten to <= 4096 B, got {wire3}"
+        );
+        assert_eq!(res3["truncated"], true);
+        assert!(
+            res3["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Active processes ("),
+            "running handoff hint should include live process tree summary: {res3}"
+        );
 
         registry.kill_all_jobs().await;
     }

@@ -280,3 +280,93 @@ fn read_auto_window_pages_windows1252_and_shift_jis_mixed_with_multibyte_utf8() 
         );
     }
 }
+
+#[test]
+fn preview_and_window_collapse_progress_bars_and_guard_binary_streams_while_preserving_raw_bytes() {
+    // 1. Progress bar storm: 500 bare-CR frames collapse drastically under strip_ansi: true
+    //    while strip_ansi: false preserves raw lossless frames.
+    let ch_cr = OutputChannel::new(StreamEncoding::Auto, true);
+    let mut raw_progress = String::new();
+    for pct in 0..=500 {
+        raw_progress.push_str(&format!("Downloading package [{pct:03}/500]\r"));
+    }
+    raw_progress.push_str("Downloading package [500/500] DONE\n");
+    ch_cr.push(raw_progress.as_bytes());
+    ch_cr.finish();
+
+    let clean_preview = preview_head_and_tail(&ch_cr, 4096, false, true);
+    assert!(!clean_preview.head.contains('\r'));
+    let tail = clean_preview.tail.as_deref().unwrap_or("");
+    assert!(
+        tail.contains("Downloading package [500/500] DONE"),
+        "collapsed tail missing final progress frame: {tail:?}"
+    );
+    assert!(
+        clean_preview.head.len() + tail.len() < 200,
+        "expected >95% compression of CR progress storm, got head={} tail={}",
+        clean_preview.head.len(),
+        tail.len()
+    );
+
+    let raw_win = read_window(&ch_cr, Some(0), 256, false, false);
+    assert!(
+        raw_win.text.contains('\r'),
+        "strip_ansi: false must preserve raw CR bytes"
+    );
+
+    // 2. Binary PNG/NUL payload: strip_ansi: true emits clean placeholder + truncated: true,
+    //    while strip_ansi: false still reads retained raw bytes.
+    let ch_bin = OutputChannel::new(StreamEncoding::Auto, true);
+    let mut bin_payload = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    bin_payload.extend_from_slice(&[0x00, 0x01, 0x02, 0x03].repeat(64));
+    ch_bin.push(&bin_payload);
+    ch_bin.finish();
+
+    let bin_preview = preview_head_and_tail(&ch_bin, 4096, false, true);
+    assert!(bin_preview.truncated);
+    assert!(bin_preview.head.starts_with("[binary output omitted:"));
+    assert!(!bin_preview.head.contains('\0'));
+
+    let bin_win_clean = read_window(&ch_bin, Some(0), 1024, false, true);
+    assert!(bin_win_clean.text.starts_with("[binary output omitted:"));
+    assert!(bin_win_clean.truncated);
+
+    let bin_win_raw = read_window(&ch_bin, Some(0), 1024, false, false);
+    assert!(bin_win_raw.text.contains("PNG"));
+    assert!(bin_win_raw.text.contains('\0'));
+
+    // 3. Binary pollution appearing AFTER a clean 10 KiB text prefix must still be guarded
+    //    in preview tail, paged read_window, read_retained_tail_text, and select_log_lines.
+    let ch_late = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_late.push(&vec![b'L'; 10 * 1024]);
+    ch_late.push(b"\n\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+    ch_late.finish();
+
+    let late_prev = preview_head_and_tail(&ch_late, 4096, false, true);
+    assert!(late_prev.head.starts_with("LLLL"));
+    let late_tail = late_prev.tail.as_deref().unwrap_or("");
+    assert!(
+        late_tail.starts_with("[binary output omitted:"),
+        "late binary tail must be guarded: {late_tail:?}"
+    );
+    let late_page = read_window(&ch_late, Some(10 * 1024), 1024, false, true);
+    assert!(late_page.text.starts_with("[binary output omitted:"));
+    assert!(late_page.next_offset > late_page.offset);
+    let retained_tail = read_retained_tail_text(&ch_late, 1024, true).expect("retained tail");
+    assert!(retained_tail.starts_with("[binary output omitted:"));
+
+    let sel = crate::output::select_log_lines(
+        &ch_late,
+        &crate::output::LineSelectParams {
+            tail_lines: Some(5),
+            strip_ansi: true,
+            ..crate::output::LineSelectParams::default()
+        },
+    );
+    assert!(
+        sel.text.starts_with("[binary output omitted:"),
+        "select_log_lines must guard late binary lines: {:?}",
+        sel.text
+    );
+    assert!(sel.selection_truncated);
+}
