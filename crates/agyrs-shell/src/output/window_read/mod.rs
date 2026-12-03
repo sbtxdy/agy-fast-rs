@@ -10,6 +10,10 @@ use crate::output::ansi::{AnsiMode, AnsiState, scan_ansi, strip_ansi_streaming};
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::legacy_fallback_encoding;
 use crate::output::line_scan::RawReader;
+use crate::output::sanitize::{
+    BINARY_PROBE_BYTES, collapse_bare_cr, detect_binary_decoded_text, detect_binary_stream,
+    format_binary_placeholder,
+};
 use crate::shared::limits::OUTPUT_CAP_BYTES;
 use decoders::{WindowSliceOpts, dispatch_window_read};
 use encoding_rs::Encoding;
@@ -211,11 +215,47 @@ pub fn read_window_with_fallback(
     strip_ansi: bool,
     fallback: &'static Encoding,
 ) -> WindowPage {
+    let total_bytes = channel.total_bytes();
+    if strip_ansi
+        && total_bytes > 0
+        && (offset.is_none() || offset == Some(0))
+        && let Some(report) = detect_binary_stream(
+            &channel.memory_head_range(0, BINARY_PROBE_BYTES),
+            channel.encoding(),
+        )
+    {
+        return WindowPage {
+            text: format_binary_placeholder(total_bytes, report),
+            offset: 0,
+            next_offset: total_bytes,
+            total_bytes,
+            readable_bytes: channel.readable_bytes(),
+            truncated: true,
+            log_truncated: channel.log_truncated(),
+            spill_error: channel.spill_error(),
+        };
+    }
+
     let (raw_page, readable_bytes, log_truncated, spill_error) =
         read_channel_raw_page_with_fallback(channel, offset, max_bytes, from_tail, fallback);
     let total_bytes = channel.total_bytes();
+    if strip_ansi
+        && !raw_page.text.is_empty()
+        && let Some(report) = detect_binary_decoded_text(&raw_page.text)
+    {
+        return WindowPage {
+            text: format_binary_placeholder(total_bytes, report),
+            offset: raw_page.offset,
+            next_offset: raw_page.next_offset,
+            total_bytes,
+            readable_bytes,
+            truncated: true,
+            log_truncated,
+            spill_error,
+        };
+    }
     let text = if strip_ansi && !raw_page.text.is_empty() {
-        if channel
+        let stripped = if channel
             .first_ansi_offset()
             .is_none_or(|first| raw_page.next_offset <= first)
         {
@@ -223,7 +263,8 @@ pub fn read_window_with_fallback(
         } else {
             let mut state = ansi_state_at_with_fallback(channel, raw_page.offset, fallback);
             strip_ansi_streaming(&raw_page.text, &mut state)
-        }
+        };
+        collapse_bare_cr(&stripped).into_owned()
     } else {
         raw_page.text
     };
@@ -348,10 +389,14 @@ pub fn read_retained_tail_text(
     if !strip_ansi {
         return Some(page.text);
     }
+    if let Some(report) = detect_binary_decoded_text(&page.text) {
+        return Some(format_binary_placeholder(channel.total_bytes(), report));
+    }
     let mut state = AnsiState {
         mode: page.tail_ansi_mode.unwrap_or(AnsiMode::Normal),
     };
-    Some(strip_ansi_streaming(&page.text, &mut state))
+    let stripped = strip_ansi_streaming(&page.text, &mut state);
+    Some(collapse_bare_cr(&stripped).into_owned())
 }
 
 #[cfg(test)]

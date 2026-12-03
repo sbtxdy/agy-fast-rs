@@ -378,6 +378,7 @@ async fn read_target_body(
         summary: !include_output,
         strip_ansi,
         skip_spill_stat: false,
+        skip_silence_probe: false,
     };
 
     let mut observation = Map::new();

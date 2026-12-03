@@ -9,6 +9,7 @@ mod line_scan;
 mod log_lines;
 mod log_lines_fast;
 mod read_hint;
+mod sanitize;
 mod silence;
 mod spill;
 mod tail_ring;
@@ -30,7 +31,11 @@ pub use read_hint::{
     ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget,
     screen_page_bytes_for_channels,
 };
-pub use silence::{SilenceDiagnosis, probe_silence};
+pub use sanitize::{
+    BinaryStreamReport, collapse_bare_cr, detect_binary_decoded_text, detect_binary_stream,
+    format_binary_placeholder, has_bare_cr,
+};
+pub use silence::{SilenceDiagnosis, probe_silence, probe_silence_with_elapsed};
 pub use spill::{
     SpillCleanReport, clean_orphaned_spill_dir, clean_spill_dir, clean_spill_dir_at,
     write_command_script,

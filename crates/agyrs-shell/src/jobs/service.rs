@@ -5,7 +5,7 @@ use crate::exec::{ProcessHandle, Runtime};
 use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
 use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
 use crate::output::{
-    OutputChannel, probe_silence, read_retained_tail_text, read_window,
+    OutputChannel, probe_silence_with_elapsed, read_retained_tail_text, read_window,
     screen_page_bytes_for_budget,
 };
 use crate::shared::limits::FAILURE_TAIL_BYTES;
@@ -140,6 +140,7 @@ pub struct PayloadRenderOptions {
     pub summary: bool,
     pub strip_ansi: bool,
     pub skip_spill_stat: bool,
+    pub skip_silence_probe: bool,
 }
 
 impl Default for PayloadRenderOptions {
@@ -153,6 +154,7 @@ impl Default for PayloadRenderOptions {
             summary: false,
             strip_ansi: true,
             skip_spill_stat: false,
+            skip_silence_probe: false,
         }
     }
 }
@@ -436,7 +438,7 @@ pub(crate) fn build_target_payload(
         }
         ReadTarget::Job(job) => {
             let (mut map, snap) = job_payload_with_snapshot(job, opts, pages);
-            if snap.status == JobStatus::Running {
+            if snap.status == JobStatus::Running && !opts.skip_silence_probe {
                 attach_silence_report(&mut map, &job.handle);
             }
             if let Some(hint) = snap.hint {
@@ -449,17 +451,26 @@ pub(crate) fn build_target_payload(
 }
 
 pub(crate) fn attach_silence_report(map: &mut Map<String, Value>, handle: &ProcessHandle) {
-    let (age_ms, diag) = probe_silence(
+    let (age_ms, diag) = probe_silence_with_elapsed(
         handle.stdout(),
         Some(handle.stderr()),
         handle.merge_stderr(),
+        Some(handle.elapsed_ms()),
     );
     if let Some(age) = age_ms {
         map.insert("last_output_age_ms".to_string(), json!(age));
     }
     if let Some(diag) = diag {
-        map.insert("interactive_prompt".to_string(), json!(diag.kind));
-        map.insert("hint".to_string(), json!(diag.hint));
+        if diag.is_interactive_prompt() {
+            map.insert("interactive_prompt".to_string(), json!(diag.kind));
+        }
+        if !map.contains_key("hint") {
+            let hint = match handle.active_process_tree_summary() {
+                Some(tree) => format!("{} {tree}.", diag.hint),
+                None => diag.hint,
+            };
+            map.insert("hint".to_string(), json!(hint));
+        }
     }
 }
 
@@ -473,6 +484,7 @@ pub fn suggested_log_page_bytes(
         include_command: false,
         summary: true,
         skip_spill_stat: true,
+        skip_silence_probe: true,
         ..PayloadRenderOptions::default()
     };
     let mut meta = build_target_payload(target, &opts, None);
