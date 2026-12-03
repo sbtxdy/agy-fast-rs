@@ -10,7 +10,7 @@ use crate::output::{
 };
 use crate::shared::limits::FAILURE_TAIL_BYTES;
 use crate::shared::settings::{configured_preview_bytes, is_strip_ansi_default};
-use crate::shared::win_path::{collapse_windows_segments, split_windows_root};
+use crate::shared::win_path::collapse_windows_path;
 use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -55,23 +55,15 @@ impl StreamSelection {
     }
 }
 
-fn deserialize_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::deserialize(d)?.unwrap_or_default())
-}
-
 /// Readiness specification supplied to `job_wait` or `job_start`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadySpec {
     #[serde(default)]
     pub text: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub regex: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub case_insensitive: bool,
     #[serde(default)]
     pub line_end: Option<bool>,
@@ -81,7 +73,7 @@ pub struct ReadySpec {
     pub stream: Option<StreamSelection>,
     #[serde(default)]
     pub abort_on_text: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub abort_on_error: bool,
 }
 
@@ -530,9 +522,7 @@ pub fn directory_key(path: &str, runtime: Runtime) -> String {
         }
         return trimmed.to_string();
     }
-    let slashed = path.replace('/', "\\");
-    let (root, tail, rooted) = split_windows_root(&slashed);
-    let collapsed = collapse_windows_segments(tail, rooted);
+    let (root, collapsed) = collapse_windows_path(path);
     let lower = format!("{root}{collapsed}").to_lowercase();
     let root_len = root.to_lowercase().len();
     if lower.len() > root_len && lower.ends_with('\\') {
@@ -558,8 +548,43 @@ pub(crate) mod test_support {
 
     #[cfg(windows)]
     pub(crate) fn system_exe(name: &str) -> PathBuf {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        PathBuf::from(root).join("System32").join(name)
+        crate::env::system_tool(&[name])
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn spawn_test_handle(
+        executable: PathBuf,
+        args: Vec<String>,
+        merge_stderr: bool,
+        spill_dir: Option<PathBuf>,
+    ) -> std::sync::Arc<crate::exec::ProcessHandle> {
+        let cwd = std::env::temp_dir();
+        let spec = crate::win32::SpawnSpec {
+            executable,
+            args,
+            cwd: cwd.clone(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr,
+            use_job: true,
+        };
+        let spawned = crate::win32::spawn_process(&spec).expect("spawn test process");
+        crate::exec::ProcessHandle::from_spawned(crate::exec::ProcessHandleArgs {
+            spawned,
+            runtime: crate::exec::Runtime::Bash,
+            cwd,
+            merge_stderr,
+            stdout_encoding: crate::output::StreamEncoding::Auto,
+            stderr_encoding: crate::output::StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .unwrap()
     }
 }
 

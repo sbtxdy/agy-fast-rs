@@ -758,46 +758,23 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
 #[cfg(windows)]
 #[tokio::test]
 async fn abort_on_text_aborts_live_job_wait() {
-    use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
+    use crate::exec::Runtime;
     use crate::jobs::registry::{
         AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits,
     };
-    use crate::win32::{SpawnSpec, spawn_process};
-    use std::path::PathBuf;
+    use crate::jobs::service::test_support::{spawn_test_handle, system_exe};
     use std::sync::Arc;
 
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let cmd_exe = PathBuf::from(root).join("System32").join("cmd.exe");
-    let spec_spawn = SpawnSpec {
-        executable: cmd_exe,
-        args: vec![
+    let handle = spawn_test_handle(
+        system_exe("cmd.exe"),
+        vec![
             "/d".to_string(),
             "/c".to_string(),
             "echo FATAL: bind failed 1>&2 & ping -n 10 127.0.0.1 >nul".to_string(),
         ],
-        cwd: std::env::temp_dir(),
-        env: Vec::new(),
-        has_stdin: false,
-        merge_stderr: false,
-        use_job: true,
-    };
-    let spawned = spawn_process(&spec_spawn).unwrap();
-    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-        spawned,
-        runtime: Runtime::Bash,
-        cwd: std::env::temp_dir(),
-        merge_stderr: false,
-        stdout_encoding: StreamEncoding::Auto,
-        stderr_encoding: StreamEncoding::Auto,
-        strip_ansi: true,
-        spill_dir: None,
-        stdout_tap: None,
-        stderr_tap: None,
-        stdin_bytes: None,
-        temp_script: None,
-        wsl: None,
-    })
-    .unwrap();
+        false,
+        None,
+    );
 
     let reg = JobRegistry::with_limits(RegistryLimits {
         audit_target: AuditTarget::Disabled,

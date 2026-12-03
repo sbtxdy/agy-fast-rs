@@ -420,7 +420,6 @@ mod buffered_abort_tests {
     };
     use crate::output::StreamEncoding;
     use crate::win32::{SpawnSpec, spawn_process};
-    use std::path::PathBuf;
 
     #[cfg(windows)]
     #[tokio::test]
@@ -429,10 +428,7 @@ mod buffered_abort_tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let ps_exe = PathBuf::from(root)
-            .join("System32")
-            .join(r"WindowsPowerShell\v1.0\powershell.exe");
+        let ps_exe = crate::env::system_tool(&[r"WindowsPowerShell\v1.0\powershell.exe"]);
         if !ps_exe.is_file() {
             return;
         }

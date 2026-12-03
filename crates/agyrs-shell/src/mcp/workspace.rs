@@ -342,6 +342,24 @@ impl McpWorkspaceResolver {
         Ok(outcome.into_default(false, false))
     }
 
+    /// Resolve the diagnostic workspace directory, querying `roots/list` with the standard
+    /// `roots_timeout + 500ms` budget only when `allow_roots` is `true`.
+    pub async fn resolve_for_diagnostic_with_roots(
+        &self,
+        allow_roots: bool,
+        cancel: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> Result<WorkspaceDefault, WorkspaceError> {
+        if allow_roots {
+            let timeout = self
+                .roots_timeout()
+                .saturating_add(Duration::from_millis(500));
+            self.resolve_for_diagnostic(timeout, cancel, shutdown).await
+        } else {
+            self.resolve_for_diagnostic_no_roots(cancel, shutdown).await
+        }
+    }
+
     async fn resolve_raw(
         &self,
         caller_timeout: Duration,

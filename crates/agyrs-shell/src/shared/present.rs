@@ -544,6 +544,58 @@ pub fn exceeds_screen_budget(
     compact_wire_len(payload, omit_unselected_cursors) > budget
 }
 
+pub(crate) const FIT_SEARCH_TOLERANCE: usize = 32;
+
+/// Binary search for the largest budget in `[*lo, *hi]` accepted by `try_fn`, starting from a
+/// known-good `best` at `*lo` and an optional first heuristic `initial_probe`.
+pub(crate) fn binary_search_budget<T>(
+    lo: &mut usize,
+    hi: &mut usize,
+    mut best: T,
+    initial_probe: Option<usize>,
+    mut try_fn: impl FnMut(usize) -> Option<T>,
+) -> T {
+    if let Some(probe) = initial_probe {
+        if let Some(cand) = try_fn(probe) {
+            best = cand;
+            *lo = probe;
+        } else {
+            *hi = probe.saturating_sub(1);
+        }
+    }
+    while hi.saturating_sub(*lo) > FIT_SEARCH_TOLERANCE {
+        let mid = *lo + (*hi - *lo) / 2;
+        if let Some(cand) = try_fn(mid) {
+            best = cand;
+            *lo = mid;
+        } else {
+            *hi = mid.saturating_sub(1);
+        }
+    }
+    if *hi > *lo
+        && let Some(cand) = try_fn(*hi)
+    {
+        best = cand;
+    }
+    best
+}
+
+/// Estimate an initial probe budget between `lo` and `hi` given remaining wire-byte `slack`.
+pub(crate) fn estimate_fit_probe(
+    lo: usize,
+    hi: usize,
+    budget: usize,
+    lo_wire_len: usize,
+    active_streams: usize,
+) -> Option<usize> {
+    (hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE).then(|| {
+        let slack = budget.saturating_sub(lo_wire_len);
+        (lo + slack / active_streams.max(1))
+            .saturating_sub(FIT_SEARCH_TOLERANCE)
+            .clamp(lo + 1, hi)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

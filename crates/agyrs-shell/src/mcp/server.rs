@@ -338,24 +338,14 @@ impl McpSession {
         if !needs_base {
             return Ok(None);
         }
-        let res = if ctx.modern_2026 {
-            self.workspace
-                .resolve_for_diagnostic_no_roots(
-                    ctx.cancel.clone(),
-                    self.execution.shutdown_token(),
-                )
-                .await
-        } else {
-            self.workspace
-                .resolve_for_diagnostic(
-                    self.workspace
-                        .roots_timeout()
-                        .saturating_add(Duration::from_millis(500)),
-                    ctx.cancel.clone(),
-                    self.execution.shutdown_token(),
-                )
-                .await
-        };
+        let res = self
+            .workspace
+            .resolve_for_diagnostic_with_roots(
+                !ctx.modern_2026,
+                ctx.cancel.clone(),
+                self.execution.shutdown_token(),
+            )
+            .await;
         match res {
             Ok(ws) => Ok(Some(ws.path)),
             Err(WorkspaceError::Timeout) => Err(tool_error_json(

@@ -4,8 +4,7 @@ use crate::win32::{SpawnSpec, spawn_process};
 #[cfg(windows)]
 #[tokio::test]
 async fn handle_captures_output_drains_and_cleans_up_script() {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let cmd_exe = PathBuf::from(&root).join("System32").join("cmd.exe");
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
     let temp_script = crate::output::write_command_script("sh", "echo test.").expect("temp script");
     assert!(temp_script.exists());
 
@@ -56,8 +55,7 @@ async fn handle_captures_output_drains_and_cleans_up_script() {
 #[cfg(windows)]
 #[tokio::test]
 async fn handle_stops_long_running_tree_and_records_kill_reason() {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let ping_exe = PathBuf::from(&root).join("System32").join("ping.exe");
+    let ping_exe = crate::env::system_tool(&["ping.exe"]);
     let spec = SpawnSpec {
         executable: ping_exe,
         args: vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],

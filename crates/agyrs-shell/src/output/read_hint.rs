@@ -47,6 +47,32 @@ pub struct ReadHintArgs {
     pub compact: Option<bool>,
 }
 
+impl ReadHintArgs {
+    /// Construct hint arguments for the given `(include_stdout, include_stderr)` selection.
+    pub(crate) fn for_streams(
+        handle: ReadHintHandle,
+        (include_stdout, include_stderr): (bool, bool),
+        offsets: (Option<u64>, Option<u64>),
+        clipped: (Option<u64>, Option<u64>),
+        page_bytes: Option<usize>,
+        strip_ansi: bool,
+        compact: Option<bool>,
+    ) -> Self {
+        Self {
+            handle,
+            include_stdout,
+            include_stderr,
+            stdout_offset: include_stdout.then_some(offsets.0).flatten(),
+            stderr_offset: include_stderr.then_some(offsets.1).flatten(),
+            stdout_clipped_line_start: include_stdout.then_some(clipped.0).flatten(),
+            stderr_clipped_line_start: include_stderr.then_some(clipped.1).flatten(),
+            page_bytes,
+            strip_ansi,
+            compact,
+        }
+    }
+}
+
 fn json_escaped_len(text: &str) -> usize {
     let mut extra_bytes = 0usize;
     for c in text.chars() {

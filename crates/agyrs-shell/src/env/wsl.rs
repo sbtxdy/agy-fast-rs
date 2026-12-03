@@ -769,10 +769,7 @@ mod tests {
         .expect("missing wsl executable must error");
         assert_eq!(missing.error_code, ErrorCode::WslNotFound);
 
-        let ping_exe =
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
-                .join("System32")
-                .join("ping.exe");
+        let ping_exe = crate::env::system_tool(&["ping.exe"]);
         let timed = run_wsl_command(
             &ping_exe,
             &["-n", "30", "127.0.0.1"],

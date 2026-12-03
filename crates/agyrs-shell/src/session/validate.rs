@@ -17,27 +17,19 @@ pub struct JobStartReady {
     pub wait_ms: Option<u64>,
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 /// Strict one-shot CLI stdin JSON input (`agyrs-shell exec --stdin-json`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OneShotExecInput {
     pub command: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub shell: Runtime,
     pub cwd: Option<String>,
     pub stdin: Option<String>,
     pub timeout_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub login: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub options: ExecOptions,
 }
 

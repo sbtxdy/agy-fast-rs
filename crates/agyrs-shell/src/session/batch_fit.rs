@@ -4,12 +4,13 @@
 use crate::exec::ProcessHandle;
 use crate::jobs::JobRegistry;
 use crate::session::foreground_result::{
-    BatchRefitContext, DeferredScreenLog, FIT_SEARCH_TOLERANCE, MIN_FIT_BUDGET, active_streams,
-    binary_search_fit, build_hint_for_log, captured_streams, render_head_tail_streams,
-    stream_channel,
+    BatchRefitContext, DeferredScreenLog, MIN_FIT_BUDGET, active_streams, build_hint_for_log,
+    captured_streams, render_head_tail_streams, stream_channel,
 };
 use crate::session::outcomes::{BatchOutcome, BatchSuccessLogRow, ExecOutcome};
-use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
+use crate::shared::present::{
+    binary_search_budget, compact_wire_len, estimate_fit_probe, exceeds_screen_budget,
+};
 use crate::shared::preview::{clip_json_utf8_bytes, clip_json_utf8_bytes_tail, json_content_len};
 use serde_json::{Map, Value, json};
 
@@ -217,18 +218,14 @@ fn refit_item_to_budget(
     let Some(best_lo) = try_cand(lo) else {
         return false;
     };
-    let est = if hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE {
-        let slack = item_budget.saturating_sub(best_lo.1);
-        let active_count = captured_streams(ctx.handle).len().max(1);
-        Some(
-            (lo + slack / active_count)
-                .saturating_sub(FIT_SEARCH_TOLERANCE)
-                .clamp(lo + 1, hi),
-        )
-    } else {
-        None
-    };
-    let best = binary_search_fit(&mut lo, &mut hi, best_lo, est, try_cand);
+    let est = estimate_fit_probe(
+        lo,
+        hi,
+        item_budget,
+        best_lo.1,
+        captured_streams(ctx.handle).len(),
+    );
+    let best = binary_search_budget(&mut lo, &mut hi, best_lo, est, try_cand);
     *target = best.0;
     true
 }
@@ -348,23 +345,16 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
             continue;
         };
         let mut changed = false;
-        if obj
-            .get("stderr_tail")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-            && obj.remove("stderr").is_some()
-        {
-            drop_overlap_stream(obj, "stderr");
-            changed = true;
-        }
-        if obj
-            .get("stdout_tail")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-            && obj.remove("stdout").is_some()
-        {
-            drop_overlap_stream(obj, "stdout");
-            changed = true;
+        for (stream, tail_key) in [("stderr", "stderr_tail"), ("stdout", "stdout_tail")] {
+            if obj
+                .get(tail_key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                && obj.remove(stream).is_some()
+            {
+                drop_overlap_stream(obj, stream);
+                changed = true;
+            }
         }
         if changed {
             obj.insert("truncated".to_string(), json!(true));

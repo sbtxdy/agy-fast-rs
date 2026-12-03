@@ -72,25 +72,20 @@ impl UnifiedSession {
         }
         let resolver = self.shell.workspace();
         let shutdown = ctx.peer.shutdown_token();
-        let outcome = if !ctx.modern_2026 && allow_roots {
-            let caller_timeout = resolver
-                .roots_timeout()
-                .saturating_add(Duration::from_millis(500));
-            match resolver
-                .resolve_for_diagnostic(caller_timeout, ctx.cancel.clone(), shutdown.clone())
-                .await
-            {
-                Err(WorkspaceError::Timeout) => {
-                    resolver
-                        .resolve_for_diagnostic_no_roots(ctx.cancel.clone(), shutdown)
-                        .await
-                }
-                other => other,
+        let outcome = match resolver
+            .resolve_for_diagnostic_with_roots(
+                !ctx.modern_2026 && allow_roots,
+                ctx.cancel.clone(),
+                shutdown.clone(),
+            )
+            .await
+        {
+            Err(WorkspaceError::Timeout) if !ctx.modern_2026 && allow_roots => {
+                resolver
+                    .resolve_for_diagnostic_no_roots(ctx.cancel.clone(), shutdown)
+                    .await
             }
-        } else {
-            resolver
-                .resolve_for_diagnostic_no_roots(ctx.cancel.clone(), shutdown)
-                .await
+            other => other,
         };
         // An unconfigured process cwd must still pass the code engine's unsafe-fallback and
         // absolute-target inference checks. A verified client root or configured path is trusted.
@@ -194,18 +189,15 @@ impl McpHandler for UnifiedSession {
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send + 'a>> {
         Box::pin(async move {
-            if uri.starts_with("agyrs-shell://") || uri == "skill://agyrs-shell/SKILL.md" {
-                if !self.has_shell() {
-                    return Err(RpcError::resource_not_found(format!(
-                        "Resource not found: {uri}"
-                    )));
-                }
-                return self.shell.read_resource(uri);
-            }
-            if !self.has_code() {
+            let is_shell_uri =
+                uri.starts_with("agyrs-shell://") || uri == "skill://agyrs-shell/SKILL.md";
+            if (is_shell_uri && !self.has_shell()) || (!is_shell_uri && !self.has_code()) {
                 return Err(RpcError::resource_not_found(format!(
                     "Resource not found: {uri}"
                 )));
+            }
+            if is_shell_uri {
+                return self.shell.read_resource(uri);
             }
             let root = if resources::is_snapshot_uri(uri) {
                 self.workspace_for(&ctx, true).await

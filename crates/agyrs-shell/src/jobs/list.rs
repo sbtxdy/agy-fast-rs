@@ -267,11 +267,9 @@ pub fn list_job_summaries(
 #[cfg(windows)]
 mod tests {
     use super::*;
-    use crate::exec::{ProcessHandle, ProcessHandleArgs};
     use crate::jobs::registry::{JobMode, JobRegistration, RetainedLogRegistration};
-    use crate::jobs::service::test_support::{system_exe, test_registry};
+    use crate::jobs::service::test_support::{spawn_test_handle, system_exe, test_registry};
     use crate::output::{OutputChannel, StreamEncoding};
-    use crate::win32::{SpawnSpec, spawn_process};
 
     fn spawn_job_with_cmd(
         reg: &JobRegistry,
@@ -281,32 +279,12 @@ mod tests {
         merge_stderr: bool,
         audit_id: Option<&str>,
     ) -> Arc<JobRecord> {
-        let spec = SpawnSpec {
-            executable: system_exe("cmd.exe"),
-            args: vec!["/d".to_string(), "/c".to_string(), cmd_line.to_string()],
-            cwd: std::env::temp_dir(),
-            env: Vec::new(),
-            has_stdin: false,
+        let handle = spawn_test_handle(
+            system_exe("cmd.exe"),
+            vec!["/d".to_string(), "/c".to_string(), cmd_line.to_string()],
             merge_stderr,
-            use_job: true,
-        };
-        let spawned = spawn_process(&spec).unwrap();
-        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-            spawned,
-            runtime: Runtime::Bash,
-            cwd: std::env::temp_dir(),
-            merge_stderr,
-            stdout_encoding: StreamEncoding::Auto,
-            stderr_encoding: StreamEncoding::Auto,
-            strip_ansi: true,
-            spill_dir: None,
-            stdout_tap: None,
-            stderr_tap: None,
-            stdin_bytes: None,
-            temp_script: None,
-            wsl: None,
-        })
-        .unwrap();
+            None,
+        );
         reg.register_job(JobRegistration {
             mode: JobMode::Background,
             audit_id: audit_id.map(str::to_string),

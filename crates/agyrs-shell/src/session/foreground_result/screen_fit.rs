@@ -15,12 +15,13 @@ use crate::output::{
 use crate::session::admission::AdmittedLaunch;
 use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
 use crate::session::validate::ExecuteRequest;
-use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
+use crate::shared::present::{
+    binary_search_budget, compact_wire_len, estimate_fit_probe, exceeds_screen_budget,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(in crate::session) const MIN_FIT_BUDGET: usize = 64;
-pub(in crate::session) const FIT_SEARCH_TOLERANCE: usize = 32;
 
 /// Parameters describing stream offsets and unread status for [`DeferredScreenLog::from_completed`].
 pub(super) struct DeferredScreenSpec {
@@ -292,19 +293,19 @@ pub(in crate::session) fn render_head_tail_streams(
     render
 }
 
-fn screen_measure_value(
+fn outcome_measure_value(
     outcome: &ExecOutcome,
-    overlap: &PreviewOverlap,
-    ctx: &CompletedResultContext<'_>,
+    overlap: Option<&PreviewOverlap>,
+    admitted: &AdmittedLaunch,
 ) -> Value {
     let mut val = serde_json::to_value(outcome).expect("ExecOutcome serialization is infallible");
     if let Some(obj) = val.as_object_mut() {
-        if let Some(ref wsl) = ctx.admitted.wsl_context {
+        if let Some(ref wsl) = admitted.wsl_context {
             obj.insert("shell".to_string(), json!("wsl"));
             obj.insert("distro".to_string(), json!(wsl.distro));
-            obj.insert("cwd".to_string(), json!(ctx.admitted.cwd_display));
+            obj.insert("cwd".to_string(), json!(admitted.cwd_display));
         }
-        if let Some(ov) = overlap.clone().into_option() {
+        if let Some(ov) = overlap.and_then(|o| o.clone().into_option()) {
             obj.insert("previewOverlap".to_string(), json!(ov));
         }
     }
@@ -316,7 +317,10 @@ fn compact_screen_outcome_len(
     overlap: &PreviewOverlap,
     ctx: &CompletedResultContext<'_>,
 ) -> usize {
-    compact_wire_len(&screen_measure_value(outcome, overlap, ctx), false)
+    compact_wire_len(
+        &outcome_measure_value(outcome, Some(overlap), ctx.admitted),
+        false,
+    )
 }
 
 pub(super) fn exceeds_compact_screen_outcome(
@@ -325,7 +329,11 @@ pub(super) fn exceeds_compact_screen_outcome(
     ctx: &CompletedResultContext<'_>,
     budget: usize,
 ) -> bool {
-    exceeds_screen_budget(&screen_measure_value(outcome, overlap, ctx), budget, false)
+    exceeds_screen_budget(
+        &outcome_measure_value(outcome, Some(overlap), ctx.admitted),
+        budget,
+        false,
+    )
 }
 
 pub(in crate::session) fn build_hint_for_log(
@@ -344,20 +352,21 @@ pub(in crate::session) fn build_hint_for_log(
             screen_budget,
         )
     });
-    let include_stdout = selected_streams.contains(&"stdout");
-    let include_stderr = selected_streams.contains(&"stderr");
-    build_read_hint(&ReadHintArgs {
-        handle: ReadHintHandle::LogId(log_rec.log_id.clone()),
-        include_stdout,
-        include_stderr,
-        stdout_offset: include_stdout.then(|| head_offsets.0.unwrap_or(0)),
-        stderr_offset: include_stderr.then(|| head_offsets.1.unwrap_or(0)),
-        stdout_clipped_line_start: include_stdout.then_some(clipped_starts.0).flatten(),
-        stderr_clipped_line_start: include_stderr.then_some(clipped_starts.1).flatten(),
+    build_read_hint(&ReadHintArgs::for_streams(
+        ReadHintHandle::LogId(log_rec.log_id.clone()),
+        (
+            selected_streams.contains(&"stdout"),
+            selected_streams.contains(&"stderr"),
+        ),
+        (
+            Some(head_offsets.0.unwrap_or(0)),
+            Some(head_offsets.1.unwrap_or(0)),
+        ),
+        clipped_starts,
         page_bytes,
-        strip_ansi: strip_ansi_out,
-        compact: compact_preference,
-    })
+        strip_ansi_out,
+        compact_preference,
+    ))
 }
 
 fn ensure_log_record(
@@ -369,17 +378,6 @@ fn ensure_log_record(
         Some(existing) => registry.get_log(existing),
         None => Some(registry.register_log(make_reg())),
     }
-}
-
-fn ensure_retained_log(
-    handle: &ProcessHandle,
-    ctx: &CompletedResultContext<'_>,
-    snapshot: &ExitSnapshot,
-    existing_log_id: Option<&str>,
-) -> Option<Arc<RetainedLogRecord>> {
-    ensure_log_record(ctx.registry, existing_log_id, || {
-        build_retained_log_reg(handle, ctx, snapshot)
-    })
 }
 
 pub(super) fn retain_completed_log(
@@ -395,7 +393,9 @@ pub(super) fn retain_completed_log(
         return;
     }
     let existing = outcome.log_id.as_deref();
-    let Some(log_rec) = ensure_retained_log(handle, ctx, snapshot, existing) else {
+    let Some(log_rec) = ensure_log_record(ctx.registry, existing, || {
+        build_retained_log_reg(handle, ctx, snapshot)
+    }) else {
         return;
     };
     if existing.is_none() {
@@ -506,7 +506,9 @@ pub(super) fn fit_outcome_to_compact_screen(
 
     // Retain or reuse a single log handle so every probe measures the exact final `log_id` and
     // `read_hint` wire size without creating duplicate registry entries.
-    let log_rec = ensure_retained_log(handle, ctx, snapshot, outcome.log_id.as_deref())?;
+    let log_rec = ensure_log_record(ctx.registry, outcome.log_id.as_deref(), || {
+        build_retained_log_reg(handle, ctx, snapshot)
+    })?;
     if outcome.log_id.is_none() {
         outcome.log_id = Some(log_rec.log_id.clone());
     }
@@ -515,17 +517,16 @@ pub(super) fn fit_outcome_to_compact_screen(
     let base_outcome = outcome.clone();
     let mut lo = MIN_FIT_BUDGET;
     let best_lo = try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, lo)?;
-    let est = ctx
-        .compact_screen_budget()
-        .filter(|_| hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE)
-        .map(|budget| {
-            let slack = budget.saturating_sub(best_lo.wire_len);
-            let active_count = captured_streams(handle).len().max(1);
-            (lo + slack / active_count)
-                .saturating_sub(FIT_SEARCH_TOLERANCE)
-                .clamp(lo + 1, hi)
-        });
-    let best = binary_search_fit(&mut lo, &mut hi, best_lo, est, |fit_budget| {
+    let est = ctx.compact_screen_budget().and_then(|budget| {
+        estimate_fit_probe(
+            lo,
+            hi,
+            budget,
+            best_lo.wire_len,
+            captured_streams(handle).len(),
+        )
+    });
+    let best = binary_search_budget(&mut lo, &mut hi, best_lo, est, |fit_budget| {
         try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, fit_budget)
     });
 
@@ -535,48 +536,8 @@ pub(super) fn fit_outcome_to_compact_screen(
     Some(best.gap_unread_streams)
 }
 
-pub(in crate::session) fn binary_search_fit<T>(
-    lo: &mut usize,
-    hi: &mut usize,
-    mut best: T,
-    initial_probe: Option<usize>,
-    mut try_fn: impl FnMut(usize) -> Option<T>,
-) -> T {
-    if let Some(probe) = initial_probe {
-        if let Some(cand) = try_fn(probe) {
-            best = cand;
-            *lo = probe;
-        } else {
-            *hi = probe.saturating_sub(1);
-        }
-    }
-    while hi.saturating_sub(*lo) > FIT_SEARCH_TOLERANCE {
-        let mid = *lo + (*hi - *lo) / 2;
-        if let Some(cand) = try_fn(mid) {
-            best = cand;
-            *lo = mid;
-        } else {
-            *hi = mid.saturating_sub(1);
-        }
-    }
-    if *hi > *lo
-        && let Some(cand) = try_fn(*hi)
-    {
-        best = cand;
-    }
-    best
-}
-
 fn compact_handoff_len(outcome: &ExecOutcome, admitted: &AdmittedLaunch) -> usize {
-    let mut val = serde_json::to_value(outcome).expect("ExecOutcome serialization is infallible");
-    if let Some(ref wsl) = admitted.wsl_context
-        && let Some(obj) = val.as_object_mut()
-    {
-        obj.insert("shell".to_string(), json!("wsl"));
-        obj.insert("distro".to_string(), json!(wsl.distro));
-        obj.insert("cwd".to_string(), json!(admitted.cwd_display));
-    }
-    compact_wire_len(&val, false)
+    compact_wire_len(&outcome_measure_value(outcome, None, admitted), false)
 }
 
 /// Safety-tighten a handoff preview if extreme JSON escaping or an explicit `tail_bytes` pushed
@@ -641,5 +602,5 @@ pub(super) fn tighten_handoff_to_compact_screen(
     let est = ((initial_budget as u128 * screen_budget as u128)
         / (wire_len.max(screen_budget + 1) as u128)) as usize;
     let probe = est.clamp(1, hi);
-    *outcome = binary_search_fit(&mut lo, &mut hi, best_zero, Some(probe), try_budget);
+    *outcome = binary_search_budget(&mut lo, &mut hi, best_zero, Some(probe), try_budget);
 }

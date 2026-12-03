@@ -37,3 +37,12 @@ pub fn build_info_json() -> serde_json::Value {
         "target": BUILD_TARGET,
     })
 }
+
+/// Deserialize `null` or missing JSON fields as `T::default()` while keeping strict type checking.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}

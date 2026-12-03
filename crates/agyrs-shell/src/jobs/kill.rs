@@ -44,6 +44,21 @@ struct StopSummary {
     kill_failed: bool,
 }
 
+impl StopSummary {
+    fn from_snapshot(
+        payload: Map<String, Value>,
+        snap: &crate::jobs::registry::JobStateSnapshot,
+        kill_failed: bool,
+    ) -> Self {
+        Self {
+            payload,
+            error_code: snap.error_code.map(|c| c.as_str().to_string()),
+            still_running: snap.status == JobStatus::Running,
+            kill_failed,
+        }
+    }
+}
+
 async fn stop_and_summarize(
     registry: &JobRegistry,
     job_id: &str,
@@ -111,23 +126,15 @@ async fn stop_and_summarize(
         }
 
         let (mut result, snap) = job_payload_with_snapshot(&job, &render_opts, None);
-        let kill_failed = snap.kill_failed;
         let still_running = snap.status == JobStatus::Running;
-        let error_code = snap.error_code.map(|c| c.as_str().to_string());
-
-        if kill_failed {
+        if snap.kill_failed {
             let hint = if still_running && !job.handle.is_exited() {
                 "the kill could not stop the whole process tree (kill_failed: true): a process may still be alive. Check job_list and retry job_kill, or stop the process by its pid."
             } else {
                 EXITED_KILL_FAILED_HINT
             };
             result.insert("hint".to_string(), json!(hint));
-            return Some(StopSummary {
-                payload: result,
-                error_code,
-                still_running,
-                kill_failed,
-            });
+            return Some(StopSummary::from_snapshot(result, &snap, true));
         }
         if still_running {
             result.insert(
@@ -136,12 +143,7 @@ async fn stop_and_summarize(
                     "the kill was requested but the job is still winding down after {settle_wait_ms}ms; the process tree may not have exited yet. Poll log_read to check, or call job_kill again to retry."
                 )),
             );
-            return Some(StopSummary {
-                payload: result,
-                error_code,
-                still_running,
-                kill_failed,
-            });
+            return Some(StopSummary::from_snapshot(result, &snap, false));
         }
         if snap.killed_by.is_some() {
             if let Some(method) = job.handle.stop_method() {
@@ -154,12 +156,7 @@ async fn stop_and_summarize(
                 ),
             );
             job.clear_retained_descendants();
-            return Some(StopSummary {
-                payload: result,
-                error_code,
-                still_running,
-                kill_failed,
-            });
+            return Some(StopSummary::from_snapshot(result, &snap, false));
         }
     }
 
@@ -176,7 +173,6 @@ async fn stop_and_summarize(
     let (mut result, snap) = job_payload_with_snapshot(&job, &render_opts, None);
     let still_running = snap.status == JobStatus::Running;
     let kill_failed = stop_res.kill_failed;
-    let error_code = snap.error_code.map(|c| c.as_str().to_string());
 
     if !kill_failed {
         result.insert("kill_failed".to_string(), json!(false));
@@ -220,12 +216,7 @@ async fn stop_and_summarize(
         );
     }
 
-    Some(StopSummary {
-        payload: result,
-        error_code,
-        still_running,
-        kill_failed,
-    })
+    Some(StopSummary::from_snapshot(result, &snap, kill_failed))
 }
 
 async fn stop_job_summary(req: &StopJobRequest, registry: &JobRegistry) -> StopSummary {
@@ -316,41 +307,19 @@ pub async fn stop_jobs(req: &StopJobsRequest, registry: &JobRegistry) -> Value {
 #[cfg(windows)]
 mod tests {
     use super::*;
-    use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
+    use crate::exec::Runtime;
     use crate::jobs::registry::{JobMode, JobRegistration};
-    use crate::jobs::service::test_support::{system_exe, test_registry};
-    use crate::output::StreamEncoding;
-    use crate::win32::{SpawnSpec, spawn_process};
+    use crate::jobs::service::test_support::{spawn_test_handle, system_exe, test_registry};
 
     #[tokio::test]
     async fn stop_job_and_batch_stop_jobs_handle_kill_discard_and_failure_summary() {
         let reg = test_registry();
-        let spec = SpawnSpec {
-            executable: system_exe("ping.exe"),
-            args: vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
-            cwd: std::env::temp_dir(),
-            env: Vec::new(),
-            has_stdin: false,
-            merge_stderr: true,
-            use_job: true,
-        };
-        let spawned = spawn_process(&spec).unwrap();
-        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-            spawned,
-            runtime: Runtime::Bash,
-            cwd: std::env::temp_dir(),
-            merge_stderr: true,
-            stdout_encoding: StreamEncoding::Auto,
-            stderr_encoding: StreamEncoding::Auto,
-            strip_ansi: true,
-            spill_dir: None,
-            stdout_tap: None,
-            stderr_tap: None,
-            stdin_bytes: None,
-            temp_script: None,
-            wsl: None,
-        })
-        .unwrap();
+        let handle = spawn_test_handle(
+            system_exe("ping.exe"),
+            vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+            true,
+            None,
+        );
         let running_job = reg
             .register_job(JobRegistration {
                 mode: JobMode::Background,
