@@ -115,7 +115,9 @@ fn blobs_deduplicate_and_oldest_eviction_invalidates_old_marks() {
     p.new_bytes = vec![7; 3000];
     let mut q = p.clone();
     q.write_target_path = root.join("b");
-    session.record(&root, &[p.clone(), q]).expect("dedup");
+    session
+        .record(&root, &[p.clone(), q], &[], &[])
+        .expect("dedup");
     assert_eq!(session.blobs.len(), 1);
     assert!(session.check_workspace(&root).is_ok());
     assert!(session.check_workspace(dir.path()).is_err());
@@ -126,11 +128,46 @@ fn blobs_deduplicate_and_oldest_eviction_invalidates_old_marks() {
     assert!(super::restore::preflight_restore_size(&session, &duplicated, 5000).is_err());
     session.labels.insert((root.clone(), "start".into()), 0);
     p.new_bytes = vec![8; 3000];
-    session.record(&root, &[p]).expect("evict");
+    session.record(&root, &[p], &[], &[]).expect("evict");
     assert_eq!(session.records.len(), 1);
     assert!(session.resolve(&root, "start").is_err());
     assert!(session.bytes <= session.limit);
     assert_eq!(fs::read_dir(&stored).expect("blobs").count(), 3);
     drop(session);
     assert!(!stored.exists());
+}
+
+#[tokio::test]
+async fn rollback_restores_file_directory_transitions_without_touching_foreign_children() {
+    let root = TestDir::new("journal-directories");
+    let root = root.path();
+    fs::write(root.join("config"), "old").expect("seed file");
+    checkpoint(root, json!({"action":"mark","label":"start"})).await;
+    apply(
+        root,
+        json!([
+            {"path":"config","delete":true},{"path":"config/sub/file","create":"agent"},
+            {"path":"other","create":"second file"}
+        ]),
+    )
+    .await;
+    checkpoint(root, json!({"action":"mark","label":"directory"})).await;
+    fs::write(root.join("config/sub/manual"), "manual").expect("external write");
+    let args = json!({"action":"rollback","target":"start","force":true});
+    let out = run_checkpoint(args.clone(), root, cfg()).await;
+    assert!(out.is_error && out.text.contains("manual"), "{}", out.text);
+    assert_eq!(
+        fs::read(root.join("config/sub/file")).expect("unchanged"),
+        b"agent"
+    );
+    assert!(root.join("other").exists());
+    fs::remove_file(root.join("config/sub/manual")).expect("remove foreign file");
+    checkpoint(root, args).await;
+    assert_eq!(fs::read(root.join("config")).expect("restored"), b"old");
+    assert!(!root.join("other").exists());
+    checkpoint(root, json!({"action":"rollback","target":"directory"})).await;
+    assert_eq!(
+        fs::read(root.join("config/sub/file")).expect("redo directory"),
+        b"agent"
+    );
 }

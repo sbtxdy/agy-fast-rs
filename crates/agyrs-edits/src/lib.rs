@@ -360,6 +360,7 @@ async fn run_transaction(
 
             let tx = journal::Recorded::capture(
                 &active_plans,
+                &receipt.created_dirs(),
                 &canon_base,
                 workspace_engine.is_some(),
                 pending_verify,

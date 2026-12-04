@@ -39,7 +39,13 @@ impl<'a> Capture<'a> {
         Ok(Image::File { hash, mode })
     }
 
-    pub fn from_plans(id: u64, root: PathBuf, plans: &'a [PlannedWrite]) -> io::Result<Self> {
+    pub fn from_plans(
+        id: u64,
+        root: PathBuf,
+        plans: &'a [PlannedWrite],
+        created_dirs: &[PathBuf],
+        removed_dirs: &[PathBuf],
+    ) -> io::Result<Self> {
         let mut batch = Capture::default();
         batch.record.id = id;
         batch.record.root = root;
@@ -101,6 +107,18 @@ impl<'a> Capture<'a> {
                 use std::os::unix::fs::PermissionsExt;
                 *mode = Some(perms.mode());
             }
+        }
+        for dir in created_dirs {
+            let change = paths
+                .entry(normalize_path_key(dir))
+                .or_insert_with(|| Change::new(dir, Image::Absent));
+            change.after = Image::Directory;
+        }
+        for dir in removed_dirs {
+            let change = paths
+                .entry(normalize_path_key(dir))
+                .or_insert_with(|| Change::new(dir, Image::Directory));
+            change.before = Image::Directory;
         }
         batch.record.changes = paths.into_values().collect();
         Ok(batch)

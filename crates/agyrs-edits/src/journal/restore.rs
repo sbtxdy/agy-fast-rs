@@ -7,7 +7,7 @@ use crate::commit::fs_ops::{
     anchor_workspace_boundary, collect_read_only_dir_boundaries, is_path_within_dir,
     normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
 };
-use crate::commit::transaction::commit_planned_writes;
+use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::cas_meta_from_fs;
 use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, PlanKind, PlannedWrite};
@@ -15,7 +15,7 @@ use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::paths::resolve_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn since(
     s: &Session,
@@ -74,6 +74,7 @@ pub(super) fn since(
 fn bytes_for(s: &Session, image: &Image) -> Result<Vec<u8>, String> {
     match image {
         Image::Absent => Ok(Vec::new()),
+        Image::Directory => Ok(b"(directory)\n".to_vec()),
         Image::Link(path) => Ok(format!("symlink -> {}\n", path.display()).into_bytes()),
         Image::File { hash, .. } => {
             let (bytes, _) = read_file_bytes_capped(&s.dir.join(hash), s.limit as u64)
@@ -182,6 +183,13 @@ impl Disk {
                 })
                 .map_err(|e| e.to_string());
         }
+        if meta.is_dir() {
+            return Ok(Self {
+                bytes: None,
+                meta: None,
+                image: Image::Directory,
+            });
+        }
         if !meta.is_file() {
             return Err(format!("{}: expected a regular file", path.display()));
         }
@@ -196,8 +204,30 @@ impl Disk {
     }
 }
 
+/// A created directory may be removed only if every entry is owned by this rollback.
+fn check_directory_contents(dir: &Path, allowed: &BTreeSet<String>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if !allowed.contains(&normalize_path_key(&path)) {
+            return Err(format!(
+                "Rollback conflict: untracked or unselected entry {}; no files restored.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn verify_committed_images(changes: &[Change]) -> Result<(), String> {
+    let allowed = changes
+        .iter()
+        .filter(|c| !matches!(c.after, Image::Absent))
+        .map(|c| normalize_path_key(&c.after_path))
+        .collect();
     for c in changes {
+        if matches!(c.after, Image::Directory) {
+            check_directory_contents(&c.after_path, &allowed)?;
+        }
         if !Disk::read(&c.after_path)?.image.same_content(&c.after) {
             return Err(format!(
                 "{} was modified after commit",
@@ -214,7 +244,7 @@ fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, Str
     } else {
         &c.after_path
     };
-    let kind = if matches!(c.before, Image::Absent) {
+    let kind = if matches!(c.before, Image::Absent | Image::Directory) {
         PlanKind::Delete
     } else if c.before_path != c.after_path && !matches!(disk.image, Image::Absent) {
         PlanKind::Rename
@@ -222,7 +252,7 @@ fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, Str
         PlanKind::Write
     };
     let mut plan = PlannedWrite::new(kind, path.clone(), path.display().to_string());
-    plan.existed = !matches!(disk.image, Image::Absent);
+    plan.existed = !matches!(disk.image, Image::Absent | Image::Directory);
     plan.original_bytes = disk.bytes;
     plan.original_meta = disk.meta;
     if let Image::Link(link) = disk.image {
@@ -250,7 +280,7 @@ fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, Str
             plan.restore_link = Some(link.clone());
             plan.replace_symlink_entry = true;
         }
-        Image::Absent => {}
+        Image::Absent | Image::Directory => {}
     }
     Ok(plan)
 }
@@ -313,6 +343,16 @@ pub(super) fn rollback(
     }
     let restore_budget = (s.limit as u64).saturating_mul(2);
     preflight_restore_size(s, changes, restore_budget)?;
+    let allowed = changes
+        .iter()
+        .filter(|c| {
+            !matches!(c.after, Image::Absent)
+                && !matches!(c.before, Image::File { .. } | Image::Link(_))
+        })
+        .map(|c| normalize_path_key(&c.after_path))
+        .collect();
+    let mut remove_dirs = Vec::new();
+    let mut restore_dirs = Vec::new();
     let mut plan_bytes = 0u64;
     let mut plans = Vec::new();
     let mut conflicts = Vec::new();
@@ -345,6 +385,25 @@ pub(super) fn rollback(
         if c.before.same_content(&disk.image) && c.before_path == c.after_path {
             continue;
         }
+        if matches!(disk.image, Image::Directory) {
+            if !matches!(c.after, Image::Directory) {
+                return Err(format!(
+                    "Rollback conflict: {} is an external directory",
+                    c.after_path.display()
+                ));
+            }
+            check_directory_contents(&c.after_path, &allowed)?;
+            remove_dirs.push(c.after_path.clone());
+            if matches!(c.before, Image::Absent) {
+                continue;
+            }
+        }
+        if matches!(c.before, Image::Directory) {
+            restore_dirs.push(c.before_path.clone());
+            if matches!(disk.image, Image::Absent) {
+                continue;
+            }
+        }
         let plan = plan_restore(s, c, disk)?;
         plan_bytes = plan_bytes
             .saturating_add(plan.new_bytes.len() as u64)
@@ -372,11 +431,20 @@ pub(super) fn rollback(
         return Err(checked.errors.join("\n"));
     }
     let locks = LockConflicts::default();
-    let checked = verify_plans_unchanged_on_disk(checked.fresh_plans, &locks);
+    let plans = checked.fresh_plans;
+    let dir_keys: BTreeSet<_> = remove_dirs.iter().map(|p| normalize_path_key(p)).collect();
+    // Recheck file CAS before any mutation. Directory-to-file destinations are
+    // checked as directories above, then checked for absence after removing the tree.
+    let (held_dirs, other): (Vec<_>, Vec<_>) = plans
+        .into_iter()
+        .partition(|p| dir_keys.contains(&normalize_path_key(&p.write_target_path)));
+    let checked = verify_plans_unchanged_on_disk(other, &locks);
     if checked.stale_count > 0 {
         return Err(checked.errors.join("\n"));
     }
-    let plans = checked.fresh_plans;
+    let mut plans = checked.fresh_plans;
+    plans.extend(held_dirs);
+
     let paths = plans
         .iter()
         .map(|p| p.rel_path.as_str())
@@ -385,22 +453,99 @@ pub(super) fn rollback(
     if dry {
         return Ok(format!("Would restore {} path(s):\n{paths}", plans.len()));
     }
-    if plans.is_empty() {
+    if plans.is_empty() && remove_dirs.is_empty() && restore_dirs.is_empty() {
         return Ok("No changes to restore.".into());
     }
-    let receipt = commit_planned_writes(&plans, &locks).map_err(|e| e.to_string())?;
+    let (plans, created_dirs, warnings) =
+        commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, &locks)?;
     if let Some(engine) = cfg.workspace_engine {
         engine.notify_paths_mutated(&refs.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>());
     }
-    let suffix = match s.record(root, &plans) {
+    let suffix = match s.record(root, &plans, &created_dirs, &remove_dirs) {
         Ok(id) => format!(" [tx: t{id:03}]"),
         Err(e) => format!(" [checkpoint unavailable: {e}]"),
     };
-    let warnings = receipt.cleanup_warnings.join("\n");
+    let warnings = warnings.join("\n");
     Ok(format!(
         "Restored {} path(s){suffix}\n{paths}\n{warnings}",
         plans.len()
     )
     .trim_end()
     .to_owned())
+}
+
+type RestoredBatch = (Vec<PlannedWrite>, Vec<PathBuf>, Vec<String>);
+
+/// Delete recorded descendants before converting their directory back into a file.
+/// remove_dir is deliberately nonrecursive: a racing insertion aborts the batch.
+/// Both file phases use the regular atomic write engine and retain receipts for undo.
+fn commit_with_directory_changes(
+    plans: Vec<PlannedWrite>,
+    remove_dirs: &mut [PathBuf],
+    restore_dirs: &mut [PathBuf],
+    conflicts: &LockConflicts,
+) -> Result<RestoredBatch, String> {
+    if remove_dirs.is_empty() && restore_dirs.is_empty() {
+        let receipt = commit_planned_writes(&plans, conflicts).map_err(|e| e.to_string())?;
+        return Ok((plans, receipt.created_dirs(), receipt.cleanup_warnings));
+    }
+    remove_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    restore_dirs.sort_by_key(|p| p.components().count());
+    let (mut early, later): (Vec<_>, Vec<_>) =
+        plans.into_iter().partition(|p| p.kind == PlanKind::Delete);
+    let first = commit_planned_writes(&early, conflicts).map_err(|e| e.to_string())?;
+    let mut removed = Vec::new();
+    let mut created = Vec::new();
+    let result = (|| {
+        for dir in remove_dirs.iter() {
+            fs::remove_dir(dir).map_err(|e| format!("Cannot remove {}: {e}", dir.display()))?;
+            removed.push(dir);
+        }
+        for dir in restore_dirs.iter() {
+            fs::create_dir(dir).map_err(|e| format!("Cannot restore {}: {e}", dir.display()))?;
+            created.push(dir.clone());
+        }
+        let checked = verify_plans_unchanged_on_disk(later, conflicts);
+        if checked.stale_count > 0 {
+            return Err(checked.errors.join("\n"));
+        }
+        let later = checked.fresh_plans;
+        let receipt = commit_planned_writes(&later, conflicts).map_err(|e| e.to_string())?;
+        Ok((later, receipt))
+    })();
+    match result {
+        Ok((later, receipt)) => {
+            created.extend(receipt.created_dirs());
+            let mut warnings = first.cleanup_warnings;
+            warnings.extend(receipt.cleanup_warnings);
+            early.extend(later);
+            Ok((early, created, warnings))
+        }
+        Err(error) => {
+            let mut recovery = Vec::new();
+            for dir in created.iter().rev() {
+                if let Err(e) = fs::remove_dir(dir) {
+                    recovery.push(format!("{}: {e}", dir.display()));
+                }
+            }
+            for dir in removed.iter().rev() {
+                if let Err(e) = fs::create_dir(dir) {
+                    recovery.push(format!("{}: {e}", dir.display()));
+                }
+            }
+            recovery.extend(
+                rollback_committed_receipt(&first, &early, conflicts)
+                    .into_iter()
+                    .map(|f| format!("{}: {}", f.path, f.reason)),
+            );
+            if recovery.is_empty() {
+                Err(error)
+            } else {
+                Err(format!(
+                    "{error}; incomplete rollback: {}",
+                    recovery.join(", ")
+                ))
+            }
+        }
+    }
 }

@@ -89,13 +89,14 @@ fn digest(bytes: &[u8]) -> io::Result<String> {
 #[derive(Clone, Debug, Serialize)]
 enum Image {
     Absent,
+    Directory,
     Link(PathBuf),
     File { hash: String, mode: Option<u32> },
 }
 impl Image {
     fn same_content(&self, other: &Image) -> bool {
         match (self, other) {
-            (Self::Absent, Self::Absent) => true,
+            (Self::Absent, Self::Absent) | (Self::Directory, Self::Directory) => true,
             (Self::Link(a), Self::Link(b)) => a == b,
             (Self::File { hash: a, .. }, Self::File { hash: b, .. }) => a == b,
             _ => false,
@@ -158,11 +159,18 @@ impl Session {
         self.labels.retain(|_, anchor| *anchor >= self.floor);
     }
 
-    fn record(&mut self, root: &Path, plans: &[PlannedWrite]) -> io::Result<u64> {
+    fn record(
+        &mut self,
+        root: &Path,
+        plans: &[PlannedWrite],
+        created_dirs: &[PathBuf],
+        removed_dirs: &[PathBuf],
+    ) -> io::Result<u64> {
         self.latest += 1;
         let id = self.latest;
-        let result = capture::Capture::from_plans(id, root.to_owned(), plans)
-            .and_then(|batch| self.store(batch));
+        let result =
+            capture::Capture::from_plans(id, root.to_owned(), plans, created_dirs, removed_dirs)
+                .and_then(|batch| self.store(batch));
         if let Err(err) = result {
             // No rollback may cross a lost transaction, even if its output later looks identical.
             self.expire_through(id);
@@ -246,12 +254,20 @@ impl Recorded {
             pending: false,
         }
     }
-    pub fn capture(plans: &[PlannedWrite], root: &Path, enabled: bool, pending: bool) -> Self {
+    pub fn capture(
+        plans: &[PlannedWrite],
+        created_dirs: &[PathBuf],
+        root: &Path,
+        enabled: bool,
+        pending: bool,
+    ) -> Self {
         if !enabled || plans.iter().all(|p| p.is_no_op) {
             return Self::empty();
         }
         match with_session(Some(root), |s| {
-            let id = s.record(root, plans).map_err(|e| e.to_string())?;
+            let id = s
+                .record(root, plans, created_dirs, &[])
+                .map_err(|e| e.to_string())?;
             if pending {
                 s.pending.insert(id);
             }
@@ -279,10 +295,13 @@ impl Recorded {
     }
 }
 
-pub(crate) fn verify_inline_rollback(plans: &[PlannedWrite]) -> Result<(), String> {
+pub(crate) fn verify_inline_rollback(
+    plans: &[PlannedWrite],
+    created_dirs: &[PathBuf],
+) -> Result<(), String> {
     // The ordinary inline rollback must continue to work after quota eviction.
-    let recorded =
-        capture::Capture::from_plans(0, PathBuf::new(), plans).map_err(|e| e.to_string())?;
+    let recorded = capture::Capture::from_plans(0, PathBuf::new(), plans, created_dirs, &[])
+        .map_err(|e| e.to_string())?;
     restore::verify_committed_images(&recorded.record.changes)
 }
 

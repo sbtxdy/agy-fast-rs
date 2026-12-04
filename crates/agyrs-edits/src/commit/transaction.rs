@@ -251,6 +251,18 @@ pub(crate) struct CommitReceipt {
     pub(crate) cleanup_warnings: Vec<String>,
 }
 
+impl CommitReceipt {
+    pub(crate) fn created_dirs(&self) -> Vec<PathBuf> {
+        self.committed
+            .iter()
+            .filter_map(|step| match step {
+                CommittedStep::DirCreated { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 impl CommittedStep {
     fn clear_backup_path(&mut self) {
         match self {
