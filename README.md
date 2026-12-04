@@ -136,7 +136,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 
 ## Tool Reference
 
-Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL] --pretty` and specified under [`specs/`](specs/).
+Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL] --pretty` and irreducibly constrained in [`specs/NON_GOALS.md`](specs/NON_GOALS.md).
 
 ### Code Engine (`mcpServers.agyrs` on Windows / `mcpServers.code` on Unix)
 
@@ -213,7 +213,7 @@ Re-run `pwsh -File scripts/sync-plugin.ps1` (add `-Verify` for full manifest/bin
 <details>
 <summary><b>Workspace Architecture, Developer Verification & Security</b></summary>
 
-Full architecture rules, crate navigation, and module specifications live in [`AGENTS.md`](AGENTS.md) and [`specs/`](specs/):
+Full architecture rules, crate navigation, and non-goals live in [`AGENTS.md`](AGENTS.md) and [`specs/NON_GOALS.md`](specs/NON_GOALS.md):
 
 - **Portable code engine (`unsafe_code = "forbid"`)**: `crates/agyrs-{core,verify,search,outline,edits,snapshot,analyze,mcp}` (portable binary `agyrs-code` on Unix/macOS).
 - **Windows host & Win32 isolation**: `crates/agyrs-app` builds `agyrs.exe` combining the code engine with `crates/agyrs-shell`; all Win32 FFI is quarantined in `crates/agyrs-win32/src/win32/`.

@@ -136,7 +136,7 @@ node scripts/verify-install.mjs --check-source
 
 ## 工具能力一览
 
-完整参数、边界与内联 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，唯一真源契约见 [`specs/`](specs/)。
+完整参数、边界与内联 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ### 代码引擎（Windows `mcpServers.agyrs` / Unix `mcpServers.code`）
 
@@ -213,7 +213,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>Workspace 结构、开发者全检命令与安全规范</b></summary>
 
-完整架构约束、Crate 微导航与模块规格由 [`AGENTS.md`](AGENTS.md) 与 [`specs/`](specs/) 统一维护：
+完整架构约束、Crate 导航与边界规范由 [`AGENTS.md`](AGENTS.md) 与 [`specs/NON_GOALS.md`](specs/NON_GOALS.md) 统一维护：
 
 - **跨平台代码引擎（`unsafe_code = "forbid"`）**：`crates/agyrs-{core,verify,search,outline,edits,snapshot,analyze,mcp}`（Unix 便携入口 `agyrs-code`）。
 - **Windows 统一主机与 Win32 隔离**：`crates/agyrs-app` 构建 `agyrs.exe` 融合代码引擎与 `crates/agyrs-shell`；全仓 Win32 FFI 隔离在 `crates/agyrs-win32/src/win32/`。

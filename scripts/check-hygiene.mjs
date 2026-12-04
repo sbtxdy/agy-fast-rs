@@ -12,7 +12,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
 const MAX_AGENTS_LINES = 150;
-const MAX_CRATE_README_LINES = 40;
+const MAX_NON_GOALS_LINES = 120;
 const MAX_RULE_BYTES = 24_000;
 const MAX_PROD_LINES = 1_000;
 const MAX_SRC_DEPTH = 3;
@@ -450,7 +450,7 @@ function checkDocsAndManifests(members) {
       addError(
         "SHADOW_DOC",
         `Forbidden root file ${forbidden} exists`,
-        "Merge any active notes into AGENTS.md, specs/, or docs/, then delete this file."
+        "Merge any active notes into AGENTS.md, specs/NON_GOALS.md, or docs/, then delete this file."
       );
     }
   }
@@ -486,23 +486,30 @@ function checkDocsAndManifests(members) {
     );
   }
 
-  for (const member of members) {
-    const readmePath = path.join(ROOT, member, "README.md");
-    if (!fs.existsSync(readmePath)) {
+  const nonGoalsPath = path.join(ROOT, "specs", "NON_GOALS.md");
+  if (!fs.existsSync(nonGoalsPath)) {
+    addError(
+      "NON_GOALS_MISSING",
+      "specs/NON_GOALS.md is missing",
+      `Create specs/NON_GOALS.md (<= ${MAX_NON_GOALS_LINES} lines) capturing irreducible non-goals and cross-module invariants.`
+    );
+  } else {
+    const text = readUtf8(nonGoalsPath);
+    const lineCount = countLines(text);
+    const byteSize = Buffer.byteLength(text, "utf8");
+    if (lineCount > MAX_NON_GOALS_LINES) {
       addError(
-        "CRATE_README_MISSING",
-        `${member}/README.md is missing`,
-        `Create ${member}/README.md (<= ${MAX_CRATE_README_LINES} lines) describing scope, public entrypoints, dependencies, and L1/L2 commands.`
+        "NON_GOALS_LINES",
+        `specs/NON_GOALS.md has ${lineCount} lines (limit ${MAX_NON_GOALS_LINES})`,
+        `Trim specs/NON_GOALS.md to <= ${MAX_NON_GOALS_LINES} lines; keep prose minimal and let tests/guards enforce code rules.`
       );
-    } else {
-      const lineCount = countLines(readUtf8(readmePath));
-      if (lineCount > MAX_CRATE_README_LINES) {
-        addError(
-          "CRATE_README_LINES",
-          `${member}/README.md has ${lineCount} lines (limit ${MAX_CRATE_README_LINES})`,
-          `Trim ${member}/README.md to <= ${MAX_CRATE_README_LINES} lines; put long details in specs/ or docs/.`
-        );
-      }
+    }
+    if (byteSize >= MAX_RULE_BYTES) {
+      addError(
+        "RULE_SIZE_CAP",
+        `specs/NON_GOALS.md is ${byteSize} bytes (limit < ${MAX_RULE_BYTES})`,
+        "Trim specs/NON_GOALS.md below 24,000 bytes."
+      );
     }
   }
 }
@@ -540,80 +547,6 @@ function checkMarkdownLinksAndSpecs(members) {
           "BROKEN_LINK",
           `${rel} -> (${href})`,
           `Update or remove the broken relative link in ${rel}.`
-        );
-      }
-    }
-  }
-
-  // Build crate function index for spec anchor checks (including generic functions).
-  const crateFns = new Map();
-  for (const member of members) {
-    const crateName = path.basename(member);
-    const fnSet = new Set();
-    for (const rs of walkFiles(path.join(ROOT, member), (_, n) => n.endsWith(".rs"))) {
-      const txt = readUtf8(rs);
-      for (const m of txt.matchAll(/\bfn\s+([a-zA-Z0-9_]+)\s*(?:<|\()/g)) {
-        fnSet.add(m[1]);
-      }
-    }
-    crateFns.set(crateName, fnSet);
-    crateFns.set(crateName.replaceAll("-", "_"), fnSet);
-  }
-
-  const knownNonTestPaths = new Set([
-    "tokio::spawn",
-    "tokio::time::timeout",
-    "std::process::exit",
-    "std::env::temp_dir",
-    "gix_odb::Store",
-    "agyrs_core::AstAnalyzer",
-    "agyrs_core::lang::is_lockfile_path",
-    "cli::run_cli",
-    "CliAction::ServeMcp",
-  ]);
-
-  for (const spec of walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md"))) {
-    const rel = toPosix(spec);
-    if (rel === "specs/changes/README.md") continue;
-    const txt = readUtf8(spec);
-    const h2 = [...txt.matchAll(/^##\s+(.+)$/gm)];
-    if (h2.length < 6) {
-      addError(
-        "SPEC_SECTIONS",
-        `${rel} has only ${h2.length} level-2 headings (requires 6)`,
-        "Include all 6 sections: Problem, Metrics, Scenarios, Acceptance Criteria, Non-Goals, Constraints."
-      );
-    }
-
-    for (const m of txt.matchAll(/`([a-z0-9_-]+(?:::[a-zA-Z0-9_]+)+)`/g)) {
-      const anchor = m[1];
-      if (knownNonTestPaths.has(anchor)) continue;
-      const parts = anchor.split("::");
-      const leaf = parts[parts.length - 1];
-      if (/^[A-Z]/.test(leaf)) continue;
-      const head = parts[0];
-      if (crateFns.has(head)) {
-        if (!crateFns.get(head).has(leaf)) {
-          addError(
-            "DANGLING_SPEC_ANCHOR",
-            `${rel} references missing symbol \`${anchor}\` in crate ${head}`,
-            `Point ${rel} to a real test function name in crate ${head} or mark it explicitly as [待补测试].`
-          );
-        }
-      } else if (rel.startsWith("specs/shell/")) {
-        const shellFns = crateFns.get("agyrs-shell");
-        if (!shellFns || !shellFns.has(leaf)) {
-          addError(
-            "DANGLING_SPEC_ANCHOR",
-            `${rel} references missing symbol \`${anchor}\` in implicit crate agyrs-shell`,
-            `If \`${anchor}\` lives in another crate (e.g. agyrs_win32 or agyrs_app), add an explicit crate prefix; otherwise point ${rel} to a real function in agyrs-shell.`
-          );
-        }
-      } else {
-        addError(
-          "UNQUALIFIED_SPEC_ANCHOR",
-          `${rel} references \`${anchor}\` without an explicit workspace crate prefix`,
-          `Prefix \`${anchor}\` with its workspace crate name (e.g. agyrs-mcp::...) or register external non-test paths in scripts/check-hygiene.mjs.`
         );
       }
     }
@@ -1244,7 +1177,6 @@ function checkDocDriftAndOrphans(members) {
     },
     {
       re: /(?<![A-Za-z0-9_/-])`src\/win32\/`/,
-      exclude: new Set(["crates/agyrs-win32/README.md"]),
       fix: "Win32 FFI lives in `crates/agyrs-win32/src/win32/`, not `src/win32/`.",
     },
   ];

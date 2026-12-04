@@ -10,9 +10,9 @@ Thank you for your interest in contributing to `agyrs`!
 - **Git**: Required for `diff_impact`, `snapshot`, and `batch_search` (`type: "git"`) tests
 - **Windows + Git for Windows** (for `agyrs-shell` tests; optional WSL 2 for full WSL E2E coverage, or set `AGYRS_SHELL_SKIP_WSL_TESTS=1`)
 
-## Architecture & SDD Discipline
+## Architecture & Verification Guards
 
-Before making structural changes, read [`AGENTS.md`](AGENTS.md) and the relevant module spec under [`specs/`](specs/). Hard structural boundaries (dependency isolation, `unsafe_code = "forbid"`, zero production `#[allow(...)]`, `FreeConsole`/`AttachConsole` isolation, 7-tier `agyrs-shell` DAG, file size caps, UTF-8/LF, version lockstep, and Schema budgets) are enforced automatically by `node scripts/check-hygiene.mjs`, `cargo test -p agyrs-shell --test architecture --test contract_snapshot`, and `node scripts/prefix-budget.mjs`.
+Before making structural changes, read [`AGENTS.md`](AGENTS.md) and [`specs/NON_GOALS.md`](specs/NON_GOALS.md). Hard structural boundaries (dependency isolation, `unsafe_code = "forbid"`, zero production `#[allow(...)]`, `FreeConsole`/`AttachConsole` isolation, 7-tier `agyrs-shell` DAG, file size caps, UTF-8/LF, version lockstep, and Schema budgets) are enforced automatically by `node scripts/check-hygiene.mjs`, `cargo test -p agyrs-shell --test architecture --test contract_snapshot`, and `node scripts/prefix-budget.mjs`.
 
 ## Verification Checklist
 
