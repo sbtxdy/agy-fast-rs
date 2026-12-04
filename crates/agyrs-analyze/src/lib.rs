@@ -1,5 +1,7 @@
 //! High-level static code analysis tools (`diff_impact` and `dep_graph`).
 
+mod affected_tests;
+pub use affected_tests::run_affected_tests;
 mod dep_graph;
 mod diff_impact;
 mod workspace_io;

@@ -125,6 +125,7 @@ pub struct DiffImpactRequest {
     pub staged: bool,
     pub paths: Vec<String>,
     pub with_callers: bool,
+    pub with_tests: bool,
     pub max_callers_per_symbol: usize,
     pub max_chars: Option<usize>,
 }
@@ -136,6 +137,7 @@ impl Default for DiffImpactRequest {
             staged: false,
             paths: Vec::new(),
             with_callers: true,
+            with_tests: false,
             max_callers_per_symbol: DEFAULT_CALLERS_PER_SYMBOL,
             max_chars: None,
         }
@@ -193,6 +195,7 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         "staged",
         "paths",
         "withCallers",
+        "withTests",
         "maxCallersPerSymbol",
         "maxChars",
     ];
@@ -204,6 +207,9 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
     let with_callers = parse_strict_optional_bool(obj.get("withCallers"), "withCallers")
         .map_err(ToolOutput::err)?
         .unwrap_or(true);
+    let with_tests = parse_strict_optional_bool(obj.get("withTests"), "withTests")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(false);
     let max_callers_per_symbol =
         parse_strict_optional_usize(obj.get("maxCallersPerSymbol"), "maxCallersPerSymbol")
             .map_err(ToolOutput::err)?
@@ -241,6 +247,7 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         staged,
         paths,
         with_callers,
+        with_tests,
         max_callers_per_symbol,
         max_chars,
     })
@@ -251,6 +258,16 @@ pub async fn run_diff_impact_request(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    run_diff_analysis(request, base_cwd, config, ast_analyzer, false).await
+}
+
+pub(crate) async fn run_diff_analysis(
+    request: DiffImpactRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+    checks_only: bool,
 ) -> ToolOutput {
     let base_spec = match validate_base_and_staged(request.base.as_deref(), request.staged) {
         Ok(spec) => spec,
@@ -327,7 +344,7 @@ pub async fn run_diff_impact_request(
                 && let Some(git_fp) = odb::try_git_state_fingerprint(&repo_root, &extra_refs)
             {
                 let key = format!(
-                    "root={}|git={}|gmeta={}|cgen={}|wgen={}|base={:?}|staged={}|paths={:?}|callers={}|maxc={}|mc={}|mb={}",
+                    "root={}|git={}|gmeta={}|cgen={}|wgen={}|base={:?}|staged={}|paths={:?}|callers={}|tests={}|only_checks={}|maxc={}|mc={}|mb={}",
                     repo_root.display(),
                     git_fp,
                     state.git_meta_generation,
@@ -337,6 +354,8 @@ pub async fn run_diff_impact_request(
                     staged,
                     repo_paths,
                     with_callers,
+                    request.with_tests,
+                    checks_only,
                     max_callers_per_symbol,
                     max_chars,
                     max_bytes,
@@ -491,6 +510,55 @@ pub async fn run_diff_impact_request(
     let diff_text = slice_utf8_bytes(&diff_out.stdout, MAX_DIFF_OUTPUT_BYTES);
 
     let parsed_files = parse_unified_diff(diff_text);
+
+    let suggested = if request.with_tests || checks_only {
+        let paths: Vec<String> = parsed_files
+            .iter()
+            .flat_map(|diff| [&diff.old_path, &diff.new_path])
+            .chain(untracked_files.iter())
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        let root = repo_root.clone();
+        let analyzer = Arc::clone(&ast_analyzer);
+        let check_budget = if checks_only {
+            budget
+        } else {
+            crate::workspace_io::DualBudget::new(budget.chars / 3, budget.bytes / 3)
+        };
+        let Some(text) = spawn_rayon(move || {
+            crate::affected_tests::suggest(
+                &root,
+                paths,
+                analyzer.as_ref(),
+                workspace_engine,
+                deadline,
+                check_budget,
+            )
+        })
+        .await
+        else {
+            return ToolOutput::err("Test discovery worker failed.");
+        };
+        if checks_only {
+            return ToolOutput::ok(text);
+        }
+        Some(text)
+    } else {
+        None
+    };
+
+    // Reserve complete, executable check lines before spending the rest on the diff.
+    let body_budget = suggested
+        .as_deref()
+        .map_or(budget, |s| budget.sub(s).sub("\n\n"));
+    let (max_chars, max_bytes) = (body_budget.chars, body_budget.bytes);
+    let append_checks = move |body: String| match suggested {
+        Some(ref checks) if checks.is_empty() => body,
+        Some(ref checks) if body.is_empty() => checks.clone(),
+        Some(ref checks) => format!("{body}\n\n{checks}"),
+        None => body,
+    };
 
     enum FetchSlot {
         None,
@@ -694,7 +762,7 @@ pub async fn run_diff_impact_request(
 
     if pairs.is_empty() {
         let msg = format_no_diff_output(&remaining_untracked);
-        let budgeted = enforce_char_and_byte_budget(&msg, max_chars, max_bytes);
+        let budgeted = append_checks(enforce_char_and_byte_budget(&msg, max_chars, max_bytes));
         if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
             engine.put_diff_cache(key, budgeted.clone());
         }
@@ -748,6 +816,7 @@ pub async fn run_diff_impact_request(
 
     match compute_result {
         Some((text, is_truncated)) => {
+            let text = append_checks(text);
             if !is_truncated && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
             {
                 engine.put_diff_cache(key, text.clone());

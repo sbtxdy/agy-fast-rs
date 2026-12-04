@@ -401,6 +401,7 @@ pub(super) fn resolve_focus_paths<C>(
     opts: &DepGraphOpts,
     ast_analyzer: &dyn AstAnalyzer,
     ctx: &mut C,
+    focus_cap: usize,
     mut on_file: impl FnMut(&mut C, &str, PathBuf) -> bool,
     mut on_dir: impl FnMut(&mut C, &str, &Path) -> (Vec<String>, bool),
 ) -> FocusResolveOutcome {
@@ -433,7 +434,7 @@ pub(super) fn resolve_focus_paths<C>(
                 return FocusResolveOutcome::Fallback;
             }
             if focus_seen.insert(rel.clone()) {
-                if focus_files.len() >= MAX_FOCUS_FILES {
+                if focus_files.len() >= focus_cap {
                     focus_truncated = true;
                 } else {
                     focus_files.push(rel);
@@ -450,12 +451,12 @@ pub(super) fn resolve_focus_paths<C>(
             focus_truncated |= dir_truncated;
             dir_matches.sort_unstable();
             dir_matches.dedup();
-            if dir_matches.len() > MAX_FOCUS_FILES {
+            if dir_matches.len() > focus_cap {
                 focus_truncated = true;
             }
             for rel in dir_matches {
                 if focus_seen.insert(rel.clone()) {
-                    if focus_files.len() >= MAX_FOCUS_FILES {
+                    if focus_files.len() >= focus_cap {
                         focus_truncated = true;
                         break;
                     }
@@ -481,6 +482,57 @@ pub(super) fn resolve_focus_paths<C>(
 }
 
 fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>) -> ToolOutput {
+    execute_disk_graph(opts, ast_analyzer.as_ref(), None)
+}
+
+/// Returns the files reachable by up to three reverse import edges, using the same
+/// incremental edge cache and disk fallback as the public graph report.
+pub(crate) fn reverse_dependents(
+    root: &Path,
+    paths: &[String],
+    analyzer: &dyn AstAnalyzer,
+    engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
+    deadline: Instant,
+) -> HashSet<String> {
+    let sources: Vec<_> = paths
+        .iter()
+        .filter(|p| {
+            let abs = root.join(p);
+            abs.is_file() && is_dep_graph_source_path(&abs, analyzer)
+        })
+        .take(MAX_SCAN_FILES)
+        .cloned()
+        .collect();
+    let mut reached = HashSet::new();
+    if sources.is_empty() {
+        return reached;
+    }
+    let opts = DepGraphOpts {
+        root: root.to_path_buf(),
+        input_cwd: root.to_path_buf(),
+        raw_paths: sources,
+        direction: DepDirection::Rdeps,
+        depth: 3,
+        detect_cycles: false,
+        include_external: false,
+        max_chars: 0,
+        max_bytes: 0,
+        deadline,
+    };
+    if engine
+        .and_then(|engine| cache::execute_cached(&opts, analyzer, engine, Some(&mut reached)))
+        .is_none()
+    {
+        execute_disk_graph(opts, analyzer, Some(&mut reached));
+    }
+    reached
+}
+
+fn execute_disk_graph(
+    opts: DepGraphOpts,
+    ast_analyzer: &dyn AstAnalyzer,
+    reverse: Option<&mut HashSet<String>>,
+) -> ToolOutput {
     // Step 1: Collect repository file index (filenames only — fast metadata pass).
     let walked = walk_repo_files(
         &opts.root,
@@ -499,7 +551,7 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
 
     for wf in walked.files {
         known_files.insert(wf.rel_path.clone());
-        if is_dep_graph_source_path(&wf.abs_path, ast_analyzer.as_ref()) {
+        if is_dep_graph_source_path(&wf.abs_path, ast_analyzer) {
             if opts.direction != DepDirection::Deps {
                 if supported_list.len() < MAX_SCAN_FILES {
                     supported_list.push((wf.rel_path.clone(), wf.abs_path.clone()));
@@ -516,8 +568,13 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
     let mut ctx = (&mut known_files, &mut supported_abs_map);
     let (focus_files, focus_truncated) = match resolve_focus_paths(
         &opts,
-        ast_analyzer.as_ref(),
+        ast_analyzer,
         &mut ctx,
+        if reverse.is_some() {
+            MAX_SCAN_FILES
+        } else {
+            MAX_FOCUS_FILES
+        },
         |(known, abs_map), rel, canon| {
             known.insert(rel.to_string());
             abs_map.entry(rel.to_string()).or_insert(canon);
@@ -535,7 +592,7 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
             if walked_truncated || (dir_matches.is_empty() && !dir_rel.is_empty()) {
                 let dir_walk =
                     walk_repo_files(canon, &opts.root, MAX_KNOWN_FILES, opts.deadline, |p, _| {
-                        is_dep_graph_source_path(p, ast_analyzer.as_ref())
+                        is_dep_graph_source_path(p, ast_analyzer)
                     });
                 for wf in dir_walk.files {
                     known.insert(wf.rel_path.clone());
@@ -564,11 +621,15 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
         &focus_set,
         supported_list,
         &supported_abs_map,
-        ast_analyzer.as_ref(),
+        ast_analyzer,
         &resolver,
     );
     scan_truncated |= built.scan_truncated;
 
+    if let Some(reached) = reverse {
+        graph::bfs_collect(&focus_files, &built.reverse_edges, opts.depth, reached);
+        return ToolOutput::ok("");
+    }
     ToolOutput::ok(render_dep_graph(
         &opts,
         &focus_files,

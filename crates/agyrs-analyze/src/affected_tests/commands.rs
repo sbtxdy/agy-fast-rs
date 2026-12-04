@@ -1,0 +1,196 @@
+use crate::workspace_io::read_bounded_text;
+use agyrs_core::toml::{CargoManifestInfo, parse_cargo_toml_str};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+const MAX_MANIFEST: u64 = 512 * 1024;
+
+/// The suggestions are copied to both Bash and PowerShell. Emit only arguments
+/// that have identical literal meaning in both, and quote spaces.
+fn argument(s: &str) -> Option<String> {
+    if s.is_empty()
+        || s.starts_with('-')
+        || !s
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._/:@+-".contains(c))
+    {
+        return None;
+    }
+    Some(if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        s.to_owned()
+    })
+}
+
+fn from_directory(root: &Path, dir: &Path, command: String) -> Option<String> {
+    let rel = dir.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    if rel.is_empty() {
+        Some(command)
+    } else {
+        Some(format!(
+            "cd {} && {command}",
+            argument(&format!("./{rel}"))?
+        ))
+    }
+}
+
+pub(super) fn nearest_manifest(root: &Path, path: &Path, name: &str) -> Option<PathBuf> {
+    path.parent()?
+        .ancestors()
+        .take_while(|p| p.starts_with(root))
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+struct JsPackage {
+    name: Option<String>,
+    runner: Option<&'static str>,
+}
+
+pub(super) struct Packages<'a> {
+    root: &'a Path,
+    cargo: HashMap<PathBuf, CargoManifestInfo>,
+    js: HashMap<PathBuf, Option<JsPackage>>,
+}
+
+impl<'a> Packages<'a> {
+    pub(super) fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            cargo: HashMap::new(),
+            js: HashMap::new(),
+        }
+    }
+
+    pub(super) fn rust(&mut self, rel: &str) -> Option<(String, bool)> {
+        let path = self.root.join(rel);
+        let manifest = nearest_manifest(self.root, &path, "Cargo.toml")?;
+        let dir = manifest.parent()?;
+        let info = self.cargo.entry(manifest.clone()).or_insert_with(|| {
+            parse_cargo_toml_str(&read_bounded_text(&manifest, MAX_MANIFEST).unwrap_or_default())
+        });
+        let pkg = argument(info.package_name.as_deref()?)?;
+        let local = path.strip_prefix(dir).ok()?;
+        let command = if let Some(target) = integration_target(local) {
+            format!("cargo test -p {pkg} --test {}", argument(target)?)
+        } else if local.starts_with("tests") {
+            format!("cargo test -p {pkg} --tests")
+        } else if local == Path::new("src/main.rs") || local.starts_with("src/bin") {
+            format!("cargo test -p {pkg} --bins")
+        } else if dir
+            .join(info.lib_path.as_deref().unwrap_or("src/lib.rs"))
+            .is_file()
+        {
+            format!("cargo test -p {pkg} --lib")
+        } else if dir.join("src/main.rs").is_file() || dir.join("src/bin").is_dir() {
+            format!("cargo test -p {pkg} --bins")
+        } else {
+            format!("cargo test -p {pkg}")
+        };
+        // Enter the owning package, including crates outside the root Cargo workspace.
+        Some((
+            from_directory(self.root, dir, command)?,
+            integration_target(local).is_some(),
+        ))
+    }
+
+    pub(super) fn js(&mut self, rel: &str) -> Option<(String, Option<String>)> {
+        let path = self.root.join(rel);
+        let manifest = nearest_manifest(self.root, &path, "package.json");
+        let dir = manifest
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(self.root);
+        let package = match manifest.as_ref() {
+            Some(m) => self
+                .js
+                .entry(m.clone())
+                .or_insert_with(|| {
+                    let doc: Value =
+                        serde_json::from_str(&read_bounded_text(m, MAX_MANIFEST)?).ok()?;
+                    let script = doc
+                        .pointer("/scripts/test")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let declares = |name: &str| {
+                        ["dependencies", "devDependencies"]
+                            .iter()
+                            .any(|key| doc[key].get(name).is_some())
+                    };
+                    let runner = if script.contains("vitest") {
+                        Some("npx --no-install vitest run")
+                    } else if script.contains("jest") {
+                        Some("npx --no-install jest --runTestsByPath")
+                    } else if script.contains("node --test") {
+                        Some("node --test")
+                    } else if declares("vitest") {
+                        Some("npx --no-install vitest run")
+                    } else if declares("jest") {
+                        Some("npx --no-install jest --runTestsByPath")
+                    } else {
+                        None
+                    };
+                    let name = doc
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| {
+                            s.len() <= 100
+                                && s.chars()
+                                    .all(|c| c.is_alphanumeric() || "@/_-.".contains(c))
+                        })
+                        .map(str::to_owned);
+                    Some(JsPackage { name, runner })
+                })
+                .as_ref(),
+            None => None,
+        };
+        let runner = package.and_then(|p| p.runner).or_else(|| {
+            matches!(path.extension()?.to_str()?, "js" | "mjs" | "cjs").then_some("node --test")
+        })?;
+        let subpath = path.strip_prefix(dir).ok()?.to_str()?.replace('\\', "/");
+        let cmd = from_directory(
+            self.root,
+            dir,
+            format!("{runner} {}", argument(&format!("./{subpath}"))?),
+        )?;
+        Some((cmd, package.and_then(|p| p.name.clone())))
+    }
+
+    pub(super) fn go(&self, rel: &str) -> Option<String> {
+        let path = self.root.join(rel);
+        let module = nearest_manifest(self.root, &path, "go.mod")?;
+        let dir = module.parent()?;
+        let pkg = path
+            .parent()?
+            .strip_prefix(dir)
+            .ok()?
+            .to_str()?
+            .replace('\\', "/");
+        let pattern = if pkg.is_empty() {
+            "./...".into()
+        } else {
+            format!("./{pkg}/...")
+        };
+        from_directory(self.root, dir, format!("go test {}", argument(&pattern)?))
+    }
+}
+
+pub(super) fn integration_target(local: &Path) -> Option<&str> {
+    let rest = local.strip_prefix("tests").ok()?;
+    if rest.extension()?.to_str()? != "rs" {
+        return None;
+    }
+    if rest.components().count() == 1 {
+        rest.file_stem()?.to_str()
+    } else if rest.components().count() == 2 && rest.file_name()? == "main.rs" {
+        rest.parent()?.file_name()?.to_str()
+    } else {
+        None
+    }
+}
+
+pub(super) fn pytest(rel: &str) -> Option<String> {
+    Some(format!("pytest {}", argument(&format!("./{rel}"))?))
+}

@@ -319,6 +319,15 @@ pub(super) fn try_execute_dep_graph_cached(
     ast_analyzer: &dyn AstAnalyzer,
     engine: &WorkspaceEngine,
 ) -> Option<ToolOutput> {
+    execute_cached(opts, ast_analyzer, engine, None)
+}
+
+pub(super) fn execute_cached(
+    opts: &DepGraphOpts,
+    ast_analyzer: &dyn AstAnalyzer,
+    engine: &WorkspaceEngine,
+    reverse: Option<&mut HashSet<String>>,
+) -> Option<ToolOutput> {
     let repo: Arc<RepoHandle> = engine.get_or_create_repo(&opts.root);
     if canonicalize_best_effort(&opts.root) != repo.root() {
         return None;
@@ -337,6 +346,11 @@ pub(super) fn try_execute_dep_graph_cached(
         opts,
         ast_analyzer,
         &mut found_outside_catalog,
+        if reverse.is_some() {
+            MAX_SCAN_FILES
+        } else {
+            super::MAX_FOCUS_FILES
+        },
         |_, rel, _| state.path_to_idx.contains_key(rel),
         |outside_catalog, dir_rel, canon| {
             let matches: Vec<String> = state
@@ -406,7 +420,8 @@ pub(super) fn try_execute_dep_graph_cached(
         focus_truncated,
         focus_files,
     );
-    if cache.rendered_generation == snap_content_gen
+    if reverse.is_none()
+        && cache.rendered_generation == snap_content_gen
         && cache.catalog_generation == snap_catalog_gen
         && cache.manifest_generation == snap_manifest_gen
         && let Some(cached_out) = cache.rendered_cache.get(&render_key)
@@ -819,6 +834,11 @@ pub(super) fn try_execute_dep_graph_cached(
         cache
     };
     scan_truncated |= cache.supported_truncated;
+
+    if let Some(reached) = reverse {
+        super::graph::bfs_collect(&focus_files, &cache.reverse_edges, opts.depth, reached);
+        return Some(ToolOutput::ok(""));
+    }
 
     // Zero-clone borrow straight out of `DepGraphCacheState` (pure single-threaded graph ops).
     let view = DepGraphView {

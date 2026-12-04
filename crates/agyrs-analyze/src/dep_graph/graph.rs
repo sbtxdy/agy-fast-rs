@@ -366,7 +366,7 @@ fn canonical_rotate_cycle(mut cycle: Vec<usize>) -> Vec<usize> {
     cycle
 }
 
-fn bfs_collect(
+pub(super) fn bfs_collect(
     seeds: &[String],
     adj: &BTreeMap<String, BTreeSet<String>>,
     max_depth: usize,
