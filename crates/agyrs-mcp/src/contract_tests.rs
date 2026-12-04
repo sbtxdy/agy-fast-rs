@@ -220,6 +220,19 @@ fn assert_schema_props_documented_in_help(
 
 #[test]
 fn mcp_schema_fields_are_covered_by_cli_help() {
+    let slices = registered_schema_by_name("read_slices");
+    assert_schema_props_documented_in_help(
+        "read_slices",
+        "read",
+        &slices,
+        &[
+            ("cwd", "--cwd"),
+            ("slices", "--json-stdin"),
+            ("encoding", "--encoding"),
+            ("maxChars", "--max-chars"),
+        ],
+    );
+
     let search = registered_schema_by_name("batch_search");
     assert_schema_props_documented_in_help(
         "batch_search",
@@ -369,6 +382,10 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
             "apply_edits",
             json!({ "edits": [{ "path": file_a, "hunks": [] }, { "path": file_b, "hunks": [] }] }),
         ),
+        (
+            "read_slices",
+            json!({"slices":[{"path":file_a,"line":1},{"path":file_b,"line":1}]}),
+        ),
         ("quick_outline", json!({ "paths": [file_a, file_b] })),
         ("diff_impact", json!({ "paths": [file_a, file_b] })),
         ("dep_graph", json!({ "paths": [file_a, file_b] })),
@@ -428,6 +445,7 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         ("quick_outline", 2_400),
         ("diff_impact", 1_600),
         ("dep_graph", 1_600),
+        ("read_slices", 1_500),
     ];
 
     let mut eager_total = 0usize;
@@ -456,8 +474,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         "Eager tools total schema bytes bloated to {eager_total}B (ceiling 8000B)"
     );
     assert!(
-        lazy_total <= 5_600,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 5600B)"
+        lazy_total <= 7_100,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 7100B)"
     );
 }
 
@@ -504,7 +522,13 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
     let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         ro_names,
-        vec!["batch_search", "quick_outline", "diff_impact", "dep_graph"]
+        vec![
+            "batch_search",
+            "quick_outline",
+            "diff_impact",
+            "dep_graph",
+            "read_slices"
+        ]
     );
     assert!(!ro_names.contains(&"apply_edits"));
 }

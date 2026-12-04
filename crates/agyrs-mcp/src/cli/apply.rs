@@ -153,6 +153,7 @@ async fn prepare_apply_cli(
         common.raise_default_max_bytes(mvc.saturating_add(1_300));
     }
 
+    // Parse per-file expectedRev and patch here as well as on the resident MCP route.
     let mut request =
         match parse_apply_edits_from_json(&Value::Object(ipc_payload.clone()), common.max_bytes) {
             Ok(req) => req,

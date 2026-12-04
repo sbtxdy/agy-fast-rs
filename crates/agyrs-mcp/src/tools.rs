@@ -101,6 +101,7 @@ async fn dispatch_tool(
                 .apply(args, &cwd, cfg, ctx.analyzer, ctx.call)
                 .await
         }
+        "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
         "quick_outline" => run_quick_outline(args, &cwd, cfg).await,
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
         "dep_graph" => run_dep_graph(args, &cwd, cfg, ctx.analyzer).await,
@@ -144,7 +145,46 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         build_definition: build_dep_graph_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("dep_graph", a),
     },
+    ToolSpec {
+        name: "read_slices",
+        cli_subcommand: "read",
+        read_only: true,
+        build_definition: build_read_slices_definition,
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("read_slices", a),
+    },
 ];
+
+fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
+    json!({
+        "name": "read_slices",
+        "description": format!("Read line ranges, search hits or exact symbols across files with edit revs. {inline_max_bytes}B max."),
+        "annotations": tool_annotations(true),
+        "inputSchema": {
+            "type": "object", "required": ["slices"],
+            "properties": {
+                "cwd": s_str("Workspace root; optional for absolute paths."),
+                "encoding": s_str("Decoder (default auto)."),
+                "maxChars": s_int(1, Some(inline_max_bytes), "Output budget."),
+                "slices": {
+                    "type":"array", "minItems":1, "maxItems":30,
+                    "items": {
+                        "type":"object", "required":["path"],
+                        "description":"Choose startLine+endLine, line with optional radius, or symbol with optional contextLines.",
+                        "properties": {
+                            "path":{"type":"string"},
+                            "startLine":{"type":"integer","minimum":1},
+                            "endLine":{"type":"integer","minimum":1},
+                            "line":{"type":"integer","minimum":1},
+                            "radius":{"type":"integer","minimum":0,"maximum":100,"default":8},
+                            "symbol":s_str("Exact name, Parent::member or Parent.member."),
+                            "contextLines":{"type":"integer","minimum":0}
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
 
 pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
@@ -234,7 +274,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "hunks".to_string(),
         json!({
             "type": "array",
-            "description": "Multi-hunk edits against original text (exclusive with flat target/create/delete).",
+            "description": "Hunks against original content.",
             "items": {
                 "type": "object",
                 "properties": Value::Object(compact_hunk_props),
@@ -250,6 +290,11 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "overwrite".to_string(),
         s_bool("Allow create to overwrite an existing file."),
     );
+    edit_item_props.insert(
+        "expectedRev".into(),
+        s_str("12-hex text rev from read or apply."),
+    );
+    edit_item_props.insert("patch".into(), s_str("Exact single-file unified diff."));
     edit_item_props.insert("delete".to_string(), s_bool("Delete the file at path."));
     edit_item_props.insert(
         "renameTo".to_string(),
@@ -258,7 +303,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "apply_edits",
         "description": format!(
-            "Atomic CAS edits (UTF-16 BOM, 1-based). Single-hunk shorthand: {{path,target,replacement,...}} or multi-hunk hunks[]. Hunks match original text; regex refs use $1/\\1. endTarget=whole-line range; insert=before|after (whole-line); syntaxCheck=off|warn|strict; rollbackOnVerifyFail. verify/verifyCwd ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
+            "Atomic CAS edits. Use flat target+replacement, hunks[] or patch. endTarget=whole-line range; insert=before|after (whole-line). verify ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
         ),
         "annotations": tool_annotations(false),
         "inputSchema": {

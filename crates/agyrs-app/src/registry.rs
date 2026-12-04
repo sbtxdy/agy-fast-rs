@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn unified_catalog_preserves_full_schemas_and_filters_aliases() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        assert_eq!(defaults.enabled.len(), 12);
+        assert_eq!(defaults.enabled.len(), 13);
         assert_eq!(defaults.eager.len(), 3);
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
@@ -358,7 +358,7 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            16
+            17
         );
         let subset = Registry::select(
             Profile::All,
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn unified_default_schema_byte_budgets_stay_bounded() {
         const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 11_500;
-        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 28_000;
+        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 32_000;
 
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
         let definitions = defaults.definitions();

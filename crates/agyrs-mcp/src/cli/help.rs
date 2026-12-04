@@ -5,11 +5,12 @@ pub fn root_help_text() -> String {
         "agyrs (Rust dual-shell core) {}\n\
          \n\
          Usage:\n\
-           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server\n\
+           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server\n\
            agyrs mcp [--tools ...] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
+           agyrs read [OPTIONS] <SLICES...>                        Read lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
@@ -30,7 +31,7 @@ pub fn root_help_text() -> String {
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     match subcmd {
         "mcp" => Some(
-            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph] [--read-only] [--workspace DIR] [--ipc]\n\
+            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices] [--read-only] [--workspace DIR] [--ipc]\n\
              \n\
              Runs the resident MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
              Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
@@ -88,6 +89,10 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
+        "read" => Some(
+            "Usage: agyrs read [--cwd DIR] [--encoding ENC] [--max-chars N] [--max-bytes N] [--no-ipc] <SLICES...>\n\
+             Use path:10-40, path:42~8 or path::Parent::member. For structured slices, pass --json-stdin or --json-file FILE.",
+        ),
         "search" => Some(
             "Usage: agyrs search [OPTIONS] <PATTERN>\n\
                     agyrs search -t git [OPTIONS] [--] <GIT_SUBCOMMAND...>\n\
@@ -136,6 +141,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Applies 1..=50 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
+             Each entry accepts expectedRev from read/apply. A single-file unified diff in patch replaces hunks[].\n\
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: endTarget replaces a whole-line range; insert=before|after inserts whole lines.\n\

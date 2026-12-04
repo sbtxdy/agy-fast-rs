@@ -4,7 +4,7 @@
       "command": "__AGYRS_BIN__",
       "args": [
         "--tools",
-        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
         "--eager-tools",
         "batch_search,apply_edits,exec",
         "--ipc"

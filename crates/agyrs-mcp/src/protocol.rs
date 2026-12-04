@@ -74,8 +74,13 @@ pub(crate) fn extract_abs_targets_for_tool(
     args: &Map<String, Value>,
 ) -> Option<Vec<PathBuf>> {
     match tool_name {
-        "batch_search" => {
-            let items = parse_maybe_json_array(args.get("queries")).ok()?;
+        "batch_search" | "read_slices" => {
+            let key = if tool_name == "batch_search" {
+                "queries"
+            } else {
+                "slices"
+            };
+            let items = parse_maybe_json_array(args.get(key)).ok()?;
             (!items.is_empty()).then(|| {
                 items
                     .iter()

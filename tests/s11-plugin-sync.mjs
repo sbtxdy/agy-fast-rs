@@ -698,7 +698,7 @@ export async function s11PluginPackagingAndSync({
         assert.deepEqual(Object.keys(unifiedMcp.mcpServers), ["agyrs"]);
         const server = unifiedMcp.mcpServers.agyrs;
         const enabled = server.args[server.args.indexOf("--tools") + 1].split(",");
-        assert.equal(new Set(enabled).size, 12);
+        assert.equal(new Set(enabled).size, 13);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
         assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "9800");
@@ -887,7 +887,7 @@ export async function s11PluginPackagingAndSync({
                     "--profile",
                     "all",
                     "--tools",
-                    "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+                    "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
                     "--eager-tools",
                     "batch_search,apply_edits,exec",
                   ],

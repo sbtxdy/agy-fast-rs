@@ -4,7 +4,7 @@
       "command": "__AGYRS_BIN__",
       "args": [
         "--tools",
-        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph",
+        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices",
         "--ipc"
       ],
       "env": {

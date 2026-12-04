@@ -204,6 +204,7 @@ async function s1McpFramingAndConcurrency() {
       "quick_outline",
       "diff_impact",
       "dep_graph",
+      "read_slices",
       ...(process.platform === "win32" ? ["exec", "exec_batch", "job_start", "log_read", "job_wait", "job_list", "job_kill"] : []),
     ]);
 
@@ -777,7 +778,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     const schemaAll = runBin(["schema"], { cwd: wsDir });
     assert.equal(schemaAll.status, 0, schemaAll.stderr);
     const parsedAll = JSON.parse(schemaAll.stdout);
-    const expectedSubcmds = ["search", "apply", "outline", "diff-impact", "dep-graph"];
+    const expectedSubcmds = ["search", "apply", "outline", "diff-impact", "dep-graph", "read"];
     assert.deepEqual(
       parsedAll.tools.slice(0, expectedSubcmds.length).map((t) => t.cli_subcommand),
       expectedSubcmds,

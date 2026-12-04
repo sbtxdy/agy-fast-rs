@@ -426,7 +426,8 @@ mod contract_snapshot_tests {
                 "apply_edits",
                 "quick_outline",
                 "diff_impact",
-                "dep_graph"
+                "dep_graph",
+                "read_slices"
             ]
         );
 

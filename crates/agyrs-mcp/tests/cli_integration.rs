@@ -425,7 +425,7 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
         "\n",
     );
 
-    // Default (no subcommand) still runs MCP with all 5 registered tools.
+    // Default (no subcommand) still runs MCP with all registered tools.
     let def_out = run_bin(&[], None, Some(wire.as_bytes()));
     assert_eq!(
         def_out.status.code(),
@@ -443,7 +443,7 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
             .as_array()
             .expect("tools")
             .len(),
-        5
+        agyrs_mcp::tools::TOOL_SPECS.len()
     );
 
     // Explicit `mcp --tools quick_outline,diff_impact` registers only those 2 tools.
@@ -1280,7 +1280,7 @@ fn schema_subcommand_end_to_end() {
     );
     let parsed_all: Value = serde_json::from_str(trimmed_all).expect("valid schema json");
     let tools = parsed_all["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     assert_eq!(tools[0]["name"], "batch_search");
     assert_eq!(tools[0]["cli_subcommand"], "search");
 

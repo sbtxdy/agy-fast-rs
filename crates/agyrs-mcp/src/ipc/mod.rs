@@ -50,6 +50,7 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "quick_outline",
     "diff_impact",
     "dep_graph",
+    "read_slices",
 ];
 
 pub fn is_forwardable_tool(name: &str) -> bool {

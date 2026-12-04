@@ -12,6 +12,7 @@ mod diff_impact;
 mod help;
 mod options;
 mod outline;
+mod read;
 mod schema;
 mod search;
 mod snapshot;
@@ -94,6 +95,7 @@ pub async fn run_cli_subcommand(
         }
         "snapshot" => unwrap_outcome(snapshot::run_snapshot_cli(args).await),
         "schema" => run_schema_cli(args),
+        "read" => unwrap_outcome(read::run_read_cli(args, stdin_override).await),
         "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
         "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),
         "apply" => unwrap_outcome(apply::run_apply_cli(args, stdin_override).await),
