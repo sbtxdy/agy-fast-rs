@@ -1,6 +1,8 @@
 //! Atomic CAS multi-file `apply_edits` engine with rollback and inline verify.
 
 mod commit;
+mod journal;
+pub use journal::{close_checkpoint_session, run_checkpoint};
 mod lock_diagnostics;
 mod parse;
 mod plan;
@@ -310,14 +312,17 @@ async fn run_transaction(
     // parallel temp staging/cleanup, atomic swap, and reverse rollback — executed on a blocking
     // thread so synchronous disk I/O and Windows sharing retry sleeps never stall Tokio workers.
     let mut commit_receipt: Option<CommitReceipt> = None;
+    let mut tx = journal::Recorded::empty();
     if !batch.dry_run {
-        let _guard = commit_mutex().lock().await;
+        let pending_verify =
+            batch.verify.is_some() && batch.rollback_on_verify_fail && errors.is_empty();
         let best_effort = batch.best_effort;
         let norm_base = batch.norm_base;
         let canon_base = batch.canon_base;
         let read_only_dirs = batch.read_only_dirs;
         let conflicts_bg = conflicts.clone();
         let phase2_outcome = tokio::task::spawn_blocking(move || {
+            let _guard = commit_mutex().blocking_lock();
             let _file_locks = acquire_for_plans(&active_plans)
                 .map_err(|lock_err| format_abort_result(&[lock_err], best_effort, max_bytes))?;
 
@@ -353,12 +358,19 @@ async fn run_transaction(
                     )
                 })?;
 
-            Ok::<_, ToolOutput>((active_plans, errors, syntax_warnings, receipt))
+            let tx = journal::Recorded::capture(
+                &active_plans,
+                &canon_base,
+                workspace_engine.is_some(),
+                pending_verify,
+            );
+            Ok::<_, ToolOutput>((active_plans, errors, syntax_warnings, receipt, tx))
         })
         .await;
 
         match phase2_outcome {
-            Ok(Ok((plans_back, errors_back, warnings_back, receipt))) => {
+            Ok(Ok((plans_back, errors_back, warnings_back, receipt, recorded))) => {
+                tx = recorded;
                 active_plans = plans_back;
                 errors = errors_back;
                 syntax_warnings = warnings_back;
@@ -425,6 +437,7 @@ async fn run_transaction(
                 "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
             )
         };
+        let partial_header = format!("{partial_header}{}", tx.suffix);
         let cleanup_warnings: &[String] = commit_receipt
             .as_ref()
             .map(|r| r.cleanup_warnings.as_slice())
@@ -474,6 +487,7 @@ async fn run_transaction(
     } else {
         format!("Applied edits to {} file(s):", active_plans.len())
     };
+    let header = format!("{header}{}", tx.suffix);
     let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
     let sig_deltas = if !batch.dry_run
         && let Some(analyzer) = ast_analyzer.as_ref()
@@ -514,6 +528,7 @@ async fn run_transaction(
             show_diff: batch.show_diff,
             rollback_on_verify_fail: batch.rollback_on_verify_fail,
             commit_receipt,
+            tx_id: tx.id(),
             plans: &active_plans,
             header: &header,
             applied_full: &applied_full,

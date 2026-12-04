@@ -1,0 +1,361 @@
+use super::{Change, Image, Session, digest};
+use crate::commit::cas::{
+    LockBoundaryPolicy, verify_plans_boundaries_under_lock, verify_plans_unchanged_on_disk,
+};
+use crate::commit::file_lock::{DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout};
+use crate::commit::fs_ops::{
+    anchor_workspace_boundary, collect_read_only_dir_boundaries, is_path_within_dir,
+    normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
+};
+use crate::commit::transaction::commit_planned_writes;
+use crate::lock_diagnostics::LockConflicts;
+use crate::plan::planner::cas_meta_from_fs;
+use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, PlanKind, PlannedWrite};
+use agyrs_core::ToolRuntimeConfig;
+use agyrs_core::paths::resolve_path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+pub(super) fn since(
+    s: &Session,
+    root: &Path,
+    id: u64,
+    paths: Option<&[String]>,
+    force: bool,
+    rolling: bool,
+) -> Result<Vec<Change>, String> {
+    if paths.is_some_and(|p| p.is_empty() || p.len() > 500 || p.iter().any(|p| p.trim().is_empty()))
+    {
+        return Err("paths must contain 1-500 file paths".into());
+    }
+    let selected: Option<BTreeSet<_>> = paths.map(|p| {
+        p.iter()
+            .map(|raw| normalize_path_key(&resolve_path(raw, root)))
+            .collect()
+    });
+    let mut net: BTreeMap<String, Change> = BTreeMap::new();
+    for record in s.records.iter().filter(|r| r.id > id && r.root == root) {
+        for change in &record.changes {
+            let key = normalize_path_key(&change.after_path);
+            if selected.as_ref().is_some_and(|p| !p.contains(&key)) {
+                continue;
+            }
+            if rolling && s.pending.contains(&record.id) {
+                return Err(format!(
+                    "t{:03} is still running inline verify; retry after it finishes",
+                    record.id
+                ));
+            }
+            if let Some(previous) = net.get_mut(&key) {
+                if rolling && !force && !previous.after.same_content(&change.before) {
+                    return Err(format!(
+                        "Conflict: {} was changed outside this session between transactions. No files restored.",
+                        change.before_path.display()
+                    ));
+                }
+                previous.after = change.after.clone();
+                previous.after_path = change.after_path.clone();
+            } else {
+                net.insert(key, change.clone());
+            }
+        }
+    }
+    if let Some(sel) = selected
+        && let Some(missing) = sel.iter().find(|key| !net.contains_key(*key))
+    {
+        return Err(format!(
+            "Path has no changes since this checkpoint: {missing}"
+        ));
+    }
+    Ok(net.into_values().collect())
+}
+
+fn bytes_for(s: &Session, image: &Image) -> Result<Vec<u8>, String> {
+    match image {
+        Image::Absent => Ok(Vec::new()),
+        Image::Link(path) => Ok(format!("symlink -> {}\n", path.display()).into_bytes()),
+        Image::File { hash, .. } => {
+            let (bytes, _) = read_file_bytes_capped(&s.dir.join(hash), s.limit as u64)
+                .map_err(|_| "Unreadable checkpoint blob".to_owned())?;
+            if digest(&bytes).map_err(|e| e.to_string())? != *hash {
+                return Err("Checkpoint blob hash mismatch; no files restored".into());
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+fn preview(before: &[u8], after: &[u8], path: &Path, max: usize) -> String {
+    // Avoid running a quadratic text diff or decoding megabytes just to generate an inline preview.
+    if before.len().max(after.len()) > 128 * 1024 || before.contains(&0) || after.contains(&0) {
+        return format!(
+            "{}: {} -> {} bytes",
+            path.display(),
+            before.len(),
+            after.len()
+        );
+    }
+    let (Ok(old), Ok(new)) = (std::str::from_utf8(before), std::str::from_utf8(after)) else {
+        return format!(
+            "{}: {} -> {} bytes",
+            path.display(),
+            before.len(),
+            after.len()
+        );
+    };
+    let d = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(50))
+        .diff_lines(old, new);
+    let p = path.to_string_lossy();
+    let text = d
+        .unified_diff()
+        .context_radius(2)
+        .header(&p, &p)
+        .to_string();
+    agyrs_core::budget::truncate_with_byte_notice(&text, max)
+}
+
+pub(super) fn summarize(s: &Session, changes: &[Change], max: usize) -> Result<String, String> {
+    let mut out = String::from("Changes since checkpoint:");
+    for c in changes {
+        if c.before.same_content(&c.after) && c.before_path == c.after_path {
+            continue;
+        }
+        let rem = max.saturating_sub(out.len());
+        if rem < 80 {
+            out.push_str("\n...");
+            break;
+        }
+        out.push('\n');
+        if c.before_path != c.after_path {
+            out.push_str(&format!(
+                "{} -> {}\n",
+                c.before_path.display(),
+                c.after_path.display()
+            ));
+        }
+        let diff = preview(
+            &bytes_for(s, &c.before)?,
+            &bytes_for(s, &c.after)?,
+            &c.after_path,
+            rem,
+        );
+        if diff.is_empty() {
+            out.push_str(&format!("{}: changed file entry", c.after_path.display()));
+        } else {
+            out.push_str(&diff);
+        }
+    }
+    Ok(out)
+}
+
+struct Disk {
+    bytes: Option<Vec<u8>>,
+    meta: Option<CasMetadata>,
+    image: Image,
+}
+impl Disk {
+    fn read(path: &Path) -> Result<Self, String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Disk {
+                    bytes: None,
+                    meta: None,
+                    image: Image::Absent,
+                });
+            }
+            Err(e) => return Err(format!("Cannot inspect {}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return fs::read_link(path)
+                .map(|p| Disk {
+                    bytes: None,
+                    meta: None,
+                    image: Image::Link(p),
+                })
+                .map_err(|e| e.to_string());
+        }
+        if !meta.is_file() {
+            return Err(format!("{}: expected a regular file", path.display()));
+        }
+        let (bytes, meta) = read_file_bytes_capped(path, MAX_EDIT_FILE_BYTES)
+            .map_err(|e| format!("{}: {e:?}", path.display()))?;
+        let hash = digest(&bytes).map_err(|e| e.to_string())?;
+        Ok(Disk {
+            bytes: Some(bytes),
+            meta: Some(cas_meta_from_fs(&meta)),
+            image: Image::File { hash, mode: None },
+        })
+    }
+}
+
+pub(super) fn verify_committed_images(changes: &[Change]) -> Result<(), String> {
+    for c in changes {
+        if !Disk::read(&c.after_path)?.image.same_content(&c.after) {
+            return Err(format!(
+                "{} was modified after commit",
+                c.after_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, String> {
+    let path = if matches!(disk.image, Image::Absent) {
+        &c.before_path
+    } else {
+        &c.after_path
+    };
+    let kind = if matches!(c.before, Image::Absent) {
+        PlanKind::Delete
+    } else if c.before_path != c.after_path && !matches!(disk.image, Image::Absent) {
+        PlanKind::Rename
+    } else {
+        PlanKind::Write
+    };
+    let mut plan = PlannedWrite::new(kind, path.clone(), path.display().to_string());
+    plan.existed = !matches!(disk.image, Image::Absent);
+    plan.original_bytes = disk.bytes;
+    plan.original_meta = disk.meta;
+    if let Image::Link(link) = disk.image {
+        plan.original_symlink_target = Some(link);
+        plan.replace_symlink_entry = true;
+    }
+    if kind == PlanKind::Rename {
+        plan.rename_target_path = Some(c.before_path.clone());
+        plan.rename_rel_path = Some(c.before_path.display().to_string());
+        plan.is_case_only_rename = true;
+        plan.hunk_count = usize::from(matches!(c.before, Image::File { .. }));
+    }
+    match &c.before {
+        Image::File { mode, .. } => {
+            plan.new_bytes = bytes_for(s, &c.before)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                plan.restore_permissions = mode.map(fs::Permissions::from_mode);
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        }
+        Image::Link(link) => {
+            plan.restore_link = Some(link.clone());
+            plan.replace_symlink_entry = true;
+        }
+        Image::Absent => {}
+    }
+    Ok(plan)
+}
+
+pub(super) fn rollback(
+    s: &mut Session,
+    root: &Path,
+    changes: &[Change],
+    force: bool,
+    dry: bool,
+    cfg: ToolRuntimeConfig,
+) -> Result<String, String> {
+    let mut refs = Vec::new();
+    for c in changes {
+        refs.extend([c.before_path.as_path(), c.after_path.as_path()]);
+    }
+    let _locks = acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)?;
+    let (norm, canon) = anchor_workspace_boundary(root);
+    let readonly = collect_read_only_dir_boundaries(&norm, &[]);
+    let policy = LockBoundaryPolicy {
+        cwd_boundary: Some((&norm, &canon)),
+        read_only_dirs: &readonly,
+    };
+    // Check parent confinement and read-only roots before reading potentially retargeted paths.
+    let checks = refs
+        .iter()
+        .map(|p| PlannedWrite::new(PlanKind::Delete, p.to_path_buf(), p.display().to_string()))
+        .collect();
+    let checked = verify_plans_boundaries_under_lock(checks, &policy);
+    if checked.stale_count > 0 {
+        return Err(checked.errors.join("\n"));
+    }
+    let mut plans = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut diffs = String::new();
+    for c in changes {
+        if !is_path_within_dir(&c.after_path, root) {
+            return Err("Path outside workspace".into());
+        }
+        let disk = Disk::read(&c.after_path)?;
+        let changed_case = cfg!(windows)
+            && resolve_actual_disk_path(&c.after_path).is_some_and(|actual| actual != c.after_path);
+        if !force && (!disk.image.same_content(&c.after) || changed_case) {
+            conflicts.push(c.after_path.display().to_string());
+            let rem = cfg.inline_max_bytes.saturating_sub(diffs.len());
+            if rem > 100 {
+                let current = match &disk.image {
+                    Image::File { .. } => disk.bytes.unwrap_or_default(),
+                    _ => bytes_for(s, &disk.image)?,
+                };
+                diffs.push_str(&preview(
+                    &bytes_for(s, &c.after)?,
+                    &current,
+                    &c.after_path,
+                    rem,
+                ));
+                diffs.push('\n');
+            }
+            continue;
+        }
+        if c.before.same_content(&disk.image) && c.before_path == c.after_path {
+            continue;
+        }
+        plans.push(plan_restore(s, c, disk)?);
+    }
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "Rollback conflict; no files restored: {}\n{diffs}",
+            conflicts.join(", ")
+        ));
+    }
+    let checked = verify_plans_boundaries_under_lock(plans, &policy);
+    if checked.stale_count > 0 {
+        return Err(checked.errors.join("\n"));
+    }
+    let locks = LockConflicts::default();
+    let checked = verify_plans_unchanged_on_disk(checked.fresh_plans, &locks);
+    if checked.stale_count > 0 {
+        return Err(checked.errors.join("\n"));
+    }
+    let plans = checked.fresh_plans;
+    let paths = plans
+        .iter()
+        .map(|p| p.rel_path.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if dry {
+        return Ok(format!("Would restore {} path(s):\n{paths}", plans.len()));
+    }
+    if plans.is_empty() {
+        return Ok("No changes to restore.".into());
+    }
+    let receipt = commit_planned_writes(&plans, &locks).map_err(|e| e.to_string())?;
+    if let Some(engine) = cfg.workspace_engine {
+        engine.notify_paths_mutated(&refs.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>());
+    }
+    let suffix = match s.record(root, &plans) {
+        Ok(id) => format!(" [tx: t{id:03}]"),
+        Err(e) => format!(" [checkpoint unavailable: {e}]"),
+    };
+    let warnings = receipt.cleanup_warnings.join("\n");
+    Ok(format!(
+        "Restored {} path(s){suffix}\n{paths}\n{warnings}",
+        plans.len()
+    )
+    .trim_end()
+    .to_owned())
+}

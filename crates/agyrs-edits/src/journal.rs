@@ -1,0 +1,397 @@
+//! Session-scoped checkpoint history. Full byte hashes protect manual edits, including encoding changes.
+mod capture;
+mod restore;
+mod storage;
+#[cfg(test)]
+mod tests;
+
+use crate::commit::transaction::commit_mutex;
+use crate::types::PlannedWrite;
+use agyrs_core::budget::clamp_output_to_bytes;
+use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::{ToolOutput, ToolRuntimeConfig};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+fn with_session<T>(
+    root: Option<&Path>,
+    f: impl FnOnce(&mut Session) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_none() {
+        *guard = Some(
+            Session::open(root.ok_or("Checkpoint session is closed")?)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    f(guard.as_mut().expect("session opened"))
+}
+
+/// Call after draining resident requests, before process::exit bypasses Rust destructors.
+pub fn close_checkpoint_session() {
+    SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
+#[derive(Default)]
+struct Session {
+    dir: PathBuf,
+    owner: Option<File>,
+    latest: u64,
+    floor: u64,
+    bytes: usize,
+    limit: usize,
+    records: VecDeque<Record>,
+    blobs: HashMap<String, (usize, usize)>,
+    pending: BTreeSet<u64>,
+    labels: BTreeMap<(PathBuf, String), u64>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.owner.take();
+        if !self.dir.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+fn digest(bytes: &[u8]) -> io::Result<String> {
+    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha256);
+    hash.update(bytes);
+    hash.try_finalize()
+        .map(|v| v.to_hex().to_string())
+        .map_err(io::Error::other)
+}
+
+#[derive(Clone, Debug, Serialize)]
+enum Image {
+    Absent,
+    Link(PathBuf),
+    File { hash: String, mode: Option<u32> },
+}
+impl Image {
+    fn same_content(&self, other: &Image) -> bool {
+        match (self, other) {
+            (Self::Absent, Self::Absent) => true,
+            (Self::Link(a), Self::Link(b)) => a == b,
+            (Self::File { hash: a, .. }, Self::File { hash: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+struct Change {
+    before_path: PathBuf,
+    after_path: PathBuf,
+    before: Image,
+    after: Image,
+}
+
+impl Change {
+    fn new(path: &Path, before: Image) -> Self {
+        Self {
+            before_path: path.into(),
+            after_path: path.into(),
+            before,
+            after: Image::Absent,
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Record {
+    id: u64,
+    root: PathBuf,
+    time_ms: u128,
+    changes: Vec<Change>,
+    #[serde(skip)]
+    disk_bytes: usize,
+}
+
+impl Record {
+    fn blob_hashes(&self) -> BTreeSet<&str> {
+        self.changes
+            .iter()
+            .flat_map(|c| [&c.before, &c.after])
+            .filter_map(|img| match img {
+                Image::File { hash, .. } => Some(hash.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Session {
+    fn expire_through(&mut self, id: u64) {
+        self.floor = self.floor.max(id);
+        self.labels.retain(|_, anchor| *anchor >= self.floor);
+    }
+
+    fn record(&mut self, root: &Path, plans: &[PlannedWrite]) -> io::Result<u64> {
+        self.latest += 1;
+        let id = self.latest;
+        let result = capture::Capture::from_plans(id, root.to_owned(), plans)
+            .and_then(|batch| self.store(batch));
+        if let Err(err) = result {
+            // No rollback may cross a lost transaction, even if its output later looks identical.
+            self.expire_through(id);
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    fn resolve(&self, root: &Path, target: &str) -> Result<u64, String> {
+        let id = if let Some(id) = parse_id(target) {
+            if id != 0 && !self.records.iter().any(|r| r.root == root && r.id == id) {
+                return Err(format!("Unknown transaction {target} in this workspace"));
+            }
+            id
+        } else {
+            *self
+                .labels
+                .get(&(root.to_owned(), target.to_owned()))
+                .ok_or_else(|| format!("Unknown checkpoint {target} in this workspace"))?
+        };
+        if id < self.floor {
+            return Err("Checkpoint has expired".into());
+        }
+        Ok(id)
+    }
+
+    fn list(&self, root: &Path) -> String {
+        let mut out = String::from("Checkpoints:");
+        for ((dir, label), id) in &self.labels {
+            if dir == root {
+                out.push_str(&format!("\n  {label} -> t{id:03}"));
+            }
+        }
+        out.push_str("\nRecent transactions:");
+        for tx in self
+            .records
+            .iter()
+            .rev()
+            .filter(|r| r.root == root && r.id >= self.floor)
+            .take(30)
+        {
+            out.push_str(&format!(
+                "\n  t{:03}  {} ms since epoch  {} path(s)",
+                tx.id,
+                tx.time_ms,
+                tx.changes.len()
+            ));
+        }
+        out
+    }
+}
+
+fn parse_id(s: &str) -> Option<u64> {
+    s.strip_prefix('t')?.parse().ok()
+}
+
+pub(crate) struct Recorded {
+    id: Option<u64>,
+    pub suffix: String,
+    pending: bool,
+}
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        if self.pending
+            && let Some(id) = self.id
+        {
+            let mut guard = SESSION
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(s) = guard.as_mut() {
+                s.pending.remove(&id);
+            }
+        }
+    }
+}
+impl Recorded {
+    pub fn empty() -> Self {
+        Self {
+            id: None,
+            suffix: String::new(),
+            pending: false,
+        }
+    }
+    pub fn capture(plans: &[PlannedWrite], root: &Path, enabled: bool, pending: bool) -> Self {
+        if !enabled || plans.iter().all(|p| p.is_no_op) {
+            return Self::empty();
+        }
+        match with_session(Some(root), |s| {
+            let id = s.record(root, plans).map_err(|e| e.to_string())?;
+            if pending {
+                s.pending.insert(id);
+            }
+            Ok(id)
+        }) {
+            Ok(id) => Self {
+                id: Some(id),
+                pending,
+                suffix: format!(" [tx: t{id:03}]"),
+            },
+            Err(err) => Self {
+                id: None,
+                pending: false,
+                suffix: format!(" [checkpoint unavailable: {err}]"),
+            },
+        }
+    }
+    pub(crate) fn discard(id: Option<u64>) {
+        if let Some(id) = id {
+            let _ = with_session(None, |s| s.remove_record(id).map_err(|e| e.to_string()));
+        }
+    }
+    pub(crate) fn id(&self) -> Option<u64> {
+        self.id
+    }
+}
+
+pub(crate) fn verify_inline_rollback(plans: &[PlannedWrite]) -> Result<(), String> {
+    // The ordinary inline rollback must continue to work after quota eviction.
+    let recorded =
+        capture::Capture::from_plans(0, PathBuf::new(), plans).map_err(|e| e.to_string())?;
+    restore::verify_committed_images(&recorded.record.changes)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Request {
+    action: Action,
+    #[serde(rename = "cwd")]
+    _cwd: Option<String>,
+    label: Option<String>,
+    target: Option<String>,
+    paths: Option<Vec<String>>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Mark,
+    List,
+    Diff,
+    Rollback,
+}
+
+impl Request {
+    fn execute(
+        self,
+        s: &mut Session,
+        root: &Path,
+        max_bytes: usize,
+        config: ToolRuntimeConfig,
+    ) -> Result<String, String> {
+        if self.action != Action::Rollback && (self.paths.is_some() || self.force || self.dry_run) {
+            return Err("paths, dryRun and force apply only to rollback".into());
+        }
+        if self.action != Action::Mark && self.label.is_some() {
+            return Err("label applies only to mark".into());
+        }
+        if matches!(self.action, Action::List | Action::Mark) && self.target.is_some() {
+            return Err("target applies only to diff or rollback".into());
+        }
+        match self.action {
+            Action::Mark => {
+                let label = self
+                    .label
+                    .filter(|s| {
+                        !s.trim().is_empty()
+                            && s.len() <= 128
+                            && !s.chars().any(char::is_control)
+                            && parse_id(s).is_none()
+                    })
+                    .ok_or_else(|| {
+                        "mark requires a label of 1-128 bytes distinct from a transaction ID"
+                            .to_string()
+                    })?;
+                if s.labels.len() >= 1024 {
+                    return Err("Session checkpoint label limit reached".into());
+                }
+                let key = (root.to_owned(), label.clone());
+                if s.labels.contains_key(&key) {
+                    return Err(format!("Checkpoint '{label}' already exists"));
+                }
+                let id = s
+                    .records
+                    .iter()
+                    .rev()
+                    .find(|r| r.root == root)
+                    .map_or(s.floor, |r| r.id.max(s.floor));
+                s.labels.insert(key, id);
+                Ok(format!("Marked {label} at t{id:03}"))
+            }
+            Action::List => Ok(s.list(root)),
+            Action::Rollback | Action::Diff => {
+                let target = self
+                    .target
+                    .as_deref()
+                    .ok_or("target must name a checkpoint or transaction")?;
+                let id = s.resolve(root, target)?;
+                let changes = restore::since(
+                    s,
+                    root,
+                    id,
+                    self.paths.as_deref(),
+                    self.force,
+                    self.action == Action::Rollback,
+                )?;
+                if self.action == Action::Diff {
+                    restore::summarize(s, &changes, max_bytes)
+                } else {
+                    restore::rollback(s, root, &changes, self.force, self.dry_run, config)
+                }
+            }
+        }
+    }
+}
+
+/// Executes a checkpoint action in the same resident session as apply_edits.
+pub async fn run_checkpoint(args: Value, base_cwd: &Path, config: ToolRuntimeConfig) -> ToolOutput {
+    let req = match serde_json::from_value::<Request>(args) {
+        Ok(req) => req,
+        Err(e) => return ToolOutput::err(format!("Invalid checkpoint request: {e}")),
+    };
+    if config.workspace_engine.is_none() {
+        return ToolOutput::err(
+            "Checkpoint requires a resident MCP session. Connect with agyrs mcp --ipc.",
+        );
+    }
+    let cwd = canonicalize_best_effort(base_cwd);
+    let max_bytes = config.inline_max_bytes;
+    let result = tokio::task::spawn_blocking(move || {
+        let _commit = commit_mutex().blocking_lock();
+        with_session(Some(&cwd), |s| req.execute(s, &cwd, max_bytes, config))
+    })
+    .await;
+    let out = match result {
+        Ok(Ok(msg)) => ToolOutput::ok(msg),
+        Ok(Err(err)) => ToolOutput::err(err),
+        Err(e) => ToolOutput::err(format!("Checkpoint task failed: {e}")),
+    };
+    clamp_output_to_bytes(out, max_bytes)
+}

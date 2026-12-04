@@ -32,6 +32,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) show_diff: bool,
     pub(crate) rollback_on_verify_fail: bool,
     pub(crate) commit_receipt: Option<CommitReceipt>,
+    pub(crate) tx_id: Option<u64>,
     pub(crate) plans: &'a [PlannedWrite],
     pub(crate) header: &'a str,
     pub(crate) applied_full: &'a str,
@@ -102,17 +103,33 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         && let Some(receipt) = ctx.commit_receipt.take()
     {
         let (rollback_failures, did_rollback) = {
-            let _guard = commit_mutex().lock().await;
+            let tx_id = ctx.tx_id;
             let lock_paths = collect_plan_lock_paths(ctx.plans);
             let plans_bg = ctx.plans.to_vec();
             let conflicts_bg = ctx.conflicts.clone();
             tokio::task::spawn_blocking(move || {
+                let _guard = commit_mutex().blocking_lock();
                 let refs: Vec<&Path> = lock_paths.iter().map(PathBuf::as_path).collect();
                 match acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT) {
-                    Ok(_file_locks) => (
-                        rollback_committed_receipt(&receipt, &plans_bg, &conflicts_bg),
-                        true,
-                    ),
+                    Ok(_file_locks) => {
+                        if tx_id.is_some()
+                            && let Err(e) = crate::journal::verify_inline_rollback(&plans_bg)
+                        {
+                            return (
+                                vec![RollbackFailure {
+                                    path: "checkpoint".into(),
+                                    reason: e,
+                                }],
+                                false,
+                            );
+                        }
+                        let failures =
+                            rollback_committed_receipt(&receipt, &plans_bg, &conflicts_bg);
+                        if failures.is_empty() {
+                            crate::journal::Recorded::discard(tx_id);
+                        }
+                        (failures, true)
+                    }
                     Err(lock_err) => (
                         vec![RollbackFailure {
                             path: "edit-lock".to_string(),

@@ -174,6 +174,9 @@ pub(crate) struct PlannedWrite {
     pub(crate) dest_original_meta: Option<CasMetadata>,
     pub(crate) dest_original_symlink_target: Option<PathBuf>,
     pub(crate) new_bytes: Vec<u8>,
+    /// File entry to restore if a checkpoint captured a symbolic link.
+    pub(crate) restore_link: Option<PathBuf>,
+    pub(crate) restore_permissions: Option<Permissions>,
     pub(crate) hunk_count: usize,
     pub(crate) line_delta: isize,
     pub(crate) created: bool,
@@ -204,6 +207,8 @@ impl PlannedWrite {
             dest_original_meta: None,
             dest_original_symlink_target: None,
             new_bytes: Vec::new(),
+            restore_link: None,
+            restore_permissions: None,
             hunk_count: 0,
             line_delta: 0,
             created: false,

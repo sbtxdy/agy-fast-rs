@@ -680,7 +680,12 @@ where
             });
         }
 
-        if parallel_writes && writes.len() >= 2 {
+        if parallel_writes
+            && writes.len() >= 2
+            && writes.iter().all(|i| {
+                plans[*i].restore_link.is_none() && plans[*i].restore_permissions.is_none()
+            })
+        {
             commit_parallel_writes(
                 plans,
                 &writes,
@@ -702,12 +707,33 @@ where
                     existed_on_disk: target_occupied,
                     is_symlink: plan.original_symlink_target.is_some(),
                 };
-                let bak = write_atomic_with_backup(
-                    &dst,
-                    &plan.new_bytes,
-                    plan.original_meta.as_ref(),
-                    &mut tx,
-                )?;
+                let bak = if let Some(link) = &plan.restore_link {
+                    if dst.existed_on_disk {
+                        reject_if_readonly_file(dst.target)?;
+                    }
+                    if let Some(parent) = dst.target.parent() {
+                        ensure_parent_dir_tracked(parent, &mut tx)?;
+                    }
+                    let tmp = make_sibling_temp_path(dst.target, "agy-link");
+                    create_file_symlink(link, &tmp)?;
+                    swap_staged_temp_into_target(&dst, &tmp).map_err(|(err, fails)| {
+                        tx.inline_rollback_failures.extend(fails);
+                        err
+                    })?
+                } else {
+                    let mut staged_meta = plan.original_meta.clone();
+                    if let Some(permissions) = &plan.restore_permissions {
+                        staged_meta
+                            .get_or_insert_with(|| CasMetadata {
+                                len: 0,
+                                modified: None,
+                                captured_at: std::time::SystemTime::now(),
+                                permissions: None,
+                            })
+                            .permissions = Some(permissions.clone());
+                    }
+                    write_atomic_with_backup(&dst, &plan.new_bytes, staged_meta.as_ref(), &mut tx)?
+                };
                 if let Some(ref b) = bak {
                     backups_to_clean.push(b.clone());
                 }

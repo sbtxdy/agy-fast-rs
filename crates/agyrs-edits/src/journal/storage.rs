@@ -1,0 +1,215 @@
+use super::{Session, now_ms};
+use std::collections::hash_map::RandomState;
+use std::fs::{self, File, OpenOptions};
+use std::hash::BuildHasher;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "checkpoint directory is not a real directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("checkpoint directory must be private"));
+        }
+    }
+    Ok(())
+}
+
+fn collect_orphans(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for item in entries.flatten() {
+        let name = item.file_name();
+        let Some((pid, salt)) = name.to_str().and_then(|s| s.split_once('-')) else {
+            continue;
+        };
+        if pid.parse::<u32>().is_err()
+            || salt.len() != 16
+            || !salt.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir()
+            || !meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d > Duration::from_secs(86_400))
+        {
+            continue;
+        }
+        // The OS releases this lease on process death; a live session holds it even during idle hours.
+        let Ok(lease) = File::open(path.join("owner.lock")) else {
+            continue;
+        };
+        if lease.try_lock().is_err() {
+            continue;
+        }
+        drop(lease);
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+impl Session {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let base = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        }
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other("private runtime directory unavailable"))?;
+        let store = base.join("agyrs").join("tx");
+        if crate::commit::fs_ops::is_path_within_dir(
+            &agyrs_core::paths::canonicalize_best_effort(&store),
+            root,
+        ) {
+            return Err(io::Error::other(
+                "private checkpoint storage would fall inside the workspace",
+            ));
+        }
+        Self::open_in(&store, 64 * 1024 * 1024)
+    }
+
+    pub fn open_in(base: &Path, limit: usize) -> io::Result<Self> {
+        let parent = base
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid checkpoint directory"))?;
+        private_dir(parent, true)?;
+        private_dir(base, true)?;
+        collect_orphans(base);
+        let salt = RandomState::new().hash_one((std::process::id(), now_ms()));
+        let dir = base.join(format!("{}-{salt:016x}", std::process::id()));
+        private_dir(&dir, false)?;
+        let owner = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(dir.join("owner.lock"))?;
+        owner.lock()?;
+        Ok(Session {
+            dir,
+            owner: Some(owner),
+            limit,
+            latest: 0,
+            floor: 0,
+            bytes: 0,
+            records: Default::default(),
+            blobs: Default::default(),
+            pending: Default::default(),
+            labels: Default::default(),
+        })
+    }
+
+    pub fn remove_record(&mut self, id: u64) -> io::Result<()> {
+        let Some(pos) = self.records.iter().position(|r| r.id == id) else {
+            return Ok(());
+        };
+        fs::remove_file(self.dir.join(format!("t{id:03}.json")))?;
+        let record = self.records.remove(pos).expect("record found");
+        self.bytes -= record.disk_bytes;
+        for hash in record.blob_hashes() {
+            let Some(blob) = self.blobs.get_mut(hash) else {
+                continue;
+            };
+            blob.1 -= 1;
+            if blob.1 == 0 {
+                fs::remove_file(self.dir.join(hash))?;
+                self.bytes -= blob.0;
+                self.blobs.remove(hash);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn store(&mut self, mut cap: super::capture::Capture<'_>) -> io::Result<()> {
+        let record = &mut cap.record;
+        let metadata = serde_json::to_vec(record)?;
+        record.disk_bytes = metadata.len();
+        let hashes = record.blob_hashes();
+        loop {
+            let needed: usize = record.disk_bytes
+                + hashes
+                    .iter()
+                    .filter(|h| !self.blobs.contains_key(**h))
+                    .map(|h| cap.blobs[*h].len())
+                    .sum::<usize>();
+            if needed > self.limit {
+                return Err(io::Error::other("transaction exceeds 64 MiB journal limit"));
+            }
+            if self.bytes + needed <= self.limit {
+                break;
+            }
+            let id = self
+                .records
+                .front()
+                .ok_or_else(|| io::Error::other("journal capacity exceeded"))?
+                .id;
+            self.remove_record(id)?;
+            self.expire_through(id);
+        }
+        let mut added = Vec::new();
+        let result = (|| {
+            for hash in &hashes {
+                if !self.blobs.contains_key(*hash) {
+                    let path = self.dir.join(hash);
+                    write_new(&path, cap.blobs[*hash])?;
+                    added.push(path);
+                }
+            }
+            write_new(&self.dir.join(format!("t{:03}.json", record.id)), &metadata)
+        })();
+        if let Err(err) = result {
+            for path in added {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+        self.bytes += record.disk_bytes;
+        for hash in hashes {
+            let (size, refs) = self
+                .blobs
+                .entry(hash.to_owned())
+                .or_insert((cap.blobs[hash].len(), 0));
+            if *refs == 0 {
+                self.bytes += *size;
+            }
+            *refs += 1;
+        }
+        self.records.push_back(cap.record);
+        Ok(())
+    }
+}
