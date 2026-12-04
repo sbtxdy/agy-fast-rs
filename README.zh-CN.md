@@ -99,7 +99,7 @@ node scripts/verify-install.mjs --check-source
 
 ## 实测对比
 
-在真实仓库（`d:\agyrs`，11 个 Rust Crate / 386 源码文件）及独立 3 文件 Rust 故障沙盒上，对 **Antigravity 原生工具**、**`agy-fast v0.3.4`**（常驻 Node.js MCP）与 **`agyrs v2.0.0`**（常驻 Rust MCP）进行 3–5 轮串行同题实测（取 p50 中位数）：
+在真实仓库（`d:\agyrs`，11 个 Rust Crate / 386 源码文件）及独立 3 文件 Rust 故障沙盒上，对 **Antigravity 原生工具**、**`agy-fast v0.3.4`**（常驻 Node.js MCP）与 **`agyrs v2.0.0`**（常驻 Rust MCP）进行 3–5 轮串行同题实测（取 p50 中位数）（`v2.0.0` 实测基线；`v3.0.0` 在此基础上进一步优化了热路径索引、AST 与校验压噪）：
 
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
@@ -222,10 +222,12 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 ```bash
 # 一键全检（Windows: pwsh -File scripts/check.ps1 l3 -WithE2e / Unix: bash scripts/check.sh l3 --e2e）
 node scripts/check-hygiene.mjs
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p agyrs-shell --test architecture --test contract_snapshot
 cargo test --workspace
 cargo build --release
+node scripts/prefix-budget.mjs
 node tests/run-blackbox-stress.mjs
 # Windows 统一跨引擎与终端黑盒测试：
 node --test tests/unified-blackbox.mjs

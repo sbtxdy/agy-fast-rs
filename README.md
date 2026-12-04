@@ -99,7 +99,7 @@ node scripts/verify-install.mjs --check-source
 
 ## Benchmarks
 
-Measured serially on this real repository (11 Rust crates / 386 source files) plus an isolated 3-file Rust fault sandbox (3–5 serial runs, p50 median), comparing **Antigravity Native Tools**, **`agy-fast v0.3.4`** (persistent Node.js MCP), and **`agyrs v2.0.0`** (persistent Rust MCP):
+Measured serially on this real repository (11 Rust crates / 386 source files) plus an isolated 3-file Rust fault sandbox (3–5 serial runs, p50 median), comparing **Antigravity Native Tools**, **`agy-fast v0.3.4`** (persistent Node.js MCP), and **`agyrs v2.0.0`** (persistent Rust MCP) (measured baseline; `v3.0.0` adds further hot-path index, AST, and verify optimizations on top):
 
 | Benchmark Scenario | Native Tools | `agy-fast v0.3.4` (Node) | `agyrs v2.0.0` (Rust) |
 | :--- | :--- | :--- | :--- |
@@ -222,10 +222,12 @@ Full architecture rules, crate navigation, and non-goals live in [`AGENTS.md`](A
 ```bash
 # Quick full-gate check (Windows: pwsh -File scripts/check.ps1 l3 -WithE2e / Unix: bash scripts/check.sh l3 --e2e)
 node scripts/check-hygiene.mjs
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p agyrs-shell --test architecture --test contract_snapshot
 cargo test --workspace
 cargo build --release
+node scripts/prefix-budget.mjs
 node tests/run-blackbox-stress.mjs
 # Windows:
 node --test tests/unified-blackbox.mjs

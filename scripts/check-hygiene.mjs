@@ -450,7 +450,7 @@ function checkDocsAndManifests(members) {
       addError(
         "SHADOW_DOC",
         `Forbidden root file ${forbidden} exists`,
-        "Merge any active notes into AGENTS.md, specs/NON_GOALS.md, or docs/, then delete this file."
+        "Merge any active notes into AGENTS.md or specs/NON_GOALS.md, then delete this file."
       );
     }
   }
@@ -515,9 +515,9 @@ function checkDocsAndManifests(members) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Relative markdown links & Spec 6-section + test anchor integrity
+// 2. Relative markdown link integrity
 // ---------------------------------------------------------------------------
-function checkMarkdownLinksAndSpecs(members) {
+function checkMarkdownLinksAndSpecs() {
   const mdFiles = [
     path.join(ROOT, "AGENTS.md"),
     path.join(ROOT, "README.md"),
@@ -529,9 +529,6 @@ function checkMarkdownLinksAndSpecs(members) {
     ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
-    ...members
-      .map((m) => path.join(ROOT, m, "README.md"))
-      .filter((p) => fs.existsSync(p)),
   ];
 
   for (const md of mdFiles) {
@@ -1087,7 +1084,7 @@ function checkReachableExitsAndProvenance() {
 // ---------------------------------------------------------------------------
 // 6. Orphan docs/scripts, stale doc patterns, and source-to-skill sync
 // ---------------------------------------------------------------------------
-function checkDocDriftAndOrphans(members) {
+function checkDocDriftAndOrphans() {
   const indexDocs = ["AGENTS.md", "README.md", "README.zh-CN.md", "CONTRIBUTING.md"]
     .map((rel) => path.join(ROOT, rel))
     .filter((p) => fs.existsSync(p));
@@ -1121,9 +1118,6 @@ function checkDocDriftAndOrphans(members) {
     ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
-    ...members
-      .map((m) => path.join(ROOT, m, "README.md"))
-      .filter((p) => fs.existsSync(p)),
   ].filter((p) => fs.existsSync(p));
 
   const refSources = [
@@ -1279,12 +1273,12 @@ function checkUtf8NoBomAndLf() {
 const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
 const members = parseWorkspaceMembers(rootCargo);
 checkDocsAndManifests(members);
-checkMarkdownLinksAndSpecs(members);
+checkMarkdownLinksAndSpecs();
 checkCratesAndRustHygiene(members);
 checkCrossPlatformScripts();
 checkUtf8NoBomAndLf();
 checkReachableExitsAndProvenance();
-checkDocDriftAndOrphans(members);
+checkDocDriftAndOrphans();
 checkStaleExemptions();
 
 if (errors.length > 0) {

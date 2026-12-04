@@ -53,7 +53,7 @@ function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
 try {
     switch ($Level) {
         "hygiene" {
-            Invoke-Step "Repository hygiene & spec anchors" { node scripts/check-hygiene.mjs }
+            Invoke-Step "Repository hygiene & boundary guard" { node scripts/check-hygiene.mjs }
         }
         "l1" {
             if (-not $Crate) {
@@ -74,7 +74,7 @@ try {
             Invoke-Step "L2 hygiene guard" { node scripts/check-hygiene.mjs }
         }
         "l3" {
-            Invoke-Step "L3 hygiene & spec anchor guard" { node scripts/check-hygiene.mjs }
+            Invoke-Step "L3 hygiene & boundary guard" { node scripts/check-hygiene.mjs }
             Invoke-Step "L3 workspace rustfmt check" { cargo fmt --all -- --check }
             Invoke-Step "L3 workspace clippy" { cargo clippy --workspace --all-targets -- -D warnings }
             Invoke-Step "L3 agyrs-shell architecture & contract guards" {

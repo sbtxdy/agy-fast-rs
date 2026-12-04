@@ -19,14 +19,14 @@
 - **Client-side confirmation & MCP `2026-07-28` dual-era stdio**: All 11 tools declare complete 4-hint MCP `ToolAnnotations`, and whether an MCP tool call requires explicit user approval is controlled by your host MCP client (Antigravity, Claude Code, Codex CLI, etc.). MCP `2026-07-28` clients (`server/discover`) never receive server-initiated `roots/list` requests and can pin a default directory via `--workspace <DIR>` or `AGYRS_SHELL_DEFAULT_CWD`. One-shot CLI runs (`agyrs exec --stdin-json`) execute directly in your terminal without client confirmation.
 - **Child environment inheritance**: Child processes inherit host environment variables by default so local toolchains (`git`, `cargo`, `npm`, etc.) work out of the box. Set `AGYRS_SHELL_SCRUB_ENV=1` to scrub credential-shaped environment variables, and use `AGYRS_SHELL_PRESERVE_ENV` to allowlist specific variable names.
 - **Audit redaction**: Rotating JSONL audit logs (`%LOCALAPPDATA%\agyrs-shell\audit.jsonl`, 5 MiB rotation) and diagnostic command previews automatically redact PEM private keys, known token prefixes, JWTs, Bearer/Basic headers, URL credentials, and credential-shaped assignments, and omit raw Python inline source.
-- **Process & handle isolation**: Windows child processes are launched via `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing MCP stdio handle leakage), per-command `Job Object` boundaries, and a server-level `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` safeguard. `unsafe` Rust is strictly confined to `crates/agyrs-win32/src/win32/` with RAII handle wrappers and enforced by `#![deny(unsafe_code)]` + automated `tests/architecture.rs` elsewhere.
+- **Process & handle isolation**: Windows child processes are launched via `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing MCP stdio handle leakage), per-command `Job Object` boundaries, and a server-level `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` safeguard. `unsafe` Rust is strictly confined to `crates/agyrs-win32/src/win32/` with RAII handle wrappers and enforced by workspace `unsafe_code = "forbid"` (`#![deny(unsafe_code)]` in `crates/agyrs-win32/src/lib.rs`) + automated `crates/agyrs-shell/tests/architecture.rs` elsewhere.
 
 ## Supported Versions
 
 | Version | Supported |
 | :--- | :---: |
-| `1.x` | Yes |
-| `< 1.0.0` | No |
+| `3.x` | Yes |
+| `< 3.0.0` | No |
 
 ## Reporting a Vulnerability
 

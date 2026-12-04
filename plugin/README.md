@@ -12,7 +12,7 @@ Run the platform installer from the repository root to compile and install into 
   ```
   Optional flags: `-BinaryPath <exe>`, `-SkipShell` (code-only install), `-ShellTools <csv>` (default `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`; diagnostics run via `agyrs` CLI by default and can be re-enabled on MCP here), `-ShellEagerTools <csv|none>` (default `exec`), `-ShellBashPath <bash.exe>`, `-SkipChecks`, `-SkipSkills`, `-SkipRules`, `-ForceTemplates`, `-ForceRules`, `-DryRun`, `-Verify`.
 
-- **macOS / Linux** — builds and atomically installs `agyrs` (`mcpServers.code`), 3 cross-platform skills, and `rules/AGENTS.md` (from `plugin/rules/AGENTS.unix.md`):
+- **macOS / Linux** — builds `agyrs-code` and atomically installs it as `bin/agyrs` (`mcpServers.code`), 3 cross-platform skills, and `rules/AGENTS.md` (from `plugin/rules/AGENTS.unix.md`):
   ```bash
   bash scripts/install-plugin.sh
   ```

@@ -57,7 +57,7 @@ jobs:
           echo "plugin.json version: ${PLUGIN_VER}"
           test "${PLUGIN_NAME}" = "agyrs" && test -n "${CARGO_VER}" && test "${CARGO_VER}" = "${PLUGIN_VER}"
 
-      - name: Run hygiene guard (SDD, links, boundaries, cycles)
+      - name: Run hygiene guard (docs, links, boundaries, cycles)
         run: node scripts/check-hygiene.mjs
 
       - name: Check rustfmt
