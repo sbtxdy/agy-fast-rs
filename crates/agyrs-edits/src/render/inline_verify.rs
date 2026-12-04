@@ -112,9 +112,7 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
                 let refs: Vec<&Path> = lock_paths.iter().map(PathBuf::as_path).collect();
                 match acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT) {
                     Ok(_file_locks) => {
-                        if tx_id.is_some()
-                            && let Err(e) = crate::journal::verify_inline_rollback(&plans_bg)
-                        {
+                        if let Err(e) = crate::journal::verify_inline_rollback(&plans_bg) {
                             return (
                                 vec![RollbackFailure {
                                     path: "checkpoint".into(),

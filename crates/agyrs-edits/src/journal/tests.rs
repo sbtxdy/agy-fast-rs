@@ -117,6 +117,13 @@ fn blobs_deduplicate_and_oldest_eviction_invalidates_old_marks() {
     q.write_target_path = root.join("b");
     session.record(&root, &[p.clone(), q]).expect("dedup");
     assert_eq!(session.blobs.len(), 1);
+    assert!(session.check_workspace(&root).is_ok());
+    assert!(session.check_workspace(dir.path()).is_err());
+    let mut duplicated = session.records[0].changes.clone();
+    for change in &mut duplicated {
+        change.before = change.after.clone();
+    }
+    assert!(super::restore::preflight_restore_size(&session, &duplicated, 5000).is_err());
     session.labels.insert((root.clone(), "start".into()), 0);
     p.new_bytes = vec![8; 3000];
     session.record(&root, &[p]).expect("evict");

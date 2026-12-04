@@ -1,7 +1,6 @@
 //! High-level static code analysis tools (`diff_impact` and `dep_graph`).
 
 mod affected_tests;
-pub use affected_tests::run_affected_tests;
 mod dep_graph;
 mod diff_impact;
 mod workspace_io;
@@ -21,3 +20,30 @@ pub use diff_impact::{
     MAX_DIFF_IMPACT_PATHS, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json, run_diff_impact,
     run_diff_impact_request,
 };
+
+/// Query explicit paths without Git, or reuse diff analysis to select the changed paths.
+pub async fn run_affected_tests(
+    paths: Vec<String>,
+    base: Option<String>,
+    cwd: &std::path::Path,
+    config: agyrs_core::ToolRuntimeConfig,
+    analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
+) -> agyrs_core::ToolOutput {
+    if paths.is_empty() || base.is_some() {
+        return diff_impact::run_diff_analysis(
+            DiffImpactRequest {
+                paths,
+                base,
+                with_tests: true,
+                with_callers: false,
+                ..DiffImpactRequest::default()
+            },
+            cwd,
+            config,
+            analyzer,
+            true,
+        )
+        .await;
+    }
+    affected_tests::for_paths(paths, MAX_DIFF_IMPACT_PATHS, cwd, config, analyzer).await
+}

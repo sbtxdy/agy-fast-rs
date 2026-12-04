@@ -129,6 +129,32 @@ async fn identifies_go_package_rust_integration_and_js_manifest_targets_without_
 }
 
 #[tokio::test]
+async fn deleted_integration_targets_do_not_generate_stale_cargo_commands() {
+    let ws = TempDirGuard::new("affected-deleted");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname=\"sample\"\nversion=\"0.1.0\"\n",
+    );
+    ws.write("src/lib.rs", "pub fn api() {}\n");
+    ws.write("tests/old.rs", "#[test]\nfn old() {}\n");
+    run_git_sync(ws.path(), &["init", "-q"]);
+    run_git_sync(ws.path(), &["add", "."]);
+    run_git_sync(ws.path(), &["commit", "-qm", "base"]);
+    std::fs::remove_file(ws.path().join("tests/old.rs")).expect("remove old target");
+    let out = run_affected_tests(
+        Vec::new(),
+        Some("HEAD".into()),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("cargo test -p sample"), "{}", out.text);
+    assert!(!out.text.contains("--test old"), "{}", out.text);
+}
+
+#[tokio::test]
 async fn verified_warm_graph_answers_do_not_cross_with_tests_modes() {
     let ws = TempDirGuard::new("affected-warm");
     ws.write("web/a.ts", "export const a=1;\n");

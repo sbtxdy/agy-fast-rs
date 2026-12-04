@@ -2,7 +2,6 @@
 mod commands;
 
 use crate::dep_graph::{detect_dep_graph_root, reverse_dependents};
-use crate::diff_impact::{DiffImpactRequest, MAX_DIFF_IMPACT_PATHS, run_diff_analysis};
 use crate::workspace_io::{
     DualBudget, compute_analyze_budget, read_bounded_text, resolve_canonical_paths,
     validate_checked_cwd, validate_request_paths, walk_repo_files,
@@ -296,38 +295,18 @@ pub(crate) fn suggest(
     agyrs_core::budget::enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
 }
 
-pub async fn run_affected_tests(
+pub(crate) async fn for_paths(
     paths: Vec<String>,
-    base: Option<String>,
+    path_limit: usize,
     cwd: &Path,
     config: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
-    if paths.is_empty() || base.is_some() {
-        return run_diff_analysis(
-            DiffImpactRequest {
-                paths,
-                base,
-                with_tests: true,
-                with_callers: false,
-                ..DiffImpactRequest::default()
-            },
-            cwd,
-            config,
-            analyzer,
-            true,
-        )
-        .await;
-    }
-    let paths = match validate_request_paths(
-        &paths,
-        MAX_DIFF_IMPACT_PATHS,
-        "{\"paths\":[\"src/lib.rs\"]}",
-        true,
-    ) {
-        Ok(paths) => paths,
-        Err(err) => return err,
-    };
+    let paths =
+        match validate_request_paths(&paths, path_limit, "{\"paths\":[\"src/lib.rs\"]}", true) {
+            Ok(paths) => paths,
+            Err(err) => return err,
+        };
     let cwd = match validate_checked_cwd(cwd) {
         Ok(cwd) => cwd,
         Err(err) => return err,

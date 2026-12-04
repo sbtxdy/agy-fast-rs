@@ -255,6 +255,34 @@ fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, Str
     Ok(plan)
 }
 
+// Journal blobs are deduplicated on disk, but each atomic plan holds its own
+// current and restored bytes. Bound the whole batch before allocating its images.
+pub(super) fn preflight_restore_size(
+    s: &Session,
+    changes: &[Change],
+    budget: u64,
+) -> Result<(), String> {
+    let mut bytes = 0u64;
+    for change in changes {
+        if let Image::File { hash, .. } = &change.before {
+            let (size, _) = s.blobs.get(hash).ok_or("Missing checkpoint blob")?;
+            bytes = bytes.saturating_add(*size as u64);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&change.after_path)
+            && meta.is_file()
+        {
+            bytes = bytes.saturating_add(meta.len());
+        }
+        if bytes > budget {
+            return Err(
+                "Rollback exceeds the in-memory restore budget. Select fewer paths in each call."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn rollback(
     s: &mut Session,
     root: &Path,
@@ -283,6 +311,9 @@ pub(super) fn rollback(
     if checked.stale_count > 0 {
         return Err(checked.errors.join("\n"));
     }
+    let restore_budget = (s.limit as u64).saturating_mul(2);
+    preflight_restore_size(s, changes, restore_budget)?;
+    let mut plan_bytes = 0u64;
     let mut plans = Vec::new();
     let mut conflicts = Vec::new();
     let mut diffs = String::new();
@@ -314,7 +345,21 @@ pub(super) fn rollback(
         if c.before.same_content(&disk.image) && c.before_path == c.after_path {
             continue;
         }
-        plans.push(plan_restore(s, c, disk)?);
+        let plan = plan_restore(s, c, disk)?;
+        plan_bytes = plan_bytes
+            .saturating_add(plan.new_bytes.len() as u64)
+            .saturating_add(
+                plan.original_bytes
+                    .as_ref()
+                    .map_or(0, |bytes| bytes.len() as u64),
+            );
+        if plan_bytes > restore_budget {
+            return Err(
+                "Rollback exceeds the in-memory restore budget. Select fewer paths in each call."
+                    .into(),
+            );
+        }
+        plans.push(plan);
     }
     if !conflicts.is_empty() {
         return Err(format!(

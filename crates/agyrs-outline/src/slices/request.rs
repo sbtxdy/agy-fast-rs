@@ -60,10 +60,21 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .ok_or("path must be a non-empty string")?;
-    let selector = match (number(obj,"startLine")?, number(obj,"endLine")?, number(obj,"line")?, number(obj,"radius")?, obj.get("symbol"), number(obj,"contextLines")?) {
-        (Some(start), Some(end), None, None, None, None) if start > 0 && end >= start => Selector::Range(start,end),
-        (None,None,Some(line),radius,None,None) if line > 0 && radius.is_none_or(|r| r <= 100) => Selector::Around { line, radius: radius.unwrap_or(8) },
-        (None,None,None,None,Some(Value::String(name)),context) if !name.trim().is_empty() => Selector::Symbol { name: name.trim().to_owned(), context: context.unwrap_or(0) },
+    let start = number(obj, "startLine")?;
+    let end = number(obj, "endLine")?;
+    let line = number(obj, "line")?;
+    let radius = number(obj, "radius")?;
+    let context = number(obj, "contextLines")?;
+    let selector = match (start, end, line, radius, obj.get("symbol"), context) {
+        (Some(start), Some(end), None, None, None, None) if start > 0 && end >= start => {
+            Selector::Range(start, end)
+        }
+        (None, None, Some(line), radius, None, None) if line > 0 && radius.is_none_or(|r| r <= 100) => {
+            Selector::Around { line, radius: radius.unwrap_or(8) }
+        }
+        (None, None, None, None, Some(Value::String(name)), context) if !name.trim().is_empty() => {
+            Selector::Symbol { name: name.trim().to_owned(), context: context.unwrap_or(0) }
+        }
         _ => return Err("use exactly one selector: 1 <= startLine <= endLine, line >= 1 with radius <= 100, or symbol with optional contextLines".into()),
     };
     Ok(ReadSlice {

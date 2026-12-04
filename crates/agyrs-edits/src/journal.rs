@@ -34,7 +34,11 @@ fn with_session<T>(
                 .map_err(|e| e.to_string())?,
         );
     }
-    f(guard.as_mut().expect("session opened"))
+    let session = guard.as_mut().expect("session opened");
+    if let Some(root) = root {
+        session.check_workspace(root)?;
+    }
+    f(session)
 }
 
 /// Call after draining resident requests, before process::exit bypasses Rust destructors.
@@ -141,6 +145,14 @@ impl Record {
 }
 
 impl Session {
+    fn check_workspace(&self, root: &Path) -> Result<(), String> {
+        if crate::commit::fs_ops::is_path_within_dir(&canonicalize_best_effort(&self.dir), root) {
+            Err("Private checkpoint storage would fall inside this workspace".into())
+        } else {
+            Ok(())
+        }
+    }
+
     fn expire_through(&mut self, id: u64) {
         self.floor = self.floor.max(id);
         self.labels.retain(|_, anchor| *anchor >= self.floor);
@@ -371,7 +383,16 @@ impl Request {
 }
 
 /// Executes a checkpoint action in the same resident session as apply_edits.
-pub async fn run_checkpoint(args: Value, base_cwd: &Path, config: ToolRuntimeConfig) -> ToolOutput {
+pub async fn run_checkpoint(
+    mut args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+) -> ToolOutput {
+    if let Some(obj) = args.as_object_mut() {
+        for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
+            obj.remove(*key);
+        }
+    }
     let req = match serde_json::from_value::<Request>(args) {
         Ok(req) => req,
         Err(e) => return ToolOutput::err(format!("Invalid checkpoint request: {e}")),

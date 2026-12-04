@@ -73,7 +73,8 @@ impl<'a> Packages<'a> {
         });
         let pkg = argument(info.package_name.as_deref()?)?;
         let local = path.strip_prefix(dir).ok()?;
-        let command = if let Some(target) = integration_target(local) {
+        let target = integration_target(local).filter(|_| path.is_file());
+        let command = if let Some(target) = target {
             format!("cargo test -p {pkg} --test {}", argument(target)?)
         } else if local.starts_with("tests") {
             format!("cargo test -p {pkg} --tests")
@@ -90,10 +91,7 @@ impl<'a> Packages<'a> {
             format!("cargo test -p {pkg}")
         };
         // Enter the owning package, including crates outside the root Cargo workspace.
-        Some((
-            from_directory(self.root, dir, command)?,
-            integration_target(local).is_some(),
-        ))
+        Some((from_directory(self.root, dir, command)?, target.is_some()))
     }
 
     pub(super) fn js(&mut self, rel: &str) -> Option<(String, Option<String>)> {
@@ -162,8 +160,8 @@ impl<'a> Packages<'a> {
         let path = self.root.join(rel);
         let module = nearest_manifest(self.root, &path, "go.mod")?;
         let dir = module.parent()?;
-        let pkg = path
-            .parent()?
+        let pkg_dir = path.parent()?;
+        let pkg = if pkg_dir.is_dir() { pkg_dir } else { dir }
             .strip_prefix(dir)
             .ok()?
             .to_str()?
