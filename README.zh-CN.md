@@ -115,7 +115,7 @@ node scripts/verify-install.mjs --check-source
 | **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **后台作业、四壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py/WSL + `job_*` + 4 项诊断 + 脱敏审计** |
 
-> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**、独有 `fuzzy`/`read_slices` 工具以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 用多出约 `1.4 KB` 的常驻上下文，换来了内存级搜索/大纲速度（6×–31×）、真正的 AST 精度、原子容错安全网、架构级分析与完整 Windows 终端治理。
+> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**、独有 `fuzzy` 工具以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 用多出约 `1.4 KB` 的常驻上下文，换来了内存级搜索/大纲速度（6×–31×）、真正的 AST 精度、原子容错安全网、架构级分析与完整 Windows 终端治理。
 
 ## 双引擎混合架构
 
@@ -125,7 +125,7 @@ node scripts/verify-install.mjs --check-source
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.svg" />
-    <img alt="agyrs v3.0.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
+    <img alt="agyrs v3.1.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -209,7 +209,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>正在运行 MCP 服务时如何安全升级 <code>agyrs.exe</code>？</b></summary>
 
-直接再次运行 `pwsh -File scripts/sync-plugin.ps1`（可加 `-Verify` 做双层指纹对账）。脚本不会强杀运行中的宿主进程，而是通过同目录改名旧映像实现锁安全热替换，并保留用户自定义规则与配置。
+直接再次运行 `pwsh -File scripts/sync-plugin.ps1`（可加 `-Verify` 做双层指纹对账）。脚本不会强杀运行中的宿主进程，而是通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置，并自动通知启用了 `--hot-reload`（Windows 模板默认开启，可通过 `-NoReload` 或 `AGYRS_HOT_RELOAD=0` 关闭）的常驻代理在空闲时无损蓝绿切换新进程，无需重启会话（也可通过 `agyrs reload --status` / `agyrs reload` 手动查看或触发）。
 
 </details>
 

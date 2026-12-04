@@ -115,7 +115,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | **Short Command & 4-Way Parallel Gate** | `pwsh` `276 ms` / 4× `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **Background Jobs, Multi-Shell & Diagnostics** | `pwsh` only, no lock tool | Short sync `run_checks` only | **Bash/Pwsh/Py/WSL + `job_*` + 4 CLI diags + redaction** |
 
-> **Fair Trade-Offs**: `agy-fast` shines for zero-compile pure-Node deployment, an ultra-slim `5.2 KB` schema, built-in `fuzzy` / `read_slices`, and ~30 ms less overhead on bare synchronous `run_checks`. For just `+1.4 KB` of eager footprint, `agyrs` delivers in-memory search/outline speeds (6×–31× faster), real Tree-sitter accuracy, atomic fault rollback, architecture-level analysis, and full Windows shell & diagnostics governance.
+> **Fair Trade-Offs**: `agy-fast` shines for zero-compile pure-Node deployment, an ultra-slim `5.2 KB` schema, built-in `fuzzy`, and ~30 ms less overhead on bare synchronous `run_checks`. For just `+1.4 KB` of eager footprint, `agyrs` delivers in-memory search/outline speeds (6×–31× faster), real Tree-sitter accuracy, atomic fault rollback, architecture-level analysis, and full Windows shell & diagnostics governance.
 
 ## Dual-Engine Hybrid Architecture
 
@@ -125,7 +125,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-en-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-en-light.svg" />
-    <img alt="agyrs v3.0.0 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
+    <img alt="agyrs v3.1.0 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -209,7 +209,7 @@ No. The bundled routing rules keep single-file reads (`≤800` lines), known lin
 <details>
 <summary><b>How do I safely upgrade <code>agyrs.exe</code> while an MCP session is running?</b></summary>
 
-Re-run `pwsh -File scripts/sync-plugin.ps1` (add `-Verify` for full manifest/binary reconciliation). The script performs a lock-safe rename hot-swap without killing live host processes and preserves customized rules and configs.
+Re-run `pwsh -File scripts/sync-plugin.ps1` (add `-Verify` for full manifest/binary reconciliation). The script performs a lock-safe rename hot-swap without killing live host processes, preserves customized rules and configs, and automatically signals active `--hot-reload` supervisors (enabled by default on Windows; opt out via `-NoReload` or `AGYRS_HOT_RELOAD=0`) to perform a graceful blue/green worker reload on idle without restarting the session (`agyrs reload --status` / `agyrs reload` for manual control).
 
 </details>
 
