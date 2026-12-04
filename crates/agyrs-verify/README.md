@@ -7,7 +7,7 @@ L1 共享命令验证与日志压噪 crate，同时服务于独立 `agyrs verify
 - 失败时提取根因摘要，并在预算内摘录工作区受限的首错源码上下文。
 
 ## 入口与依赖
-- 对外契约以 `src/lib.rs` 为准（公开模块：`compactor`、`log_rules`、`runner`、`source_context`；内部流式规范化模块 `terminal_norm`，外置单测 `log_rules_tests`）。
+- 对外契约以 `src/lib.rs` 为准（公开模块：`compactor`、`log_rules`、`runner`、`source_context`；内部模块 `terminal_norm`、`template_fold`，外置单测 `log_rules_tests`）。
 - Workspace 正向依赖：`agyrs-core`。
 
 ## 规格与校验

@@ -130,7 +130,7 @@ node scripts/verify-install.mjs --check-source
 </p>
 
 - **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
-- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 30 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`diff_impact` 调用方影响面与 `dep_graph` Tarjan 环检测。
+- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`diff_impact` 调用方影响面与 `dep_graph` Tarjan 环检测。
 - **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 净增语法门禁、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入隔离（`AGYRS_ALLOW_OUTSIDE_CWD=1` 放行），以及内联 `verify` 与可选自动回滚。
 - **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
 

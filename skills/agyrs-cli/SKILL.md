@@ -11,8 +11,8 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 
 | Goal | Command | Notes |
 | :--- | :--- | :--- |
-| Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR]` | Git branch/dirty/commits + manifests + docs + 2-level tree (`2800 B` cap) |
-| Map symbols / dirs / signatures / bodies | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 12 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--start-line`/`--end-line` (files only), `--signatures` skeleton (+ compact type fields), `--body` symbol read, `-f` filter or exact `-s/--symbol Parent::member` |
+| Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + docs + 2-level tree, then Git status/commits (`2800 B` cap; `--stable-prefix` omits Git) |
+| Map symbols / dirs / signatures / bodies | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--start-line`/`--end-line` (files only), `--signatures` skeleton (+ compact type fields), `--body` symbol read, `-f` filter or exact `-s/--symbol Parent::member` |
 | Fast search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query via flags (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 parallel queries via JSON |
 | Atomic multi-file edits (1–50 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | Two-phase CAS + reverse rollback + flat single-hunk shorthand or `hunks[]` + whole-line `endTarget`/`insert` + `--syntax-check strict\|warn` + `--rollback-on-verify-fail` + `[api-impact]` hint |
 | AST git diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | Symbol-level `+`/`-`/`[SIG CHANGED]` diff summary + cross-file caller scan (`--base ref\|a..b\|a...b\|main...WORKTREE`) |
