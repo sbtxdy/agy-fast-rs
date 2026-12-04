@@ -1,6 +1,6 @@
 //! Architecture guards enforcing:
 //! 1. Strict acyclic 7-tier module DAG across `src/*` (including `src/main.rs` & braced imports).
-//! 2. `unsafe` strictly quarantined to `agyrs-win32/src/win32/`.
+//! 2. `unsafe` strictly quarantined to `agyrs-win32/src/win32/`, and console switching (`FreeConsole`/`AttachConsole`) quarantined to `console_break.rs`.
 //! 3. Zero `#[allow(clippy::...)]` bypasses in production modules.
 //! 4. Strict Tier 1–6 module facades (no `pub`/`pub(...) mod` submodules and no cross-module deep imports).
 //! 5. Production file size ratchet keeping every production `.rs` file within a single-read window.
@@ -443,13 +443,27 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
     );
 }
 
-/// Walk Rust token trees so comments, strings and words in error hints cannot look like unsafe code.
-fn has_unsafe_token(tokens: proc_macro2::TokenStream) -> bool {
-    tokens.into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Ident(ident) => ident == "unsafe",
-        proc_macro2::TokenTree::Group(group) => has_unsafe_token(group.stream()),
-        _ => false,
-    })
+#[derive(Default)]
+struct ForbiddenTokens {
+    has_unsafe: bool,
+    has_console_switch: bool,
+}
+
+/// Walk Rust token trees so comments, strings and words in error hints cannot trigger false positives.
+fn scan_forbidden_tokens(tokens: proc_macro2::TokenStream, out: &mut ForbiddenTokens) {
+    for token in tokens {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => {
+                if ident == "unsafe" {
+                    out.has_unsafe = true;
+                } else if ident == "FreeConsole" || ident == "AttachConsole" {
+                    out.has_console_switch = true;
+                }
+            }
+            proc_macro2::TokenTree::Group(group) => scan_forbidden_tokens(group.stream(), out),
+            _ => {}
+        }
+    }
 }
 
 const CODE_ENGINE_CRATES: &[&str] = &[
@@ -559,7 +573,8 @@ fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates");
-    let allowed = crates.join("agyrs-win32/src/win32");
+    let allowed = crates.join("agyrs-win32").join("src").join("win32");
+    let allowed_console = allowed.join("console_break.rs");
     let mut violations = Vec::new();
     let mut checked_manifests = BTreeSet::new();
     for entry in fs::read_dir(crates)
@@ -574,12 +589,22 @@ fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
         collect_rs_files(&dir, &mut files);
         for path in files {
             let source = fs::read_to_string(&path).expect("read Rust source");
-            if !path.starts_with(&allowed) {
+            let check_unsafe = !path.starts_with(&allowed);
+            let check_console = path != allowed_console;
+            if check_unsafe || check_console {
                 let tokens = source
                     .parse()
                     .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                if has_unsafe_token(tokens) {
+                let mut found = ForbiddenTokens::default();
+                scan_forbidden_tokens(tokens, &mut found);
+                if check_unsafe && found.has_unsafe {
                     violations.push(format!("unsafe outside Win32 FFI: {}", path.display()));
+                }
+                if check_console && found.has_console_switch {
+                    violations.push(format!(
+                        "forbidden console switch outside console_break.rs: {}",
+                        path.display()
+                    ));
                 }
             }
             if path.starts_with(dir.join("src"))

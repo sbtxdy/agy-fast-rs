@@ -9,7 +9,7 @@ Windows 终端与系统诊断引擎库（由 Windows 统一入口调用，并保
 
 ## 入口与依赖
 - 入口：`src/lib.rs`（各分层门面模块）与 `src/main.rs`（独立 `agyrs-shell` 入口）；内部档案见 [`docs/REPO_MAP.md`](docs/REPO_MAP.md)、[`docs/CONTRACT.md`](docs/CONTRACT.md)、[`docs/DESIGN_NOTES.md`](docs/DESIGN_NOTES.md)。
-- Workspace 正向依赖：Windows 上仅依赖 `agyrs-win32`。
+- Workspace 正向依赖：Windows 上依赖 `agyrs-core` 与 `agyrs-win32`。
 
 ## 规格与校验
 - 基准规格：[`specs/shell/`](../../specs/shell/) 下 6 份子域规格

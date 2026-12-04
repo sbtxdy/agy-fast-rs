@@ -397,7 +397,8 @@ pub fn spawn_audit_append(path: Option<PathBuf>, record: AuditRecord) {
 
 /// Append one [`AuditRecord`] to a specific JSONL file path, serialized per path and protected by
 /// the cross-process Windows named-pipe mutex with 5 MiB rotation.
-pub async fn append_audit_to(path: &Path, record: AuditRecord) -> io::Result<()> {
+#[cfg(test)]
+async fn append_audit_to(path: &Path, record: AuditRecord) -> io::Result<()> {
     enqueue_audit_write(path, record, AUDIT_MAX_BYTES, false)?
         .await
         .map_err(|err| io::Error::other(err.to_string()))?

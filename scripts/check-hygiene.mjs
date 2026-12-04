@@ -762,15 +762,21 @@ function checkCratesAndRustHygiene(members) {
         }
       }
 
-      // Multi-line / multi-argument #[allow(..., clippy::...)] check on stripped production code
+      // Production #[allow(...)] check on stripped production code
+      // (only #![allow(unsafe_code)] in crates/agyrs-win32/src/win32/mod.rs is allowed).
       const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
-      for (const am of prodCodeJoined.matchAll(/#!?\[allow\([^)]*\bclippy::[a-zA-Z0-9_]+/g)) {
+      for (const am of prodCodeJoined.matchAll(/#(!?)\[allow\(([^)]*)\)\]/g)) {
+        const isInner = am[1] === "!";
+        const args = am[2].trim();
+        if (rel === "crates/agyrs-win32/src/win32/mod.rs" && isInner && args === "unsafe_code") {
+          continue;
+        }
         const entryIdx = prodCodeJoined.slice(0, am.index).split("\n").length - 1;
         const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: am[0] };
         addError(
-          "CLIPPY_ALLOW",
+          "PROD_ALLOW",
           `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
-          "Remove #[allow(clippy::...)] and fix the underlying clippy finding cleanly."
+          "Remove #[allow(...)] in production code and fix the underlying lint/warning cleanly."
         );
       }
 
@@ -1294,12 +1300,59 @@ function checkDocDriftAndOrphans(members) {
   }
 }
 
+function checkUtf8NoBomAndLf() {
+  const targetExts = new Set([
+    ".rs",
+    ".md",
+    ".mjs",
+    ".js",
+    ".ts",
+    ".toml",
+    ".yml",
+    ".yaml",
+    ".json",
+    ".sh",
+    ".py",
+  ]);
+  const isTarget = (_, name) => targetExts.has(path.extname(name).toLowerCase());
+  const candidateFiles = [];
+
+  for (const ent of fs.readdirSync(ROOT, { withFileTypes: true })) {
+    if (ent.isFile() && isTarget(path.join(ROOT, ent.name), ent.name)) {
+      candidateFiles.push(path.join(ROOT, ent.name));
+    }
+  }
+  for (const dirName of ["crates", "scripts", "specs", "docs", "plugin", "skills", "tests", ".github"]) {
+    candidateFiles.push(...walkFiles(path.join(ROOT, dirName), isTarget));
+  }
+
+  for (const file of candidateFiles) {
+    const rel = toPosix(file);
+    const buf = fs.readFileSync(file);
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      addError(
+        "UTF8_BOM",
+        rel,
+        "Save this file as UTF-8 without BOM."
+      );
+    }
+    if (buf.includes(Buffer.from("\r\n"))) {
+      addError(
+        "CRLF_EOL",
+        rel,
+        "Convert line endings from CRLF to LF."
+      );
+    }
+  }
+}
+
 const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
 const members = parseWorkspaceMembers(rootCargo);
 checkDocsAndManifests(members);
 checkMarkdownLinksAndSpecs(members);
 checkCratesAndRustHygiene(members);
 checkCrossPlatformScripts();
+checkUtf8NoBomAndLf();
 checkReachableExitsAndProvenance();
 checkDocDriftAndOrphans(members);
 checkStaleExemptions();

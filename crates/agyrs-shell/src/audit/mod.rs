@@ -7,7 +7,6 @@ mod storage;
 pub use query::{AuditFilter, is_failure_record, parse_iso_bound, query_audit};
 pub use redaction::{redact_command, redact_text};
 pub use storage::{
-    AUDIT_RECORD_MAX_BYTES, AuditDirCheck, AuditRecord, append_audit_to, audit_dir, audit_dir_from,
-    audit_file_path, check_audit_directory_writable, flush_audit, prev_file_path_for,
-    spawn_audit_append,
+    AUDIT_RECORD_MAX_BYTES, AuditDirCheck, AuditRecord, audit_dir, audit_dir_from, audit_file_path,
+    check_audit_directory_writable, flush_audit, prev_file_path_for, spawn_audit_append,
 };
