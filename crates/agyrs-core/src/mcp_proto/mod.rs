@@ -12,7 +12,7 @@ mod inbound;
 pub use dispatch::{META_PROTOCOL_VERSION_KEY, META_SERVER_INFO_KEY};
 #[cfg(test)]
 use framing::{BoundedLine, read_bounded_line};
-use framing::{ReadFrame, WireFormat, read_frame};
+pub use framing::{ReadFrame, WireFormat, read_frame};
 use inbound::Requests;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -53,7 +53,7 @@ pub const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
 pub const JSONRPC_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// Hard upper bound for a single incoming JSON-RPC frame (NDJSON line or `Content-Length` payload; 16 MiB, aligned with CLI stdin).
-const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Hashable key for JSON-RPC 2.0 request IDs distinguishing strings from integers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -186,6 +186,10 @@ pub trait McpHandler: Send + Sync + 'static {
     }
     fn is_public_resource(&self, uri: &str) -> bool {
         uri.starts_with("skill://")
+    }
+    /// Internal supervisor-only drain probe (active only when running as a hot-reload worker).
+    fn drain_status(&self) -> Option<Value> {
+        None
     }
     fn list_tools(&self) -> Vec<Value>;
     fn list_tools_raw_json(&self) -> Option<&str> {

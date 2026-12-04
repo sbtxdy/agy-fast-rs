@@ -1,0 +1,484 @@
+//! JSON-RPC framing, bootstrap snapshot, ID remapping, and queue pruning for the supervisor proxy.
+
+use super::worker::{WorkerIo, WorkerSpawner};
+use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, RequestIdKey, WireFormat, read_frame};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
+use tokio::time::Duration;
+
+const SWAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct SwappedWorker {
+    pub worker: WorkerIo,
+    pub tools_digest: Option<[u8; 32]>,
+}
+
+pub async fn handshake_and_probe_worker(
+    spawner: Arc<dyn WorkerSpawner>,
+    init: Option<BootstrapInit>,
+    initialized_sent: bool,
+) -> Result<SwappedWorker, String> {
+    let mut worker = spawner
+        .spawn_worker()
+        .await
+        .map_err(|e| format!("failed to spawn replacement worker: {e}"))?;
+
+    let probe_res = tokio::time::timeout(SWAP_HANDSHAKE_TIMEOUT, async {
+        match init {
+            None => {
+                let ping_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": "__agyrs_sup_ping",
+                    "method": "ping",
+                    "params": {},
+                });
+                write_framed(&mut worker.stdin, WireFormat::Ndjson, ping_req.to_string())
+                    .await
+                    .map_err(|e| format!("worker ping write failed: {e}"))?;
+                let _ = read_worker_rpc_reply(&mut worker.stdout, "__agyrs_sup_ping").await?;
+                Ok(None)
+            }
+            Some(init) => {
+                let method = match init.era {
+                    ProtocolEra::Legacy2025 => "initialize",
+                    ProtocolEra::Modern2026 => "server/discover",
+                };
+                let mut init_obj = json!({
+                    "jsonrpc": "2.0",
+                    "id": "__agyrs_sup_init",
+                    "method": method,
+                });
+                if let Some(params) = init.params
+                    && let Some(map) = init_obj.as_object_mut()
+                {
+                    map.insert("params".to_string(), params);
+                }
+                write_framed(&mut worker.stdin, WireFormat::Ndjson, init_obj.to_string())
+                    .await
+                    .map_err(|e| format!("worker {method} write failed: {e}"))?;
+                let _ = read_worker_rpc_reply(&mut worker.stdout, "__agyrs_sup_init").await?;
+
+                if init.era == ProtocolEra::Legacy2025 && initialized_sent {
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/initialized",
+                    });
+                    write_framed(&mut worker.stdin, WireFormat::Ndjson, notif.to_string())
+                        .await
+                        .map_err(|e| format!("worker initialized notification failed: {e}"))?;
+                }
+
+                let tools_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": "__agyrs_sup_tools",
+                    "method": "tools/list",
+                    "params": {},
+                });
+                write_framed(&mut worker.stdin, WireFormat::Ndjson, tools_req.to_string())
+                    .await
+                    .map_err(|e| format!("worker tools/list write failed: {e}"))?;
+                let tools_res =
+                    read_worker_rpc_reply(&mut worker.stdout, "__agyrs_sup_tools").await?;
+                Ok(compute_tools_digest(tools_res.get("tools")))
+            }
+        }
+    })
+    .await;
+
+    match probe_res {
+        Ok(Ok(tools_digest)) => Ok(SwappedWorker {
+            worker,
+            tools_digest,
+        }),
+        Ok(Err(err)) => {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), (worker.shutdown)(worker.stdin)).await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), (worker.shutdown)(worker.stdin)).await;
+            Err("replacement worker handshake timed out after 5s".to_string())
+        }
+    }
+}
+
+async fn read_worker_rpc_reply<R: AsyncBufRead + Unpin>(
+    stdout: &mut R,
+    expected_id: &str,
+) -> Result<Value, String> {
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        match read_frame(stdout, &mut buf, MAX_MCP_FRAME_BYTES)
+            .await
+            .map_err(|e| format!("worker stdout read error: {e}"))?
+        {
+            ReadFrame::Eof => return Err("replacement worker exited during handshake".to_string()),
+            ReadFrame::Invalid(_, err) => {
+                return Err(format!(
+                    "invalid frame from replacement worker: {}",
+                    err.message
+                ));
+            }
+            ReadFrame::Message(_) => {
+                if buf.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let val: Value = serde_json::from_slice(&buf)
+                    .map_err(|e| format!("invalid JSON from replacement worker: {e}"))?;
+                let Some(obj) = val.as_object() else {
+                    continue;
+                };
+                if obj.get("id").and_then(Value::as_str) != Some(expected_id) {
+                    continue;
+                }
+                if let Some(err) = obj.get("error") {
+                    return Err(format!("replacement worker handshake error: {err}"));
+                }
+                return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolEra {
+    Legacy2025,
+    Modern2026,
+}
+
+#[derive(Debug, Clone)]
+pub struct BootstrapInit {
+    pub era: ProtocolEra,
+    pub params: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BootstrapState {
+    pub init_request: Option<BootstrapInit>,
+    pub initialized_sent: bool,
+    pub tools_digest: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedHostFrame {
+    pub raw_json: String,
+    pub req_keys: Vec<RequestIdKey>,
+    pub init_keys: Vec<RequestIdKey>,
+    pub tools_list_keys: Vec<RequestIdKey>,
+}
+
+#[derive(Debug)]
+pub struct HostDispatchPlan {
+    pub immediate_to_active: Vec<String>,
+    pub cancellations: Vec<(Option<RequestIdKey>, String)>,
+    pub forward_or_queue: Option<QueuedHostFrame>,
+}
+
+pub fn compute_tools_digest(tools: Option<&Value>) -> Option<[u8; 32]> {
+    let arr = tools?.as_array()?;
+    let canonical = serde_json::to_vec(arr).ok()?;
+    let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha256);
+    hasher.update(&canonical);
+    let oid = hasher.try_finalize().ok()?;
+    let mut out = [0u8; 32];
+    let slice = oid.as_bytes();
+    if slice.len() == 32 {
+        out.copy_from_slice(slice);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn jsonrpc_error_frame(id: &Value, code: i64, message: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+    .to_string()
+}
+
+pub fn request_id_to_value(key: &RequestIdKey) -> Value {
+    match key {
+        RequestIdKey::String(s) => Value::String(s.clone()),
+        RequestIdKey::Signed(n) => json!(n),
+        RequestIdKey::Unsigned(u) => json!(u),
+        RequestIdKey::Raw(raw) => serde_json::from_str(raw).unwrap_or_else(|_| json!(raw)),
+    }
+}
+
+pub async fn write_framed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    format: WireFormat,
+    json: String,
+) -> std::io::Result<()> {
+    let encoded = format.encode(json);
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await
+}
+
+pub fn inspect_host_frame(
+    raw_bytes: &[u8],
+    is_first: bool,
+    bootstrap: &mut BootstrapState,
+    outbound_worker_reqs: &mut HashMap<String, (u64, Value)>,
+    active_gen: u64,
+) -> Option<HostDispatchPlan> {
+    let clean = if is_first {
+        raw_bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw_bytes)
+    } else {
+        raw_bytes
+    };
+    if clean.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+
+    let raw_str = String::from_utf8_lossy(clean).trim().to_string();
+    let Ok(parsed) = serde_json::from_slice::<Value>(clean) else {
+        return Some(HostDispatchPlan {
+            immediate_to_active: Vec::new(),
+            cancellations: Vec::new(),
+            forward_or_queue: Some(QueuedHostFrame {
+                raw_json: raw_str,
+                req_keys: Vec::new(),
+                init_keys: Vec::new(),
+                tools_list_keys: Vec::new(),
+            }),
+        });
+    };
+
+    let mut plan = HostDispatchPlan {
+        immediate_to_active: Vec::new(),
+        cancellations: Vec::new(),
+        forward_or_queue: None,
+    };
+
+    match parsed {
+        Value::Array(items) => {
+            if items.is_empty() {
+                plan.forward_or_queue = Some(QueuedHostFrame {
+                    raw_json: raw_str,
+                    req_keys: Vec::new(),
+                    init_keys: Vec::new(),
+                    tools_list_keys: Vec::new(),
+                });
+                return Some(plan);
+            }
+            let mut queue_items = Vec::with_capacity(items.len());
+            let mut req_keys = Vec::new();
+            let mut init_keys = Vec::new();
+            let mut tools_list_keys = Vec::new();
+            let mut rewrote = false;
+
+            for item in items {
+                match classify_host_item(
+                    item,
+                    bootstrap,
+                    outbound_worker_reqs,
+                    active_gen,
+                    &mut req_keys,
+                    &mut init_keys,
+                    &mut tools_list_keys,
+                ) {
+                    HostItemAction::ImmediateWorker(val) => {
+                        rewrote = true;
+                        plan.immediate_to_active.push(val.to_string());
+                    }
+                    HostItemAction::Cancel(cancel_key, val) => {
+                        plan.cancellations.push((cancel_key, val.to_string()));
+                        rewrote = true;
+                    }
+                    HostItemAction::DropStale => {
+                        rewrote = true;
+                    }
+                    HostItemAction::Queue(val) => queue_items.push(val),
+                }
+            }
+            if !queue_items.is_empty() {
+                let raw_json = if rewrote {
+                    Value::Array(queue_items).to_string()
+                } else {
+                    raw_str
+                };
+                plan.forward_or_queue = Some(QueuedHostFrame {
+                    raw_json,
+                    req_keys,
+                    init_keys,
+                    tools_list_keys,
+                });
+            }
+        }
+        single => {
+            let mut req_keys = Vec::new();
+            let mut init_keys = Vec::new();
+            let mut tools_list_keys = Vec::new();
+            match classify_host_item(
+                single,
+                bootstrap,
+                outbound_worker_reqs,
+                active_gen,
+                &mut req_keys,
+                &mut init_keys,
+                &mut tools_list_keys,
+            ) {
+                HostItemAction::ImmediateWorker(val) => {
+                    plan.immediate_to_active.push(val.to_string());
+                }
+                HostItemAction::Cancel(cancel_key, val) => {
+                    plan.cancellations.push((cancel_key, val.to_string()));
+                }
+                HostItemAction::DropStale => {}
+                HostItemAction::Queue(_) => {
+                    plan.forward_or_queue = Some(QueuedHostFrame {
+                        raw_json: raw_str,
+                        req_keys,
+                        init_keys,
+                        tools_list_keys,
+                    });
+                }
+            }
+        }
+    }
+
+    Some(plan)
+}
+
+enum HostItemAction {
+    ImmediateWorker(Value),
+    Cancel(Option<RequestIdKey>, Value),
+    DropStale,
+    Queue(Value),
+}
+
+fn classify_host_item(
+    mut val: Value,
+    bootstrap: &mut BootstrapState,
+    outbound_worker_reqs: &mut HashMap<String, (u64, Value)>,
+    active_gen: u64,
+    req_keys: &mut Vec<RequestIdKey>,
+    init_keys: &mut Vec<RequestIdKey>,
+    tools_list_keys: &mut Vec<RequestIdKey>,
+) -> HostItemAction {
+    let Some(obj) = val.as_object_mut() else {
+        return HostItemAction::Queue(val);
+    };
+
+    if !obj.contains_key("method")
+        && (obj.contains_key("result") || obj.contains_key("error"))
+        && let Some(remapped_id) = obj.get("id").and_then(Value::as_str).map(str::to_owned)
+    {
+        if let Some((req_gen, orig_id)) = outbound_worker_reqs.remove(&remapped_id) {
+            if req_gen == active_gen {
+                obj.insert("id".to_string(), orig_id);
+                return HostItemAction::ImmediateWorker(val);
+            }
+            return HostItemAction::DropStale;
+        }
+        if remapped_id.starts_with("__agyrs_w") {
+            return HostItemAction::DropStale;
+        }
+    }
+
+    let Some(method) = obj.get("method").and_then(Value::as_str).map(str::to_owned) else {
+        return HostItemAction::Queue(val);
+    };
+
+    if let Some(id_val) = obj.get("id") {
+        if let Some(key) = RequestIdKey::from_value(id_val) {
+            match method.as_str() {
+                "initialize" => {
+                    bootstrap.init_request = Some(BootstrapInit {
+                        era: ProtocolEra::Legacy2025,
+                        params: obj.get("params").cloned(),
+                    });
+                    bootstrap.initialized_sent = false;
+                    init_keys.push(key.clone());
+                }
+                "server/discover" => {
+                    bootstrap.init_request = Some(BootstrapInit {
+                        era: ProtocolEra::Modern2026,
+                        params: obj.get("params").cloned(),
+                    });
+                    init_keys.push(key.clone());
+                }
+                "tools/list" => {
+                    tools_list_keys.push(key.clone());
+                }
+                _ => {}
+            }
+            req_keys.push(key);
+        }
+        return HostItemAction::Queue(val);
+    }
+
+    match method.as_str() {
+        "notifications/initialized" => {
+            bootstrap.initialized_sent = true;
+            HostItemAction::Queue(val)
+        }
+        "notifications/cancelled" => {
+            let cancel_key = obj
+                .get("params")
+                .and_then(|p| p.get("requestId"))
+                .and_then(RequestIdKey::from_value);
+            HostItemAction::Cancel(cancel_key, val)
+        }
+        _ => HostItemAction::Queue(val),
+    }
+}
+
+/// Attempts to prune a queued request matching `target` before it is forwarded to a new worker.
+/// Returns `true` if a queued request was matched and removed (so no `notifications/cancelled`
+/// needs to reach the active worker).
+pub fn prune_queued_request(queue: &mut VecDeque<QueuedHostFrame>, target: &RequestIdKey) -> bool {
+    let mut removed = false;
+    let mut idx = 0usize;
+    while idx < queue.len() {
+        if !queue[idx].req_keys.contains(target) {
+            idx += 1;
+            continue;
+        }
+        removed = true;
+        let frame = &mut queue[idx];
+        frame.req_keys.retain(|k| k != target);
+        frame.init_keys.retain(|k| k != target);
+        frame.tools_list_keys.retain(|k| k != target);
+
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&frame.raw_json) {
+            let kept: Vec<Value> = items
+                .into_iter()
+                .filter(|item| {
+                    item.get("id").and_then(RequestIdKey::from_value).as_ref() != Some(target)
+                })
+                .collect();
+            if kept.is_empty() {
+                queue.remove(idx);
+                continue;
+            }
+            frame.raw_json = Value::Array(kept).to_string();
+            idx += 1;
+        } else {
+            queue.remove(idx);
+        }
+    }
+    removed
+}
+
+pub fn ensure_list_changed_capability(obj: &mut Map<String, Value>) -> bool {
+    let Some(result) = obj.get_mut("result").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let caps = result
+        .entry("capabilities".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(caps_obj) = caps.as_object_mut() {
+        caps_obj.insert("tools".to_string(), json!({ "listChanged": true }));
+        return true;
+    }
+    false
+}

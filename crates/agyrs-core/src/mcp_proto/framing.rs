@@ -5,13 +5,13 @@ use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WireFormat {
+pub enum WireFormat {
     Ndjson,
     ContentLength,
 }
 
 impl WireFormat {
-    pub(super) fn encode(self, mut json: String) -> String {
+    pub fn encode(self, mut json: String) -> String {
         match self {
             Self::Ndjson => {
                 json.push('\n');
@@ -27,7 +27,7 @@ impl WireFormat {
     }
 }
 
-pub(super) enum ReadFrame {
+pub enum ReadFrame {
     Eof,
     Message(WireFormat),
     Invalid(WireFormat, RpcError),
@@ -40,7 +40,7 @@ fn too_large(format: WireFormat) -> ReadFrame {
     )
 }
 
-pub(super) async fn read_frame<R: AsyncBufRead + Unpin>(
+pub async fn read_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max: usize,

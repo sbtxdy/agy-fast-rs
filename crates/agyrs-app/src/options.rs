@@ -12,6 +12,8 @@ pub struct Options {
     pub eager: Option<String>,
     pub read_only: bool,
     pub ipc: bool,
+    pub hot_reload: bool,
+    pub hot_reload_worker: bool,
     pub workspace: Option<PathBuf>,
     pub explicit_workspace: bool,
     pub read_only_dirs: Vec<PathBuf>,
@@ -24,6 +26,7 @@ impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
         let mut options = Self {
             ipc: env_flag_enabled(ENV_SESSION_IPC),
+            hot_reload: env_flag_enabled("AGYRS_HOT_RELOAD"),
             workspace: std::env::var_os("AGYRS_WORKSPACE")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
@@ -77,6 +80,10 @@ impl Options {
                 "--eager-tools" => options.eager = Some(take()?),
                 "--read-only" if inline.is_none() => options.read_only = true,
                 "--ipc" if server && inline.is_none() => options.ipc = true,
+                "--hot-reload" if server && inline.is_none() => options.hot_reload = true,
+                "--hot-reload-worker" if server && inline.is_none() => {
+                    options.hot_reload_worker = true;
+                }
                 "--workspace" if server => {
                     options.workspace = Some(PathBuf::from(take()?));
                     options.explicit_workspace = true;
@@ -103,6 +110,9 @@ impl Options {
                 }
                 _ => options.args.push(arg),
             }
+        }
+        if options.hot_reload_worker {
+            options.hot_reload = false;
         }
         Ok(options)
     }
@@ -179,6 +189,28 @@ mod tests {
         assert_eq!(
             apply.args,
             ["--verify", "--profile", "--json-file", "--help"]
+        );
+
+        let sup = parse(&["mcp", "--ipc", "--hot-reload"]);
+        assert!(sup.ipc);
+        assert!(sup.hot_reload);
+        assert!(!sup.hot_reload_worker);
+
+        let worker = parse(&["mcp", "--hot-reload", "--hot-reload-worker"]);
+        assert!(worker.hot_reload_worker);
+        assert!(!worker.hot_reload);
+
+        let reload = parse(&[
+            "reload",
+            "--plugin-dir",
+            r"C:\plugins\agyrs",
+            "--force",
+            "--json",
+        ]);
+        assert_eq!(reload.command.as_deref(), Some("reload"));
+        assert_eq!(
+            reload.args,
+            ["--plugin-dir", r"C:\plugins\agyrs", "--force", "--json"]
         );
     }
 }

@@ -4,7 +4,7 @@
 
 ## 1. 代码引擎（Code Engine）
 
-- **进程与缓存边界**：CLI 一次性执行保持 `workspace_engine = None`，严禁悄悄拉起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 按需短连宿主）；所有目录表、Trigram 与 AST 缓存仅驻留内存，绝不往用户仓库写入 `.agyrs` 等隐藏缓存；`agyrs-core` 零 Tree-sitter 依赖，禁放工具名、Schema 或示例。
+- **进程与缓存边界**：CLI 一次性执行保持 `workspace_engine = None`，严禁悄悄拉起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 按需短连宿主）；运行态热切换仅在显式 `agyrs mcp --hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作为薄 stdio 代理运行，通过 Named Pipe 控制面或空闲轻 `stat` 检测新二进制并蓝绿交接子 worker，不持 `<plugin_dir>` 目录级监听句柄；所有目录表、Trigram 与 AST 缓存仅驻留内存，绝不往用户仓库写入 `.agyrs` 等隐藏缓存；`agyrs-core` 零 Tree-sitter 依赖，禁放工具名、Schema 或示例。
 - **插件资源**：代码引擎技能由插件目录分发，快照由 SessionStart 或 CLI 提供。Windows Shell 的 MCP 日志资源可按句柄读取。
 - **`batch_search`**：`-w`（`wordBoundary`）对文本和正则均保持 ASCII 词字符集 `[A-Za-z0-9_$]`，不发明跨符号边界；`type: "git"` 严格只读；目录扫盘跳过 `>8 MiB` 文件（`DIR_SEARCH_MAX_FILE_BYTES`）且单文件命中封顶 `100` 条（`DIR_PER_FILE_CAP`）；未命中内存索引激活条件（非目录、`includeIgnored`、穿透隐藏目录或非常规编码）时透明降级为并行/融合扫盘并保持输出契约一致；AST 能力仅经 `Arc<dyn agyrs_core::AstAnalyzer>`。
 - **`quick_outline`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 列表参数（由 `dep_graph` 负责）；不做整文件全文倾倒；不把 `method` 并入 `fn|func|function|def` 同义词（0 匹配时列出 `available kinds: ...`）；大纲保留 names / standard / signatures 三种显示模式，行范围和符号体由 `read_slices` 读取；仅 `agyrs-mcp`（及 `dev-dependencies`）可直接依赖 `agyrs-outline`。
@@ -21,5 +21,5 @@
 
 ## 3. 插件同步与分发（`plugin` / `scripts`）
 
-- **锁安全热替换**：Windows 同步通过同目录改名旧 `.exe` 实现安全替换，绝不暴力强杀正在服务的宿主或其他会话进程。
+- **锁安全热替换**：Windows 同步通过同目录改名旧 `.exe` 实现安全替换，绝不暴力强杀正在服务的宿主或其他会话进程；启用 `--hot-reload` 后，存在未完成前台调用或运行中 `job_start`/evicted 后代作业时延迟切换直到空闲再无损交接，不静默截断正在运行的子进程树。
 - **配置隔离与可移植渲染**：允许在 SessionStart 之外使用轻量、失败放行的 PostToolUse 缓存失效钩子；不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`（未修改默认规则自动升级）；模板一律使用 `__AGYRS_BIN__` / `__AGYRS_BIN_CMD__` 占位符，渲染 JSON 必须 UTF-8 无 BOM，Unix 打包须保留二进制与 `scripts/install-plugin.sh` 可执行权限。

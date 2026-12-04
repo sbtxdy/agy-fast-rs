@@ -18,6 +18,7 @@ param(
     [switch]$SkipRules,
     [switch]$ForceTemplates,
     [switch]$ForceRules,
+    [switch]$NoReload,
     [switch]$DryRun,
     [switch]$Verify
 )
@@ -590,9 +591,11 @@ function Render-McpConfigJson {
     }
     $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $SkipShell
     $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
+    $existingHotEnv = Get-ConfigField (Get-ConfigField $unified env) AGYRS_HOT_RELOAD
+    $existingHotOptOut = ($null -ne $existingHotEnv) -and (([string]$existingHotEnv).Trim().ToLowerInvariant() -in @("0", "false", "no", "off"))
     if ($Existing -and $unified -and -not $legacy -and -not $ReplaceTemplates -and -not $override) {
-        # Upgrade only an exact former default allowlist. Preserve custom filters and all other fields.
-        $argv = @(Get-ConfigField $unified args)
+        # Upgrade only an exact former default allowlist and insert --hot-reload. Preserve custom filters and all other fields.
+        $argv = @((Get-ConfigField $unified args) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
         $index = [Array]::IndexOf($argv, "--tools")
         $updatedSelection = $false
         if ($index -ge 0 -and $index + 1 -lt $argv.Count) {
@@ -601,7 +604,7 @@ function Render-McpConfigJson {
             $value = $argv[$index + 1]
             if ($value -ceq $oldCode -or $value -ceq ($oldCode + $oldShell)) {
                 $argv[$index + 1] = $value.Replace($oldCode, "$oldCode,read_slices,checkpoint")
-                $unified.args = $argv
+                $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
                 $updatedSelection = $true
             }
         }
@@ -622,7 +625,19 @@ function Render-McpConfigJson {
             }
             $value = if ($kept.Count) { $kept -join "," } else { "none" }
             $argv[$i] = if ($inline) { "$flag=$value" } else { $value }
-            $unified.args = $argv
+            $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
+            $updatedSelection = $true
+        }
+        if (-not $existingHotOptOut -and ($argv -cnotcontains "--hot-reload") -and ($argv -cnotcontains "--hot-reload-worker")) {
+            $ipcIndex = [Array]::IndexOf($argv, "--ipc")
+            if ($ipcIndex -ge 0) {
+                $prefix = if ($ipcIndex -gt 0) { @($argv[0..($ipcIndex - 1)]) } else { @() }
+                $suffix = @($argv[$ipcIndex..($argv.Count - 1)])
+                $argv = @($prefix + "--hot-reload" + $suffix)
+            } else {
+                $argv = @($argv + "--hot-reload")
+            }
+            $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
             $updatedSelection = $true
         }
         $settings = Get-ConfigField $unified tools
@@ -654,7 +669,8 @@ function Render-McpConfigJson {
         $readOnlyMerged = $current.ReadOnly
         $shellChoice.OtherArgs = @()
         $sourceEntries = @($unified)
-        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy -and -not $updatedDefaults) { return $null }
+        $hasHotArg = ($current.OtherArgs -ccontains "--hot-reload") -or ($current.OtherArgs -ccontains "--hot-reload-worker")
+        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and ($existingHotOptOut -or $hasHotArg) -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy -and -not $updatedDefaults) { return $null }
     } elseif ($legacy -and -not $ReplaceTemplates) {
         $readOnlyMerged = $codeChoice.ReadOnly -or $shellChoice.ReadOnly
     }
@@ -683,7 +699,6 @@ function Render-McpConfigJson {
     $hasEnabledCode = @($enabled | Where-Object { $_ -notin $ValidShellTools }).Count -gt 0
     $profile = if ($SkipShell -or -not $hasEnabledShell) { "code" } elseif (-not $hasEnabledCode) { "shell" } else { "all" }
     $eagerValue = if ($eager.Count) { $eager -join "," } else { "none" }
-    $argsList = @("--profile", $profile, "--tools", ($enabled -join ","), "--eager-tools", $eagerValue) + $extras
 
     $envMap = [ordered]@{}
     if ($profile -ne "code") {
@@ -718,6 +733,15 @@ function Render-McpConfigJson {
     elseif ($profile -ne "code" -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
         $envMap["AGYRS_BASH"] = $DefaultGitBash
     }
+
+    $hotEnvVal = if ($envMap.Contains("AGYRS_HOT_RELOAD")) { ([string]$envMap["AGYRS_HOT_RELOAD"]).Trim().ToLowerInvariant() } else { "" }
+    $hotOptOut = $hotEnvVal -in @("0", "false", "no", "off")
+    $extrasWithoutHotReload = @($extras | Where-Object { $_ -cne "--hot-reload" })
+    $coreArgs = @("--profile", $profile, "--tools", ($enabled -join ","), "--eager-tools", $eagerValue)
+    if (-not $hotOptOut -and ($extras -cnotcontains "--hot-reload-worker")) {
+        $coreArgs += "--hot-reload"
+    }
+    $argsList = $coreArgs + $extrasWithoutHotReload
 
     $server = [ordered]@{ command = $TargetExe; args = $argsList; env = $envMap }
     foreach ($entry in $sourceEntries) {
@@ -877,7 +901,8 @@ try {
         if ($null -ne $renderedConfig) {
             $modeNote = if ($HasShell) { " (unified)" } else { " (code only)" }
             Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
-        } elseif ($null -ne $existingConfig -and -not $ForceTemplates) {
+        }
+        if ($null -ne $existingConfig -and -not $ForceTemplates) {
             $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
             if ($upgradeHints.Count -gt 0) {
                 Write-Host "[DryRun] NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Pass -ForceTemplates or update mcp_config.json manually to enable." -ForegroundColor Yellow
@@ -995,7 +1020,8 @@ try {
             if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
         }
         if (Test-Path -LiteralPath $savedConfig) { Remove-Item -LiteralPath $savedConfig -Force }
-    } elseif ($null -ne $existingConfig -and -not $ForceTemplates) {
+    }
+    if ($null -ne $existingConfig -and -not $ForceTemplates) {
         $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
         if ($upgradeHints.Count -gt 0) {
             Write-Host "NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Pass -ForceTemplates or update mcp_config.json manually to enable." -ForegroundColor Yellow
@@ -1152,6 +1178,37 @@ try {
     $manifestJson = ($installManifestObj | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
     Write-Utf8NoBom -Path $TargetInstallManifest -Content $manifestJson
     Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
+
+    if (-not $NoReload) {
+        $newExeSha = $binariesMap.agyrs.sha256
+        $reloadRaw = (& $TargetExe reload --plugin-dir $PluginDir --expected-sha256 $newExeSha --json) -join ""
+        $reloadCode = $LASTEXITCODE
+        $reloadJson = $null
+        if ($reloadRaw) {
+            try { $reloadJson = $reloadRaw | ConvertFrom-Json } catch {}
+        }
+        if ($reloadJson) {
+            switch ([string]$reloadJson.status) {
+                "none" {
+                    Write-Host "    No active --hot-reload supervisor detected (changes take effect on next session)." -ForegroundColor DarkGray
+                }
+                "reloaded" {
+                    Write-Host "==> Hot-reloaded $($reloadJson.matched) active MCP session(s)" -ForegroundColor Green
+                }
+                "deferred" {
+                    Write-Host "==> Hot-reload deferred for active job(s)/call(s); will swap automatically when idle." -ForegroundColor Yellow
+                }
+                "unchanged" {
+                    Write-Host "==> Active MCP worker already matches installed binary SHA-256." -ForegroundColor Cyan
+                }
+                default {
+                    Write-Warning "Hot-reload reported status='$($reloadJson.status)' (exit=$reloadCode); restart host if needed: $reloadRaw"
+                }
+            }
+        } elseif ($reloadCode -ne 0) {
+            Write-Warning "Hot-reload check exited with $reloadCode; restart host if needed."
+        }
+    }
 
     Write-Host "Plugin sync completed cleanly." -ForegroundColor Green
 } finally {

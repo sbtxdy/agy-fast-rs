@@ -137,6 +137,11 @@ pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
     None
 }
 
+/// Returns the git SHA compiled into this binary (`AGYRS_BUILD_GIT_SHA`).
+pub fn build_git_sha() -> &'static str {
+    env!("AGYRS_BUILD_GIT_SHA")
+}
+
 pub fn emit_cli_outcome_sync(outcome: CliOutcome) -> ! {
     if !outcome.stdout.is_empty() {
         let mut stdout = std::io::stdout().lock();

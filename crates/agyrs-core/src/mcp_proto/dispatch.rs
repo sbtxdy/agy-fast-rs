@@ -133,6 +133,24 @@ fn decorate_result(
     result
 }
 
+pub(super) fn handle_drain_status<H: McpHandler>(
+    handler: &H,
+    id: Value,
+    in_flight_requests: usize,
+) -> Option<String> {
+    let outcome = match handler.drain_status() {
+        Some(mut status) => {
+            if let Some(obj) = status.as_object_mut() {
+                obj.entry("in_flight_requests")
+                    .or_insert_with(|| json!(in_flight_requests));
+            }
+            Ok(status)
+        }
+        None => Err(RpcError::method_not_found("agyrs/drainStatus")),
+    };
+    Some(response(id, outcome))
+}
+
 pub(super) async fn handle_client_request<H: McpHandler>(
     peer: &PeerHandle,
     handler: &H,
@@ -165,6 +183,7 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         "server/discover" => handle_server_discover(handler, params.as_ref()),
         "ping" => check_optional_object_params(params.as_ref(), "ping")
             .map(|()| decorate_result(json!({}), era, None)),
+        "agyrs/drainStatus" => Err(RpcError::method_not_found("agyrs/drainStatus")),
         "tools/list" => {
             if let Err(err) = check_optional_object_params(params.as_ref(), "tools/list") {
                 Err(err)
