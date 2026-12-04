@@ -1,6 +1,7 @@
 //! Bounded, gitignore-aware directory expansion for `quick_outline`.
 
 use agyrs_core::AstAnalyzer;
+use agyrs_core::ignore_rules::{ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES};
 use agyrs_core::lang::is_lockfile_path;
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, is_windows_reserved_device_path,
@@ -212,6 +213,7 @@ fn walk_supported_dir_with_candidate_cap(
         .git_global(false)
         .git_exclude(in_git_repo)
         .parents(in_git_repo)
+        .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
         .require_git(false)
         // Single-threaded sorted pre-order DFS visits files in exact `cmp_dfs_posix` order,
         // guaranteeing deterministic candidate selection even when `max_scan_candidates` is hit.
@@ -225,7 +227,7 @@ fn walk_supported_dir_with_candidate_cap(
         let mut ancestor_ignores = Vec::new();
         let mut cur = dir_abs.parent();
         while let Some(dir) = cur {
-            for ignore_name in [".gitignore", ".ignore"] {
+            for ignore_name in STANDARD_IGNORE_FILENAMES {
                 let candidate = dir.join(ignore_name);
                 if candidate.is_file() {
                     ancestor_ignores.push(candidate);

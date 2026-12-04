@@ -492,3 +492,70 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
         typed_errs.text
     );
 }
+
+#[tokio::test]
+async fn antigravityignore_filters_search_and_glob_with_include_ignored_override() {
+    let ws = TempWorkspace::new("agyignore-search");
+    ws.write_file(".antigravityignore", "generated/\n*.min.js\n");
+    ws.write_file(
+        "src/keep.rs",
+        "pub const AGY_IGNORE_MARKER: &str = \"keep\";\n",
+    );
+    ws.write_file(
+        "generated/skip.rs",
+        "pub const AGY_IGNORE_MARKER: &str = \"skip\";\n",
+    );
+    ws.write_file("src/bundle.min.js", "const AGY_IGNORE_MARKER = 'min';\n");
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "AGY_IGNORE_MARKER" },
+                { "type": "glob", "pattern": "**/*" },
+                { "type": "text", "pattern": "AGY_IGNORE_MARKER", "includeIgnored": true }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..];
+
+    assert!(q1.contains("src/keep.rs"), "q1:\n{q1}");
+    assert!(
+        !q1.contains("generated/skip.rs"),
+        "q1 leaked generated:\n{q1}"
+    );
+    assert!(
+        !q1.contains("bundle.min.js"),
+        "q1 leaked bundle.min.js:\n{q1}"
+    );
+
+    assert!(q2.contains("src/keep.rs"), "q2:\n{q2}");
+    assert!(
+        !q2.contains("generated/skip.rs"),
+        "q2 leaked generated:\n{q2}"
+    );
+    assert!(
+        !q2.contains("bundle.min.js"),
+        "q2 leaked bundle.min.js:\n{q2}"
+    );
+
+    assert!(
+        q3.contains("generated/skip.rs"),
+        "includeIgnored should penetrate:\n{q3}"
+    );
+    assert!(
+        q3.contains("bundle.min.js"),
+        "includeIgnored should penetrate:\n{q3}"
+    );
+}

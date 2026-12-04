@@ -297,7 +297,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "quick_outline",
         "description": format!(
-            "AST outlines for files (>800L; 30 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter or symbols[] (exact Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
+            "AST outlines for files (>800L; 32 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter or symbols[] (exact Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {

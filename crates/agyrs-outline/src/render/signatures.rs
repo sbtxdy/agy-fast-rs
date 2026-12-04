@@ -26,9 +26,9 @@ fn is_single_line_signature(lang: Option<FileLang>, sym_kind: &str) -> bool {
             | FileLang::Toml
             | FileLang::Yaml,
         ) => true,
-        Some(FileLang::Vue | FileLang::Svelte) => matches!(
+        Some(FileLang::Vue | FileLang::Svelte | FileLang::Astro) => matches!(
             sym_kind,
-            "template" | "script" | "style" | "tag" | "section" | "block"
+            "frontmatter" | "template" | "script" | "style" | "tag" | "section" | "block"
         ),
         Some(FileLang::Html) => matches!(
             sym_kind,
@@ -101,6 +101,7 @@ impl LineScanState {
                     | FileLang::JavaScript
                     | FileLang::Vue
                     | FileLang::Svelte
+                    | FileLang::Astro
                     | FileLang::Html
             )
         ) {

@@ -483,6 +483,107 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Conservative UTF-8 byte overhead reserved for the JSON-RPC `tools/call` envelope
+/// (`{"jsonrpc":"2.0","id":...,"result":{"content":[{"type":"text","text":""}],"isError":false,"resultType":"complete"}}`).
+pub const MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES: usize = 192;
+
+/// Computes the exact UTF-8 byte length of `serde_json::to_string(text)` (including outer quotes)
+/// without allocating.
+pub fn json_string_encoded_len(text: &str) -> usize {
+    let mut total = 2usize; // opening and closing quotes
+    for &b in text.as_bytes() {
+        total += match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6, // \u00XX
+            _ => 1,
+        };
+    }
+    total
+}
+
+/// Returns the longest UTF-8 prefix of `text` whose JSON-encoded byte length (including quotes)
+/// is `<= max_json_bytes`.
+fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
+    if max_json_bytes <= 2 || text.is_empty() {
+        return "";
+    }
+    let mut encoded = 2usize;
+    let mut last_valid_end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_encoded = if ch.is_ascii() {
+            match ch as u8 {
+                b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            }
+        } else {
+            ch.len_utf8()
+        };
+        if encoded.saturating_add(ch_encoded) > max_json_bytes {
+            break;
+        }
+        encoded += ch_encoded;
+        last_valid_end = idx + ch.len_utf8();
+    }
+    &text[..last_valid_end]
+}
+
+/// Clamps `out.text` so the serialized MCP JSON-RPC `tools/call` response stays within
+/// `max_wire_bytes` UTF-8 bytes even when source code contains dense quotes/backslashes/newlines.
+pub fn clamp_tool_output_to_wire_bytes(mut out: ToolOutput, max_wire_bytes: usize) -> ToolOutput {
+    if max_wire_bytes == 0 {
+        out.text.clear();
+        return out;
+    }
+    let structured_overhead = out
+        .structured_content
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .map_or(0, |s| s.len().saturating_add(24));
+    let mut fixed_overhead =
+        MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES.saturating_add(structured_overhead);
+    let current_encoded = json_string_encoded_len(&out.text);
+    if current_encoded.saturating_add(fixed_overhead) <= max_wire_bytes {
+        return out;
+    }
+
+    // If structuredContent alone consumes almost the entire wire budget, drop it so `out.text`
+    // stays readable and the serialized JSON-RPC response still fits within `max_wire_bytes`.
+    if out.structured_content.is_some() && fixed_overhead.saturating_add(128) > max_wire_bytes {
+        out.structured_content = None;
+        fixed_overhead = MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
+        if current_encoded.saturating_add(fixed_overhead) <= max_wire_bytes {
+            return out;
+        }
+    }
+
+    let text_json_budget = max_wire_bytes.saturating_sub(fixed_overhead);
+    if text_json_budget <= 2 {
+        out.text.clear();
+        return out;
+    }
+
+    const WIRE_NOTICE: &str = "\n... [truncated for wire budget]";
+    let notice_extra = json_string_encoded_len(WIRE_NOTICE).saturating_sub(2);
+    if text_json_budget > notice_extra + 16 {
+        let prefix_budget = text_json_budget.saturating_sub(notice_extra);
+        let mut prefix = slice_prefix_for_json_budget(&out.text, prefix_budget);
+        if let Some(last_nl) = prefix.rfind('\n')
+            && last_nl * 10 > prefix.len() * 6
+        {
+            prefix = &prefix[..last_nl];
+        }
+        let candidate = format!("{prefix}{WIRE_NOTICE}");
+        if json_string_encoded_len(&candidate) <= text_json_budget {
+            out.text = candidate;
+            return out;
+        }
+    }
+
+    out.text = slice_prefix_for_json_budget(&out.text, text_json_budget).to_string();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +626,52 @@ mod tests {
                 "mode={mode:?} violated budget: out={out:?}"
             );
         }
+    }
+
+    #[test]
+    fn json_wire_budget_clamp_accounts_for_dense_escapes_and_utf8() {
+        let samples = [
+            "",
+            "plain ascii",
+            "\"quotes\" and \\backslashes\\\n\t\r\x00\x01\x08\x0c\x1f",
+            "中文🚀\"quoted\\line\"\n",
+        ];
+        for s in samples {
+            let exact = serde_json::to_string(s).expect("serialize").len();
+            assert_eq!(json_string_encoded_len(s), exact, "mismatch for {s:?}");
+        }
+
+        // 8,400 raw bytes of dense quotes+newlines expand past 10 KB in JSON without wire clamping.
+        let dense = "\"\\\"\n中文🚀".repeat(600);
+        assert!(dense.len() <= 9_800);
+        let clamped = clamp_tool_output_to_wire_bytes(ToolOutput::ok(dense), 9_800);
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 999999,
+            "result": {
+                "content": [{ "type": "text", "text": clamped.text }],
+                "isError": clamped.is_error,
+                "resultType": "complete",
+            }
+        })
+        .to_string();
+        assert!(
+            frame.len() <= 9_800,
+            "wire frame exceeded 9800 bytes: {}",
+            frame.len()
+        );
+        assert!(clamped.text.contains("[truncated for wire budget]"));
+
+        // Short outputs pass through untouched.
+        let short = clamp_tool_output_to_wire_bytes(ToolOutput::ok("short ok"), 9_800);
+        assert_eq!(short.text, "short ok");
+
+        // Oversized structuredContent must be dropped instead of blanking out.text and overflowing.
+        let mut with_huge_structured = ToolOutput::ok("primary error message");
+        with_huge_structured.structured_content =
+            Some(serde_json::json!({ "blob": "x".repeat(12_000) }));
+        let clamped_structured = clamp_tool_output_to_wire_bytes(with_huge_structured, 9_800);
+        assert!(clamped_structured.structured_content.is_none());
+        assert_eq!(clamped_structured.text, "primary error message");
     }
 }

@@ -109,6 +109,37 @@ fn directory_paths_expand_respect_ignores_and_deduplicate() {
 }
 
 #[test]
+fn directory_outline_respects_antigravityignore() {
+    let ws = TempWorkspace::new("dir_agyignore");
+    ws.write(".antigravityignore", "generated/\n*.pb.rs\n");
+    ws.write("src/keep.rs", "pub fn kept_symbol() {}\n");
+    ws.write("src/generated/skip.rs", "pub fn hidden_generated() {}\n");
+    ws.write("src/model.pb.rs", "pub fn hidden_proto() {}\n");
+
+    let out = block_on(run_quick_outline(
+        json!({ "paths": ["src"] }),
+        &ws.dir,
+        OutlineRuntimeConfig::default(),
+    ));
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("kept_symbol"),
+        "missing kept_symbol:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("hidden_generated"),
+        ".antigravityignore dir leaked:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("hidden_proto"),
+        ".antigravityignore glob leaked:\n{}",
+        out.text
+    );
+}
+
+#[test]
 fn directory_scan_enforces_file_cap_with_incomplete_banner() {
     let ws = TempWorkspace::new("dir_cap");
     for idx in 0..8 {

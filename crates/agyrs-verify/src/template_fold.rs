@@ -1,0 +1,340 @@
+//! Linear repetitive log template folding for noisy command failures.
+//!
+//! Normalizes volatile tokens (`<TS>`, `<UUID>`, `<HEX>`, `<DUR>`, `<NUM>`) and folds:
+//! 1. Repeating multi-line blocks (`2..=6` lines repeating `>= 3` consecutive times).
+//! 2. Repeating single-line runs (`>= 4` consecutive lines sharing the same template).
+//!
+//! Strictly preserves root-cause headers, source-path diagnostics (`file:line`), summary lines,
+//! protected tail lines, and never expands output length (anti-bloat guard).
+
+use crate::log_rules::{
+    PROTECTED_TAIL_LINES, is_error_path_line, is_root_cause_header_line, is_summary_line,
+};
+use agyrs_core::budget::slice_safe_chars;
+use regex::Regex;
+use std::sync::OnceLock;
+
+const MIN_BLOCK_PERIOD: usize = 2;
+const MAX_BLOCK_PERIOD: usize = 6;
+const MIN_BLOCK_REPS: usize = 3;
+const MIN_SINGLE_RUN: usize = 4;
+const MAX_TEMPLATE_SCAN_LINES: usize = 20_000;
+
+fn timestamp_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b",
+        )
+        .expect("valid timestamp regex")
+    })
+}
+
+fn uuid_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+            .expect("valid uuid regex")
+    })
+}
+
+fn hex_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b").expect("valid hex regex"))
+}
+
+fn duration_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m)\b").expect("valid duration regex")
+    })
+}
+
+fn number_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b\d+(?:\.\d+)*\b").expect("valid number regex"))
+}
+
+/// Canonicalizes volatile tokens in a single log line for structural similarity matching.
+pub(crate) fn normalize_log_template(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let s1 = timestamp_re().replace_all(trimmed, "<TS>");
+    let s2 = uuid_re().replace_all(&s1, "<UUID>");
+    let s3 = hex_re().replace_all(&s2, "<HEX>");
+    let s4 = duration_re().replace_all(&s3, "<DUR>");
+    number_re().replace_all(&s4, "<NUM>").into_owned()
+}
+
+fn is_protected_from_template_fold(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("... (collapsed ")
+        || trimmed.starts_with("... (folded ")
+        || trimmed.starts_with("... [truncated")
+    {
+        return true;
+    }
+    is_root_cause_header_line(trimmed) || is_error_path_line(trimmed) || is_summary_line(trimmed)
+}
+
+fn format_preview(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= 110 {
+        trimmed.to_string()
+    } else {
+        format!("{}...", slice_safe_chars(trimmed, 107))
+    }
+}
+
+fn total_chars(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.chars().count()).sum::<usize>() + lines.len().saturating_sub(1)
+}
+
+fn fold_repeating_blocks(lines: &[String], templates: &[Option<String>]) -> Vec<String> {
+    let n = lines.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+
+    while i < n {
+        let mut matched: Option<(usize, usize)> = None;
+        if templates[i].is_some() {
+            for period in MIN_BLOCK_PERIOD..=MAX_BLOCK_PERIOD {
+                if i + period * MIN_BLOCK_REPS > n {
+                    break;
+                }
+                let block_valid = (0..period).all(|off| templates[i + off].is_some());
+                if !block_valid {
+                    continue;
+                }
+                // Skip degenerate periods where every line in the block has the same template;
+                // Pass 2 handles single-line runs with a richer `last:` preview.
+                if (1..period).all(|off| templates[i + off] == templates[i]) {
+                    continue;
+                }
+                let mut reps = 1usize;
+                while i + (reps + 1) * period <= n {
+                    let same = (0..period)
+                        .all(|off| templates[i + reps * period + off] == templates[i + off]);
+                    if !same {
+                        break;
+                    }
+                    reps += 1;
+                }
+                if reps >= MIN_BLOCK_REPS {
+                    matched = Some((period, reps));
+                    break;
+                }
+            }
+        }
+
+        if let Some((period, reps)) = matched {
+            let extra_blocks = reps - 1;
+            let extra_lines = extra_blocks * period;
+            let placeholder = format!(
+                "... (folded {extra_lines} repeated lines across {extra_blocks} similar blocks)"
+            );
+            let skipped_chars = total_chars(&lines[i + period..i + reps * period]);
+            if placeholder.chars().count() < skipped_chars {
+                out.extend_from_slice(&lines[i..i + period]);
+                out.push(placeholder);
+            } else {
+                out.extend_from_slice(&lines[i..i + reps * period]);
+            }
+            i += reps * period;
+        } else {
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+
+    out
+}
+
+fn fold_repeating_single_lines(lines: &[String]) -> Vec<String> {
+    let n = lines.len();
+    let templates: Vec<Option<String>> = lines
+        .iter()
+        .map(|line| {
+            if is_protected_from_template_fold(line) {
+                None
+            } else {
+                let tpl = normalize_log_template(line);
+                (!tpl.is_empty()).then_some(tpl)
+            }
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        let Some(ref tpl) = templates[i] else {
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < n && templates[j].as_deref() == Some(tpl.as_str()) {
+            j += 1;
+        }
+        let run = j - i;
+        if run >= MIN_SINGLE_RUN {
+            let folded_count = run - 1;
+            let placeholder = format!(
+                "... (folded {folded_count} similar lines; last: {})",
+                format_preview(&lines[j - 1])
+            );
+            let skipped_chars = total_chars(&lines[i + 1..j]);
+            if placeholder.chars().count() < skipped_chars {
+                out.push(lines[i].clone());
+                out.push(placeholder);
+            } else {
+                out.extend_from_slice(&lines[i..j]);
+            }
+        } else {
+            out.extend_from_slice(&lines[i..j]);
+        }
+        i = j;
+    }
+    out
+}
+
+/// Applies two-pass linear template folding to the non-protected prefix of `lines`.
+pub(crate) fn fold_repetitive_log_templates(lines: Vec<String>) -> Vec<String> {
+    let foldable_end = lines.len().saturating_sub(PROTECTED_TAIL_LINES);
+    if foldable_end < MIN_SINGLE_RUN {
+        return lines;
+    }
+    let scan_end = foldable_end.min(MAX_TEMPLATE_SCAN_LINES);
+    let prefix = &lines[..scan_end];
+    let templates: Vec<Option<String>> = prefix
+        .iter()
+        .map(|line| {
+            if is_protected_from_template_fold(line) {
+                None
+            } else {
+                let tpl = normalize_log_template(line);
+                (!tpl.is_empty()).then_some(tpl)
+            }
+        })
+        .collect();
+
+    let after_blocks = fold_repeating_blocks(prefix, &templates);
+    let mut folded = fold_repeating_single_lines(&after_blocks);
+    folded.extend_from_slice(&lines[scan_end..]);
+    folded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compactor::{PreparedKind, prepare_compact_command_output};
+
+    #[test]
+    fn normalizes_timestamps_uuids_hex_durations_and_numbers() {
+        let a = "2026-12-04T10:15:01.120Z [req 550e8400-e29b-41d4-a716-446655440000] retry #1 in 120ms hash deadbeef01";
+        let b = "2026-12-04T10:15:09.991Z [req 11111111-2222-3333-4444-555555555555] retry #9 in 845ms hash cafebabe99";
+        assert_eq!(normalize_log_template(a), normalize_log_template(b));
+        assert!(normalize_log_template(a).contains("<TS>"));
+        assert!(normalize_log_template(a).contains("<UUID>"));
+        assert!(normalize_log_template(a).contains("<DUR>"));
+        assert!(normalize_log_template(a).contains("<HEX>"));
+        assert!(normalize_log_template(a).contains("<NUM>"));
+    }
+
+    #[test]
+    fn folds_repetitive_single_lines_and_blocks_while_preserving_errors_and_source_paths() {
+        let mut lines = Vec::new();
+        for i in 1..=8 {
+            lines.push(format!(
+                "10:00:0{i} INFO connecting to upstream worker 10.0.0.{i} took {i}2ms"
+            ));
+        }
+        // Source-path compiler diagnostics must NEVER be folded together even if structurally similar.
+        for i in 1..=6 {
+            lines.push(format!("src/module.rs:{i}0:5: mismatched types"));
+        }
+        // Repeating 2-line block (4 reps) should fold into first block + placeholder.
+        for i in 1..=4 {
+            lines.push(format!(
+                "10:01:0{i} Polling job 0xdeadbeef{i:02} status=pending"
+            ));
+            lines.push(format!("10:01:0{i} Waiting {i}00ms before next poll"));
+        }
+        lines.push("Caused by: ROOT_CAUSE_PRESERVED".to_string());
+        for i in 0..PROTECTED_TAIL_LINES {
+            lines.push(format!("tail line {i}"));
+        }
+
+        let folded = fold_repetitive_log_templates(lines);
+        let joined = folded.join("\n");
+        assert!(
+            joined.contains("... (folded 7 similar lines; last: 10:00:08 INFO"),
+            "expected single-line template fold:\n{joined}"
+        );
+        assert!(
+            joined.contains("... (folded 6 repeated lines across 3 similar blocks)"),
+            "expected multi-line block fold:\n{joined}"
+        );
+        for i in 1..=6 {
+            assert!(
+                joined.contains(&format!("src/module.rs:{i}0:5: mismatched types")),
+                "source diagnostic line {i} was wrongly folded:\n{joined}"
+            );
+        }
+        assert!(
+            joined.contains("Caused by: ROOT_CAUSE_PRESERVED"),
+            "root cause lost:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn passing_build_summary_retains_first_warning_and_count() {
+        let mut out = String::new();
+        out.push_str("   Compiling demo v0.1.0\n");
+        out.push_str("warning: unused variable: `legacy_flag`\n");
+        out.push_str(" --> src/config.rs:42:9\n");
+        out.push_str("warning: function `old_helper` is never used\n");
+        out.push_str(" --> src/config.rs:88:4\n");
+        for i in 0..25 {
+            out.push_str(&format!("test suite::case_{i} ... ok\n"));
+        }
+        out.push_str(
+            "test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+
+        let prepared = prepare_compact_command_output(&out, "", Some(0), false, None);
+        assert_eq!(prepared.kind, PreparedKind::PassSummary);
+        assert!(
+            prepared.body_text.contains("1 target: 25 passed, 0 failed"),
+            "missing cargo summary:\n{}",
+            prepared.body_text
+        );
+        assert!(
+            prepared
+                .body_text
+                .contains("Warnings (2, first): warning: unused variable: `legacy_flag` (at src/config.rs:42:9)"),
+            "missing retained first warning:\n{}",
+            prepared.body_text
+        );
+
+        // Zero-warning green build must not emit any Warning line.
+        let mut clean = String::new();
+        for i in 0..25 {
+            clean.push_str(&format!("test suite::case_{i} ... ok\n"));
+        }
+        clean.push_str("0 warnings emitted\n");
+        clean.push_str("test result: ok. 25 passed; 0 failed; 0 ignored\n");
+        let clean_prep = prepare_compact_command_output(&clean, "", Some(0), false, None);
+        assert!(
+            !clean_prep.body_text.contains("Warning (")
+                && !clean_prep.body_text.contains("Warnings ("),
+            "benign 0 warnings should not trigger warning banner:\n{}",
+            clean_prep.body_text
+        );
+    }
+}

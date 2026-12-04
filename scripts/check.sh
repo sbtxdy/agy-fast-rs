@@ -74,6 +74,11 @@ case "$LEVEL" in
     fi
     if [[ "$WITH_E2E" == "true" ]]; then
       cargo build --release
+      if [[ -x "./target/release/agyrs.exe" ]]; then
+        node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"
+      else
+        node scripts/prefix-budget.mjs --bin "./target/release/agyrs-code"
+      fi
       node tests/run-blackbox-stress.mjs
       if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGWIN* ]]; then
         node --test tests/unified-blackbox.mjs

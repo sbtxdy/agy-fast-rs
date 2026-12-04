@@ -1,6 +1,6 @@
 # 模块规格：插件打包、配置模板与本机同步（`plugin/`、`scripts/`、`skills/`）
 
-> 负责目录：`plugin/`、`scripts/sync-plugin.ps1`、`scripts/install-plugin.sh`、`scripts/verify-install.mjs`、`skills/*/SKILL.md`、`.github/workflows/{ci,release}.yml`
+> 负责目录：`plugin/`、`scripts/sync-plugin.ps1`、`scripts/install-plugin.sh`、`scripts/verify-install.mjs`、`scripts/prefix-budget.mjs`、`skills/*/SKILL.md`、`.github/workflows/{ci,release}.yml`
 
 ## 1. 解决什么问题（Problem）
 
@@ -42,6 +42,8 @@
   - 根规则与技能保留 24,000 B 上限。Windows 统一路由对接 `mcpServers.agyrs`（Antigravity 运行时按 `<plugin>_<server>` 展开为 `agyrs_agyrs`），诊断 CLI 为 `agyrs file-locks`、`agyrs port-listeners` 等；Windows `-SkipShell` 专用规则 `plugin/rules/AGENTS.windows-code.md` 同样受 24,000 B / UTF-8 无 BOM 与禁用令牌校验。默认代码/终端单域 Schema 的既有约束仍通过自动测试。
   - Windows 配置挂钩测试：`agyrs-app::registry::tests::windows_plugin_template_matches_the_public_default_surface`。
   - 挂钩测试：`agyrs-mcp::contract_tests::plugin_bundle_templates_version_and_rule_budgets_stay_aligned`
+- **Turn-0 前缀确定性与 Token 预算门禁（`scripts/prefix-budget.mjs`）**：对规则模板、全部 Skill YAML frontmatter、双次冷启 MCP `tools/list` 规范 JSON SHA-256（含零 stderr 校验）与双次冷启 `SessionStart` 静态前缀 SHA-256（含 Antigravity/Claude Code 双协议与静态先于 Git 顺序校验）建立统一预算红线，并在 `scripts/check.ps1` / `scripts/check.sh` 的 L3 E2E 中自动把关。
+  - 挂钩检查：`node scripts/prefix-budget.mjs`
 
 ## 5. 明确不做什么（Non-Goals）
 

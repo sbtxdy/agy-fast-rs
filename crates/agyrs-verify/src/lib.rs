@@ -6,6 +6,7 @@ pub mod compactor;
 pub mod log_rules;
 pub mod runner;
 pub mod source_context;
+mod template_fold;
 mod terminal_norm;
 
 pub use compactor::{

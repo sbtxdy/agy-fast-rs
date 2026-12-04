@@ -61,7 +61,7 @@ fn normalize_env_plugin_root(raw: &str) -> Option<PathBuf> {
 
 fn collect_env_plugin_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for key in ["PLUGIN_ROOT", "AGY_PLUGIN_ROOT"] {
+    for key in ["PLUGIN_ROOT", "AGY_PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"] {
         if let Ok(val) = std::env::var(key)
             && let Some(root) = normalize_env_plugin_root(&val)
         {
@@ -181,11 +181,15 @@ fn resolve_session_workspace_with(
     let safe_explicit_roots =
         collect_explicit_roots(payload, home_dir, canon_home.as_deref(), &canon_env_roots);
 
-    let valid_cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .and_then(|raw| normalize_existing_workspace_dir(raw, home_dir))
-        .and_then(|dir| validate_safe_workspace_dir(dir, canon_home.as_deref(), &canon_env_roots));
+    let valid_cwd = ["cwd", "projectDir", "project_dir"].iter().find_map(|key| {
+        payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .and_then(|raw| normalize_existing_workspace_dir(raw, home_dir))
+            .and_then(|dir| {
+                validate_safe_workspace_dir(dir, canon_home.as_deref(), &canon_env_roots)
+            })
+    });
 
     if let Some(primary) = safe_explicit_roots.first() {
         if let Some(cwd_dir) = valid_cwd {

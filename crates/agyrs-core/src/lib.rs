@@ -4,6 +4,7 @@ pub mod args;
 pub mod budget;
 pub mod encoding;
 pub mod git;
+pub mod ignore_rules;
 pub mod lang;
 pub mod lex;
 pub mod limits;

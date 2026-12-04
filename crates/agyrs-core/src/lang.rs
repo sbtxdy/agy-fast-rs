@@ -25,14 +25,16 @@ pub enum FileLang {
     Bash,
     Php,
     Ruby,
-    // 12 Lightweight / non-TS formats
+    // 14 Lightweight / non-TS formats
     Markdown,
     Vue,
     Svelte,
+    Astro,
     Sql,
     GdScript,
     Kotlin,
     Swift,
+    Dart,
     Diff,
     Csv,
     Tsv,
@@ -61,6 +63,7 @@ impl FileLang {
                 | Self::JavaScript
                 | Self::Vue
                 | Self::Svelte
+                | Self::Astro
                 | Self::Rust
                 | Self::Python
                 | Self::Go
@@ -72,6 +75,7 @@ impl FileLang {
                 | Self::Ruby
                 | Self::Kotlin
                 | Self::Swift
+                | Self::Dart
                 | Self::GdScript
                 | Self::Sql
                 | Self::Bash
@@ -157,10 +161,12 @@ pub fn detect_file_lang(path: &Path) -> Option<FileLang> {
         "md" | "mdx" | "markdown" => Some(FileLang::Markdown),
         "vue" => Some(FileLang::Vue),
         "svelte" => Some(FileLang::Svelte),
+        "astro" => Some(FileLang::Astro),
         "sql" => Some(FileLang::Sql),
         "gd" => Some(FileLang::GdScript),
         "kt" | "kts" => Some(FileLang::Kotlin),
         "swift" => Some(FileLang::Swift),
+        "dart" => Some(FileLang::Dart),
         "diff" | "patch" => Some(FileLang::Diff),
         "csv" => Some(FileLang::Csv),
         "tsv" => Some(FileLang::Tsv),
@@ -230,12 +236,14 @@ pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<Str
         "cpp" | "cxx" | "cc" => Some(&["*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"]),
         "cs" | "csharp" => Some(&["*.cs"]),
         "swift" => Some(&["*.swift"]),
+        "dart" => Some(&["*.dart"]),
         "rb" | "ruby" => Some(&["*.rb"]),
         "php" => Some(&["*.php"]),
         "css" => Some(&["*.css", "*.scss", "*.sass", "*.less"]),
         "html" | "htm" => Some(&["*.html", "*.htm"]),
         "vue" => Some(&["*.vue"]),
         "svelte" => Some(&["*.svelte"]),
+        "astro" => Some(&["*.astro"]),
         "md" | "markdown" => Some(&["*.md", "*.mdx", "*.markdown"]),
         "json" => Some(&["*.json", "*.jsonc"]),
         "yaml" | "yml" => Some(&["*.yml", "*.yaml"]),

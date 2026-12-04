@@ -6,12 +6,13 @@ use super::options::{
     resolve_cli_cwd, split_flag, take_int_flag, take_value, unknown_option_error,
 };
 use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
-use agyrs_snapshot::build_workspace_snapshot;
+use agyrs_snapshot::{SnapshotOptions, build_workspace_snapshot_with_options};
 
 pub(crate) async fn run_snapshot_cli(args: &[String]) -> Result<CliOutcome, CliOutcome> {
     let mut dir_arg: Option<String> = None;
     let mut max_bytes = MAX_SNAPSHOT_BYTES;
     let mut git_timeout_ms = DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS;
+    let mut stable_prefix_only = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -32,6 +33,9 @@ pub(crate) async fn run_snapshot_cli(args: &[String]) -> Result<CliOutcome, CliO
                 git_timeout_ms =
                     take_int_flag(args, &mut i, inline_val, "--git-timeout-ms", 50, 30_000)?;
             }
+            "--stable-prefix" => {
+                stable_prefix_only = true;
+            }
             other if other.starts_with('-') => {
                 return Err(unknown_option_error("snapshot", other));
             }
@@ -49,7 +53,14 @@ pub(crate) async fn run_snapshot_cli(args: &[String]) -> Result<CliOutcome, CliO
 
     let resolved = resolve_cli_cwd(dir_arg.as_deref(), None)?;
     Ok(
-        match build_workspace_snapshot(&resolved, max_bytes, git_timeout_ms).await {
+        match build_workspace_snapshot_with_options(
+            &resolved,
+            max_bytes,
+            git_timeout_ms,
+            SnapshotOptions { stable_prefix_only },
+        )
+        .await
+        {
             Some(text) => CliOutcome::ok(text),
             None => CliOutcome::tool_err(format!(
                 "Error: could not build workspace snapshot for {} (directory empty or inaccessible).",

@@ -5,6 +5,7 @@ use super::glob_filter::ParsedGlobFilter;
 use crate::parse::types::{
     GlobKind, MAX_MAX_DEPTH, MAX_SKIP_SAMPLES, QueryBudget, relative_prefix,
 };
+use agyrs_core::ignore_rules::{ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES};
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
@@ -69,21 +70,28 @@ pub(crate) fn path_ignored_by_ancestor_gitignore(search_root: &Path, base_cwd: &
     }
     let mut ancestor = search_root.parent();
     while let Some(dir) = ancestor {
-        for ignore_name in [".gitignore", ".ignore"] {
+        // Merge all standard ignore files in the same directory into one matcher so negations in
+        // `.antigravityignore` / `.ignore` can override entries from `.gitignore`.
+        let mut builder = GitignoreBuilder::new(dir);
+        let mut added_any = false;
+        for ignore_name in STANDARD_IGNORE_FILENAMES {
             let ignore_file = dir.join(ignore_name);
-            if ignore_file.is_file() {
-                let mut builder = GitignoreBuilder::new(dir);
-                if matches!(
+            if ignore_file.is_file()
+                && matches!(
                     builder.add(&ignore_file),
                     None | Some(ignore::Error::Partial(_))
-                ) && let Ok(gi) = builder.build()
-                    && gi
-                        .matched_path_or_any_parents(search_root, true)
-                        .is_ignore()
-                {
-                    return true;
-                }
+                )
+            {
+                added_any = true;
             }
+        }
+        if added_any
+            && let Ok(gi) = builder.build()
+            && gi
+                .matched_path_or_any_parents(search_root, true)
+                .is_ignore()
+        {
+            return true;
         }
         if dir == stop_at || rel_posix_under(stop_at, dir).is_none_or(|r| r.is_empty()) {
             break;
@@ -221,6 +229,7 @@ where
             .git_ignore(true)
             .git_global(false)
             .git_exclude(true)
+            .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
             .require_git(true);
     } else {
         builder
@@ -230,19 +239,35 @@ where
             .git_ignore(true)
             .git_global(false)
             .git_exclude(false)
+            .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
             .require_git(false);
         if !penetrate_ignored
             && opts.search_root != opts.base_cwd
             && opts.search_root.starts_with(opts.base_cwd)
         {
-            let root_gitignore = opts.base_cwd.join(".gitignore");
-            if root_gitignore.is_file()
-                && let Some(err) = builder.add_ignore(&root_gitignore)
-                && !matches!(err, ignore::Error::Partial(_))
-            {
-                result.skipped_errors += 1;
-                if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
-                    result.skipped_samples.push(err.to_string());
+            let mut ancestor_dirs = Vec::new();
+            let mut cur = opts.search_root.parent();
+            while let Some(dir) = cur {
+                ancestor_dirs.push(dir);
+                if dir == opts.base_cwd
+                    || rel_posix_under(opts.base_cwd, dir).is_none_or(|r| r.is_empty())
+                {
+                    break;
+                }
+                cur = dir.parent();
+            }
+            for dir in ancestor_dirs.into_iter().rev() {
+                for ignore_name in STANDARD_IGNORE_FILENAMES {
+                    let ancestor_ignore = dir.join(ignore_name);
+                    if ancestor_ignore.is_file()
+                        && let Some(err) = builder.add_ignore(&ancestor_ignore)
+                        && !matches!(err, ignore::Error::Partial(_))
+                    {
+                        result.skipped_errors += 1;
+                        if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
+                            result.skipped_samples.push(err.to_string());
+                        }
+                    }
                 }
             }
         }

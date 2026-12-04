@@ -6,6 +6,7 @@ use agyrs_core::args::{
 };
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_bounded};
+use agyrs_core::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME;
 use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, is_windows_drive_relative_path,
@@ -308,6 +309,7 @@ where
         .git_global(false)
         .git_exclude(in_git_repo)
         .parents(in_git_repo)
+        .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
         .require_git(in_git_repo);
 
     builder.filter_entry(move |entry| {

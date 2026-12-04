@@ -3,9 +3,10 @@
 use crate::log_rules::{
     CargoTestResult, FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line,
     is_summary_line, normalize_and_fold_failure_lines, normalize_terminal_output,
-    parse_cargo_test_result_line,
+    parse_cargo_test_result_line, strip_benign_zero_counts,
 };
 use crate::source_context::extract_first_error_source_context;
+use crate::template_fold::fold_repetitive_log_templates;
 use agyrs_core::budget::{
     enforce_char_and_byte_budget, slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes,
     slice_utf8_bytes_tail, truncate_head_tail_with_byte_notice,
@@ -433,6 +434,42 @@ pub fn format_exit_failure_label(exit_code: Option<i32>) -> String {
     )
 }
 
+fn is_actionable_passing_warning(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let cleaned = strip_benign_zero_counts(trimmed);
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.contains("generated ") && lower.contains("warning") {
+        return false;
+    }
+    if lower.contains("experimentalwarning:") || lower.starts_with("(use `node --trace-warnings") {
+        return false;
+    }
+    lower.starts_with("warning:")
+        || lower.starts_with("warning[")
+        || lower.starts_with("warn:")
+        || lower.starts_with("[warn]")
+        || lower.starts_with("[warning]")
+        || lower.contains(": warning:")
+        || lower.contains(": warning[")
+        || lower.contains("deprecationwarning:")
+}
+
+fn format_passing_warning_banner(count: usize, first: &str) -> String {
+    let preview = if first.chars().count() <= 140 {
+        first.to_string()
+    } else {
+        format!("{}...", slice_safe_chars(first, 137))
+    };
+    if count == 1 {
+        format!("Warning (1): {preview}")
+    } else {
+        format!("Warnings ({count}, first): {preview}")
+    }
+}
+
 fn summarize_passing_output(combined: &str) -> String {
     let lines: Vec<&str> = combined
         .split('\n')
@@ -446,7 +483,24 @@ fn summarize_passing_output(combined: &str) -> String {
     let mut cargo_targets = 0usize;
     let mut totals = CargoTestResult::default();
     let mut other_summaries: Vec<&str> = Vec::new();
-    for &line in &lines {
+    let mut warning_count = 0usize;
+    let mut first_warning: Option<String> = None;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        if is_actionable_passing_warning(line) {
+            warning_count = warning_count.saturating_add(1);
+            if first_warning.is_none() {
+                let loc = lines
+                    .get(idx + 1)
+                    .and_then(|next| next.strip_prefix("--> "))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                first_warning = Some(match loc {
+                    Some(pos) => format!("{line} (at {pos})"),
+                    None => line.to_string(),
+                });
+            }
+        }
         if let Some(res) = parse_cargo_test_result_line(line) {
             cargo_targets += 1;
             totals.passed = totals.passed.saturating_add(res.passed);
@@ -459,42 +513,52 @@ fn summarize_passing_output(combined: &str) -> String {
         }
     }
 
-    if cargo_targets > 0 {
+    let mut out = if cargo_targets > 0 {
         let unit = if cargo_targets == 1 {
             "target"
         } else {
             "targets"
         };
-        let mut out = format!(
+        let mut s = format!(
             "{cargo_targets} {unit}: {} passed, {} failed, {} ignored",
             totals.passed, totals.failed, totals.ignored
         );
         if totals.measured > 0 {
-            let _ = write!(out, ", {} measured", totals.measured);
+            let _ = write!(s, ", {} measured", totals.measured);
         }
         if totals.filtered > 0 {
-            let _ = write!(out, ", {} filtered out", totals.filtered);
+            let _ = write!(s, ", {} filtered out", totals.filtered);
         }
         let tail_start = other_summaries
             .len()
             .saturating_sub(MAX_CARGO_EXTRA_SUMMARY_LINES);
         for line in &other_summaries[tail_start..] {
-            out.push('\n');
-            out.push_str(line);
+            s.push('\n');
+            s.push_str(line);
         }
-        return out;
-    }
-
-    let (label, source) = if !other_summaries.is_empty() {
-        ("earlier summary lines omitted", other_summaries.as_slice())
+        s
     } else {
-        ("earlier lines omitted", lines.as_slice())
+        let (label, source) = if !other_summaries.is_empty() {
+            ("earlier summary lines omitted", other_summaries.as_slice())
+        } else {
+            ("earlier lines omitted", lines.as_slice())
+        };
+        if source.len() <= MAX_PASS_SUMMARY_LINES {
+            source.join("\n")
+        } else {
+            let omitted = source.len() - MAX_PASS_SUMMARY_LINES;
+            format!("... [{omitted} {label}]\n{}", source[omitted..].join("\n"))
+        }
     };
-    if source.len() <= MAX_PASS_SUMMARY_LINES {
-        return source.join("\n");
+
+    if warning_count > 0
+        && let Some(ref first) = first_warning
+        && !out.contains(first.as_str())
+    {
+        out.push('\n');
+        out.push_str(&format_passing_warning_banner(warning_count, first));
     }
-    let omitted = source.len() - MAX_PASS_SUMMARY_LINES;
-    format!("... [{omitted} {label}]\n{}", source[omitted..].join("\n"))
+    out
 }
 
 pub fn prepare_compact_command_output(
@@ -512,7 +576,8 @@ pub fn prepare_compact_command_output(
     }
 
     if !timed_out && exit_code != Some(0) {
-        let folded_lines = normalize_and_fold_failure_lines(stdout, stderr);
+        let folded_lines =
+            fold_repetitive_log_templates(normalize_and_fold_failure_lines(stdout, stderr));
         if folded_lines.is_empty() {
             let body = describe_fatal_exit_code(exit_code).map_or_else(
                 || match exit_code {
