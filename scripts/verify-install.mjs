@@ -254,7 +254,9 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     errors.push(`mcpServers.${serverName}.args must be an array of strings`);
     return;
   }
-  const flags = (args[0] === "mcp" ? args.slice(1) : args).filter((arg) => arg !== "--ipc");
+  const flags = (args[0] === "mcp" ? args.slice(1) : args).filter(
+    (arg) => arg !== "--ipc" && arg !== "--hot-reload" && arg !== "--hot-reload-worker",
+  );
   const messages = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {
       protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "verify-install", version: "1" },
@@ -265,7 +267,7 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
   try {
     const wire = execFileSync(binary, ["mcp", ...flags], {
       input: messages.map((message) => JSON.stringify(message)).join("\n") + "\n",
-      env: { ...process.env, ...server.env, AGYRS_SESSION_IPC: "0" },
+      env: { ...process.env, ...server.env, AGYRS_SESSION_IPC: "0", AGYRS_HOT_RELOAD: "0" },
       encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
     });
     const replies = wire.trim().split(/\r?\n/).map((line) => JSON.parse(line));

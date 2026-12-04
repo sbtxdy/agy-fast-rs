@@ -131,7 +131,7 @@ pub fn generate_session_token() -> String {
 }
 
 /// Constant-time string comparison to avoid timing side-channels on session token checks.
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     if ab.len() != bb.len() {
@@ -231,7 +231,7 @@ pub fn resolve_ipc_runtime_dir() -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(dir)
         && meta.file_type().is_symlink()
     {
@@ -264,7 +264,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Validates that an IPC discovery directory is a real directory (not a symlink) and on Unix
 /// has no group/other permissions (0o077 bits clear).
-pub(crate) fn is_safe_discovery_dir(dir: &Path) -> bool {
+pub fn is_safe_discovery_dir(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -370,14 +370,14 @@ pub(crate) fn match_root_specificity(cwd: &Path, roots: &[String]) -> Option<usi
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FrameReadError {
+pub enum FrameReadError {
     TooLarge,
     Io,
     InvalidUtf8,
 }
 
 /// Buffered bounded NDJSON line reader enforcing `max_bytes` without unbounded allocation.
-pub(crate) async fn read_bounded_ndjson_line_buf<R: AsyncBufRead + Unpin>(
+pub async fn read_bounded_ndjson_line_buf<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>, FrameReadError> {
@@ -415,7 +415,7 @@ pub(crate) async fn read_bounded_ndjson_line_buf<R: AsyncBufRead + Unpin>(
         .map_err(|_| FrameReadError::InvalidUtf8)
 }
 
-pub(crate) async fn write_ndjson_value<W: AsyncWrite + Unpin>(
+pub async fn write_ndjson_value<W: AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,
 ) -> std::io::Result<()> {

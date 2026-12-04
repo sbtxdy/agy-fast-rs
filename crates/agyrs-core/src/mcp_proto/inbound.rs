@@ -1,6 +1,8 @@
 //! In-flight request lifetime, panic isolation and mixed single/batch response delivery.
 
-use super::dispatch::{handle_client_notification, handle_client_request, response};
+use super::dispatch::{
+    handle_client_notification, handle_client_request, handle_drain_status, response,
+};
 use super::framing::WireFormat;
 use super::{
     InFlightEntry, InFlightGuard, McpHandler, PeerHandle, RequestIdKey, RpcError,
@@ -146,6 +148,7 @@ fn is_sync_inline_method(method: &str) -> bool {
     matches!(
         method,
         "ping"
+            | "agyrs/drainStatus"
             | "tools/list"
             | "prompts/list"
             | "prompts/get"
@@ -245,6 +248,19 @@ impl<H: McpHandler> Requests<H> {
             }) => {
                 let entered = Instant::now();
                 let cancel = peer.shutdown.child_token();
+                if method == "agyrs/drainStatus" {
+                    let in_flight_count = self
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len();
+                    reply.finish(handle_drain_status(
+                        self.handler.as_ref(),
+                        id,
+                        in_flight_count,
+                    ));
+                    return;
+                }
                 if matches!(method.as_str(), "initialize" | "server/discover")
                     || is_sync_inline_method(&method)
                 {

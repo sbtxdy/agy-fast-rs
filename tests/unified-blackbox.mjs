@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { createInterface } from 'node:readline'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -390,4 +390,144 @@ test('mcp --profile code scopes prompts, resources, and resource templates away 
     () => client.request('resources/read', { uri: 'skill://agyrs-shell/SKILL.md' }),
     err => err.code === -32002,
   )
+})
+
+async function connectHotReloadPlugin(t) {
+  const pluginDir = mkdtempSync(join(tmpdir(), 'agyrs-hotreload-plugin-'))
+  const binDir = join(pluginDir, 'bin')
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-hotreload-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-hotreload-state-'))
+  mkdirSync(binDir, { recursive: true })
+  const pluginExe = join(binDir, 'agyrs.exe')
+  copyFileSync(executable, pluginExe)
+  writeFileSync(join(dir, 'subject.txt'), original)
+
+  const client = new NativeStdioMcpClient({ name: 'hot-reload-e2e', version: '1' })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(pluginDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+  await client.connect({
+    command: pluginExe,
+    args: ['mcp', '--hot-reload', '--workspace', dir],
+    cwd: dir,
+    env: {
+      ...process.env,
+      LOCALAPPDATA: state,
+      XDG_STATE_HOME: state,
+      AGYRS_MAX_INLINE_BYTES: '9800',
+      AGYRS_SHELL_STRUCTURED_CONTENT: '1',
+      AGYRS_SHELL_COMPACT_DEFAULT: '0',
+    },
+  })
+  return { client, pluginDir, pluginExe, dir, state }
+}
+
+function runReloadCli(state, args) {
+  const proc = spawnSync(executable, ['reload', ...args, '--json'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15_000,
+    env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+  })
+  assert.equal(proc.error, undefined)
+  return { status: proc.status, json: JSON.parse(proc.stdout) }
+}
+
+test('mcp --hot-reload swaps worker live across binary replacement and keeps stdio session alive', options, async t => {
+  const { client, pluginDir, pluginExe, dir, state } = await connectHotReloadPlugin(t)
+  const initialSearch = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'text', pattern: 'original' }],
+  })
+  assert.equal(Boolean(initialSearch.isError), false, text(initialSearch))
+
+  const st1 = runReloadCli(state, ['--plugin-dir', pluginDir, '--status'])
+  assert.equal(st1.status, 0)
+  assert.equal(st1.json.matched, 1)
+  assert.equal(st1.json.results[0].state, 'running')
+  const oldWorkerPid = st1.json.results[0].worker_pid
+  assert.ok(oldWorkerPid > 0 && pidAlive(oldWorkerPid))
+
+  // Simulate Windows lock-safe binary swap before firing `agyrs reload --force`.
+  const retiredExe = `${pluginExe}.old.e2e-${process.pid}`
+  renameSync(pluginExe, retiredExe)
+  copyFileSync(executable, pluginExe)
+
+  const reloaded = runReloadCli(state, ['--plugin-dir', pluginDir, '--force'])
+  assert.equal(reloaded.status, 0, JSON.stringify(reloaded.json))
+  assert.equal(reloaded.json.ok, true)
+  assert.equal(reloaded.json.status, 'reloaded')
+  assert.equal(reloaded.json.old_worker_pid, oldWorkerPid)
+  const newWorkerPid = reloaded.json.new_worker_pid
+  assert.ok(newWorkerPid > 0 && newWorkerPid !== oldWorkerPid)
+
+  await until(() => !pidAlive(oldWorkerPid), 5000, 'old worker W1 survived reload')
+
+  const postSearch = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'text', pattern: 'original' }],
+  })
+  assert.equal(Boolean(postSearch.isError), false, text(postSearch))
+  const postExec = await shell(client, 'exec', { cwd: dir, command: 'echo reloaded-ok' })
+  assert.match(postExec.stdout, /reloaded-ok/)
+})
+
+test('mcp --hot-reload defers reload while job_start subtree is running and auto-swaps once idle', options, async t => {
+  const { client, pluginDir, dir, state } = await connectHotReloadPlugin(t)
+  writeFileSync(join(dir, 'wait.cjs'), [
+    "const fs = require('node:fs')",
+    "fs.writeFileSync('child.pid', String(process.pid))",
+    "setInterval(() => { if (fs.existsSync('stop')) process.exit(0) }, 30)",
+  ].join('\n'))
+
+  const st1 = runReloadCli(state, ['--plugin-dir', pluginDir, '--status'])
+  const oldWorkerPid = st1.json.results[0].worker_pid
+
+  const job = await shell(client, 'job_start', { cwd: dir, command: 'node wait.cjs' })
+  const childPid = await until(() => {
+    try { return Number(readFileSync(join(dir, 'child.pid'), 'utf8')) } catch { return null }
+  }, 8000, 'background job did not start')
+  assert.ok(pidAlive(childPid))
+
+  const deferred = runReloadCli(state, ['--plugin-dir', pluginDir, '--force'])
+  assert.equal(deferred.status, 0, JSON.stringify(deferred.json))
+  assert.equal(deferred.json.ok, true)
+  assert.equal(deferred.json.status, 'deferred')
+  assert.ok(deferred.json.active_jobs >= 1)
+  assert.ok(pidAlive(childPid), 'deferred reload must not kill active job subtree')
+
+  const runningJobs = await shell(client, 'job_list', { status: 'running' })
+  assert.ok(runningJobs.jobs.some(j => j.job_id === job.job_id), JSON.stringify(runningJobs))
+
+  writeFileSync(join(dir, 'stop'), 'go')
+  await until(() => !pidAlive(childPid), 5000, 'background job did not exit')
+
+  const swapped = await until(() => {
+    const st = runReloadCli(state, ['--plugin-dir', pluginDir, '--status'])
+    const rec = st.json.results?.[0]
+    return rec && rec.state === 'running' && rec.worker_pid !== oldWorkerPid ? rec : null
+  }, 8000, 'deferred reload did not auto-swap after job exited')
+  assert.ok(swapped.worker_pid > 0 && pidAlive(swapped.worker_pid))
+
+  const postExec = await shell(client, 'exec', { cwd: dir, command: 'echo after-defer' })
+  assert.match(postExec.stdout, /after-defer/)
+})
+
+test('EOF on --hot-reload stdio reaps supervisor, active worker, and live job subtree', options, async t => {
+  const { client, pluginDir, dir, state } = await connectHotReloadPlugin(t)
+  createTreeFixture(dir)
+  const st1 = runReloadCli(state, ['--plugin-dir', pluginDir, '--status'])
+  const workerPid = st1.json.results[0].worker_pid
+
+  await shell(client, 'job_start', { command: 'node tree.cjs', cwd: dir })
+  const pids = await until(() => readPids(dir), 8000, 'background processes did not start')
+  assert.ok(pids.every(pidAlive) && pidAlive(workerPid))
+
+  client.proc.stdin.end()
+  await until(() => !pidAlive(workerPid) && pids.every(pid => !pidAlive(pid)), 4000, 'worker or job subtree survived supervisor EOF')
+  await client.exitPromise
 })

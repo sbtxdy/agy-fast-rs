@@ -706,6 +706,7 @@ export async function s11PluginPackagingAndSync({
         const server = unifiedMcp.mcpServers.agyrs;
         const enabled = server.args[server.args.indexOf("--tools") + 1].split(",");
         assert.equal(new Set(enabled).size, 14);
+        assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
         assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "16384");
@@ -826,7 +827,7 @@ export async function s11PluginPackagingAndSync({
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
         const updatedUnified = readJsonNoBom(unifiedMcpPath).parsed;
         assert.deepEqual(updatedUnified.mcpServers.agyrs.args, [
-          "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--ipc",
+          "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--hot-reload", "--ipc",
         ]);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "16384");
@@ -864,6 +865,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
         assert.equal(fs.existsSync(unifiedSkillPath), false);
         const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
+        assert.ok(codeOnlyTools.includes("--hot-reload"));
         assert.deepEqual(codeOnlyTools.slice(-directoryArgs.length), directoryArgs);
         assert.deepEqual(codeOnlyTools.slice(0, 4), ["--profile", "code", "--tools", "batch_search,apply_edits"]);
 
@@ -913,6 +915,7 @@ export async function s11PluginPackagingAndSync({
         }}));
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
         const migratedDedupArgs = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs.args;
+        assert.equal(migratedDedupArgs.filter((a) => a === "--hot-reload").length, 1);
         assert.equal(migratedDedupArgs.filter((a) => a === "--ipc").length, 1);
         const dirStart = migratedDedupArgs.indexOf("--writable-dir");
         assert.ok(dirStart >= 0);
@@ -920,34 +923,55 @@ export async function s11PluginPackagingAndSync({
           "--writable-dir", baseTmp, "--writable-dir", unifiedDir
         ]);
 
-        // Preserved older unified mcp_config.json (missing --ipc and using legacy 4096 preview bytes)
-        // must remain untouched on disk without -ForceTemplates while emitting a non-destructive NOTICE.
+        // Legacy unified mcp_config.json without --hot-reload auto-migrates --hot-reload while preserving custom args/env and emitting NOTICE for missing --ipc / 4096.
+        const preHotReloadUnified = {
+          mcpServers: {
+            agyrs: {
+              command: unifiedCodeBin,
+              args: [
+                "--profile",
+                "all",
+                "--tools",
+                "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+                "--eager-tools",
+                "batch_search,apply_edits,exec",
+              ],
+              env: {
+                AGYRS_MAX_INLINE_BYTES: "12000",
+                AGYRS_SHELL_COMPACT_DEFAULT: "1",
+                AGYRS_SHELL_STRUCTURED_CONTENT: "0",
+                AGYRS_SHELL_REQUIRE_CWD: "1",
+                AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "4096",
+              },
+              tools: {
+                batch_search: { eager: true },
+                apply_edits: { eager: true },
+                exec: { eager: true },
+              },
+            },
+          },
+        };
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(preHotReloadUnified, null, 2) + "\n", "utf8");
+        const migratedHotOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const migratedHotDoc = readJsonNoBom(unifiedMcpPath).parsed;
+        assert.ok(
+          migratedHotDoc.mcpServers.agyrs.args.includes("--hot-reload"),
+          `Expected auto-migrated --hot-reload in args: ${JSON.stringify(migratedHotDoc.mcpServers.agyrs.args)}`,
+        );
+        assert.equal(migratedHotDoc.mcpServers.agyrs.args.includes("--ipc"), false);
+        assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "12000");
+        assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "4096");
+        assert.ok(migratedHotOut.includes("NOTICE:") && migratedHotOut.includes("--ipc") && migratedHotOut.includes("4096"));
+
+        // Preserved unified mcp_config.json already carrying --hot-reload (missing --ipc and using legacy 4096 preview bytes)
+        // must remain byte-for-byte untouched on disk without -ForceTemplates while emitting a non-destructive NOTICE.
         const staleUnifiedRaw =
           JSON.stringify(
             {
               mcpServers: {
                 agyrs: {
-                  command: unifiedCodeBin,
-                  args: [
-                    "--profile",
-                    "all",
-                    "--tools",
-                    "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
-                    "--eager-tools",
-                    "batch_search,apply_edits,exec",
-                  ],
-                  env: {
-                    AGYRS_MAX_INLINE_BYTES: "12000",
-                    AGYRS_SHELL_COMPACT_DEFAULT: "1",
-                    AGYRS_SHELL_STRUCTURED_CONTENT: "0",
-                    AGYRS_SHELL_REQUIRE_CWD: "1",
-                    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "4096",
-                  },
-                  tools: {
-                    batch_search: { eager: true },
-                    apply_edits: { eager: true },
-                    exec: { eager: true },
-                  },
+                  ...preHotReloadUnified.mcpServers.agyrs,
+                  args: [...preHotReloadUnified.mcpServers.agyrs.args, "--hot-reload"],
                 },
               },
             },
@@ -969,6 +993,29 @@ export async function s11PluginPackagingAndSync({
             staleNoticeOut.includes("-ForceTemplates"),
           `Expected non-destructive upgrade NOTICE for missing --ipc and 4096 preview bytes, got:\n${staleNoticeOut}`,
         );
+
+        // AGYRS_HOT_RELOAD=0 opt-out keeps args free of --hot-reload across syncs.
+        const optOutRaw =
+          JSON.stringify(
+            {
+              mcpServers: {
+                agyrs: {
+                  ...preHotReloadUnified.mcpServers.agyrs,
+                  args: [...preHotReloadUnified.mcpServers.agyrs.args, "--ipc"],
+                  env: {
+                    ...preHotReloadUnified.mcpServers.agyrs.env,
+                    AGYRS_HOT_RELOAD: "0",
+                    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "16384",
+                  },
+                },
+              },
+            },
+            null,
+            2,
+          ) + "\n";
+        fs.writeFileSync(unifiedMcpPath, optOutRaw, "utf8");
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs.args.includes("--hot-reload"), false);
 
         // Up-to-date unified mcp_config.json must not emit the upgrade NOTICE.
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, forceTemplates: true });

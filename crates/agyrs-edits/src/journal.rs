@@ -49,6 +49,16 @@ pub fn close_checkpoint_session() {
         .take();
 }
 
+/// Returns true if the current process holds any recorded checkpoint history or named labels.
+pub fn has_active_checkpoints() -> bool {
+    let guard = SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .is_some_and(|session| !session.records.is_empty() || !session.labels.is_empty())
+}
+
 #[derive(Default)]
 struct Session {
     dir: PathBuf,

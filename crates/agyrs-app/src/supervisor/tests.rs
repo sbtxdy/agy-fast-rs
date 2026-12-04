@@ -1,0 +1,1839 @@
+//! Unit tests for supervisor blue-green reload, framing, reverse RPC, defer, rollback, and crash circuit breaker.
+
+use super::control::{ControlCommand, ReloadRequest, StatusRequest};
+use super::protocol::{compute_tools_digest, write_framed};
+use super::run_proxy;
+use super::worker::{WorkerIo, WorkerSpawner};
+use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, WireFormat, read_frame};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Duration, timeout};
+
+type ScriptFn = Arc<
+    dyn Fn(
+            u32,
+            tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+type MockWorkerSpec = (u32, Option<String>, ScriptFn);
+
+struct MockSpawner {
+    scripts: Mutex<VecDeque<io::Result<MockWorkerSpec>>>,
+}
+
+impl MockSpawner {
+    fn new(items: Vec<io::Result<MockWorkerSpec>>) -> Self {
+        Self {
+            scripts: Mutex::new(VecDeque::from(items)),
+        }
+    }
+}
+
+impl WorkerSpawner for MockSpawner {
+    fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
+        let next = self
+            .scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .unwrap_or_else(|| Err(io::Error::other("no more mock workers")));
+        Box::pin(async move {
+            let (pid, sha256, script) = next?;
+            let (sup_in, child_in) = tokio::io::duplex(64 * 1024);
+            let (child_out, sup_out) = tokio::io::duplex(64 * 1024);
+            let (in_read, _in_write) = tokio::io::split(child_in);
+            let (_out_read, out_write) = tokio::io::split(child_out);
+            let (_sup_in_read, sup_in_write) = tokio::io::split(sup_in);
+            let (sup_out_read, _sup_out_write) = tokio::io::split(sup_out);
+            let handle = tokio::spawn(script(pid, in_read, out_write));
+
+            Ok(WorkerIo {
+                stdin: Box::pin(sup_in_write),
+                stdout: Box::pin(BufReader::new(sup_out_read)),
+                pid,
+                sha256,
+                file_stamp: Some((100, pid as u128)),
+                shutdown: Box::new(move |mut stdin| {
+                    Box::pin(async move {
+                        let _ = stdin.shutdown().await;
+                        drop(stdin);
+                        let _ = timeout(Duration::from_secs(2), handle).await;
+                    })
+                }),
+            })
+        })
+    }
+}
+
+fn scripted_worker(tools: Vec<Value>, active_jobs: Arc<AtomicU64>, mode: &'static str) -> ScriptFn {
+    Arc::new(move |pid, read_half, mut write_half| {
+        let tools = tools.clone();
+        let active_jobs = Arc::clone(&active_jobs);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            let mut in_flight_reverse = false;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if val.is_array() {
+                    let items = val.as_array().cloned().unwrap_or_default();
+                    let mut replies = Vec::new();
+                    for item in items {
+                        if let Some(id) = item.get("id").cloned() {
+                            let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                            let result = match method {
+                                "ping" => json!({ "pid": pid }),
+                                "tools/list" => json!({ "tools": tools }),
+                                _ => json!({ "pid": pid, "method": method }),
+                            };
+                            replies.push(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                        }
+                    }
+                    if !replies.is_empty() {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            Value::Array(replies).to_string(),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+
+                if !val.get("method").is_some()
+                    && in_flight_reverse
+                    && val.get("id") == Some(&json!(901))
+                {
+                    in_flight_reverse = false;
+                    let roots = val.get("result").cloned().unwrap_or(Value::Null);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "result": { "pid": pid, "roots": roots },
+                    });
+                    let _ =
+                        write_framed(&mut write_half, WireFormat::Ndjson, resp.to_string()).await;
+                    continue;
+                }
+
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+
+                if mode == "fail_init" && matches!(method, "initialize" | "server/discover") {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "broken init" }
+                    });
+                    let _ =
+                        write_framed(&mut write_half, WireFormat::Ndjson, err.to_string()).await;
+                    break;
+                }
+
+                if mode == "slow_fail_init" && matches!(method, "initialize" | "server/discover") {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "broken init" }
+                    });
+                    let _ =
+                        write_framed(&mut write_half, WireFormat::Ndjson, err.to_string()).await;
+                    break;
+                }
+
+                if mode == "crash_on_call" && method == "tools/call" {
+                    break;
+                }
+
+                if mode == "reverse_on_10" && method == "tools/call" && id == json!(10) {
+                    in_flight_reverse = true;
+                    let rev = json!({
+                        "jsonrpc": "2.0",
+                        "id": 901,
+                        "method": "roots/list",
+                    });
+                    let _ =
+                        write_framed(&mut write_half, WireFormat::Ndjson, rev.to_string()).await;
+                    continue;
+                }
+
+                let reply = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": { "tools": { "listChanged": false } },
+                            "serverInfo": { "name": "agyrs", "version": "3.0.0" }
+                        }
+                    }),
+                    "server/discover" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": { "tools": { "listChanged": true } }
+                        }
+                    }),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": tools }
+                    }),
+                    "agyrs/drainStatus" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "active_jobs": active_jobs.load(Ordering::SeqCst),
+                            "running_foreground": 0,
+                            "has_checkpoints": mode == "has_checkpoints",
+                            "pid": pid,
+                            "build_git_sha": "testsha"
+                        }
+                    }),
+                    "ping" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "pid": pid }
+                    }),
+                    "tools/call" => {
+                        if mode == "slow_call" {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "pid": pid, "name": val["params"]["name"] }
+                        })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "not found" }
+                    }),
+                };
+                let _ = write_framed(&mut write_half, WireFormat::Ndjson, reply.to_string()).await;
+                if mode == "crash_after_drain" && method == "agyrs/drainStatus" {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    break;
+                }
+            }
+        })
+    })
+}
+
+async fn read_host_msg<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    expected_fmt: WireFormat,
+) -> Value {
+    let mut buf = Vec::new();
+    match timeout(
+        Duration::from_secs(3),
+        read_frame(reader, &mut buf, MAX_MCP_FRAME_BYTES),
+    )
+    .await
+    .expect("host read timeout")
+    .expect("host read io")
+    {
+        ReadFrame::Message(fmt) => {
+            assert_eq!(fmt, expected_fmt);
+            serde_json::from_slice(&buf).expect("valid host json")
+        }
+        ReadFrame::Eof => panic!("unexpected EOF reading from supervisor"),
+        ReadFrame::Invalid(_, e) => panic!("invalid frame from supervisor: {}", e.message),
+    }
+}
+
+#[tokio::test]
+async fn legacy_handshake_reload_and_tools_list_changed() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            100,
+            Some("sha1".into()),
+            scripted_worker(vec![json!({"name": "tool_a"})], Arc::clone(&jobs), "normal"),
+        )),
+        Ok((
+            200,
+            Some("sha2".into()),
+            scripted_worker(
+                vec![json!({"name": "tool_a"}), json!({"name": "tool_b"})],
+                Arc::clone(&jobs),
+                "normal",
+            ),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.expect("w1");
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let init_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(
+        init_reply["result"]["capabilities"]["tools"]["listChanged"],
+        true
+    );
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    )
+    .await
+    .unwrap();
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let list_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(list_reply["result"]["tools"].as_array().unwrap().len(), 1);
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "tool_a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        100
+    );
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: Some("sha2".into()),
+            force: false,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let outcome = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert!(outcome.ok);
+    assert_eq!(outcome.status, "reloaded");
+    assert_eq!(outcome.old_worker_pid, 100);
+    assert_eq!(outcome.new_worker_pid, Some(200));
+
+    let notif = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(notif["method"], "notifications/tools/list_changed");
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "tool_b"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        200
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn modern_2026_discover_and_content_length_batch_preserved() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            101,
+            Some("s1".into()),
+            scripted_worker(vec![json!({"name": "t1"})], Arc::clone(&jobs), "normal"),
+        )),
+        Ok((
+            202,
+            Some("s2".into()),
+            scripted_worker(vec![json!({"name": "t1"})], Arc::clone(&jobs), "normal"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::ContentLength,
+        json!({"jsonrpc": "2.0", "id": "d1", "method": "server/discover", "params": {}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let disc = read_host_msg(&mut host_reader, WireFormat::ContentLength).await;
+    assert_eq!(disc["result"]["supportedVersions"][0], "2026-07-28");
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let outcome = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert_eq!(outcome.status, "reloaded");
+    assert_eq!(outcome.new_worker_pid, Some(202));
+
+    // Same tools digest -> no tools/list_changed notification emitted; next batch goes straight to W2.
+    write_framed(
+        &mut host_write,
+        WireFormat::ContentLength,
+        json!([
+            {"jsonrpc": "2.0", "id": "b1", "method": "ping", "params": {}},
+            {"jsonrpc": "2.0", "id": "b2", "method": "tools/call", "params": {"name": "t1"}}
+        ])
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let batch = read_host_msg(&mut host_reader, WireFormat::ContentLength).await;
+    let arr = batch.as_array().expect("batch array");
+    assert_eq!(arr[0]["result"]["pid"], 202);
+    assert_eq!(arr[1]["result"]["pid"], 202);
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reverse_roots_list_and_queued_cancel_across_reload() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let w2_calls = Arc::new(AtomicUsize::new(0));
+    let w2_calls_ref = Arc::clone(&w2_calls);
+    let w2_script: ScriptFn = Arc::new(move |pid, read_half, mut write_half| {
+        let w2_calls = Arc::clone(&w2_calls_ref);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let val: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = val["method"].as_str().unwrap_or("");
+                if method == "tools/call" {
+                    w2_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(id) = val.get("id").cloned() {
+                    let result = match method {
+                        "initialize" => {
+                            json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": true}}})
+                        }
+                        "tools/list" => json!({"tools": [{"name": "tool_a"}]}),
+                        _ => json!({"pid": pid}),
+                    };
+                    let _ = write_framed(
+                        &mut write_half,
+                        WireFormat::Ndjson,
+                        json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+                    )
+                    .await;
+                }
+            }
+        })
+    });
+
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            10,
+            Some("s1".into()),
+            scripted_worker(
+                vec![json!({"name": "tool_a"})],
+                Arc::clone(&jobs),
+                "reverse_on_10",
+            ),
+        )),
+        Ok((20, Some("s2".into()), w2_script)),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"roots": {}}}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    // Start in-flight request 10 which triggers reverse roots/list from W1.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "tool_a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let rev_req = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(rev_req["method"], "roots/list");
+    let remapped_id = rev_req["id"].as_str().unwrap().to_string();
+    assert!(remapped_id.starts_with("__agyrs_w1_"));
+
+    // Start reload while id 10 is waiting on reverse roots/list -> supervisor enters Draining.
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let (stx, srx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Status(StatusRequest { reply: stx }))
+        .await
+        .unwrap();
+    let st = timeout(Duration::from_secs(3), srx).await.unwrap().unwrap();
+    assert_eq!(st.state, "draining");
+
+    // Queue id 12 while draining, then immediately cancel id 12 while queued.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "tool_a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 12}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+
+    // Now answer W1's reverse roots/list -> Draining completes -> swap to W2 happens!
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": remapped_id, "result": {"roots": [{"uri": "file:///d:/proj"}]}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let call10_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(call10_reply["id"], 10);
+    assert_eq!(call10_reply["result"]["pid"], 10);
+
+    let outcome = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert_eq!(outcome.status, "reloaded");
+    assert_eq!(outcome.new_worker_pid, Some(20));
+
+    // Confirm queued+cancelled id 12 never reached W2.
+    assert_eq!(w2_calls.load(Ordering::SeqCst), 0);
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn busy_defer_blocks_until_idle_then_auto_swaps() {
+    let jobs = Arc::new(AtomicU64::new(1));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            110,
+            Some("s1".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+        Ok((
+            220,
+            Some("s2".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let defer = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert!(defer.ok);
+    assert_eq!(defer.status, "deferred");
+    assert_eq!(defer.active_jobs, 1);
+
+    // W1 is still serving while job is active.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        110
+    );
+
+    // Job ends; next completing request or 2s tick triggers automatic swap to W2.
+    jobs.store(0, Ordering::SeqCst);
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        110
+    );
+
+    // Poll ping until auto-swap finishes (within ~200ms).
+    let mut swapped_to_w2 = false;
+    for seq in 3..20 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        write_framed(
+            &mut host_write,
+            WireFormat::Ndjson,
+            json!({"jsonrpc": "2.0", "id": seq, "method": "ping", "params": {}}).to_string(),
+        )
+        .await
+        .unwrap();
+        let reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+        if reply["result"]["pid"] == 220 {
+            swapped_to_w2 = true;
+            break;
+        }
+    }
+    assert!(
+        swapped_to_w2,
+        "deferred reload must auto-swap once active_jobs drops to 0"
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn blue_green_rollback_keeps_w1_alive_on_broken_w2() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            310,
+            Some("s1".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+        Ok((
+            320,
+            Some("bad".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "fail_init"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let outcome = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert!(!outcome.ok);
+    assert_eq!(outcome.status, "failed");
+
+    // W1 must still respond normally after rollback.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        310
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn crash_self_heals_once_and_trips_after_three_crashes() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            401,
+            Some("s1".into()),
+            scripted_worker(
+                vec![json!({"name": "a"})],
+                Arc::clone(&jobs),
+                "crash_on_call",
+            ),
+        )),
+        Ok((
+            402,
+            Some("s2".into()),
+            scripted_worker(
+                vec![json!({"name": "a"})],
+                Arc::clone(&jobs),
+                "crash_on_call",
+            ),
+        )),
+        Ok((
+            403,
+            Some("s3".into()),
+            scripted_worker(
+                vec![json!({"name": "a"})],
+                Arc::clone(&jobs),
+                "crash_on_call",
+            ),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    // Crash 1 -> Host receives -32603 error, supervisor respawns worker 402.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let err1 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(err1["id"], 77);
+    assert_eq!(err1["error"]["code"], -32603);
+
+    // Ping succeeds on recovered worker 402!
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 78, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        402
+    );
+
+    // Crash 2 -> respawns worker 403.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 79, "method": "tools/call", "params": {"name": "a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    // Crash 3 -> trips circuit breaker and aborts supervisor with Err.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 80, "method": "tools/call", "params": {"name": "a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    let res = timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        res.is_err(),
+        "3 crashes within 10s must trip circuit breaker"
+    );
+}
+
+#[test]
+fn tools_digest_ignores_unchanged_and_detects_change() {
+    let d1 = compute_tools_digest(Some(&json!([{"name": "a"}, {"name": "b"}])));
+    let d2 = compute_tools_digest(Some(&json!([{"name": "a"}, {"name": "b"}])));
+    let d3 = compute_tools_digest(Some(&json!([{"name": "a"}])));
+    assert_eq!(d1, d2);
+    assert_ne!(d1, d3);
+}
+
+#[tokio::test]
+async fn checkpoints_reset_reflects_drain_status() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            501,
+            Some("s1".into()),
+            scripted_worker(
+                vec![json!({"name": "a"})],
+                Arc::clone(&jobs),
+                "has_checkpoints",
+            ),
+        )),
+        Ok((
+            502,
+            Some("s2".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+        Ok((
+            503,
+            Some("s3".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let out = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert_eq!(out.status, "reloaded");
+    assert!(
+        out.checkpoints_reset,
+        "checkpoints_reset should mirror has_checkpoints=true"
+    );
+
+    let (tx2, rx2) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx2,
+        }))
+        .await
+        .unwrap();
+    let out2 = timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap();
+    assert_eq!(out2.status, "reloaded");
+    assert!(
+        !out2.checkpoints_reset,
+        "checkpoints_reset should be false when has_checkpoints=false"
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn active_worker_exit_during_failed_swap_recovers_to_fresh_worker() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            601,
+            Some("s1".into()),
+            scripted_worker(
+                vec![json!({"name": "a"})],
+                Arc::clone(&jobs),
+                "crash_after_drain",
+            ),
+        )),
+        Ok((
+            602,
+            Some("s2".into()),
+            scripted_worker(
+                vec![json!({"name": "a"})],
+                Arc::clone(&jobs),
+                "slow_fail_init",
+            ),
+        )),
+        Ok((
+            603,
+            Some("s3".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let out = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert_eq!(out.status, "failed");
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let ping_res = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(ping_res["result"]["pid"], 603);
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn split_content_length_frame_survives_interleaved_control_commands() {
+    use tokio::io::AsyncWriteExt;
+
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![Ok((
+        701,
+        Some("s1".into()),
+        scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+    ))]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    let init_body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string();
+    let header = format!("Content-Length: {}\r\n\r\n", init_body.len());
+    host_write.write_all(header.as_bytes()).await.unwrap();
+    host_write.flush().await.unwrap();
+
+    // Force select! to take ControlCommand::Status while Content-Length body is still pending.
+    let (stx, srx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Status(StatusRequest { reply: stx }))
+        .await
+        .unwrap();
+    let status = timeout(Duration::from_secs(3), srx).await.unwrap().unwrap();
+    assert_eq!(status.worker_pid, 701);
+
+    host_write.write_all(init_body.as_bytes()).await.unwrap();
+    host_write.flush().await.unwrap();
+
+    let init_reply = read_host_msg(&mut host_reader, WireFormat::ContentLength).await;
+    assert_eq!(init_reply["id"], 1);
+    assert_eq!(
+        init_reply["result"]["capabilities"]["tools"]["listChanged"],
+        true
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_non_reporting_request_unblocks_hot_reload() {
+    let worker_in_flight = Arc::new(AtomicU64::new(0));
+    let call_started = Arc::new(tokio::sync::Notify::new());
+    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+    let release_worker = Arc::new(tokio::sync::Notify::new());
+
+    let worker_in_flight_w1 = Arc::clone(&worker_in_flight);
+    let call_started_w1 = Arc::clone(&call_started);
+    let cancel_seen_w1 = Arc::clone(&cancel_seen);
+    let release_worker_w1 = Arc::clone(&release_worker);
+    let w1_script: ScriptFn = Arc::new(move |pid, read_half, mut write_half| {
+        let in_flight = Arc::clone(&worker_in_flight_w1);
+        let started = Arc::clone(&call_started_w1);
+        let cancelled = Arc::clone(&cancel_seen_w1);
+        let release = Arc::clone(&release_worker_w1);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/cancelled" {
+                    // Simulate non-apply_edits tool suppression (dispatch.rs:283): no JSON-RPC response sent.
+                    cancelled.notify_one();
+                    continue;
+                }
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+                match method {
+                    "initialize" => {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-11-25",
+                                    "capabilities": { "tools": { "listChanged": false } },
+                                    "serverInfo": { "name": "agyrs", "version": "3.0.0" }
+                                }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": [{"name": "a"}] }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    }
+                    "tools/call" => {
+                        in_flight.store(1, Ordering::SeqCst);
+                        started.notify_one();
+                        let in_flight_bg = Arc::clone(&in_flight);
+                        let release_bg = Arc::clone(&release);
+                        tokio::spawn(async move {
+                            release_bg.notified().await;
+                            in_flight_bg.store(0, Ordering::SeqCst);
+                        });
+                    }
+                    "agyrs/drainStatus" => {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "active_jobs": 0,
+                                    "running_foreground": 0,
+                                    "in_flight_requests": in_flight.load(Ordering::SeqCst),
+                                    "has_checkpoints": false,
+                                    "pid": pid
+                                }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    }
+                    "ping" => {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            json!({"jsonrpc": "2.0", "id": id, "result": { "pid": pid }})
+                                .to_string(),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        })
+    });
+
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((801, Some("s1".into()), w1_script)),
+        Ok((
+            802,
+            Some("s2".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 50, "method": "tools/call", "params": {"name": "batch_search", "arguments": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), call_started.notified())
+        .await
+        .unwrap();
+
+    // Cancel id=50: worker sends NO reply for id=50.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 50}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+
+    // Wait until supervisor has forwarded notifications/cancelled to W1.
+    timeout(Duration::from_secs(3), cancel_seen.notified())
+        .await
+        .unwrap();
+
+    // Synchronize via Status barrier and verify supervisor cleared in_flight_client_reqs.
+    let (stx, srx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Status(StatusRequest { reply: stx }))
+        .await
+        .unwrap();
+    let st = timeout(Duration::from_secs(3), srx).await.unwrap().unwrap();
+    assert_eq!(
+        st.running_foreground,
+        Some(0),
+        "cancelled request must be cleared from supervisor in_flight_client_reqs"
+    );
+
+    // While worker's in_flight_requests is still 1, drainStatus must defer cleanly (not hang 10s).
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: false,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let deferred = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert_eq!(deferred.status, "deferred");
+    assert_eq!(deferred.running_foreground, 1);
+
+    // Worker finishes cancelling and drops in_flight_requests to 0 -> subsequent reload swaps cleanly.
+    release_worker.notify_one();
+    tokio::task::yield_now().await;
+    let (tx2, rx2) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: false,
+            reply: tx2,
+        }))
+        .await
+        .unwrap();
+    let reloaded = timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap();
+    assert!(reloaded.ok);
+    assert_eq!(reloaded.status, "reloaded");
+    assert_eq!(reloaded.new_worker_pid, Some(802));
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn leading_blank_line_before_content_length_preserves_framing() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![Ok((
+        805,
+        Some("s1".into()),
+        scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+    ))]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    // Leading blank line must NOT lock host_format to Ndjson.
+    host_write.write_all(b"\r\n").await.unwrap();
+    host_write.flush().await.unwrap();
+    write_framed(
+        &mut host_write,
+        WireFormat::ContentLength,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let frame = timeout(
+        Duration::from_secs(3),
+        read_frame(&mut host_reader, &mut buf, MAX_MCP_FRAME_BYTES),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ReadFrame::Message(fmt) = frame else {
+        panic!("expected Content-Length message after leading blank line");
+    };
+    assert_eq!(fmt, WireFormat::ContentLength);
+    let reply: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(
+        reply["result"]["capabilities"]["tools"]["listChanged"],
+        true
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_reload_during_swap_verifies_expected_sha256_and_chains() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let w2_entered_init = Arc::new(tokio::sync::Notify::new());
+    let w2_release_init = Arc::new(tokio::sync::Notify::new());
+
+    let w2_entered = Arc::clone(&w2_entered_init);
+    let w2_release = Arc::clone(&w2_release_init);
+    let w2_script: ScriptFn = Arc::new(move |pid, read_half, mut write_half| {
+        let entered = Arc::clone(&w2_entered);
+        let release = Arc::clone(&w2_release);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+                let reply = match method {
+                    "initialize" => {
+                        entered.notify_one();
+                        release.notified().await;
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": { "listChanged": false } },
+                                "serverInfo": { "name": "agyrs", "version": "3.0.0" }
+                            }
+                        })
+                    }
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": [{"name": "a"}] }
+                    }),
+                    "agyrs/drainStatus" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "active_jobs": 0,
+                            "running_foreground": 0,
+                            "has_checkpoints": false,
+                            "pid": pid
+                        }
+                    }),
+                    _ => json!({"jsonrpc": "2.0", "id": id, "result": {"pid": pid}}),
+                };
+                let _ = write_framed(&mut write_half, WireFormat::Ndjson, reply.to_string()).await;
+            }
+        })
+    });
+
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            811,
+            Some("sha_v1".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+        Ok((812, Some("sha_v2".into()), w2_script)),
+        Ok((
+            813,
+            Some("sha_v3".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    // First reload starts swapping W1 -> W2 (sha_v2), pausing inside W2 initialize.
+    let (tx1, rx1) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: Some("sha_v2".into()),
+            force: false,
+            reply: tx1,
+        }))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), w2_entered_init.notified())
+        .await
+        .unwrap();
+
+    // While Swapping to sha_v2 is in flight, a second reload arrives demanding sha_v3.
+    let (tx2, rx2) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: Some("sha_v3".into()),
+            force: false,
+            reply: tx2,
+        }))
+        .await
+        .unwrap();
+    let (stx, srx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Status(StatusRequest { reply: stx }))
+        .await
+        .unwrap();
+    let _ = timeout(Duration::from_secs(3), srx).await.unwrap().unwrap();
+
+    w2_release_init.notify_one();
+
+    let out1 = timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap();
+    assert!(out1.ok);
+    assert_eq!(out1.new_worker_pid, Some(812));
+
+    let out2 = timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap();
+    assert!(out2.ok);
+    assert_eq!(out2.status, "reloaded");
+    assert_eq!(
+        out2.new_worker_pid,
+        Some(813),
+        "concurrent reload demanding sha_v3 must chain past sha_v2 to W3"
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stale_reverse_rpc_reply_is_dropped_after_swap() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let w2_received = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let w1_script: ScriptFn = Arc::new(|pid, read_half, mut write_half| {
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+                if method == "tools/call" {
+                    let rev = json!({"jsonrpc": "2.0", "id": 901, "method": "roots/list"});
+                    let _ =
+                        write_framed(&mut write_half, WireFormat::Ndjson, rev.to_string()).await;
+                    let ok = json!({"jsonrpc": "2.0", "id": id, "result": {"pid": pid}});
+                    let _ = write_framed(&mut write_half, WireFormat::Ndjson, ok.to_string()).await;
+                    continue;
+                }
+                let reply = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": { "tools": { "listChanged": false } },
+                            "serverInfo": { "name": "agyrs", "version": "3.0.0" }
+                        }
+                    }),
+                    "tools/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}}),
+                    "agyrs/drainStatus" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "active_jobs": 0,
+                            "running_foreground": 0,
+                            "has_checkpoints": false,
+                            "pid": pid
+                        }
+                    }),
+                    _ => json!({"jsonrpc": "2.0", "id": id, "result": {"pid": pid}}),
+                };
+                let _ = write_framed(&mut write_half, WireFormat::Ndjson, reply.to_string()).await;
+            }
+        })
+    });
+
+    let w2_log = Arc::clone(&w2_received);
+    let w2_script: ScriptFn = Arc::new(move |pid, read_half, mut write_half| {
+        let log = Arc::clone(&w2_log);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                log.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(trimmed.to_string());
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+                let reply = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": { "tools": { "listChanged": false } },
+                            "serverInfo": { "name": "agyrs", "version": "3.0.0" }
+                        }
+                    }),
+                    "tools/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}}),
+                    _ => json!({"jsonrpc": "2.0", "id": id, "result": {"pid": pid}}),
+                };
+                let _ = write_framed(&mut write_half, WireFormat::Ndjson, reply.to_string()).await;
+            }
+        })
+    });
+
+    let _ = jobs;
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((821, Some("s1".into()), w1_script)),
+        Ok((822, Some("s2".into()), w2_script)),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "a", "arguments": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let rev = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let remapped_id = rev["id"].as_str().unwrap().to_string();
+    assert!(remapped_id.starts_with("__agyrs_w1_"));
+    let call_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(call_reply["id"], 10);
+
+    // Swap W1 -> W2 BEFORE host answers W1's reverse request.
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let out = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert_eq!(out.new_worker_pid, Some(822));
+
+    // Host sends late response for W1's reverse request, followed by ping.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": remapped_id, "result": {"roots": []}}).to_string(),
+    )
+    .await
+    .unwrap();
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let ping_res = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(ping_res["result"]["pid"], 822);
+
+    let seen = w2_received
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert!(
+        seen.iter()
+            .all(|msg| !msg.contains("roots") && !msg.contains("__agyrs_w1_")),
+        "stale W1 reverse-RPC reply must be dropped before reaching W2: {seen:?}"
+    );
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

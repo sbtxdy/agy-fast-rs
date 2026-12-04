@@ -1,0 +1,241 @@
+//! Thin stdio supervisor implementing blue-green MCP hot-reload and busy-defer handover.
+
+pub mod control;
+pub mod protocol;
+mod proxy;
+pub mod reload_cli;
+mod reload_flow;
+mod traffic;
+pub mod worker;
+
+use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, RpcError, WireFormat, read_frame};
+use control::{ControlCommand, SupervisorControl};
+use protocol::{BootstrapState, SwappedWorker};
+use proxy::{ActiveWorker, ProxyCtx, ProxyState, SwapInFlight};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use worker::{
+    ProcessWorkerSpawner, WorkerFrame, WorkerIo, WorkerReadEvent, WorkerSpawner,
+    spawn_worker_reader,
+};
+
+enum HostReadEvent {
+    Message(WireFormat, Vec<u8>),
+    Invalid(WireFormat, RpcError),
+    Eof,
+}
+
+/// Runs the production stdio hot-reload supervisor around `agyrs mcp --hot-reload-worker`.
+pub async fn run_supervisor(target_exe: PathBuf, worker_args: Vec<String>) -> io::Result<()> {
+    let spawner = Arc::new(ProcessWorkerSpawner::new(target_exe.clone(), worker_args));
+    let initial_worker = spawner.spawn_worker().await?;
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let plugin_root = spawner.detect_plugin_root();
+    let control = match SupervisorControl::start(
+        &target_exe,
+        plugin_root.as_deref(),
+        initial_worker.pid,
+        initial_worker.sha256.clone(),
+        cmd_tx,
+    ) {
+        Ok(ctrl) => Some(ctrl),
+        Err(err) => {
+            eprintln!("Warning: failed to start agyrs reload control pipe: {err}");
+            None
+        }
+    };
+    run_proxy(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        spawner,
+        initial_worker,
+        control,
+        cmd_rx,
+    )
+    .await
+}
+
+/// Core testable supervisor event loop operating over arbitrary Host `AsyncBufRead`/`AsyncWrite`.
+pub async fn run_proxy<R, W>(
+    mut host_reader: R,
+    host_writer: W,
+    spawner: Arc<dyn WorkerSpawner>,
+    initial_worker: WorkerIo,
+    control: Option<SupervisorControl>,
+    mut cmd_rx: mpsc::Receiver<ControlCommand>,
+) -> io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    let (host_tx, mut host_rx) = mpsc::channel::<HostReadEvent>(16);
+    let host_reader_task = tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            buf.clear();
+            match read_frame(&mut host_reader, &mut buf, MAX_MCP_FRAME_BYTES).await {
+                Ok(ReadFrame::Eof) | Err(_) => {
+                    let _ = host_tx.send(HostReadEvent::Eof).await;
+                    break;
+                }
+                Ok(ReadFrame::Invalid(fmt, err)) => {
+                    if host_tx
+                        .send(HostReadEvent::Invalid(fmt, err))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(ReadFrame::Message(fmt)) => {
+                    let bytes = std::mem::take(&mut buf);
+                    if host_tx
+                        .send(HostReadEvent::Message(fmt, bytes))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let (worker_tx, mut worker_rx) = mpsc::channel::<WorkerReadEvent>(32);
+    let initial_reader = spawn_worker_reader(1, initial_worker.stdout, worker_tx.clone());
+    let mut ctx = ProxyCtx {
+        host_writer,
+        host_format: None,
+        spawner,
+        control,
+        worker_tx,
+        active: ActiveWorker {
+            generation: 1,
+            stdin: initial_worker.stdin,
+            pid: initial_worker.pid,
+            sha256: initial_worker.sha256,
+            file_stamp: initial_worker.file_stamp,
+            shutdown: initial_worker.shutdown,
+            reader_task: initial_reader,
+        },
+        next_gen: 1,
+        sup_seq: 0,
+        outbound_seq: 0,
+        first_host_frame: true,
+        bootstrap: BootstrapState::default(),
+        in_flight_client_reqs: HashSet::new(),
+        pending_init_reqs: HashSet::new(),
+        pending_tools_list_reqs: HashSet::new(),
+        outbound_worker_reqs: HashMap::new(),
+        pending_host_queue: VecDeque::new(),
+        state: ProxyState::Running,
+        swap_in_flight: None,
+        followup_reloads: Vec::new(),
+        active_exited_during_swap: false,
+        teardown_tasks: JoinSet::new(),
+        last_active_jobs: None,
+        last_has_checkpoints: false,
+        last_drift_check: Instant::now(),
+        crash_times: VecDeque::new(),
+    };
+
+    let loop_res: io::Result<()> = loop {
+        let deadline = ctx.state.deadline();
+        let has_swap = ctx.swap_in_flight.is_some();
+        let has_teardowns = !ctx.teardown_tasks.is_empty();
+
+        tokio::select! {
+            ev = host_rx.recv() => {
+                match ev {
+                    None | Some(HostReadEvent::Eof) => break Ok(()),
+                    Some(HostReadEvent::Invalid(fmt, rpc_err)) => {
+                        ctx.host_format = Some(fmt);
+                        let err_json = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": rpc_err.to_json_error(),
+                        })
+                        .to_string();
+                        if let Err(err) = ctx.send_to_host(err_json).await {
+                            break Err(err);
+                        }
+                    }
+                    Some(HostReadEvent::Message(fmt, bytes)) => {
+                        if !bytes.iter().all(u8::is_ascii_whitespace) {
+                            ctx.host_format = Some(fmt);
+                        }
+                        if let Err(err) = ctx.handle_host_bytes(&bytes).await {
+                            break Err(err);
+                        }
+                    }
+                }
+            }
+            Some(ev) = worker_rx.recv() => {
+                if ev.generation != ctx.active.generation {
+                    continue;
+                }
+                match ev.frame {
+                    WorkerFrame::Eof => {
+                        if ctx.swap_in_flight.is_some() {
+                            ctx.active_exited_during_swap = true;
+                        } else if let Err(err) = ctx.recover_unexpected_worker_exit().await {
+                            break Err(err);
+                        }
+                    }
+                    WorkerFrame::Invalid => {}
+                    WorkerFrame::Message(bytes) => {
+                        if let Err(err) = ctx.handle_worker_bytes(&bytes).await {
+                            break Err(err);
+                        }
+                    }
+                }
+            }
+            join_res = await_opt_swap(&mut ctx.swap_in_flight), if has_swap => {
+                if let Err(err) = ctx.handle_swap_finished(join_res).await {
+                    break Err(err);
+                }
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                if let Err(err) = ctx.handle_control_command(cmd).await {
+                    break Err(err);
+                }
+            }
+            _ = await_opt_deadline(deadline), if deadline.is_some() => {
+                if let Err(err) = ctx.handle_state_deadline().await {
+                    break Err(err);
+                }
+            }
+            Some(_) = ctx.teardown_tasks.join_next(), if has_teardowns => {}
+        }
+    };
+
+    host_reader_task.abort();
+    ctx.shutdown().await;
+    loop_res
+}
+
+async fn await_opt_swap(
+    swap: &mut Option<SwapInFlight>,
+) -> Result<Result<SwappedWorker, String>, tokio::task::JoinError> {
+    match swap.as_mut() {
+        Some(in_flight) => (&mut in_flight.task).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn await_opt_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests;

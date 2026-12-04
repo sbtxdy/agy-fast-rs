@@ -1,0 +1,218 @@
+//! Shared supervisor state, worker tracking, and low-level stdio framing helpers.
+
+use super::control::{ReloadOutcome, ReloadRequest, SupervisorControl};
+use super::protocol::{BootstrapState, QueuedHostFrame, SwappedWorker, write_framed};
+use super::worker::{BoxAsyncWrite, WorkerExitFuture, WorkerReadEvent, WorkerSpawner};
+use agyrs_core::mcp_proto::{RequestIdKey, WireFormat};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::sync::Arc;
+use tokio::io::AsyncWrite;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Duration, Instant};
+
+pub(super) enum ProxyState {
+    Running,
+    Draining {
+        deadline: Instant,
+        started_at: Instant,
+        expected_sha256: Option<String>,
+        force: bool,
+        waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+    },
+    ProbingDrain {
+        probe_id: String,
+        deadline: Instant,
+        started_at: Instant,
+        expected_sha256: Option<String>,
+        force: bool,
+        waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+    },
+    ProbingW1Tools {
+        probe_id: String,
+        deadline: Instant,
+        started_at: Instant,
+        waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+    },
+    ReloadDeferred {
+        expected_sha256: Option<String>,
+        force: bool,
+        next_probe_at: Instant,
+    },
+    Swapping,
+}
+
+impl ProxyState {
+    pub(super) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Draining { .. } => "draining",
+            Self::ProbingDrain { .. } => "probing_drain",
+            Self::ProbingW1Tools { .. } => "probing_tools",
+            Self::ReloadDeferred { .. } => "deferred",
+            Self::Swapping => "swapping",
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Draining { deadline, .. }
+            | Self::ProbingDrain { deadline, .. }
+            | Self::ProbingW1Tools { deadline, .. }
+            | Self::ReloadDeferred {
+                next_probe_at: deadline,
+                ..
+            } => Some(*deadline),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_queuing(&self) -> bool {
+        matches!(
+            self,
+            Self::Draining { .. }
+                | Self::ProbingDrain { .. }
+                | Self::ProbingW1Tools { .. }
+                | Self::Swapping
+        )
+    }
+}
+
+pub(super) struct SwapInFlight {
+    pub(super) started_at: Instant,
+    pub(super) old_worker_pid: u32,
+    pub(super) had_checkpoints: bool,
+    pub(super) waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+    pub(super) task: JoinHandle<Result<SwappedWorker, String>>,
+}
+
+pub(super) struct ActiveWorker {
+    pub(super) generation: u64,
+    pub(super) stdin: BoxAsyncWrite,
+    pub(super) pid: u32,
+    pub(super) sha256: Option<String>,
+    pub(super) file_stamp: Option<(u64, u128)>,
+    pub(super) shutdown: Box<dyn FnOnce(BoxAsyncWrite) -> WorkerExitFuture + Send>,
+    pub(super) reader_task: JoinHandle<()>,
+}
+
+pub(super) struct ProxyCtx<W> {
+    pub(super) host_writer: W,
+    pub(super) host_format: Option<WireFormat>,
+    pub(super) spawner: Arc<dyn WorkerSpawner>,
+    pub(super) control: Option<SupervisorControl>,
+    pub(super) worker_tx: mpsc::Sender<WorkerReadEvent>,
+    pub(super) active: ActiveWorker,
+    pub(super) next_gen: u64,
+    pub(super) sup_seq: u64,
+    pub(super) outbound_seq: u64,
+    pub(super) first_host_frame: bool,
+    pub(super) bootstrap: BootstrapState,
+    pub(super) in_flight_client_reqs: HashSet<RequestIdKey>,
+    pub(super) pending_init_reqs: HashSet<RequestIdKey>,
+    pub(super) pending_tools_list_reqs: HashSet<RequestIdKey>,
+    pub(super) outbound_worker_reqs: HashMap<String, (u64, Value)>,
+    pub(super) pending_host_queue: VecDeque<QueuedHostFrame>,
+    pub(super) state: ProxyState,
+    pub(super) swap_in_flight: Option<SwapInFlight>,
+    pub(super) followup_reloads: Vec<ReloadRequest>,
+    pub(super) active_exited_during_swap: bool,
+    pub(super) teardown_tasks: JoinSet<()>,
+    pub(super) last_active_jobs: Option<u64>,
+    pub(super) last_has_checkpoints: bool,
+    pub(super) last_drift_check: Instant,
+    pub(super) crash_times: VecDeque<Instant>,
+}
+
+impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
+    pub(super) fn host_wire_format(&self) -> WireFormat {
+        self.host_format.unwrap_or(WireFormat::Ndjson)
+    }
+
+    pub(super) async fn send_to_host(&mut self, json: String) -> io::Result<()> {
+        let fmt = self.host_wire_format();
+        write_framed(&mut self.host_writer, fmt, json).await
+    }
+
+    pub(super) async fn send_to_active_worker(&mut self, json: String) -> io::Result<()> {
+        write_framed(&mut self.active.stdin, WireFormat::Ndjson, json).await
+    }
+
+    pub(super) fn next_sup_id(&mut self, tag: &str) -> String {
+        self.sup_seq = self.sup_seq.wrapping_add(1);
+        format!("__agyrs_sup_{tag}_{}", self.sup_seq)
+    }
+
+    pub(super) async fn flush_queued_to_active(&mut self) -> io::Result<()> {
+        while let Some(frame) = self.pending_host_queue.pop_front() {
+            self.send_queued_frame(frame).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn send_queued_frame(&mut self, frame: QueuedHostFrame) -> io::Result<()> {
+        for k in frame.req_keys {
+            self.in_flight_client_reqs.insert(k);
+        }
+        for k in frame.init_keys {
+            self.pending_init_reqs.insert(k);
+        }
+        for k in frame.tools_list_keys {
+            self.pending_tools_list_reqs.insert(k);
+        }
+        self.send_to_active_worker(frame.raw_json).await
+    }
+
+    pub(super) fn fail_followup_reloads(
+        &mut self,
+        old_worker_pid: u32,
+        elapsed_ms: u64,
+        error: &str,
+    ) {
+        let followups = std::mem::take(&mut self.followup_reloads);
+        if followups.is_empty() {
+            return;
+        }
+        let replies: Vec<_> = followups.into_iter().map(|r| r.reply).collect();
+        reply_reload_waiters(
+            replies,
+            ReloadOutcome::failed(old_worker_pid, 0, elapsed_ms, error),
+        );
+    }
+
+    pub(super) async fn shutdown(mut self) {
+        if let Some(swap) = self.swap_in_flight.take() {
+            swap.task.abort();
+            reply_reload_waiters(
+                swap.waiters,
+                ReloadOutcome::failed(
+                    swap.old_worker_pid,
+                    0,
+                    swap.started_at.elapsed().as_millis() as u64,
+                    "supervisor shutting down",
+                ),
+            );
+        }
+        self.fail_followup_reloads(self.active.pid, 0, "supervisor shutting down");
+        self.active.reader_task.abort();
+        (self.active.shutdown)(self.active.stdin).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while self.teardown_tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if let Some(ctrl) = self.control.take() {
+            ctrl.shutdown().await;
+        }
+    }
+}
+
+pub(super) fn reply_reload_waiters(
+    waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+    outcome: ReloadOutcome,
+) {
+    for waiter in waiters {
+        let _ = waiter.send(outcome.clone());
+    }
+}

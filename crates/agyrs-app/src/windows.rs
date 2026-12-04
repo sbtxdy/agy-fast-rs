@@ -3,6 +3,7 @@ use crate::edit_backend::{lazy_windows_edit_services, windows_output_compactor};
 use crate::options::Options;
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
+use crate::supervisor;
 use agyrs_mcp::cli::{
     CliOutcome, is_cli_subcommand, run_apply_with_services, run_cli_subcommand,
     run_verify_with_services, try_run_cli_subcommand_sync,
@@ -12,7 +13,10 @@ use agyrs_shell::cli::{CliAction, run_cli_as_with_compactor};
 use agyrs_win32::win32;
 use std::io::Write;
 
-const HOST_USAGE: &str = "agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc]";
+const HOST_USAGE: &str = "agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]";
+
+static SUPERVISOR_SERVER_JOB: std::sync::OnceLock<Option<win32::ServerJob>> =
+    std::sync::OnceLock::new();
 
 fn usage(message: impl Into<String>) -> ! {
     emit_cli_outcome_sync(CliOutcome::usage_err(message))
@@ -21,7 +25,7 @@ fn usage(message: impl Into<String>) -> ! {
 fn help(registry: &Registry) -> String {
     let names = registry.tool_names().join(", ");
     format!(
-        "agyrs {} — Windows MCP, code tools and terminal\n\nUsage: {HOST_USAGE}\n\nDefault tool selection: {names}\n\nCommands: search, read, outline, apply, checkpoint, affected-tests, diff-impact, dep-graph, snapshot, verify, session-start, schema, exec, doctor, wsl-doctor, port-listeners, file-locks, audit.\nUse agyrs help COMMAND for command options.",
+        "agyrs {} — Windows MCP, code tools and terminal\n\nUsage: {HOST_USAGE}\n\nDefault tool selection: {names}\n\nCommands: search, read, outline, apply, checkpoint, affected-tests, diff-impact, dep-graph, snapshot, verify, session-start, schema, exec, doctor, wsl-doctor, port-listeners, file-locks, audit, reload.\nUse agyrs help COMMAND for command options.",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -76,6 +80,11 @@ pub fn run(args: Vec<String>) -> ! {
     }
 
     win32::suppress_wer_dialogs();
+    if sub == "reload" {
+        let runtime = build_cli_runtime();
+        let outcome = runtime.block_on(supervisor::reload_cli::run_reload_cli(&options.args));
+        emit_cli_outcome_sync(outcome);
+    }
     if sub == "mcp" {
         if options
             .args
@@ -93,9 +102,28 @@ pub fn run(args: Vec<String>) -> ! {
         options
             .configure_workspace()
             .unwrap_or_else(|err| usage(err));
-        cleanup_stale_old_binaries();
+        if !options.hot_reload_worker {
+            cleanup_stale_old_binaries();
+        }
         let runtime = build_mcp_runtime();
-        let result = runtime.block_on(session::serve(registry, options.workspace, options.ipc));
+        let result = if options.hot_reload && !options.hot_reload_worker {
+            let _ = SUPERVISOR_SERVER_JOB
+                .get_or_init(|| win32::ServerJob::attach_current_process().ok());
+            let target_exe = std::env::current_exe().unwrap_or_else(|err| {
+                emit_cli_outcome_sync(CliOutcome::tool_err(format!(
+                    "Cannot resolve current executable path: {err}"
+                )))
+            });
+            let worker_args = build_worker_args(&options);
+            runtime.block_on(supervisor::run_supervisor(target_exe, worker_args))
+        } else {
+            runtime.block_on(session::serve(
+                registry,
+                options.workspace,
+                options.ipc,
+                options.hot_reload_worker,
+            ))
+        };
         if let Err(err) = result {
             emit_cli_outcome_sync(CliOutcome::tool_err(format!("MCP transport: {err}")));
         }
@@ -184,6 +212,46 @@ pub fn run(args: Vec<String>) -> ! {
     emit_cli_outcome_sync(result)
 }
 
+fn build_worker_args(options: &Options) -> Vec<String> {
+    let mut args = vec!["mcp".to_string(), "--hot-reload-worker".to_string()];
+    let profile = match options.profile {
+        Profile::All => "all",
+        Profile::Code => "code",
+        Profile::Shell => "shell",
+    };
+    args.extend(["--profile".to_string(), profile.to_string()]);
+    if let Some(ref tools) = options.tools {
+        args.extend(["--tools".to_string(), tools.clone()]);
+    }
+    if let Some(ref eager) = options.eager {
+        args.extend(["--eager-tools".to_string(), eager.clone()]);
+    }
+    if options.read_only {
+        args.push("--read-only".to_string());
+    }
+    if options.ipc {
+        args.push("--ipc".to_string());
+    }
+    if options.explicit_workspace
+        && let Some(ref ws) = options.workspace
+    {
+        args.extend(["--workspace".to_string(), ws.to_string_lossy().into_owned()]);
+    }
+    for dir in &options.read_only_dirs {
+        args.extend([
+            "--read-only-dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+        ]);
+    }
+    for dir in &options.writable_dirs {
+        args.extend([
+            "--writable-dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+        ]);
+    }
+    args
+}
+
 fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     args.insert(0, sub);
     let runtime = build_cli_runtime();
@@ -213,35 +281,13 @@ fn cleanup_stale_old_binaries() {
         return;
     }
     if let Some(bin_dir) = exe.parent() {
-        cleanup_stale_old_binaries_in_dir(bin_dir);
-    }
-}
-
-fn cleanup_stale_old_binaries_in_dir(bin_dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(bin_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let lower = name_str.to_ascii_lowercase();
-        if lower.starts_with("agyrs.exe.old.") || lower.starts_with("agyrs-shell.exe.old.") {
-            let _ = std::fs::remove_file(entry.path());
-        }
+        crate::supervisor::worker::cleanup_stale_old_binaries_in_dir(bin_dir);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cleanup_stale_old_binaries_in_dir;
+    use crate::supervisor::worker::cleanup_stale_old_binaries_in_dir;
 
     #[test]
     fn startup_cleanup_removes_only_unlocked_old_agyrs_binaries() {

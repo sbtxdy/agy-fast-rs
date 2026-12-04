@@ -8,6 +8,8 @@ mod registry;
 #[cfg(windows)]
 mod session;
 #[cfg(windows)]
+mod supervisor;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]

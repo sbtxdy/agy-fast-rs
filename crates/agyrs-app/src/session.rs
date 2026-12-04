@@ -27,10 +27,16 @@ struct UnifiedSession {
     code: Arc<CodeTools>,
     workspace: Option<PathBuf>,
     plugin_root: Option<PathBuf>,
+    worker_mode: bool,
 }
 
 impl UnifiedSession {
-    fn new(peer: PeerHandle, registry: Registry, workspace: Option<PathBuf>) -> Self {
+    fn new(
+        peer: PeerHandle,
+        registry: Registry,
+        workspace: Option<PathBuf>,
+        worker_mode: bool,
+    ) -> Self {
         let shell = McpSession::with_config(
             peer,
             McpSessionConfig {
@@ -63,6 +69,7 @@ impl UnifiedSession {
             registry,
             workspace,
             plugin_root,
+            worker_mode,
             tools_json_cache: OnceLock::new(),
         }
     }
@@ -168,11 +175,30 @@ impl McpHandler for UnifiedSession {
     }
 
     fn initialize_capabilities(&self) -> Value {
-        if self.has_shell() {
+        let mut caps = if self.has_shell() {
             self.shell.initialize_capabilities()
         } else {
             json!({"tools": {"listChanged": false}})
+        };
+        if self.worker_mode
+            && let Some(obj) = caps.as_object_mut()
+        {
+            obj.insert("tools".to_string(), json!({"listChanged": true}));
         }
+        caps
+    }
+
+    fn drain_status(&self) -> Option<Value> {
+        if !self.worker_mode {
+            return None;
+        }
+        Some(json!({
+            "active_jobs": self.shell.execution().jobs().active_total(),
+            "running_foreground": self.shell.execution().in_flight_count(),
+            "has_checkpoints": agyrs_edits::has_active_checkpoints(),
+            "pid": std::process::id(),
+            "build_git_sha": agyrs_mcp::build_git_sha(),
+        }))
     }
 
     fn list_prompts(&self) -> Value {
@@ -267,9 +293,19 @@ impl McpHandler for UnifiedSession {
     }
 }
 
-pub async fn serve(registry: Registry, workspace: Option<PathBuf>, ipc: bool) -> io::Result<()> {
+pub async fn serve(
+    registry: Registry,
+    workspace: Option<PathBuf>,
+    ipc: bool,
+    worker_mode: bool,
+) -> io::Result<()> {
     let (peer, driver) = create_peer();
-    let session = Arc::new(UnifiedSession::new(peer.clone(), registry, workspace));
+    let session = Arc::new(UnifiedSession::new(
+        peer.clone(),
+        registry,
+        workspace,
+        worker_mode,
+    ));
     let listener = if ipc && session.has_code() {
         let options = IpcServerOptions {
             plugin_root: session.plugin_root.clone(),
@@ -336,10 +372,18 @@ mod tests {
     use std::time::Instant;
     use tokio_util::sync::CancellationToken;
 
-    fn test_session(profile: Profile) -> (UnifiedSession, RequestContext) {
+    fn test_session_with_worker(
+        profile: Profile,
+        worker_mode: bool,
+    ) -> (UnifiedSession, RequestContext) {
         let (peer, _driver) = create_peer();
         let registry = Registry::select(profile, None, None, false).expect("valid profile");
-        let session = UnifiedSession::new(peer.clone(), registry, Some(std::env::temp_dir()));
+        let session = UnifiedSession::new(
+            peer.clone(),
+            registry,
+            Some(std::env::temp_dir()),
+            worker_mode,
+        );
         let ctx = RequestContext {
             cancel: CancellationToken::new(),
             progress_token: None,
@@ -348,6 +392,10 @@ mod tests {
             entered_at: Instant::now(),
         };
         (session, ctx)
+    }
+
+    fn test_session(profile: Profile) -> (UnifiedSession, RequestContext) {
+        test_session_with_worker(profile, false)
     }
 
     fn resource_uris(val: &Value) -> Vec<&str> {
@@ -477,5 +525,32 @@ mod tests {
             Some(session.registry.tool_names().len())
         );
         session.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn worker_mode_enables_list_changed_and_drain_status() {
+        let (plain, _ctx) = test_session_with_worker(Profile::All, false);
+        assert_eq!(
+            plain.initialize_capabilities()["tools"]["listChanged"],
+            false
+        );
+        assert!(plain.drain_status().is_none());
+        plain.shell.close().await;
+
+        let (worker, _ctx) = test_session_with_worker(Profile::All, true);
+        assert_eq!(
+            worker.initialize_capabilities()["tools"]["listChanged"],
+            true
+        );
+        let status = worker.drain_status().expect("worker drain status");
+        assert_eq!(status["active_jobs"], 0);
+        assert_eq!(status["running_foreground"], 0);
+        assert_eq!(status["pid"], std::process::id());
+        assert!(
+            status["build_git_sha"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        worker.shell.close().await;
     }
 }

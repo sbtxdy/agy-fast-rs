@@ -22,6 +22,8 @@ agyrs-mcp = { path = "../agyrs-mcp" }
 agyrs-shell = { path = "../agyrs-shell" }
 agyrs-verify.workspace = true
 agyrs-win32 = { path = "../agyrs-win32" }
+gix-hash.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-util = "0.7"

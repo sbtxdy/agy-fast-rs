@@ -2,7 +2,7 @@
 
 mod commit;
 mod journal;
-pub use journal::{close_checkpoint_session, run_checkpoint};
+pub use journal::{close_checkpoint_session, has_active_checkpoints, run_checkpoint};
 mod lock_diagnostics;
 mod parse;
 mod plan;
