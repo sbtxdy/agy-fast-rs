@@ -132,24 +132,34 @@ async fn git_security_blocks_hostile_payloads() {
 #[tokio::test]
 async fn git_readonly_check_ignore_and_grep_exit_1() {
     let ws = TempWorkspace::new("git-readonly");
-    let init_ok = std::process::Command::new("git")
+    let ci_active = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let init_status = match std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&ws.root)
         .status()
-        .is_ok_and(|s| s.success());
-    if !init_ok {
-        return;
-    }
+    {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !ci_active => {
+            eprintln!("[SKIP] git_readonly_check_ignore_and_grep_exit_1: `git` not found in PATH");
+            return;
+        }
+        Err(err) => panic!("failed to launch `git init`: {err}"),
+    };
+    assert!(
+        init_status.success(),
+        "`git init -q` failed with status: {init_status}"
+    );
     ws.write_file(".gitignore", "ignored.log\n");
     ws.write_file("tracked.txt", "hello git\n");
-    let add_ok = std::process::Command::new("git")
+    let add_status = std::process::Command::new("git")
         .args(["add", ".gitignore", "tracked.txt"])
         .current_dir(&ws.root)
         .status()
-        .is_ok_and(|s| s.success());
-    if !add_ok {
-        return;
-    }
+        .expect("spawn `git add` after `git init` succeeded");
+    assert!(
+        add_status.success(),
+        "`git add` failed with status: {add_status}"
+    );
 
     let analyzer = Arc::new(NoopAstAnalyzer);
     let out = run_batch_search(

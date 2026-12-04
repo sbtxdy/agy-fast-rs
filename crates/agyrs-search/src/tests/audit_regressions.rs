@@ -319,6 +319,25 @@ async fn content_truncation_and_omitted_probe_preserve_skip_counts() {
     );
 }
 
+fn require_or_skip_symlink(res: std::io::Result<()>, context: &str) -> bool {
+    let err = match res {
+        Ok(()) => return true,
+        Err(err) => err,
+    };
+    let require = std::env::var_os("CI").is_some_and(|v| !v.is_empty())
+        || std::env::var("AGYRS_REQUIRE_SYMLINKS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    let is_win_priv_err = cfg!(windows)
+        && (err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314));
+    assert!(
+        !require && is_win_priv_err,
+        "{context}: symlink creation failed: {err}"
+    );
+    eprintln!("[SKIP] {context}: unprivileged Windows symlink creation unavailable ({err})");
+    false
+}
+
 #[test]
 fn sort_by_mtime_follows_symlink_target_mtime() {
     let ws = TempWorkspace::new("mtime-symlink");
@@ -333,7 +352,7 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
     #[cfg(windows)]
     let link_res = std::os::windows::fs::symlink_file(&old_target, &link_path);
 
-    if link_res.is_err() {
+    if !require_or_skip_symlink(link_res, "sort_by_mtime_follows_symlink_target_mtime") {
         // Unprivileged Windows environments without Developer Mode cannot create symlinks;
         // still verify basic ordering on regular files.
         let mut basic = vec![
@@ -348,9 +367,11 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
     // Broken symlink must not panic (falls back to symlink_metadata).
     let broken_path = ws.root.join("m_broken_link.txt");
     #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(ws.root.join("missing.txt"), &broken_path);
+    std::os::unix::fs::symlink(ws.root.join("missing.txt"), &broken_path)
+        .expect("create broken symlink");
     #[cfg(windows)]
-    let _ = std::os::windows::fs::symlink_file(ws.root.join("missing.txt"), &broken_path);
+    std::os::windows::fs::symlink_file(ws.root.join("missing.txt"), &broken_path)
+        .expect("create broken symlink");
 
     let mut items = vec![
         "a_link_to_old.txt".to_string(),

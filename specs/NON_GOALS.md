@@ -23,3 +23,31 @@
 
 - **锁安全热替换**：Windows 同步通过同目录改名旧 `.exe` 实现安全替换，绝不暴力强杀正在服务的宿主或其他会话进程；启用 `--hot-reload` 后，存在未完成前台调用或运行中 `job_start`/evicted 后代作业时延迟切换直到空闲再无损交接，不静默截断正在运行的子进程树。
 - **配置隔离与可移植渲染**：允许在 SessionStart 之外使用轻量、失败放行的 PostToolUse 缓存失效钩子；不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`（未修改默认规则自动升级）；模板一律使用 `__AGYRS_BIN__` / `__AGYRS_BIN_CMD__` 占位符，渲染 JSON 必须 UTF-8 无 BOM，Unix 打包须保留二进制与 `scripts/install-plugin.sh` 可执行权限。
+
+## 4. 热重启检查点边界与 OS 窄竞态取舍
+
+- **`#7c` 热重启检查点重置边界**：`checkpoints_reset == true` 时允许热切换并由 CLI 与 `sync-plugin.ps1` 显式告警提示内存检查点已清空；绝不跨子 worker 重启持久化内存检查点日志（checkpoint journal）。
+- **`#10c` 故意不兜底的窄竞态与 OS 边界**：
+  - 游离孙进程（detached grandchild）继承 stdout/stderr 管道导致阻塞 `ReadFile` 线程在有限退出排空硬上限后仍存活。
+  - 多工作区并发场景下 64 MiB 全局检查点预算底线的跨工作区标签淘汰。
+  - 冷启动 `job_start` 与内嵌 `ExecutionService::close` 之间的并发关闭竞态。
+  - Windows 上并发 `job_kill(discard: true)` 与 `log_read` 触发的 `STATUS_DELETE_PENDING`。
+  - Windows Restart Manager / `port-listeners` 在不可强杀的内核/驱动文件锁上的阻塞。
+
+### 回归测试锚点 (2026-12-05 暗病深挖加固)
+
+| 编号 | 回归测试函数 |
+| :--- | :--- |
+| `#1` | `wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup` |
+| `#2` | `transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_permanent_failures` |
+| `#3` | `local_apply_with_dir_policy_notifies_resident_ipc_cache` |
+| `#4` | `batch_cat_file_kills_stalled_child_without_stdin_pipe_deadlock` |
+| `#5` | `wsl_session_guard_marks_unhealthy_on_timeout_and_deducts_admission_budget` |
+| `#6` | `supervisor_recovers_from_active_worker_broken_pipe_without_exiting` |
+| `#7a` | `checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readonly_guards` |
+| `#7b` | `aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_paths` |
+| `#7c` | `reload_cli_warns_when_hot_reload_resets_checkpoints` |
+| `#8` | `job_list_sees_retained_job_immediately_after_exit_notification` |
+| `#9` | `hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir` |
+| `#10a` | `shared_walk_key_skips_caching_when_exclude_filters_present` |
+| `#10b` | `case_only_rename_restores_permissions_and_symlink_on_rollback` |
