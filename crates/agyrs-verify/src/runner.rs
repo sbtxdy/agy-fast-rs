@@ -185,7 +185,7 @@ pub fn prepare_executed_verify(
 }
 
 /// Prepare a capture supplied by a caller's executor and optionally attach workspace-bounded
-/// first-error source context when `cwd` is provided.
+/// diagnostic source contexts when `cwd` is provided.
 pub fn prepare_executed_verify_in_dir(
     command: &str,
     cwd: Option<&Path>,
@@ -207,7 +207,7 @@ pub fn prepare_executed_verify_in_dir(
         output.error.as_deref(),
     );
     if let Some(dir) = cwd {
-        prepared.attach_source_context(dir);
+        prepared.attach_source_context_with_budget(dir, max_bytes);
     }
     if output.timed_out
         && let Some(hint) = detect_watch_mode_hint(command)

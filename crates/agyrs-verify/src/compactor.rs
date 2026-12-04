@@ -5,7 +5,8 @@ use crate::log_rules::{
     is_summary_line, normalize_and_fold_failure_lines, normalize_terminal_output,
     parse_cargo_test_result_line, strip_benign_zero_counts,
 };
-use crate::source_context::extract_first_error_source_context;
+use crate::root_cause::{diagnostics, group_failure_lines, is_hint};
+use crate::source_context::extract_top_error_contexts;
 use crate::template_fold::fold_repetitive_log_templates;
 use agyrs_core::budget::{
     enforce_char_and_byte_budget, slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes,
@@ -51,11 +52,22 @@ impl PreparedCommandOutput {
         }
     }
 
-    /// Attach a workspace-bounded source context snippet around the first diagnostic location
-    /// when this prepared output represents failing command lines.
+    /// Attach source snippets using the normal inline budget.
     pub fn attach_source_context(&mut self, cwd: &Path) {
+        self.attach_source_context_with_budget(cwd, agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES);
+    }
+
+    pub fn attach_source_context_with_budget(&mut self, cwd: &Path, max_bytes: usize) {
         if self.kind == PreparedKind::FailLines && self.source_context.is_none() {
-            self.source_context = extract_first_error_source_context(&self.body_text, cwd);
+            let count = if max_bytes > agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES {
+                5
+            } else {
+                3
+            };
+            let contexts = extract_top_error_contexts(&self.body_text, cwd, count, max_bytes);
+            if !contexts.is_empty() {
+                self.source_context = Some(contexts.join("\n\n"));
+            }
         }
     }
 
@@ -67,7 +79,12 @@ impl PreparedCommandOutput {
                 rendered
                     .strip_prefix(&self.body_text)
                     .and_then(|rest| rest.strip_prefix("\n\n"))
-                    == Some(ctx)
+                    .is_some_and(|suffix| {
+                        suffix == ctx
+                            || ctx
+                                .strip_prefix(suffix)
+                                .is_some_and(|rest| rest.starts_with("\n\n"))
+                    })
             })
     }
 }
@@ -256,6 +273,55 @@ fn collect_narrow_tail(lines: &[String], max_bytes: usize) -> String {
     rev_chunks.join("\n")
 }
 
+fn pack_diagnostic_headers(
+    lines: &[String],
+    blocks: &[crate::root_cause::Diagnostic],
+    max_chars: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut core = BTreeSet::new();
+    let mut end = 0;
+    for block in blocks {
+        for (i, line) in lines[end..block.start].iter().enumerate() {
+            if classify_failure_line(line) != FailureLineSignal::None {
+                core.insert(end + i);
+            }
+        }
+        core.insert(block.start);
+        if block.traceback {
+            if let Some(frame) = (block.start..block.end)
+                .rev()
+                .find(|&i| lines[i].trim_start().starts_with("File \""))
+            {
+                core.insert(frame);
+            }
+            core.insert(block.end - 1);
+        } else if let Some(arrow) =
+            (block.start + 1..block.end).find(|&i| lines[i].trim_start().starts_with("-->"))
+        {
+            core.insert(arrow);
+        }
+        core.extend(
+            (block.start + 1..block.end)
+                .filter(|&i| is_hint(&lines[i]))
+                .take(2),
+        );
+        end = block.end;
+    }
+    for (i, line) in lines[end..].iter().enumerate() {
+        if classify_failure_line(line) != FailureLineSignal::None {
+            core.insert(end + i);
+        }
+    }
+    core.insert(lines.len() - 1);
+    let indices: Vec<_> = core.into_iter().collect();
+    if rendered_indices_bytes(lines, &indices, true) > max_bytes {
+        return None;
+    }
+    let result = render_indices(lines, &indices, true);
+    fits(&result, max_chars, max_bytes).then_some(result)
+}
+
 fn compact_failure_lines(lines: &[String], max_chars: usize, max_bytes: usize) -> String {
     let min_cap = max_chars.min(max_bytes);
     if min_cap == 0 || lines.is_empty() {
@@ -310,6 +376,17 @@ fn compact_failure_lines(lines: &[String], max_chars: usize, max_bytes: usize) -
         if fits(&full_cand, max_chars, max_bytes) {
             return full_cand;
         }
+    }
+
+    // When the rich compiler windows cannot all fit, keep each independent diagnostic
+    // with its primary location and suggested repairs before spending space on excerpts.
+    let blocks = diagnostics(lines);
+    if blocks
+        .iter()
+        .any(|b| b.traceback || is_hint(&lines[b.start]) || b.end > b.start + 1)
+        && let Some(compact) = pack_diagnostic_headers(lines, &blocks, max_chars, max_bytes)
+    {
+        return compact;
     }
 
     let tail_only = pack_tail(lines, &candidates, max_chars, max_bytes, true);
@@ -576,8 +653,9 @@ pub fn prepare_compact_command_output(
     }
 
     if !timed_out && exit_code != Some(0) {
-        let folded_lines =
-            fold_repetitive_log_templates(normalize_and_fold_failure_lines(stdout, stderr));
+        let folded_lines = fold_repetitive_log_templates(group_failure_lines(
+            normalize_and_fold_failure_lines(stdout, stderr),
+        ));
         if folded_lines.is_empty() {
             let body = describe_fatal_exit_code(exit_code).map_or_else(
                 || match exit_code {
@@ -640,21 +718,7 @@ pub fn render_prepared_to_bytes(
     if max_chars == 0 || max_bytes == 0 {
         return String::new();
     }
-    let ctx_block = prepared.source_context.as_deref().filter(|ctx| {
-        let need_b = ctx.len().saturating_add(2);
-        let need_c = ctx.chars().count().saturating_add(2);
-        // Only reserve space for source context when ample room remains for primary diagnostics.
-        max_bytes >= need_b.saturating_add(240)
-            && max_chars >= need_c.saturating_add(240)
-            && need_b <= max_bytes / 2
-    });
-    let (main_c, main_b) = ctx_block.map_or((max_chars, max_bytes), |ctx| {
-        (
-            max_chars.saturating_sub(ctx.chars().count() + 2),
-            max_bytes.saturating_sub(ctx.len() + 2),
-        )
-    });
-
+    let (main_c, main_b) = (max_chars, max_bytes);
     let mut text = match prepared.kind {
         PreparedKind::Error | PreparedKind::FailEmpty | PreparedKind::PassEmpty => {
             enforce_char_and_byte_budget(&prepared.body_text, main_c, main_b)
@@ -697,13 +761,21 @@ pub fn render_prepared_to_bytes(
     if text.len() > main_b {
         text = truncate_head_tail_with_byte_notice(&text, main_b);
     }
-    if let Some(ctx) = ctx_block
-        && !text.is_empty()
-        && text.len() + 2 + ctx.len() <= max_bytes
-        && text.chars().count() + 2 + ctx.chars().count() <= max_chars
-    {
-        text.push_str("\n\n");
-        text.push_str(ctx);
+    // Fit complete windows in the space left by diagnostics. A tight budget must never
+    // clip a primary error or its suggested fix to make space for supplementary source.
+    if let Some(contexts) = &prepared.source_context {
+        let mut remaining_chars = max_chars.saturating_sub(text.chars().count());
+        for snippet in contexts.split("\n\n") {
+            let need_chars = snippet.chars().count() + 2;
+            if need_chars > remaining_chars
+                || snippet.len() + 2 > max_bytes.saturating_sub(text.len())
+            {
+                break;
+            }
+            text.push_str("\n\n");
+            text.push_str(snippet);
+            remaining_chars -= need_chars;
+        }
     }
     text
 }

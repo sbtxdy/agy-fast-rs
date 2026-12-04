@@ -4,6 +4,7 @@
 
 pub mod compactor;
 pub mod log_rules;
+mod root_cause;
 pub mod runner;
 pub mod source_context;
 mod template_fold;
@@ -18,4 +19,4 @@ pub use runner::{
     detect_watch_mode_hint, execute_and_prepare_verify, execute_verify_shell, format_status_badge,
     prepare_executed_verify, prepare_executed_verify_in_dir, run_standalone_verify,
 };
-pub use source_context::extract_first_error_source_context;
+pub use source_context::{extract_first_error_source_context, extract_top_error_contexts};

@@ -66,7 +66,7 @@ impl BuildOutputCompactor for AgyrsVerifyCompactor {
             input.timed_out,
             None,
         );
-        prepared.attach_source_context(input.cwd);
+        prepared.attach_source_context_with_budget(input.cwd, input.max_bytes);
         let rendered =
             agyrs_verify::render_prepared_to_bytes(&prepared, input.max_bytes, input.max_bytes);
         (!rendered.is_empty()).then_some(rendered)

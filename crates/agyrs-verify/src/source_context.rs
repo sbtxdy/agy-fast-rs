@@ -1,5 +1,6 @@
-//! First-error workspace-bounded source context extraction for failed verify/build logs.
+//! Workspace-bounded source context extraction for failed verify/build logs.
 
+use crate::root_cause::diagnostics;
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer};
 use agyrs_core::paths::{
@@ -7,10 +8,10 @@ use agyrs_core::paths::{
     normalize_lexical, rel_posix_under, to_posix_path,
 };
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -20,6 +21,7 @@ const MAX_LINE_DISPLAY_CHARS: usize = 160;
 const MAX_SCAN_LINES: usize = 400;
 
 struct LocationPatterns {
+    header_location: Regex,
     rust_arrow: Regex,
     python_file: Regex,
     ts_paren: Regex,
@@ -29,6 +31,9 @@ struct LocationPatterns {
 fn patterns() -> &'static LocationPatterns {
     static PATS: OnceLock<LocationPatterns> = OnceLock::new();
     PATS.get_or_init(|| LocationPatterns {
+        // Whole diagnostic path, including spaces in MSVC/TS/GCC/Go source directories.
+        header_location: Regex::new(r"^\s*(.+?\.[A-Za-z0-9_]+)(?:\((\d+)(?:,\d+)?\)|:(\d+)(?::\d+)?):\s+")
+            .expect("valid compiler location pattern"),
         // Rust compiler: `  --> src/main.rs:42:5` or `  --> C:\My Repo\src\main.rs:42:5`
         rust_arrow: Regex::new(
             r"(?:-->|:::)\s+((?:[A-Za-z]:[\\/])?[^\r\n:]+?):(\d+)(?::\d+)?(?:\s|$)",
@@ -95,6 +100,13 @@ fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
     };
 
     if has_colon
+        && has_dot
+        && let Some(cap) = pats.header_location.captures(line)
+        && let Some(num) = cap.get(2).or_else(|| cap.get(3))
+    {
+        push(&cap[1], num.as_str());
+    }
+    if has_colon
         && (line.contains("-->") || line.contains(":::"))
         && let Some(cap) = pats.rust_arrow.captures(line)
     {
@@ -159,212 +171,247 @@ fn resolve_workspace_file(raw_path: &str, cwd: &Path, canon_cwd: &Path) -> Optio
     Some(canon_file)
 }
 
-fn read_text_file_bounded(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(MAX_CONTEXT_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_CONTEXT_FILE_BYTES {
-        return None;
-    }
-    let has_utf16_bom = buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]);
-    let probe_len = buf.len().min(8_192);
-    if !has_utf16_bom && buf[..probe_len].contains(&0) {
-        return None;
-    }
-    let decoded = decode_text_buffer(
-        &buf,
-        &path.to_string_lossy(),
-        RequestedEncoding::Auto,
-        false,
-    )
-    .ok()?;
-    Some(decoded.raw_content)
-}
-
-fn format_snippet_window(
-    display_path: &str,
-    target_line: usize,
-    from: usize,
-    window: &[String],
-) -> String {
-    let to = from + window.len() - 1;
-    let width = to.to_string().len();
-    let mut out = format!("Source context ({display_path}:{target_line}):");
-    for (idx, line) in window.iter().enumerate() {
-        let ln = from + idx;
-        let marker = if ln == target_line { '>' } else { ' ' };
-        let raw = line.trim_end_matches('\r');
-        let _ = write!(out, "\n{marker} {ln:>width$} | ");
-        if raw.chars().count() > MAX_LINE_DISPLAY_CHARS {
-            out.push_str(slice_safe_chars(
-                raw,
-                MAX_LINE_DISPLAY_CHARS.saturating_sub(3),
-            ));
-            out.push_str("...");
-        } else {
-            out.push_str(raw);
-        }
-    }
-    out
-}
-
-fn render_snippet(display_path: &str, content: &str, target_line: usize) -> Option<String> {
-    let lines: Vec<&str> = content.split('\n').collect();
-    let effective_len = if content.ends_with('\n') && lines.len() > 1 {
-        lines.len() - 1
+fn preview(line: &str) -> String {
+    let clipped = slice_safe_chars(line, MAX_LINE_DISPLAY_CHARS);
+    if clipped.len() == line.len() {
+        line.to_owned()
     } else {
-        lines.len()
-    };
-    if target_line == 0 || target_line > effective_len {
+        format!(
+            "{}...",
+            slice_safe_chars(clipped, MAX_LINE_DISPLAY_CHARS - 3)
+        )
+    }
+}
+
+/// Decode one stream per candidate file, retaining only lines in possible snippet windows.
+fn read_source_lines(path: &Path, wanted: &BTreeSet<usize>) -> Option<BTreeMap<usize, String>> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(MAX_CONTEXT_FILE_BYTES + 1));
+    let probe = reader.fill_buf().ok()?;
+    let mut found = BTreeMap::new();
+    if probe.starts_with(&[0xff, 0xfe]) || probe.starts_with(&[0xfe, 0xff]) {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_CONTEXT_FILE_BYTES {
+            return None;
+        }
+        let text = decode_text_buffer(
+            &bytes,
+            &path.to_string_lossy(),
+            RequestedEncoding::Auto,
+            false,
+        )
+        .ok()?;
+        for (idx, line) in text.raw_content.lines().enumerate() {
+            if wanted.contains(&(idx + 1)) {
+                found.insert(idx + 1, preview(line));
+            }
+        }
+        return Some(found);
+    }
+    if probe.contains(&0) {
         return None;
     }
-
-    let from = target_line.saturating_sub(CONTEXT_RADIUS_LINES).max(1);
-    let to = target_line
-        .saturating_add(CONTEXT_RADIUS_LINES)
-        .min(effective_len);
-    let window: Vec<String> = lines[(from - 1)..to]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    Some(format_snippet_window(
-        display_path,
-        target_line,
-        from,
-        &window,
-    ))
-}
-
-enum StreamSnippet {
-    Snippet(String),
-    OutOfRange,
-    Unreadable,
-}
-
-/// Stream only up to `target_line + CONTEXT_RADIUS_LINES` for UTF-8 files, avoiding full-file
-/// reads and full-buffer allocations when extracting a 7-line context window.
-fn read_snippet_bounded(path: &Path, display_path: &str, target_line: usize) -> StreamSnippet {
-    if target_line == 0 {
-        return StreamSnippet::OutOfRange;
-    }
-    let mut file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return StreamSnippet::Unreadable,
-    };
-    let mut probe = [0u8; 8_192];
-    let mut probe_len = 0usize;
-    while probe_len < probe.len() {
-        match file.read(&mut probe[probe_len..]) {
-            Ok(0) => break,
-            Ok(n) => probe_len += n,
-            Err(_) => return StreamSnippet::Unreadable,
-        }
-    }
-    let head = &probe[..probe_len];
-    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
-        return match read_text_file_bounded(path) {
-            Some(content) => match render_snippet(display_path, &content, target_line) {
-                Some(snippet) => StreamSnippet::Snippet(snippet),
-                None => StreamSnippet::OutOfRange,
-            },
-            None => StreamSnippet::Unreadable,
-        };
-    }
-    if head.contains(&0) {
-        return StreamSnippet::Unreadable;
-    }
-    let skip_bom = usize::from(head.starts_with(&[0xEF, 0xBB, 0xBF]));
-    if probe_len == skip_bom {
-        return if target_line == 1 {
-            StreamSnippet::Snippet(format_snippet_window(display_path, 1, 1, &[String::new()]))
-        } else {
-            StreamSnippet::OutOfRange
-        };
-    }
-
-    let chained = Cursor::new(&head[skip_bom..])
-        .chain(file.take((MAX_CONTEXT_FILE_BYTES + 1).saturating_sub(probe_len as u64)));
-    let mut reader = BufReader::with_capacity(16 * 1024, chained);
-    let from = target_line.saturating_sub(CONTEXT_RADIUS_LINES).max(1);
-    let to = target_line.saturating_add(CONTEXT_RADIUS_LINES);
-    let mut window: Vec<String> = Vec::with_capacity(to.saturating_sub(from) + 1);
-    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
-    let mut bytes_seen: u64 = skip_bom as u64;
-    let mut line_no = 0usize;
-
-    while line_no < to {
-        line_buf.clear();
-        let n = match reader.read_until(b'\n', &mut line_buf) {
-            Ok(n) => n,
-            Err(_) => return StreamSnippet::Unreadable,
-        };
+    let mut bytes = Vec::new();
+    let mut count = 0;
+    let last = wanted.last().copied().unwrap_or_default();
+    for line_no in 1..=last {
+        bytes.clear();
+        let n = reader.read_until(b'\n', &mut bytes).ok()?;
         if n == 0 {
+            if line_no == 1 {
+                found.insert(1, String::new());
+            }
             break;
         }
-        bytes_seen = bytes_seen.saturating_add(n as u64);
-        if bytes_seen > MAX_CONTEXT_FILE_BYTES {
-            return StreamSnippet::Unreadable;
+        count += n as u64;
+        if count > MAX_CONTEXT_FILE_BYTES || bytes.contains(&0) {
+            return None;
         }
-        line_no += 1;
-        if line_no >= from {
-            let trimmed = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
-            let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-            window.push(String::from_utf8_lossy(trimmed).into_owned());
+        if wanted.contains(&line_no) {
+            let line = String::from_utf8_lossy(&bytes);
+            let line = line.trim_end_matches(['\n', '\r']);
+            let line = if line_no == 1 {
+                line.trim_start_matches('\u{feff}')
+            } else {
+                line
+            };
+            found.insert(line_no, preview(line));
         }
     }
-
-    if target_line > line_no || window.is_empty() {
-        return StreamSnippet::OutOfRange;
-    }
-    StreamSnippet::Snippet(format_snippet_window(
-        display_path,
-        target_line,
-        from,
-        &window,
-    ))
+    Some(found)
 }
 
-/// Extract a bounded `<= 7`-line source snippet around the first valid workspace-local
-/// `file:line` diagnostic location found in `text`.
-pub fn extract_first_error_source_context(text: &str, cwd: &Path) -> Option<String> {
-    if text.trim().is_empty() || !cwd.is_dir() {
-        return None;
-    }
-    let canon_cwd = fs::canonicalize(cwd).ok()?;
-    let mut resolved_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
-    let mut unreadable_files: HashSet<PathBuf> = HashSet::new();
-    for line in text.lines().take(MAX_SCAN_LINES) {
-        for (raw_path, line_no) in extract_line_candidates(line) {
-            let canon_file = match resolved_cache.get(&raw_path) {
-                Some(Some(cached)) => cached.clone(),
-                Some(None) => continue,
-                None => {
-                    let resolved = resolve_workspace_file(&raw_path, cwd, &canon_cwd);
-                    resolved_cache.insert(raw_path.clone(), resolved.clone());
-                    match resolved {
-                        Some(p) => p,
-                        None => continue,
-                    }
-                }
+struct Window {
+    file: PathBuf,
+    targets: Vec<usize>,
+    from: usize,
+    to: usize,
+}
+
+impl Window {
+    fn render(&self, cwd: &Path, source: &BTreeMap<usize, String>) -> String {
+        let path = rel_posix_under(cwd, &self.file)
+            .unwrap_or_else(|| to_posix_path(&self.file.to_string_lossy()));
+        let mut out = format!("Source context ({path}:{}):", self.targets[0]);
+        let to = source
+            .range(..=self.to)
+            .next_back()
+            .map_or(self.to, |(&line, _)| line);
+        let width = to.to_string().len();
+        for (&line_no, line) in source.range(self.from..=to) {
+            let marker = if self.targets.contains(&line_no) {
+                '>'
+            } else {
+                ' '
             };
-            if unreadable_files.contains(&canon_file) {
-                continue;
+            let _ = write!(out, "\n{marker} {line_no:>width$} | {line}");
+        }
+        out
+    }
+}
+
+fn location_groups(text: &str) -> Vec<Vec<(String, usize)>> {
+    let lines: Vec<_> = text.lines().collect();
+    let blocks = diagnostics(&lines);
+    if blocks.is_empty() {
+        // Unknown compiler or a bare file:line. Keep the traditional workspace-bounded fallback.
+        return lines
+            .iter()
+            .take(MAX_SCAN_LINES)
+            .map(|line| extract_line_candidates(line))
+            .filter(|g| !g.is_empty())
+            .collect();
+    }
+    let mut seen = HashSet::new();
+    blocks
+        .iter()
+        .filter_map(|block| {
+            if let Some(key) = &block.key
+                && !seen.insert(key)
+            {
+                return None;
             }
-            let display = rel_posix_under(&canon_cwd, &canon_file)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| to_posix_path(&raw_path));
-            match read_snippet_bounded(&canon_file, &display, line_no) {
-                StreamSnippet::Snippet(snippet) => return Some(snippet),
-                StreamSnippet::OutOfRange => {}
-                StreamSnippet::Unreadable => {
-                    unreadable_files.insert(canon_file);
-                }
+            let mut candidates: Vec<_> = lines[block.start..block.end]
+                .iter()
+                .flat_map(|line| extract_line_candidates(line))
+                .collect();
+            if block.traceback {
+                // Python prints the innermost frame immediately before the exception.
+                candidates.reverse();
+            }
+            (!candidates.is_empty()).then_some(candidates)
+        })
+        .take(MAX_SCAN_LINES)
+        .collect()
+}
+
+/// Collect up to five independent workspace-local diagnostics in log order. Nearby targets
+/// share a displayed window. Both separators and complete windows count against the byte limit.
+pub fn extract_top_error_contexts(
+    text: &str,
+    cwd: &Path,
+    max_snippets: usize,
+    budget_bytes: usize,
+) -> Vec<String> {
+    let limit = max_snippets.min(5);
+    if limit == 0 || budget_bytes == 0 {
+        return Vec::new();
+    }
+    let Ok(canon_cwd) = fs::canonicalize(cwd) else {
+        return Vec::new();
+    };
+    let mut paths = HashMap::new();
+    let mut wanted = HashMap::<PathBuf, BTreeSet<usize>>::new();
+    let groups: Vec<Vec<_>> = location_groups(text)
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .filter_map(|(raw, n)| {
+                    let path = paths
+                        .entry(raw.clone())
+                        .or_insert_with(|| resolve_workspace_file(&raw, cwd, &canon_cwd))
+                        .as_ref()?;
+                    let radius = CONTEXT_RADIUS_LINES;
+                    wanted
+                        .entry(path.clone())
+                        .or_default()
+                        .extend(n.saturating_sub(radius).max(1)..=n.saturating_add(radius));
+                    Some((path.clone(), n))
+                })
+                .collect()
+        })
+        .collect();
+    let mut sources = HashMap::new();
+    let mut windows: Vec<Window> = Vec::new();
+    let mut seen_targets = HashSet::new();
+    for candidates in groups {
+        let Some((file, n)) = candidates.into_iter().find(|(path, line)| {
+            sources
+                .entry(path.clone())
+                .or_insert_with(|| read_source_lines(path, &wanted[path]))
+                .as_ref()
+                .is_some_and(|source| source.contains_key(line))
+        }) else {
+            continue;
+        };
+        if !seen_targets.insert((file.clone(), n)) {
+            continue;
+        }
+        let radius = if windows.is_empty() {
+            CONTEXT_RADIUS_LINES
+        } else {
+            2
+        };
+        let from = n.saturating_sub(radius).max(1);
+        let to = n.saturating_add(radius);
+        let mut merged = Window {
+            file,
+            targets: vec![n],
+            from,
+            to,
+        };
+        let mut insert_at = windows.len();
+        for i in (0..windows.len()).rev() {
+            let window = &windows[i];
+            if window.file == merged.file
+                && window.targets.iter().any(|target| target.abs_diff(n) <= 6)
+            {
+                let mut earlier = windows.remove(i);
+                earlier.targets.extend(merged.targets);
+                earlier.from = earlier.from.min(merged.from);
+                earlier.to = earlier.to.max(merged.to);
+                merged = earlier;
+                insert_at = i;
             }
         }
+        windows.insert(insert_at, merged);
+        if seen_targets.len() == limit {
+            break;
+        }
     }
-    None
+    let mut snippets = Vec::new();
+    let mut remaining = budget_bytes;
+    for window in windows {
+        let Some(source) = sources.get(&window.file).and_then(Option::as_ref) else {
+            continue;
+        };
+        let snippet = window.render(&canon_cwd, source);
+        let cost = snippet.len() + if snippets.is_empty() { 0 } else { 2 };
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        snippets.push(snippet);
+    }
+    snippets
+}
+
+pub fn extract_first_error_source_context(text: &str, cwd: &Path) -> Option<String> {
+    extract_top_error_contexts(text, cwd, 1, usize::MAX)
+        .into_iter()
+        .next()
 }
 
 #[cfg(test)]
@@ -394,6 +441,75 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn contexts_follow_distinct_causes_merge_nearby_and_yield_to_the_main_message() {
+        use crate::{prepare_compact_command_output, render_prepared_to_bytes};
+
+        let work = TempDir::new("groups");
+        fs::write(
+            work.path().join("a.rs"),
+            (1..=30).map(|i| format!("行{i}\n")).collect::<String>(),
+        )
+        .expect("source");
+        fs::write(work.path().join("mod.py"), "caller\nmid\ninner\n").expect("Python source");
+        let log = concat!(
+            "error[E0425]: cannot find value BAD in this scope\n --> a.rs:4:5\n",
+            "error[E0425]: cannot find value BAD in this scope\n --> a.rs:24:9\n = help: import BAD\n",
+            "error[E0412]: cannot find type NAME in this scope\n --> a.rs:10:3\n",
+            "Traceback (most recent call last):\n  File \"mod.py\", line 1, in main\n  File \"mod.py\", line 3, in run\nNameError: name 'missing' is not defined\n",
+            "error: aborting due to 4 previous errors"
+        );
+        let contexts = extract_top_error_contexts(log, work.path(), 3, 9800);
+        assert_eq!(contexts.len(), 2, "{contexts:?}");
+        assert!(contexts[0].contains(">  4 | 行4") && contexts[0].contains("> 10 | 行10"));
+        assert!(contexts[0].ends_with(" 12 | 行12"));
+        assert!(contexts[1].contains("> 3 | inner"));
+        assert!(extract_top_error_contexts(log, work.path(), 3, 8).is_empty());
+        let mut prepared = prepare_compact_command_output(log, "", Some(1), false, None);
+        let body = prepared.body_text.clone();
+        assert!(body.contains("(+1 cascaded/similar errors omitted)"));
+        assert!(body.contains("help: import BAD") && body.contains("Compiler errors reported: 4"));
+        assert!(!body.contains("a.rs:24:9") && !body.contains("aborting due"));
+        prepared.attach_source_context(work.path());
+        assert_eq!(
+            render_prepared_to_bytes(&prepared, body.chars().count(), body.len()),
+            body
+        );
+        let one =
+            render_prepared_to_bytes(&prepared, usize::MAX, body.len() + contexts[0].len() + 2);
+        assert_eq!(one, format!("{body}\n\n{}", contexts[0]));
+        assert!(prepared.is_unclipped_render(&one));
+        let both = render_prepared_to_bytes(&prepared, 4000, 9800);
+        assert_eq!(both, format!("{body}\n\n{}", contexts.join("\n\n")));
+    }
+
+    #[test]
+    fn distinct_source_budget_defaults_to_three_and_expands_to_five() {
+        use crate::{prepare_compact_command_output, render_prepared_to_bytes};
+        let work = TempDir::new("five");
+        let mut log = String::new();
+        for i in 1..=6 {
+            fs::write(work.path().join(format!("case{i}.go")), "bad: 模块\n").expect("source");
+            let _ = writeln!(log, "case{i}.go:1:1: undefined: variable{i}");
+        }
+        let mut normal = prepare_compact_command_output(&log, "", Some(1), false, None);
+        let mut large = normal.clone();
+        normal.attach_source_context(work.path());
+        large.attach_source_context_with_budget(work.path(), 20_000);
+        assert_eq!(
+            render_prepared_to_bytes(&normal, 4000, 9800)
+                .matches("Source context")
+                .count(),
+            3
+        );
+        assert_eq!(
+            render_prepared_to_bytes(&large, 8000, 20_000)
+                .matches("Source context")
+                .count(),
+            5
+        );
     }
 
     #[test]
