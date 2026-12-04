@@ -7,6 +7,7 @@ mod lightweight;
 mod parse;
 mod render;
 mod sfc;
+mod slices;
 mod tool;
 mod tool_notes;
 mod ts;
@@ -21,6 +22,10 @@ use agyrs_core::{
 use std::path::Path;
 
 pub use dir_scan::MAX_DIR_OUTLINE_FILES;
+pub use slices::{
+    ReadSlice, ReadSlicesRequest, parse_read_slices_from_json, run_read_slices,
+    run_read_slices_request,
+};
 pub use tool::{
     EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode,
     QuickOutlineRequest, parse_quick_outline_from_json, run_quick_outline,

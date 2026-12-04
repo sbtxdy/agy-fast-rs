@@ -66,7 +66,7 @@ struct DirWalkOutcome {
 }
 
 #[inline]
-fn dedup_key_from_canonical(canon: &Path) -> String {
+pub(crate) fn dedup_key_from_canonical(canon: &Path) -> String {
     let raw = canon.to_string_lossy();
     #[cfg(windows)]
     {

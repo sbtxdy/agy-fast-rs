@@ -6,6 +6,7 @@ mod dir_and_kinds;
 mod lightweight;
 mod line_range;
 mod outline_enhancements;
+mod read_slices;
 mod rich_filter_and_fields;
 mod tool_and_render;
 mod ts_symbols;

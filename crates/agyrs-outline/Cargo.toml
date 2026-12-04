@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 agyrs-core.workspace = true
+encoding_rs.workspace = true
 ignore.workspace = true
 rayon.workspace = true
 regex.workspace = true

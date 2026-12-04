@@ -1,0 +1,117 @@
+use agyrs_core::ToolOutput;
+use agyrs_core::args::{HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors};
+use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone)]
+pub(super) enum Selector {
+    Range(usize, usize),
+    Around { line: usize, radius: usize },
+    Symbol { name: String, context: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadSlice {
+    pub path: String,
+    pub(super) selector: Selector,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadSlicesRequest {
+    pub slices: Vec<ReadSlice>,
+    pub encoding: RequestedEncoding,
+    pub max_chars: Option<usize>,
+}
+
+fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
+    obj.get(key)
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| format!("{key} must be a non-negative integer"))
+        })
+        .transpose()
+}
+
+fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
+    let obj = value.as_object().ok_or("expected an object")?;
+    let unknown = collect_unknown_key_errors(
+        obj,
+        &[
+            "path",
+            "startLine",
+            "endLine",
+            "line",
+            "radius",
+            "symbol",
+            "contextLines",
+        ],
+        &[],
+        &[],
+        "",
+    );
+    if !unknown.is_empty() {
+        return Err(unknown.join(", "));
+    }
+    let path = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or("path must be a non-empty string")?;
+    let selector = match (number(obj,"startLine")?, number(obj,"endLine")?, number(obj,"line")?, number(obj,"radius")?, obj.get("symbol"), number(obj,"contextLines")?) {
+        (Some(start), Some(end), None, None, None, None) if start > 0 && end >= start => Selector::Range(start,end),
+        (None,None,Some(line),radius,None,None) if line > 0 && radius.is_none_or(|r| r <= 100) => Selector::Around { line, radius: radius.unwrap_or(8) },
+        (None,None,None,None,Some(Value::String(name)),context) if !name.trim().is_empty() => Selector::Symbol { name: name.trim().to_owned(), context: context.unwrap_or(0) },
+        _ => return Err("use exactly one selector: 1 <= startLine <= endLine, line >= 1 with radius <= 100, or symbol with optional contextLines".into()),
+    };
+    Ok(ReadSlice {
+        path: path.to_owned(),
+        selector,
+    })
+}
+
+pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, ToolOutput> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| ToolOutput::err("Error: expected an object"))?;
+    let unknown = collect_unknown_key_errors(
+        obj,
+        &["cwd", "slices", "encoding", "maxChars"],
+        HOST_TOP_LEVEL_EXTRA_KEYS,
+        &[],
+        "",
+    );
+    if !unknown.is_empty() {
+        return Err(ToolOutput::err(unknown.join(", ")));
+    }
+    let items = obj
+        .get("slices")
+        .and_then(Value::as_array)
+        .filter(|a| (1..=30).contains(&a.len()))
+        .ok_or_else(|| ToolOutput::err("Error: slices must be an array of 1–30 items"))?;
+    let slices = items
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            parse_slice(v).map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let encoding = match obj.get("encoding") {
+        None => RequestedEncoding::Auto,
+        Some(v) => v
+            .as_str()
+            .and_then(normalize_requested_encoding)
+            .ok_or_else(|| ToolOutput::err("Error: unsupported encoding"))?,
+    };
+    let max_chars = number(obj, "maxChars").map_err(ToolOutput::err)?;
+    if max_chars == Some(0) {
+        return Err(ToolOutput::err("Error: maxChars must be positive"));
+    }
+    Ok(ReadSlicesRequest {
+        slices,
+        encoding,
+        max_chars,
+    })
+}

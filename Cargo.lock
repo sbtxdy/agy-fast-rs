@@ -40,6 +40,7 @@ name = "agyrs-core"
 version = "3.0.0"
 dependencies = [
  "encoding_rs",
+ "gix-hash",
  "ignore",
  "notify",
  "parking_lot 0.13.0",
@@ -90,6 +91,7 @@ name = "agyrs-outline"
 version = "3.0.0"
 dependencies = [
  "agyrs-core",
+ "encoding_rs",
  "ignore",
  "rayon",
  "regex",

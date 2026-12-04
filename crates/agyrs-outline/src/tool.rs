@@ -40,6 +40,8 @@ pub use crate::parse::{
     QuickOutlineRequest, parse_quick_outline_from_json,
 };
 
+pub(crate) const MAX_OUTLINE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
 struct OutlineExecutionOpts {
     base_cwd: PathBuf,
     paths: Vec<String>,
@@ -114,7 +116,6 @@ fn load_file_target(
     pre_canon: Option<PathBuf>,
     opts: &OutlineExecutionOpts,
 ) -> LoadedTarget {
-    const MAX_OUTLINE_FILE_BYTES: u64 = 10 * 1024 * 1024;
     let analyzer = TreeSitterAstAnalyzer;
     let supported = analyzer.is_supported_path(&abs_path);
 

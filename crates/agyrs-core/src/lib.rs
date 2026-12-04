@@ -12,6 +12,7 @@ pub mod mcp_proto;
 pub mod paths;
 pub mod process;
 pub mod rayon_bridge;
+pub mod rev;
 pub mod toml;
 pub mod workspace;
 

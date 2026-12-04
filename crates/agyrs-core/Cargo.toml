@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 encoding_rs.workspace = true
+gix-hash.workspace = true
 ignore.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
