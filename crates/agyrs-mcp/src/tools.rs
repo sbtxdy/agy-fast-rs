@@ -202,7 +202,7 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                             "line":{"type":"integer","minimum":1},
                             "radius":{"type":"integer","minimum":0,"maximum":100,"default":8},
                             "symbol":s_str("Exact name, Parent::member or Parent.member."),
-                            "contextLines":{"type":"integer","minimum":0}
+                            "contextLines":{"type":"integer","minimum":0,"maximum":100}
                         }
                     }
                 }

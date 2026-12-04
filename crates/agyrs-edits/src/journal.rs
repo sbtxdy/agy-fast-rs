@@ -59,6 +59,7 @@ struct Session {
     limit: usize,
     records: VecDeque<Record>,
     blobs: HashMap<String, (usize, usize)>,
+    pending_deletions: BTreeMap<String, usize>,
     pending: BTreeSet<u64>,
     labels: BTreeMap<(PathBuf, String), u64>,
 }
@@ -287,7 +288,10 @@ impl Recorded {
     }
     pub(crate) fn discard(id: Option<u64>) {
         if let Some(id) = id {
-            let _ = with_session(None, |s| s.remove_record(id).map_err(|e| e.to_string()));
+            let _ = with_session(None, |s| {
+                s.remove_record(id);
+                Ok(())
+            });
         }
     }
     pub(crate) fn id(&self) -> Option<u64> {

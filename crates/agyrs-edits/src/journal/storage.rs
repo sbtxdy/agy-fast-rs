@@ -129,30 +129,43 @@ impl Session {
             bytes: 0,
             records: Default::default(),
             blobs: Default::default(),
+            pending_deletions: Default::default(),
             pending: Default::default(),
             labels: Default::default(),
         })
     }
 
-    pub fn remove_record(&mut self, id: u64) -> io::Result<()> {
+    // Locked files still consume the session quota. Keep their sizes separately
+    // from live references and try unlinking again on the next store.
+    fn clean_pending_deletions(&mut self) {
+        self.pending_deletions
+            .retain(|name, size| match fs::remove_file(self.dir.join(name)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => true,
+                _ => {
+                    self.bytes -= *size;
+                    false
+                }
+            });
+    }
+
+    pub fn remove_record(&mut self, id: u64) {
         let Some(pos) = self.records.iter().position(|r| r.id == id) else {
-            return Ok(());
+            return;
         };
-        fs::remove_file(self.dir.join(format!("t{id:03}.json")))?;
         let record = self.records.remove(pos).expect("record found");
-        self.bytes -= record.disk_bytes;
+        self.pending_deletions
+            .insert(format!("t{id:03}.json"), record.disk_bytes);
         for hash in record.blob_hashes() {
-            let Some(blob) = self.blobs.get_mut(hash) else {
+            let Some((_, refs)) = self.blobs.get_mut(hash) else {
                 continue;
             };
-            blob.1 -= 1;
-            if blob.1 == 0 {
-                fs::remove_file(self.dir.join(hash))?;
-                self.bytes -= blob.0;
-                self.blobs.remove(hash);
+            if *refs > 1 {
+                *refs -= 1;
+            } else if let Some((name, (size, _))) = self.blobs.remove_entry(hash) {
+                self.pending_deletions.insert(name, size);
             }
         }
-        Ok(())
+        self.clean_pending_deletions();
     }
 
     pub fn store(&mut self, mut cap: super::capture::Capture<'_>) -> io::Result<()> {
@@ -160,6 +173,7 @@ impl Session {
         let metadata = serde_json::to_vec(record)?;
         record.disk_bytes = metadata.len();
         let hashes = record.blob_hashes();
+        self.clean_pending_deletions();
         loop {
             let needed: usize = record.disk_bytes
                 + hashes
@@ -170,6 +184,15 @@ impl Session {
             if needed > self.limit {
                 return Err(io::Error::other("transaction exceeds 64 MiB journal limit"));
             }
+            if needed + self.pending_deletions.values().sum::<usize>() > self.limit
+                || hashes
+                    .iter()
+                    .any(|hash| self.pending_deletions.contains_key(*hash))
+            {
+                return Err(io::Error::other(
+                    "checkpoint storage is waiting for locked files to be removed",
+                ));
+            }
             if self.bytes + needed <= self.limit {
                 break;
             }
@@ -178,7 +201,7 @@ impl Session {
                 .front()
                 .ok_or_else(|| io::Error::other("journal capacity exceeded"))?
                 .id;
-            self.remove_record(id)?;
+            self.remove_record(id);
             self.expire_through(id);
         }
         let mut added = Vec::new();
@@ -187,15 +210,17 @@ impl Session {
                 if !self.blobs.contains_key(*hash) {
                     let path = self.dir.join(hash);
                     write_new(&path, cap.blobs[*hash])?;
-                    added.push(path);
+                    added.push(((*hash).to_owned(), cap.blobs[*hash].len()));
                 }
             }
             write_new(&self.dir.join(format!("t{:03}.json", record.id)), &metadata)
         })();
         if let Err(err) = result {
-            for path in added {
-                let _ = fs::remove_file(path);
+            for (hash, size) in added {
+                self.bytes += size;
+                self.pending_deletions.insert(hash, size);
             }
+            self.clean_pending_deletions();
             return Err(err);
         }
         self.bytes += record.disk_bytes;

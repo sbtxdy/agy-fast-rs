@@ -133,7 +133,6 @@ fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<Ip
             .cmp(&a.specificity)
             .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
     });
-    candidates.truncate(MAX_DISCOVERY_CANDIDATES);
     candidates
 }
 
@@ -148,23 +147,22 @@ pub(crate) async fn notify_external_write(cwd: &Path, path: &Path) {
     let Ok(Ok(candidates)) = tokio::time::timeout_at(deadline, candidates).await else {
         return;
     };
+    let mut pending = tokio::task::JoinSet::new();
     for candidate in candidates {
-        let Ok(mut stream) = connect_endpoint(&candidate.endpoint, deadline).await else {
-            continue;
-        };
         let frame = json!({"v":IPC_PROTOCOL_VERSION,"op":super::INVALIDATE_PATHS_OP,
             "token":candidate.token,"cwd":cwd,"paths":[path]});
-        let send = async {
+        pending.spawn(async move {
+            let mut stream = connect_endpoint(&candidate.endpoint, deadline).await.ok()?;
             write_ndjson_value(&mut stream, &frame).await.ok()?;
-            let line = read_bounded_ndjson_line_buf(&mut BufReader::new(stream), 4096)
+            read_bounded_ndjson_line_buf(&mut BufReader::new(stream), 4096)
                 .await
-                .ok()??;
-            (serde_json::from_str::<Value>(&line).ok()?["ok"] == true).then_some(())
-        };
-        if matches!(tokio::time::timeout_at(deadline, send).await, Ok(Some(()))) {
-            break;
-        }
+                .ok()
+        });
     }
+    let _ = tokio::time::timeout_at(deadline, async {
+        while pending.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 fn maybe_reclaim_stale_discovery(candidate: &IpcCandidate) {
@@ -461,7 +459,7 @@ pub async fn try_forward_tool_in_dir(
         timeout_secs,
     };
     let candidates = collect_candidates(cwd, runtime_dir_override);
-    for candidate in &candidates {
+    for candidate in candidates.iter().take(MAX_DISCOVERY_CANDIDATES) {
         match try_candidate(candidate, req).await {
             CandidateAttempt::Handled(out) => return Some(out),
             CandidateAttempt::DeadEndpoint => {

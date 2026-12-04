@@ -445,13 +445,20 @@ pub(super) fn rollback(
     let mut plans = checked.fresh_plans;
     plans.extend(held_dirs);
 
-    let paths = plans
+    let paths: BTreeSet<_> = plans
         .iter()
-        .map(|p| p.rel_path.as_str())
+        .map(|p| &p.write_target_path)
+        .chain(remove_dirs.iter())
+        .chain(restore_dirs.iter())
+        .collect();
+    let count = paths.len();
+    let paths = paths
+        .into_iter()
+        .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join("\n");
     if dry {
-        return Ok(format!("Would restore {} path(s):\n{paths}", plans.len()));
+        return Ok(format!("Would restore {count} path(s):\n{paths}"));
     }
     if plans.is_empty() && remove_dirs.is_empty() && restore_dirs.is_empty() {
         return Ok("No changes to restore.".into());
@@ -466,12 +473,11 @@ pub(super) fn rollback(
         Err(e) => format!(" [checkpoint unavailable: {e}]"),
     };
     let warnings = warnings.join("\n");
-    Ok(format!(
-        "Restored {} path(s){suffix}\n{paths}\n{warnings}",
-        plans.len()
+    Ok(
+        format!("Restored {count} path(s){suffix}\n{paths}\n{warnings}")
+            .trim_end()
+            .to_owned(),
     )
-    .trim_end()
-    .to_owned())
 }
 
 type RestoredBatch = (Vec<PlannedWrite>, Vec<PathBuf>, Vec<String>);

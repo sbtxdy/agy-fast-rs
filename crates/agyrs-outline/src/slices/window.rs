@@ -11,13 +11,14 @@ pub(super) struct Window {
     pub labels: Vec<String>,
     pub hits: Vec<usize>,
     pub rows: Vec<String>,
+    pub clipped_first: bool,
     remaining: usize,
     stopped: bool,
 }
 
 impl Window {
     // Called with successive pieces of the current decoded line. Never retain a
-    // partial source line: the caller can request it again with a larger budget.
+    // unbounded line. Preserve the first prefix to guarantee paging progress.
     fn collect(&mut self, number: usize, fragment: &str) {
         if self.stopped {
             return;
@@ -32,7 +33,15 @@ impl Window {
             self.rows.push(String::new());
         }
         if fragment.len() > self.remaining {
-            self.rows.pop();
+            if index == 0 {
+                self.rows[index].push_str(agyrs_core::budget::slice_utf8_bytes(
+                    fragment,
+                    self.remaining,
+                ));
+                self.clipped_first = true;
+            } else {
+                self.rows.pop();
+            }
             self.stopped = true;
         } else {
             self.rows[index].push_str(fragment);
@@ -87,6 +96,7 @@ pub(super) fn merge_selectors(
             labels: vec![label],
             hits: hit.into_iter().collect(),
             rows: Vec::new(),
+            clipped_first: false,
             remaining: byte_cap,
             stopped: false,
         });

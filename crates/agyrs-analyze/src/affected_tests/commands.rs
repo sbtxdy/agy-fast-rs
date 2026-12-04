@@ -51,14 +51,21 @@ struct JsPackage {
 
 pub(super) struct Packages<'a> {
     root: &'a Path,
+    workspace_members: Vec<String>,
     cargo: HashMap<PathBuf, CargoManifestInfo>,
     js: HashMap<PathBuf, Option<JsPackage>>,
 }
 
 impl<'a> Packages<'a> {
     pub(super) fn new(root: &'a Path) -> Self {
+        // Keep the package-local command when workspace membership is uncertain.
+        let workspace_members = read_bounded_text(&root.join("Cargo.toml"), MAX_MANIFEST)
+            .filter(|raw| !raw.contains("exclude"))
+            .map(|raw| parse_cargo_toml_str(&raw).workspace_members)
+            .unwrap_or_default();
         Self {
             root,
+            workspace_members,
             cargo: HashMap::new(),
             js: HashMap::new(),
         }
@@ -90,8 +97,16 @@ impl<'a> Packages<'a> {
         } else {
             format!("cargo test -p {pkg}")
         };
-        // Enter the owning package, including crates outside the root Cargo workspace.
-        Some((from_directory(self.root, dir, command)?, target.is_some()))
+        let command = if crate::dep_graph::cargo_workspace_lists_member(
+            self.root,
+            dir,
+            &self.workspace_members,
+        ) {
+            command
+        } else {
+            from_directory(self.root, dir, command)?
+        };
+        Some((command, target.is_some()))
     }
 
     pub(super) fn js(&mut self, rel: &str) -> Option<(String, Option<String>)> {

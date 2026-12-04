@@ -6,6 +6,11 @@ use crate::types::MatchSpan;
 
 pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
     let prefix = format!("{} hunk #{}", ctx.display_path, ctx.idx + 1);
+    if ctx.hunk.replace_all {
+        return SingleHunkOutcome::Error(format!(
+            "{prefix}: replaceAll cannot automatically rebase a stale expectedRev; read the current file before retrying"
+        ));
+    }
     if ctx.hunk.regex || ctx.hunk.end_target.is_some() {
         return SingleHunkOutcome::Error(format!(
             "{prefix}: changed revision requires a unique literal target covering the edited text"

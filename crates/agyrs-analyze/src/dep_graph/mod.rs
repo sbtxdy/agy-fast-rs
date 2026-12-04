@@ -165,7 +165,7 @@ fn has_project_manifest(dir: &Path) -> bool {
     MANIFESTS.iter().any(|name| dir.join(name).is_file())
 }
 
-fn cargo_workspace_lists_member(
+pub(crate) fn cargo_workspace_lists_member(
     workspace_dir: &Path,
     member_dir: &Path,
     members: &[String],

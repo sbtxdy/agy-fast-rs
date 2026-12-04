@@ -105,7 +105,13 @@ pub(crate) fn diagnostics<S: AsRef<str>>(lines: &[S]) -> Vec<Diagnostic> {
             && let Some(cap) = GCC.captures(line)
         {
             missing_key("GCC", &cap[1])
-        } else if line.starts_with("test ") && line.ends_with(" ... FAILED")
+        } else if line.starts_with("error:")
+            && lines[i..]
+                .iter()
+                .map(|s| s.as_ref().trim_start())
+                .find(|s| !s.is_empty())
+                .is_some_and(|s| s.starts_with("-->"))
+            || line.starts_with("test ") && line.ends_with(" ... FAILED")
             || line.starts_with("thread '") && line.contains(" panicked at ")
         {
             None

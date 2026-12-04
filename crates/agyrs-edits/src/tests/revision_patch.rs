@@ -172,3 +172,29 @@ async fn stale_whole_file_operations_fail_closed_and_bom_revision_round_trips() 
     );
     assert_eq!(fs::read(&path).expect("read"), b"\xef\xbb\xbfhey\r\n");
 }
+
+#[tokio::test]
+async fn stale_replace_all_requires_fresh_revision_even_for_one_hit() {
+    let dir = TestDir::new("stale-replace-all");
+    let path = dir.path().join("a.txt");
+    for original in ["old", "old old"] {
+        fs::write(&path, original).expect("write");
+        let mut entry = json!({"path":"a.txt","target":"old","replacement":"new","replaceAll":true,"expectedRev":"000000000000"});
+        let latest = agyrs_core::rev::content_rev(original);
+        let failure = apply(&dir, entry.clone()).await;
+        assert!(
+            failure.is_error
+                && failure.text.contains("replaceAll")
+                && failure.text.contains(&latest),
+            "{}",
+            failure.text
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read"), original);
+        entry["expectedRev"] = json!(latest);
+        assert!(!apply(&dir, entry).await.is_error);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            original.replace("old", "new")
+        );
+    }
+}

@@ -486,6 +486,22 @@ mod tests {
     }
 
     #[test]
+    fn uncoded_rust_error_precedes_other_diagnostics_in_mixed_logs() {
+        let work = TempDir::new("syntax");
+        fs::write(work.path().join("bad macro.rs"), "bad syntax\n").expect("fixture");
+        fs::write(work.path().join("other.rs"), "bad type\n").expect("fixture");
+        let log = concat!(
+            "error: expected semicolon\n --> bad macro.rs:1:1\n",
+            "error[E0308]: mismatched types\n --> other.rs:1:2\n",
+            "test parser ... FAILED\n",
+        );
+        let contexts = extract_top_error_contexts(log, work.path(), 2, 4096);
+        assert_eq!(contexts.len(), 2, "{contexts:?}");
+        assert!(contexts[0].contains("bad macro.rs:1"));
+        assert!(contexts[1].contains("other.rs:1"));
+    }
+
+    #[test]
     fn distinct_source_budget_defaults_to_three_and_expands_to_five() {
         use crate::{prepare_compact_command_output, render_prepared_to_bytes};
         let work = TempDir::new("five");

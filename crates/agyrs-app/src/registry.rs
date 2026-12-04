@@ -474,7 +474,7 @@ mod tests {
         );
         assert!(
             all_bytes <= MAX_UNIFIED_ALL_SCHEMA_BYTES,
-            "unified default 12-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
+            "unified default 14-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
         );
     }
 }

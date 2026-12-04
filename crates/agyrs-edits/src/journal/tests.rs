@@ -171,3 +171,70 @@ async fn rollback_restores_file_directory_transitions_without_touching_foreign_c
         b"agent"
     );
 }
+
+#[test]
+fn failed_blob_cleanup_releases_all_references_and_retries() {
+    let dir = TestDir::new("checkpoint-locked-blob");
+    let root = dir.path().join("workspace");
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 5000).expect("open");
+    let mut a = PlannedWrite::new(crate::types::PlanKind::Write, root.join("a"), "a".into());
+    let mut b = PlannedWrite::new(crate::types::PlanKind::Write, root.join("b"), "b".into());
+    a.new_bytes = vec![1; 128];
+    b.new_bytes = vec![2; 128];
+    let id = session
+        .record(&root, &[a.clone(), b.clone()], &[], &[])
+        .expect("write");
+    let first_hash = session.records[0]
+        .blob_hashes()
+        .into_iter()
+        .next()
+        .expect("blob")
+        .to_owned();
+    let blocked = session.dir.join(first_hash);
+    // remove_file fails on a directory on both Windows and Unix.
+    fs::remove_file(&blocked).expect("unlink");
+    fs::create_dir(&blocked).expect("block cleanup");
+    session.remove_record(id);
+    assert!(session.records.is_empty() && session.blobs.is_empty());
+    assert_eq!(session.bytes, 128, "charge pending deletion to disk quota");
+    fs::remove_dir(&blocked).expect("allow cleanup");
+    let id = session
+        .record(&root, &[a, b], &[], &[])
+        .expect("write again");
+    session.remove_record(id);
+    assert!(session.blobs.is_empty());
+    assert_eq!(session.bytes, 0);
+}
+
+#[tokio::test]
+async fn directory_only_rollback_lists_and_counts_removed_and_recreated_directories() {
+    let dir = TestDir::new("checkpoint-directories-only");
+    let root = dir.path();
+    let parent = root.join("nested");
+    checkpoint(root, json!({"action":"mark","label":"before"})).await;
+    apply(root, json!([{"path":"nested/file","create":"new"}])).await;
+    checkpoint(
+        root,
+        json!({"action":"rollback","target":"before","paths":["nested/file"]}),
+    )
+    .await;
+    checkpoint(root, json!({"action":"mark","label":"empty-dir"})).await;
+    for (target, should_exist) in [("before", false), ("empty-dir", true)] {
+        let dry = checkpoint(
+            root,
+            json!({"action":"rollback","target":target,"dryRun":true}),
+        )
+        .await;
+        assert!(
+            dry.contains("Would restore 1 path(s)") && dry.contains("nested"),
+            "{dry}"
+        );
+        assert_ne!(parent.is_dir(), should_exist);
+        let actual = checkpoint(root, json!({"action":"rollback","target":target})).await;
+        assert!(
+            actual.contains("Restored 1 path(s)") && actual.contains("nested"),
+            "{actual}"
+        );
+        assert_eq!(parent.is_dir(), should_exist);
+    }
+}

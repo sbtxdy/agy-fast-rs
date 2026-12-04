@@ -17,6 +17,7 @@ struct Location<'a> {
 
 struct Writer<'a> {
     output: String,
+    first: Option<(usize, usize)>,
     chars: usize,
     byte_cap: usize,
     char_cap: usize,
@@ -35,8 +36,12 @@ impl<'a> Writer<'a> {
         true
     }
 
-    fn truncate(mut self, mut loc: Location<'a>) -> String {
+    fn truncate(mut self, mut loc: Location<'a>) -> Option<String> {
         loop {
+            // A retry from the first requested row would reproduce the same page.
+            if self.first == Some((loc.order, loc.line)) {
+                return None;
+            }
             let prefix = if self.output.is_empty() { "" } else { "\n" };
             let notes = [
                 format!(
@@ -55,12 +60,14 @@ impl<'a> Writer<'a> {
                     && self.chars + note.chars().count() <= self.char_cap
                 {
                     self.output.push_str(note);
-                    return self.output;
+                    return Some(self.output);
                 }
             }
             let Some((bytes, chars, next)) = self.boundaries.pop() else {
-                return slice_utf8_bytes(slice_safe_chars(&notes[1], self.char_cap), self.byte_cap)
-                    .to_owned();
+                return Some(
+                    slice_utf8_bytes(slice_safe_chars(&notes[1], self.char_cap), self.byte_cap)
+                        .to_owned(),
+                );
             };
             self.output.truncate(bytes);
             self.chars = chars;
@@ -75,8 +82,58 @@ pub(super) fn render(files: &[FileResult], chars: usize, bytes: usize) -> String
         .flat_map(|f| f.windows.iter().map(move |w| (f, w)))
         .collect();
     entries.sort_by_key(|(_, w)| w.order);
+    render_whole_lines(&entries, chars, bytes)
+        .unwrap_or_else(|| render_first_prefix(&entries, chars, bytes))
+}
+
+fn render_first_prefix(entries: &[(&FileResult, &Window)], chars: usize, bytes: usize) -> String {
+    let (file, window) = entries[0];
+    let line = window.start;
+    let marker = if window.hits.contains(&line) {
+        '>'
+    } else {
+        ' '
+    };
+    let prefix = format!(
+        "== {} [rev:{}, {}L] ==\n{marker}{line} | ",
+        file.display, file.rev, file.lines
+    );
+    let mut note = format!("\n[L{line} clipped to output budget ({bytes} bytes, {chars} chars)");
+    if line < window.end {
+        note.push_str(&format!("; continue from startLine={}", line + 1));
+    } else if let Some((_, next)) = entries.get(1) {
+        note.push_str(&format!(
+            "; continue slices[{}] from startLine={}",
+            next.order, next.start
+        ));
+    }
+    note.push(']');
+    let header_bytes = prefix.len() + note.len();
+    let header_chars = prefix.chars().count() + note.chars().count();
+    if let Some(row) = window.rows.first()
+        && header_bytes <= bytes
+        && header_chars <= chars
+    {
+        let row = slice_safe_chars(
+            slice_utf8_bytes(row, bytes - header_bytes),
+            chars - header_chars,
+        );
+        return format!("{prefix}{row}{note}");
+    }
+    let hint = format!(
+        "Output budget too small ({bytes} bytes, {chars} chars); increase maxChars or the inline byte limit."
+    );
+    slice_safe_chars(slice_utf8_bytes(&hint, bytes), chars).to_owned()
+}
+
+fn render_whole_lines(
+    entries: &[(&FileResult, &Window)],
+    chars: usize,
+    bytes: usize,
+) -> Option<String> {
     let mut writer = Writer {
         output: String::new(),
+        first: entries.first().map(|(_, w)| (w.order, w.start)),
         chars: 0,
         byte_cap: bytes,
         char_cap: chars,
@@ -120,7 +177,7 @@ pub(super) fn render(files: &[FileResult], chars: usize, bytes: usize) -> String
                 line: number,
                 ..location
             };
-            if !writer.append(&line, loc) {
+            if (index == 0 && w.clipped_first) || !writer.append(&line, loc) {
                 return writer.truncate(loc);
             }
         }
@@ -132,5 +189,5 @@ pub(super) fn render(files: &[FileResult], chars: usize, bytes: usize) -> String
             });
         }
     }
-    writer.output
+    Some(writer.output)
 }

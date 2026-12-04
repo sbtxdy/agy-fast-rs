@@ -84,6 +84,17 @@ async fn read_hook_stdin(read_budget: Duration) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn hook_failed(error: &serde_json::Value) -> bool {
+    match error {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::String(message) => !message.trim().is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Object(fields) => !fields.is_empty(),
+        serde_json::Value::Number(_) => true,
+    }
+}
+
 fn hook_workspace<'a>(
     payload: &'a serde_json::Value,
     path: &'a std::path::Path,
@@ -203,10 +214,11 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                     let input = read_hook_stdin(Duration::from_millis(100)).await;
                     if let Ok(payload) = serde_json::from_str::<serde_json::Value>(
                         input.trim_start_matches('\u{feff}'),
-                    ) && let Some(raw) = payload
-                        .pointer("/toolCall/args/Path")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
+                    ) && !hook_failed(&payload["error"])
+                        && let Some(raw) = payload
+                            .pointer("/toolCall/args/Path")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
                     {
                         let path = std::path::Path::new(raw);
                         if let Some(cwd) = hook_workspace(&payload, path) {

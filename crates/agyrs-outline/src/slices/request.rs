@@ -72,10 +72,10 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
         (None, None, Some(line), radius, None, None) if line > 0 && radius.is_none_or(|r| r <= 100) => {
             Selector::Around { line, radius: radius.unwrap_or(8) }
         }
-        (None, None, None, None, Some(Value::String(name)), context) if !name.trim().is_empty() => {
+        (None, None, None, None, Some(Value::String(name)), context) if !name.trim().is_empty() && context.is_none_or(|n| n <= 100) => {
             Selector::Symbol { name: name.trim().to_owned(), context: context.unwrap_or(0) }
         }
-        _ => return Err("use exactly one selector: 1 <= startLine <= endLine, line >= 1 with radius <= 100, or symbol with optional contextLines".into()),
+        _ => return Err("use exactly one selector: 1 <= startLine <= endLine, line >= 1 with radius <= 100, or symbol with contextLines <= 100".into()),
     };
     Ok(ReadSlice {
         path: path.to_owned(),

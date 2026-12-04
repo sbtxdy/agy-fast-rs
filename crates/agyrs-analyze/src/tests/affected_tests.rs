@@ -129,6 +129,60 @@ async fn identifies_go_package_rust_integration_and_js_manifest_targets_without_
 }
 
 #[tokio::test]
+async fn finds_js_directory_tests_and_cargo_contracts_without_project_specific_names() {
+    let ws = TempDirGuard::new("affected-contracts");
+    ws.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    ws.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n",
+    );
+    ws.write(
+        "crates/app/src/lib.rs",
+        "pub mod schemas;\n#[cfg(test)] mod contract_tests;\n",
+    );
+    ws.write("crates/app/src/schemas.rs", "pub const COUNT: usize = 2;\n");
+    ws.write(
+        "crates/app/src/contract_tests.rs",
+        "#[test]\nfn reads_template() { assert_ne!(\"assets/data.json\", \"\"); }",
+    );
+    ws.write(
+        "crates/app/tests/contract_snapshot.rs",
+        "#[test]\nfn snapshot() {}",
+    );
+    ws.write("assets/data.json", "{}");
+    ws.write("web/package.json", r#"{"scripts":{"test":"vitest"}}"#);
+    ws.write("web/__tests__/check.ts", "export const check = 1;");
+    ws.write("web/tests/check.mjs", "export const check = 1;");
+    for (path, expected) in [
+        (
+            "assets/data.json",
+            &["cargo test -p demo --lib contract_tests"][..],
+        ),
+        (
+            "crates/app/src/schemas.rs",
+            &["cargo test -p demo --test contract_snapshot"][..],
+        ),
+        (
+            "web/package.json",
+            &["./__tests__/check.ts", "./tests/check.mjs"][..],
+        ),
+    ] {
+        let out = run_affected_tests(
+            vec![path.into()],
+            None,
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        for target in expected {
+            assert!(out.text.contains(target), "{path}: {}", out.text);
+        }
+        assert!(!out.text.contains("cd ./crates/app"), "{}", out.text);
+    }
+}
+
+#[tokio::test]
 async fn deleted_integration_targets_do_not_generate_stale_cargo_commands() {
     let ws = TempDirGuard::new("affected-deleted");
     ws.write(

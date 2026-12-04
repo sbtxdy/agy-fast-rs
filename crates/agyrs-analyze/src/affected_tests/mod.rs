@@ -69,7 +69,13 @@ fn test_base(path: &Path) -> Option<&str> {
             }),
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" => stem
             .strip_suffix(".test")
-            .or_else(|| stem.strip_suffix(".spec")),
+            .or_else(|| stem.strip_suffix(".spec"))
+            .or_else(|| {
+                path.parent()?
+                    .components()
+                    .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "__tests__")
+                    .then_some(stem)
+            }),
         "py" => stem
             .strip_prefix("test_")
             .or_else(|| stem.strip_suffix("_test")),
@@ -116,8 +122,8 @@ pub(crate) fn suggest(
     let inventory = if paths.is_empty() {
         Default::default()
     } else {
-        walk_repo_files(root, root, 20_000, deadline, |p, rel| {
-            test_base(p).is_some()
+        walk_repo_files(root, root, 20_000, deadline, |_, rel| {
+            test_base(Path::new(rel)).is_some()
                 || dirs
                     .iter()
                     .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
@@ -183,23 +189,23 @@ pub(crate) fn suggest(
             );
         }
     }
-    if changed
+    let schema_packages: HashSet<_> = changed
         .iter()
-        .any(|p| p == "crates/agyrs-mcp/src/tools.rs" || p.starts_with("plugin/"))
-        && root
-            .join("crates/agyrs-mcp/src/contract_tests.rs")
-            .is_file()
-    {
-        add(
-            &mut checks,
-            Some("cargo test -p agyrs-mcp --lib contract_tests".into()),
-            Reason {
-                broad: false,
-                evidence: Evidence::Package,
-                why: "MCP schema and plugin contract".into(),
-            },
-        );
-    }
+        .filter_map(|rel| {
+            let path = Path::new(rel);
+            if path.extension()?.to_str()? != "rs"
+                || !matches!(path.file_stem()?.to_str()?, "tools" | "schemas" | "schema")
+            {
+                return None;
+            }
+            commands::nearest_manifest(root, &root.join(path), "Cargo.toml")
+        })
+        .collect();
+    let assets: HashSet<_> = changed
+        .iter()
+        .filter(|p| !matches!(family(Path::new(p)), "rs" | "js" | "py" | "go"))
+        .map(String::as_str)
+        .collect();
     let possible: BTreeSet<_> = inventory
         .files
         .iter()
@@ -213,6 +219,11 @@ pub(crate) fn suggest(
         let path = Path::new(rel);
         let named = test_base(path);
         let graph = reached.contains(rel);
+        let contract = path.extension().is_some_and(|ext| ext == "rs")
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("contract_"));
         if named.is_none() && !(graph && rel.ends_with(".rs") && rust_has_tests(root, rel)) {
             continue;
         }
@@ -222,6 +233,24 @@ pub(crate) fn suggest(
             } else {
                 (Evidence::Graph, "reverse dependency within three hops")
             }
+        } else if contract
+            && !assets.is_empty()
+            && read_bounded_text(&root.join(rel), 2 * 1024 * 1024)
+                .is_some_and(|test| test.split('"').any(|literal| assets.contains(literal)))
+        {
+            (
+                Evidence::Candidate,
+                "contract test references a changed path",
+            )
+        } else if contract
+            && !schema_packages.is_empty()
+            && commands::nearest_manifest(root, &root.join(rel), "Cargo.toml")
+                .is_some_and(|m| schema_packages.contains(&m))
+        {
+            (
+                Evidence::Candidate,
+                "contract test in the changed schema's package",
+            )
         } else if matches!(family(path), "js" | "py")
             && let Some(manifest) = commands::nearest_manifest(
                 root,
@@ -255,7 +284,17 @@ pub(crate) fn suggest(
                 if !narrow && !rust_has_tests(root, rel) {
                     continue;
                 }
-                (Some(cmd), !narrow)
+                if contract
+                    && cmd.ends_with(" --lib")
+                    && let Some(module) = path.file_stem().and_then(|stem| stem.to_str())
+                    && module
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    (Some(format!("{cmd} {module}")), false)
+                } else {
+                    (Some(cmd), !narrow)
+                }
             }
             Some("py") => (commands::pytest(rel), false),
             Some("go") => (packages.go(rel), true),

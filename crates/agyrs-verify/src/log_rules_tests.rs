@@ -34,6 +34,13 @@ fn normalize_terminal_output_handles_erase_and_cr_frames() {
 }
 
 #[test]
+fn rustc_arrows_preserve_spaces_in_ascii_and_unicode_paths() {
+    for path in [r"C:\My Repo\source file.inc", r"C:\我的 项目\源 文件.inc"] {
+        assert!(is_error_path_line(&format!("  --> {path}:2:4")));
+    }
+}
+
+#[test]
 fn streaming_failure_normalizer_matches_reference_across_edge_cases() {
     let cases: [(&str, &str); 7] = [
         ("", ""),

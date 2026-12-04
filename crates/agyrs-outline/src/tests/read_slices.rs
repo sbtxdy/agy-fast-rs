@@ -146,6 +146,69 @@ fn truncation_is_line_aligned_and_matches_resume_position() {
 }
 
 #[test]
+fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
+    let ws = TempWorkspace::new("read-long-line");
+    let source = format!("{}\nend", "字".repeat(32_000));
+    ws.write("min.js", &source);
+    for (bytes, chars) in [(400, 1_000), (4_000, 180)] {
+        let out = block_on(run_read_slices(
+            json!({"slices":[{"path":"min.js","startLine":1,"endLine":2}],"maxChars":chars}),
+            &ws.dir,
+            ToolRuntimeConfig::with_inline_max_bytes(bytes),
+        ));
+        assert!(!out.is_error && out.text.len() <= bytes && out.text.chars().count() <= chars);
+        assert!(
+            out.text.contains("1 | 字") && out.text.contains(&content_rev(&source)),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("budget") && out.text.contains("startLine=2"),
+            "{}",
+            out.text
+        );
+    }
+    let last = read(
+        &ws,
+        json!({"slices":[{"path":"min.js","line":1,"radius":0}]}),
+    );
+    assert!(
+        last.text.contains(">1 | 字")
+            && last.text.contains("budget")
+            && !last.text.contains("startLine="),
+        "{}",
+        last.text
+    );
+    let next = read(
+        &ws,
+        json!({"slices":[{"path":"min.js","startLine":2,"endLine":2}]}),
+    );
+    assert!(next.text.contains("2 | end"), "{}", next.text);
+}
+
+#[test]
+fn clipped_last_line_names_the_next_slice_and_tiny_budget_avoids_a_retry_loop() {
+    let ws = TempWorkspace::new("read-long-first-file");
+    ws.write("first", &"x".repeat(32_000));
+    ws.write("second", "small");
+    let slices = json!([{"path":"first","line":1},{"path":"second","line":1}]);
+    let out = read(&ws, json!({"slices":slices,"maxChars":200}));
+    assert!(
+        out.text.contains("1 | x") && out.text.contains("continue slices[1] from startLine=1"),
+        "{}",
+        out.text
+    );
+    let tiny = read(&ws, json!({"slices":slices,"maxChars":20}));
+    assert!(
+        tiny.text.contains("budget")
+            && !tiny.text.contains("startLine=")
+            && tiny.text.chars().count() <= 20,
+        "{}",
+        tiny.text
+    );
+}
+
+#[test]
 fn cached_lossy_text_cannot_supply_an_edit_revision() {
     use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
     use std::sync::Arc;
@@ -173,12 +236,19 @@ fn cached_lossy_text_cannot_supply_an_edit_revision() {
 
 #[test]
 fn invalid_selector_combinations_and_bounds_fail_clearly() {
+    assert!(
+        parse_read_slices_from_json(
+            &json!({"slices":[{"path":"a","symbol":"f","contextLines":100}]})
+        )
+        .is_ok()
+    );
     for item in [
         json!({"line":1,"symbol":"f"}),
         json!({"line":1,"radius":101}),
         json!({"startLine":1}),
         json!({"line":0}),
         json!({"line":2,"contextLines":3}),
+        json!({"symbol":"f","contextLines":101}),
         json!({"startLine":2,"endLine":1}),
     ] {
         let mut item = item;
