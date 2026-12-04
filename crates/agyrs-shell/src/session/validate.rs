@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Startup readiness configuration accepted by `job_start`.
+// Intentionally omits deny_unknown_fields because #[serde(flatten)] breaks strict unknown-field checks; MCP parses JobStartReadyInput first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobStartReady {
     #[serde(flatten)]

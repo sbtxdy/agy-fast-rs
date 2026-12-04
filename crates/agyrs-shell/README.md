@@ -5,10 +5,10 @@ Windows 终端与系统诊断引擎库（由 Windows 统一入口调用，并保
 ## 职责边界
 - 提供 Git Bash / PowerShell 7 / Python / WSL 2 干净冷启执行、批处理门禁、后台作业管理、动态紧凑首屏与流式转存分页。
 - 提供宿主/WSL 体检、TCP 端口监听与文件占用锁诊断，以及凭据脱敏审计日志。
-- **硬红线**：由 `tests/architecture.rs` 强守卫 7 层无环 DAG、仅 `agyrs-win32` 允许 `unsafe`、生产文件 ≤700 行、`docs/REPO_MAP.md` 1:1 索引与工作区反向依赖边界。
+- **硬红线**：由 `tests/architecture.rs` 与 `tests/contract_snapshot.rs` 强守卫 7 层无环 DAG、仅 `agyrs-win32` 允许 `unsafe`、控制台切换隔离、生产文件 ≤700 行与工作区反向依赖边界。
 
 ## 入口与依赖
-- 入口：`src/lib.rs`（各分层门面模块）与 `src/main.rs`（独立 `agyrs-shell` 入口）；内部档案见 [`docs/REPO_MAP.md`](docs/REPO_MAP.md)、[`docs/CONTRACT.md`](docs/CONTRACT.md)、[`docs/DESIGN_NOTES.md`](docs/DESIGN_NOTES.md)。
+- 入口：`src/lib.rs`（各分层门面模块）与 `src/main.rs`（独立 `agyrs-shell` 入口）。
 - Workspace 正向依赖：Windows 上依赖 `agyrs-core` 与 `agyrs-win32`。
 
 ## 规格与校验

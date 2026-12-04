@@ -254,7 +254,7 @@ pub fn format_heartbeat_detail(handle: &ProcessHandle) -> String {
     )
 }
 
-/// Wait on `handle` up to `budget`, enforcing `docs/CONTRACT.md` §3 foreground handoff and shutdown rules:
+/// Wait on `handle` up to `budget`, enforcing foreground handoff and shutdown rules:
 ///
 /// - When `budget` is `None` (one-shot CLI mode): never hands off; waits for natural/timeout exit,
 ///   stopping the process tree on `cancel` (`KillReason::Kill`) or `shutdown` (`KillReason::Shutdown`).

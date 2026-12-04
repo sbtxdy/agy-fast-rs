@@ -94,7 +94,7 @@ pub struct ExecOutcome {
 }
 
 impl ExecOutcome {
-    /// Canonical empty/failure baseline matching `docs/CONTRACT.md` §4 (`exit_code: -1`).
+    /// Canonical empty/failure baseline (`exit_code: -1`).
     pub fn base_failure() -> Self {
         Self {
             exit_code: Some(-1),

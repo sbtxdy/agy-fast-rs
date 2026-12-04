@@ -213,7 +213,7 @@ Re-run `pwsh -File scripts/sync-plugin.ps1` (add `-Verify` for full manifest/bin
 <details>
 <summary><b>Workspace Architecture, Developer Verification & Security</b></summary>
 
-Full architecture rules, crate navigation, and module specifications live in [`AGENTS.md`](AGENTS.md), [`docs/maintenance.md`](docs/maintenance.md), and [`specs/`](specs/):
+Full architecture rules, crate navigation, and module specifications live in [`AGENTS.md`](AGENTS.md) and [`specs/`](specs/):
 
 - **Portable code engine (`unsafe_code = "forbid"`)**: `crates/agyrs-{core,verify,search,outline,edits,snapshot,analyze,mcp}` (portable binary `agyrs-code` on Unix/macOS).
 - **Windows host & Win32 isolation**: `crates/agyrs-app` builds `agyrs.exe` combining the code engine with `crates/agyrs-shell`; all Win32 FFI is quarantined in `crates/agyrs-win32/src/win32/`.

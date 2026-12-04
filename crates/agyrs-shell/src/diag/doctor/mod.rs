@@ -492,7 +492,7 @@ async fn diagnose_host_pipeline(
     ))
 }
 
-/// Compact a healthy `doctor` JSON payload (see `docs/CONTRACT.md` §2):
+/// Compact a healthy `doctor` JSON payload:
 /// - Preserves `available_tools`, `legacy_fallback_encoding`, `server`, `warnings`, and all anomalies.
 /// - Omits `search_path`, `native_tools`, complete `candidates` & `incomplete: false`,
 ///   `probe_exit_code: 0`, empty `scrubbed_credentials`, and healthy `audit_directory`,

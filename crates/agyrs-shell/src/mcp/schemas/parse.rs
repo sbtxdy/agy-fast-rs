@@ -54,6 +54,7 @@ struct JobStartOptionsInput {
     stderr_encoding: Option<StreamEncoding>,
 }
 
+// Flat explicit fields instead of #[serde(flatten)] because Serde forbids combining flatten with deny_unknown_fields.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobStartReadyInput {

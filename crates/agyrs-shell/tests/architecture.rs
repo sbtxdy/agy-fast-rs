@@ -5,8 +5,7 @@
 //! 4. Strict Tier 1–6 module facades (no `pub`/`pub(...) mod` submodules and no cross-module deep imports).
 //! 5. Production file size ratchet keeping every production `.rs` file within a single-read window.
 //! 6. Every `*_tests.rs` file must be mounted via `#[cfg(test)]` + `#[path = "..."]`.
-//! 7. `docs/REPO_MAP.md` stays in exact 1:1 sync with all production `src/**/*.rs` files.
-//! 8. Workspace reverse-dependency boundaries across all `crates/agyrs-*` manifests.
+//! 7. Workspace reverse-dependency boundaries across all `crates/agyrs-*` manifests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -396,42 +395,6 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
         if !seen_prod_files.contains(ratchet_file) {
             violations.push(format!(
                 "PROD_LINE_RATCHET references missing file `{ratchet_file}` — remove stale entry"
-            ));
-        }
-    }
-
-    // Guard 7: `docs/REPO_MAP.md` exact bijection with production `src/**/*.rs`
-    let repo_map_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("docs")
-        .join("REPO_MAP.md");
-    let repo_map = fs::read_to_string(&repo_map_path).expect("docs/REPO_MAP.md must exist");
-    let mut mapped_src_files: BTreeSet<String> = BTreeSet::new();
-    let mut scan = repo_map.as_str();
-    while let Some(open) = scan.find("`src/") {
-        let after = &scan[open + 1..];
-        let Some(close) = after.find('`') else {
-            break;
-        };
-        let token = &after[..close];
-        if let Some(rel_src) = token.strip_prefix("src/")
-            && rel_src.ends_with(".rs")
-            && !rel_src.contains('*')
-        {
-            mapped_src_files.insert(rel_src.to_string());
-        }
-        scan = &after[close + 1..];
-    }
-    for prod_file in &seen_prod_files {
-        if !mapped_src_files.contains(prod_file) {
-            violations.push(format!(
-                "docs/REPO_MAP.md missing production file `src/{prod_file}`"
-            ));
-        }
-    }
-    for mapped in &mapped_src_files {
-        if !seen_prod_files.contains(mapped) {
-            violations.push(format!(
-                "docs/REPO_MAP.md references stale/non-production file `src/{mapped}`"
             ));
         }
     }

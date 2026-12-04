@@ -181,7 +181,7 @@ fn is_pwsh_ast_only_keyword(word: &str) -> bool {
     KEYWORDS.iter().any(|kw| word.eq_ignore_ascii_case(kw))
 }
 
-/// Build the lightweight PowerShell 7 host wrapper preserving `docs/CONTRACT.md` §3 block exit-code
+/// Build the lightweight PowerShell 7 host wrapper preserving block exit-code
 /// settlement (`begin`/`process`/`end`/`clean`), UTF-8 console encoding, and conditional
 /// line-by-line pipeline stdin binding (`$input`, `ValueFromPipeline`, outer `$_`/`$PSItem`).
 pub fn build_pwsh_source(command: &str, has_stdin: bool) -> String {

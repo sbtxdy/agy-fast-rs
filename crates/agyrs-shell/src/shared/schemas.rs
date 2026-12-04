@@ -1,5 +1,7 @@
 //! Strict inline MCP tool JSON schemas (zero `$ref`/`$defs`/`outputSchema`) shared by
 //! Tier 6 MCP (`tools/list`) and CLI (`agyrs-shell schema`) without cross-module coupling.
+//! Keep schemas hand-authored inline; generators like `schemars` emit `$defs`/`$ref`/`anyOf`
+//! that break MCP client compatibility.
 
 use crate::shared::limits::{
     DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_ABORT_TEXT_ITEMS,

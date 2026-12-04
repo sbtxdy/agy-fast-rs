@@ -433,7 +433,7 @@ function checkDocsAndManifests(members) {
       addError(
         "CONSTITUTION_LINES",
         `AGENTS.md has ${lineCount} lines (limit ${MAX_AGENTS_LINES})`,
-        "Move detailed notes into docs/maintenance.md so AGENTS.md stays <= 150 lines."
+        "Keep AGENTS.md concise (<= 150 lines) by retaining only irreducible rules and spec links."
       );
     }
     if (byteSize >= MAX_RULE_BYTES) {
@@ -522,7 +522,6 @@ function checkMarkdownLinksAndSpecs(members) {
     ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "crates", "agyrs-shell", "docs"), (_, n) => n.endsWith(".md")),
     ...members
       .map((m) => path.join(ROOT, m, "README.md"))
       .filter((p) => fs.existsSync(p)),
@@ -1189,7 +1188,6 @@ function checkDocDriftAndOrphans(members) {
     ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
     ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "crates", "agyrs-shell", "docs"), (_, n) => n.endsWith(".md")),
     ...members
       .map((m) => path.join(ROOT, m, "README.md"))
       .filter((p) => fs.existsSync(p)),

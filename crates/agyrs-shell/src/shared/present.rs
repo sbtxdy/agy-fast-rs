@@ -264,7 +264,7 @@ pub fn compact_object(
     map
 }
 
-/// Compact a healthy `doctor` JSON payload (see `docs/CONTRACT.md` §2):
+/// Compact a healthy `doctor` JSON payload:
 /// omits verbose healthy sub-objects while preserving anomalies and failed reports verbatim.
 pub fn compact_doctor_json(val: Value) -> Value {
     let Value::Object(mut map) = val else {

@@ -35,7 +35,7 @@ use screen_fit::{
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-/// Canonical empty/failure base fields for foreground execution responses (`docs/CONTRACT.md` §4).
+/// Canonical empty/failure base fields for foreground execution responses.
 pub fn base_result_map() -> Map<String, Value> {
     ExecOutcome::base_failure().into_map()
 }
