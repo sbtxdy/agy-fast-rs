@@ -1,5 +1,5 @@
-//! 4 KiB compact-screen fitting for `exec_batch`: deferred log retention, single-item
-//! head/tail refit, passing-item compaction, and failure-priority tail shrinking.
+//! Compact-screen fitting (1024..=9800 B, plugin default 9216 B) for `exec_batch`: deferred log
+//! retention, single-item head/tail refit, passing-item compaction, and failure-priority tail shrinking.
 
 use crate::exec::ProcessHandle;
 use crate::jobs::JobRegistry;
@@ -23,9 +23,9 @@ const INLINE_STREAM_KEYS: [&str; 5] = [
     "verify_summary",
 ];
 
-/// Fit a completed `exec_batch` outcome within `budget` (4 KiB compact screen) while retaining
-/// `log_id` handles, preserving `failure_summary`/`success_log_summary`, and keeping failing
-/// `stderr` tails readable.
+/// Fit a completed `exec_batch` outcome within `budget` (compact screen 1024..=9800 B,
+/// plugin default 9216 B) while retaining `log_id` handles, preserving
+/// `failure_summary`/`success_log_summary`, and keeping failing `stderr` tails readable.
 pub(super) fn fit_batch_to_compact_screen(
     outcome: &mut BatchOutcome,
     deferred_entries: &[(usize, DeferredScreenLog)],
@@ -313,7 +313,33 @@ fn non_empty_str_len(item: &Value, key: &str) -> usize {
 }
 
 fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
-    // Phase 3a: Drop stdout/stdout_tail on items that also have stderr/stderr_tail (largest first).
+    // Phase 3a: On items with head + tail on the same stream, keep only the tail first so
+    // test failure assertions in `stdout_tail` aren't dropped while redundant heads remain.
+    for item in &mut outcome.results {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        for (stream, tail_key) in [("stderr", "stderr_tail"), ("stdout", "stdout_tail")] {
+            if obj
+                .get(tail_key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                && obj.remove(stream).is_some()
+            {
+                drop_overlap_stream(obj, stream);
+                changed = true;
+            }
+        }
+        if changed {
+            obj.insert("truncated".to_string(), json!(true));
+        }
+    }
+    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
+        return;
+    }
+
+    // Phase 3b: Drop stdout/stdout_tail on items that also have stderr/stderr_tail (largest first).
     let mut with_both: Vec<(usize, usize)> = outcome
         .results
         .iter()
@@ -337,31 +363,6 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
         if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
             return;
         }
-    }
-
-    // Phase 3b: On items with head + tail on the same stream, keep only the tail.
-    for item in &mut outcome.results {
-        let Some(obj) = item.as_object_mut() else {
-            continue;
-        };
-        let mut changed = false;
-        for (stream, tail_key) in [("stderr", "stderr_tail"), ("stdout", "stdout_tail")] {
-            if obj
-                .get(tail_key)
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-                && obj.remove(stream).is_some()
-            {
-                drop_overlap_stream(obj, stream);
-                changed = true;
-            }
-        }
-        if changed {
-            obj.insert("truncated".to_string(), json!(true));
-        }
-    }
-    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
-        return;
     }
 
     // Phase 3c: Measure skeleton (without inline stream text); drop redundant per-item `read_hint`
@@ -531,4 +532,50 @@ fn water_fill_budgets(slots: &[(usize, &'static str, usize)], total_budget: usiz
         }
     }
     caps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::limits::COMPACT_SCREEN_BYTES;
+
+    #[test]
+    fn shrink_phase3_strips_redundant_head_before_dropping_stdout_tail_assertions() {
+        let mut outcome = BatchOutcome {
+            ok: false,
+            total: 1,
+            succeeded: 0,
+            failed: 1,
+            handed_off: 0,
+            not_started: 0,
+            duration_ms: 15,
+            handoff_summary: Vec::new(),
+            not_started_summary: Vec::new(),
+            failure_summary: Vec::new(),
+            success_log_summary: Vec::new(),
+            results: vec![json!({
+                "index": 0,
+                "exit_code": 101,
+                "still_running": false,
+                "log_id": "log-batch-head-tail",
+                "stdout": "running 200 passing tests...\n".repeat(160),
+                "stdout_tail": "FAILED tests::my_assert - assertion failed: left == right\n",
+                "stderr": "compiling crate...\n".repeat(60),
+                "stderr_tail": "error: test failed, to rerun pass `--lib`\n",
+            })],
+        };
+        shrink_remaining_items_to_budget(&mut outcome, COMPACT_SCREEN_BYTES);
+        let item = outcome.results[0].as_object().unwrap();
+        assert!(item.get("stdout").is_none());
+        assert!(item.get("stderr").is_none());
+        assert_eq!(
+            item.get("stdout_tail").and_then(Value::as_str),
+            Some("FAILED tests::my_assert - assertion failed: left == right\n")
+        );
+        assert_eq!(
+            item.get("stderr_tail").and_then(Value::as_str),
+            Some("error: test failed, to rerun pass `--lib`\n")
+        );
+        assert!(compact_wire_len(&serialize_outcome(&outcome), false) <= COMPACT_SCREEN_BYTES);
+    }
 }

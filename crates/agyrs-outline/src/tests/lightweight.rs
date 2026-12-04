@@ -425,3 +425,128 @@ export function hydrateHero() {
         style.children
     );
 }
+
+#[test]
+fn dart_nested_generics_triple_single_strings_and_kotlin_generic_extensions() {
+    let dart_src = "\
+class User {}
+
+class UserRepo {
+  Future<List<User>> fetchUsers() async {
+    return [];
+  }
+
+  Future<Map<String, List<User>>> get users async {
+    return {};
+  }
+
+  Future<Map<String, List<User>>>? loadMaybe<T extends Comparable<T>>(T key) => null;
+}
+
+extension<T extends List<User>> on Stream<List<User>> {
+  int countItems() => 0;
+}
+
+String renderTpl() {
+  final a = '''
+}}}}
+class FakeFromTripleSingle {}
+''';
+  final b = r'''
+{{{
+void fakeRawFn() {}
+\\''';
+  return a + b;
+}
+
+void afterTpl() {}
+
+class TemplateBox {
+  String body() {
+    final s = '''
+}
+''';
+    return s;
+  }
+
+  void nextMethod() {}
+}
+";
+    let dart = extract("lib/repo.dart", dart_src);
+    let repo = dart
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "UserRepo")
+        .expect("UserRepo");
+    for expected in ["fetchUsers", "users", "loadMaybe"] {
+        assert!(
+            repo.children
+                .iter()
+                .any(|m| m.kind == "method" && m.name == expected && m.exported),
+            "missing Dart nested-generic member {expected}: {:?}",
+            repo.children
+        );
+    }
+    assert!(
+        dart.iter()
+            .any(|s| s.kind == "extension" && s.name == "on Stream<List<User>>"),
+        "missing nested-generic anonymous Dart extension: {dart:?}"
+    );
+    assert!(
+        !dart
+            .iter()
+            .any(|s| s.name == "FakeFromTripleSingle" || s.name == "fakeRawFn"),
+        "Dart triple-single/raw string leaked fake symbols: {dart:?}"
+    );
+    let render_tpl = dart
+        .iter()
+        .find(|s| s.kind == "function" && s.name == "renderTpl")
+        .expect("renderTpl");
+    let after_tpl = dart
+        .iter()
+        .find(|s| s.kind == "function" && s.name == "afterTpl")
+        .expect("afterTpl");
+    assert!(
+        render_tpl.end_line < after_tpl.start_line,
+        "renderTpl must close before afterTpl: render={render_tpl:?}, after={after_tpl:?}"
+    );
+    let tpl_box = dart
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "TemplateBox")
+        .expect("TemplateBox");
+    assert!(
+        tpl_box.children.iter().any(|m| m.name == "body")
+            && tpl_box.children.iter().any(|m| m.name == "nextMethod"),
+        "triple-single string inside TemplateBox broke method extraction: {:?}",
+        tpl_box.children
+    );
+
+    let kt_src = "\
+fun <T> List<T>.foo(): T? {
+    return null
+}
+
+suspend fun <T : Comparable<T>> List<List<T>>.sortedPick(n: Int): T {
+    return first().first()
+}
+
+fun <K, V> Map<K, List<V>>.getOrDefaultList(key: K): List<V> {
+    return emptyList()
+}
+
+fun <T> (List<T>?).safeFirst(): T? {
+    return null
+}
+";
+    let kt = extract("Ext.kt", kt_src);
+    for expected in ["foo", "sortedPick", "getOrDefaultList", "safeFirst"] {
+        assert!(
+            kt.iter()
+                .any(|s| s.kind == "function" && s.name == expected && s.exported),
+            "expected Kotlin generic extension fn {expected}: {kt:?}"
+        );
+    }
+    assert!(
+        !kt.iter().any(|s| matches!(s.name.as_str(), "List" | "Map")),
+        "Kotlin generic extension receiver leaked as fn name: {kt:?}"
+    );
+}

@@ -619,3 +619,235 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
         ctrl_cwd.text
     );
 }
+
+#[test]
+fn signature_stops_on_ts_parenthesized_arrow_return_and_ruby_method_bodies() {
+    let ts_union_v1 = [
+        "export const make = (x: number): (A | B) => {",
+        "  return x > 0 ? a : b;",
+        "};",
+    ];
+    let ts_union_v2 = [
+        "export const make = (x: number): (A | B) => {",
+        "  const shifted = x + 10;",
+        "  return shifted > 5 ? b : a;",
+        "};",
+    ];
+    let (u1, u1_end) =
+        extract_signature_fingerprint_with_lang(&ts_union_v1, 1, 3, Some(FileLang::TypeScript));
+    let (u2, u2_end) =
+        extract_signature_fingerprint_with_lang(&ts_union_v2, 1, 4, Some(FileLang::TypeScript));
+    assert_eq!(u1, "export const make = (x: number): (A | B) =>");
+    assert_eq!(u1, u2);
+    assert_eq!(u1_end, 1);
+    assert_eq!(u2_end, 1);
+
+    let ts_paren_fn_v1 =
+        ["export const curried = (x: number): ((y: number) => string) => (y) => String(x + y);"];
+    let ts_paren_fn_v2 =
+        ["export const curried = (x: number): ((y: number) => string) => (y) => `${x}:${y}`;"];
+    let (pf1, _) =
+        extract_signature_fingerprint_with_lang(&ts_paren_fn_v1, 1, 1, Some(FileLang::TypeScript));
+    let (pf2, _) =
+        extract_signature_fingerprint_with_lang(&ts_paren_fn_v2, 1, 1, Some(FileLang::TypeScript));
+    assert_eq!(
+        pf1,
+        "export const curried = (x: number): ((y: number) => string) =>"
+    );
+    assert_eq!(pf1, pf2);
+
+    let ts_cond_ret = [
+        "export const cond = <T>(v: T): (T extends string ? number : boolean) => {",
+        "  return typeof v === 'string' ? 1 : false;",
+        "};",
+    ];
+    let (cr_sig, cr_end) =
+        extract_signature_fingerprint_with_lang(&ts_cond_ret, 1, 3, Some(FileLang::TypeScript));
+    assert_eq!(
+        cr_sig,
+        "export const cond = <T>(v: T): (T extends string ? number : boolean) =>"
+    );
+    assert_eq!(cr_end, 1);
+
+    let ts_unparen_fn_v1 = [
+        "export const mk = (x: number): (y?: number) => string => {",
+        "  return (y = 0) => String(x + y);",
+        "};",
+    ];
+    let ts_unparen_fn_v2 = [
+        "export const mk = (x: number): (y?: number) => number => {",
+        "  return (y = 0) => x + y;",
+        "};",
+    ];
+    let (uf1, _) = extract_signature_fingerprint_with_lang(
+        &ts_unparen_fn_v1,
+        1,
+        3,
+        Some(FileLang::TypeScript),
+    );
+    let (uf2, _) = extract_signature_fingerprint_with_lang(
+        &ts_unparen_fn_v2,
+        1,
+        3,
+        Some(FileLang::TypeScript),
+    );
+    assert_eq!(
+        uf1,
+        "export const mk = (x: number): (y?: number) => string =>"
+    );
+    assert_ne!(uf1, uf2);
+
+    let ts_lhs_typed = [
+        "export const handler: (x: number) => string = (x) => {",
+        "  return String(x);",
+        "};",
+    ];
+    let (lhs_sig, lhs_end) =
+        extract_signature_fingerprint_with_lang(&ts_lhs_typed, 1, 3, Some(FileLang::TypeScript));
+    assert_eq!(
+        lhs_sig,
+        "export const handler: (x: number) => string = (x) =>"
+    );
+    assert_eq!(lhs_end, 1);
+
+    let rb_method_v1 = [
+        "def greet(name, role: :member) # comment",
+        "  msg = \"hello #{name}\"",
+        "  \"#{role}:#{msg.upcase}\"",
+        "end",
+    ];
+    let rb_method_v2 = [
+        "def greet(name, role: :member)",
+        "  \"#{role}:#{name.downcase}\"",
+        "end",
+    ];
+    let rb_method_sig_changed = [
+        "def greet(name, role: :admin)",
+        "  \"#{role}:#{name.downcase}\"",
+        "end",
+    ];
+    let (r1, r1_end) =
+        extract_signature_fingerprint_with_lang(&rb_method_v1, 1, 4, Some(FileLang::Ruby));
+    let (r2, r2_end) =
+        extract_signature_fingerprint_with_lang(&rb_method_v2, 1, 3, Some(FileLang::Ruby));
+    let (r3, _) =
+        extract_signature_fingerprint_with_lang(&rb_method_sig_changed, 1, 3, Some(FileLang::Ruby));
+    assert_eq!(r1, "def greet(name, role: :member)");
+    assert_eq!(r1, r2);
+    assert_eq!(r1_end, 1);
+    assert_eq!(r2_end, 1);
+    assert_ne!(r1, r3);
+
+    let rb_zero_arg = ["def ping", "  @count += 1", "  :pong", "end"];
+    let (rz_sig, rz_end) =
+        extract_signature_fingerprint_with_lang(&rb_zero_arg, 1, 4, Some(FileLang::Ruby));
+    assert_eq!(rz_sig, "def ping");
+    assert_eq!(rz_end, 1);
+
+    let rb_multiline = [
+        "def build(",
+        "  host,",
+        "  port: 8080",
+        ")",
+        "  connect(host, port)",
+        "end",
+    ];
+    let (rm_sig, rm_end) =
+        extract_signature_fingerprint_with_lang(&rb_multiline, 1, 6, Some(FileLang::Ruby));
+    assert_eq!(rm_sig, "def build(host, port: 8080)");
+    assert_eq!(rm_end, 4);
+
+    let rb_setter = ["def title=(val)", "  @title = val.strip", "end"];
+    let (rs_sig, rs_end) =
+        extract_signature_fingerprint_with_lang(&rb_setter, 1, 3, Some(FileLang::Ruby));
+    assert_eq!(rs_sig, "def title=(val)");
+    assert_eq!(rs_end, 1);
+
+    let rb_endless_v1 = ["def square(x) = x * x"];
+    let rb_endless_v2 = ["def square(x) = x * x + 1"];
+    let (re1, _) =
+        extract_signature_fingerprint_with_lang(&rb_endless_v1, 1, 1, Some(FileLang::Ruby));
+    let (re2, _) =
+        extract_signature_fingerprint_with_lang(&rb_endless_v2, 1, 1, Some(FileLang::Ruby));
+    assert_eq!(re1, "def square(x) =");
+    assert_eq!(re1, re2);
+
+    let rb_class_v1 = [
+        "class Worker < BaseWorker",
+        "  def run",
+        "    1",
+        "  end",
+        "end",
+    ];
+    let rb_class_v2 = [
+        "class Worker < BaseWorker",
+        "  def run",
+        "    2",
+        "  end",
+        "end",
+    ];
+    let (rc1, rc1_end) =
+        extract_signature_fingerprint_with_lang(&rb_class_v1, 1, 5, Some(FileLang::Ruby));
+    let (rc2, _) =
+        extract_signature_fingerprint_with_lang(&rb_class_v2, 1, 5, Some(FileLang::Ruby));
+    assert_eq!(rc1, "class Worker < BaseWorker");
+    assert_eq!(rc1, rc2);
+    assert_eq!(rc1_end, 1);
+}
+
+#[tokio::test]
+async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan() {
+    let dir = TempDirGuard::new("diff-impact-ts-paren-arrow-body");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write(
+        "src/arrow.ts",
+        "type A = { kind: 'a' };\ntype B = { kind: 'b' };\nexport const makeItem = (x: number): (A | B) => {\n  return x > 0 ? { kind: 'a' } : { kind: 'b' };\n};\n",
+    );
+    dir.write(
+        "src/consumer.ts",
+        "import { makeItem } from './arrow';\nexport const item = makeItem(1);\n",
+    );
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "init"]);
+
+    dir.write(
+        "src/arrow.ts",
+        "type A = { kind: 'a' };\ntype B = { kind: 'b' };\nexport const makeItem = (x: number): (A | B) => {\n  const ok = x >= 10;\n  return ok ? { kind: 'a' } : { kind: 'b' };\n};\n",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let body_out = run_diff_impact(
+        json!({ "paths": ["src/arrow.ts"], "withCallers": true }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!body_out.is_error, "unexpected error: {}", body_out.text);
+    assert!(
+        body_out.text.contains("makeItem [body]")
+            && !body_out.text.contains("[SIG CHANGED]")
+            && !body_out.text.contains("## Impacted Callers"),
+        "body-only edit to TS parenthesized arrow return function must not report SIG CHANGED:\n{}",
+        body_out.text
+    );
+
+    dir.write(
+        "src/arrow.ts",
+        "type A = { kind: 'a' };\ntype B = { kind: 'b' };\nexport const makeItem = (x: number, flag: boolean): (A | B) => {\n  return flag && x >= 10 ? { kind: 'a' } : { kind: 'b' };\n};\n",
+    );
+    let sig_out = run_diff_impact(
+        json!({ "paths": ["src/arrow.ts"], "withCallers": true }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!sig_out.is_error, "unexpected error: {}", sig_out.text);
+    assert!(
+        sig_out.text.contains("makeItem [SIG CHANGED]")
+            && sig_out.text.contains("src/consumer.ts:2:"),
+        "expected SIG CHANGED + caller scan when parameter changes:\n{}",
+        sig_out.text
+    );
+}

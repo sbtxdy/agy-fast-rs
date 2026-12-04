@@ -628,6 +628,16 @@ impl RepoHandle {
         self.populate_content_and_trigrams();
     }
 
+    #[cfg(test)]
+    pub(super) fn apply_incremental_dirty_under_sync_lock_for_test(
+        &self,
+        dirty_paths: &HashSet<PathBuf>,
+    ) -> bool {
+        let _sync = self.sync_lock.lock();
+        let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
+        self.apply_incremental_dirty_paths(dirty_paths)
+    }
+
     fn start_watcher(&self) -> bool {
         let dirty = Arc::clone(&self.dirty);
         let root_for_cb = self.root.clone();

@@ -152,6 +152,7 @@ impl ExecutionService {
             call.cancel,
             call.heartbeat,
             call.compact_screen_budget,
+            self.output_compactor.as_deref(),
         )
         .await;
         if let Some(obj) = observed.as_object_mut() {

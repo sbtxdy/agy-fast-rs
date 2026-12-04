@@ -1,4 +1,5 @@
-//! Selected page rendering and 4 KiB default-snapshot screen fitting for `log_read` / `job_wait`.
+//! Selected page rendering and compact default-snapshot screen fitting (1024..=9800 B,
+//! plugin default 9216 B) for `log_read` / `job_wait`.
 
 use crate::jobs::read::{PreparedRead, ReadJobRequest};
 use crate::jobs::service::{
@@ -182,25 +183,33 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
     for (k, v) in ctx.observation {
         map.insert(k.clone(), v.clone());
     }
-    let hint = build_read_hint(&ReadHintArgs::for_streams(
-        ctx.handle.clone(),
-        (
-            ctx.streams.contains(&"stdout"),
-            ctx.streams.contains(&"stderr"),
+    let hint = build_read_hint(
+        &ReadHintArgs::for_streams(
+            ctx.handle.clone(),
+            (
+                ctx.streams.contains(&"stdout"),
+                ctx.streams.contains(&"stderr"),
+            ),
+            (Some(0), Some(0)),
+            (stdout_clipped, stderr_clipped),
+            Some(ctx.effective_page),
+            opts.strip_ansi,
+            ctx.req.compact,
+        )
+        .with_filter(
+            ctx.req.options.filter_regex.as_deref(),
+            ctx.req.options.case_insensitive,
+            ctx.req.options.context_lines,
+            ctx.req.options.max_matches,
         ),
-        (Some(0), Some(0)),
-        (stdout_clipped, stderr_clipped),
-        Some(ctx.effective_page),
-        opts.strip_ansi,
-        ctx.req.compact,
-    ));
+    );
     map.insert("read_hint".to_string(), json!(hint));
     Value::Object(map)
 }
 
 /// Re-read and shrink a default-snapshot (`offset_bytes == None && stderr_offset_bytes == None`)
 /// `log_read` / `job_wait` response in place so the rendered payload (including `read_hint`)
-/// fits within `ctx.screen_budget` (4 KiB).
+/// fits within `ctx.screen_budget` (1024..=9800 B, plugin default 9216 B).
 pub(crate) fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
     let max_readable = ctx
         .streams

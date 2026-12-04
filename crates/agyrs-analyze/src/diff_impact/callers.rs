@@ -273,6 +273,19 @@ pub(super) fn overlaps_noise(
     line_noise.is_some_and(|spans| spans.iter().any(|&(s, e)| s < end && start < e))
 }
 
+fn is_resolver_manifest_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("tsconfig.json")
+                || name.eq_ignore_ascii_case("jsconfig.json")
+                || matches!(
+                    name,
+                    "go.mod" | "Cargo.toml" | "pyproject.toml" | "setup.py" | "setup.cfg"
+                )
+        })
+}
+
 struct CallerScanFile {
     rel_path: String,
     abs_path: PathBuf,
@@ -353,17 +366,23 @@ pub(crate) fn scan_callers(
                 let mut eligible_indices: Vec<usize> = Vec::new();
                 let mut truncated = false;
                 for (idx, f) in state.files.iter().enumerate() {
-                    if ast_analyzer.is_supported_path(&f.abs_path)
-                        && is_code_file_for_callers(&f.abs_path)
-                    {
+                    let is_caller_code = ast_analyzer.is_supported_path(&f.abs_path)
+                        && is_code_file_for_callers(&f.abs_path);
+                    let is_manifest = has_source_paths && is_resolver_manifest_path(&f.abs_path);
+                    if is_caller_code {
                         if eligible_indices.len() >= MAX_CALLER_SCAN_FILES {
                             truncated = true;
-                            break;
+                            if !has_source_paths {
+                                break;
+                            }
+                            continue;
                         }
                         if has_source_paths {
                             known_files.insert(f.rel_posix.clone());
                         }
                         eligible_indices.push(idx);
+                    } else if is_manifest {
+                        known_files.insert(f.rel_posix.clone());
                     }
                 }
 
@@ -457,7 +476,8 @@ pub(crate) fn scan_callers(
                 MAX_CALLER_SCAN_FILES,
                 deadline,
                 |abs_path, _| {
-                    ast_analyzer.is_supported_path(abs_path) && is_code_file_for_callers(abs_path)
+                    (ast_analyzer.is_supported_path(abs_path) && is_code_file_for_callers(abs_path))
+                        || (has_source_paths && is_resolver_manifest_path(abs_path))
                 },
             );
             let known: HashSet<String> = if has_source_paths {
@@ -468,6 +488,10 @@ pub(crate) fn scan_callers(
             let files: Vec<CallerScanFile> = walked
                 .files
                 .into_iter()
+                .filter(|wf| {
+                    ast_analyzer.is_supported_path(&wf.abs_path)
+                        && is_code_file_for_callers(&wf.abs_path)
+                })
                 .map(|wf| CallerScanFile {
                     rel_path: wf.rel_path,
                     abs_path: wf.abs_path,

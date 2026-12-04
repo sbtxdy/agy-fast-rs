@@ -10,13 +10,17 @@ mod read_pages;
 mod registry;
 mod service;
 mod text_wait;
+mod verify_compact;
 mod wait;
 
 pub use kill::{StopJobRequest, StopJobsRequest, stop_job, stop_jobs};
 pub use list::{JobListRequest, JobListStatus, list_job_summaries};
 pub use outcomes::{MissingHandleOutcome, StreamPair};
 pub use port_wait::{PortWaitOutcome, ReadyPortSpec, wait_for_port};
-pub use read::{PreparedRead, ReadJobRequest, prepare_read, read_job, read_prepared_job};
+pub use read::{
+    PreparedRead, ReadJobRequest, prepare_read, read_job, read_job_with_compactor,
+    read_prepared_job,
+};
 pub use registry::{
     AuditTarget, EXITED_KILL_FAILED_HINT, JobMode, JobRecord, JobRegistration, JobRegistry,
     JobStateSnapshot, JobStatus, OutputSnapshot, RegistryLimits, ResourceLogHandle,

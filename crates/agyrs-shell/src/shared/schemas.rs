@@ -282,6 +282,10 @@ fn log_options_schema(compact: bool) -> Value {
             MAX_MATCHES_CAP as u64,
             pick("Max matches (default 100)."),
         )
+        .bool(
+            "verify_compact",
+            pick("Compact build/test logs + first-error context (excludes filter_regex/tail_*)."),
+        )
         .build_desc("Byte page, tail, or RE2 filter.")
 }
 

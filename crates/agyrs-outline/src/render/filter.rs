@@ -148,7 +148,10 @@ pub const MAX_SYMBOLS_FILTER: usize = 40;
 
 pub(crate) enum ExactSymbolSpec {
     Name(String),
-    Qualified(Vec<String>),
+    Qualified {
+        raw_lower: String,
+        segments: Vec<String>,
+    },
 }
 
 pub(crate) enum SymbolFilter {
@@ -203,7 +206,10 @@ impl SymbolFilter {
                 .iter()
                 .map(|item| {
                     if let Some(segments) = parse_qualified_path(item) {
-                        ExactSymbolSpec::Qualified(segments)
+                        ExactSymbolSpec::Qualified {
+                            raw_lower: item.to_lowercase(),
+                            segments,
+                        }
                     } else {
                         ExactSymbolSpec::Name(item.clone())
                     }
@@ -263,8 +269,12 @@ impl SymbolFilter {
             Self::ExactList(specs) => {
                 if specs.iter().any(|spec| match spec {
                     ExactSymbolSpec::Name(exact) => exact_leaf_name_matches(&sym.name, exact),
-                    ExactSymbolSpec::Qualified(segments) => {
-                        rank_qualified_match(ancestors, sym, "", segments) == MatchRank::ExactBoth
+                    ExactSymbolSpec::Qualified {
+                        raw_lower,
+                        segments,
+                    } => {
+                        rank_qualified_match(ancestors, sym, raw_lower, segments)
+                            == MatchRank::ExactBoth
                     }
                 }) {
                     MatchRank::ExactBoth
@@ -728,6 +738,9 @@ fn strip_generic_and_last_path_seg(lower: &str) -> &str {
 }
 
 fn exact_leaf_name_matches(candidate: &str, exact: &str) -> bool {
+    if candidate == exact {
+        return true;
+    }
     let parts = split_symbol_path_parts(candidate);
     let leaf = parts.last().copied().unwrap_or(candidate);
     if leaf == exact {
@@ -786,6 +799,9 @@ fn rank_qualified_match(
     raw_lower: &str,
     segments: &[String],
 ) -> MatchRank {
+    if !raw_lower.is_empty() && sym.name.to_lowercase() == raw_lower {
+        return MatchRank::ExactBoth;
+    }
     let mut expanded_ancs: Vec<&str> = Vec::with_capacity(ancestors.len() + 2);
     for &anc in ancestors {
         expanded_ancs.extend(split_symbol_path_parts(anc));

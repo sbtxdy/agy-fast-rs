@@ -591,3 +591,76 @@ async fn regex_not_found_suggests_multiline_flag_and_shows_nearby_lines() {
         range_miss.text
     );
 }
+
+#[tokio::test]
+async fn end_target_mismatch_emits_indentation_and_nearby_line_diagnostics() {
+    let dir = TestDir::new("end-target-diagnostics");
+
+    // 1. Indentation mismatch on short `endTarget` (e.g. `}` vs `    }`) surfaces whitespace hint + nearby lines.
+    let indent_file = dir.path().join("indent.ts");
+    fs::write(
+        &indent_file,
+        "function demo(cond: boolean) {\n    if (cond) {\n        runA();\n    }\n    afterIf();\n",
+    )
+    .expect("write indent.ts");
+
+    let indent_miss = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "indent.ts",
+                "hunks": [{
+                    "target": "    if (cond) {",
+                    "endTarget": "}",
+                    "replacement": "    if (cond) {\n        runB();\n    }"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(indent_miss.is_error);
+    assert!(
+        indent_miss
+            .text
+            .contains("endTarget not found after line 2")
+            && indent_miss.text.contains("Whitespace mismatch at L4")
+            && indent_miss.text.contains("ignoreIndentation: true")
+            && indent_miss.text.contains("Nearby lines")
+            && indent_miss.text.contains("4:     }"),
+        "expected indentation mismatch + nearby lines for endTarget miss, got: {}",
+        indent_miss.text
+    );
+
+    // 2. Content mismatch on `endTarget` surfaces nearby lines and inline diff around the block tail.
+    let body_file = dir.path().join("body.rs");
+    fs::write(
+        &body_file,
+        "fn compute() {\n    let a = 1;\n    let b = 2;\n    finish_step();\n}\n",
+    )
+    .expect("write body.rs");
+
+    let body_miss = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "body.rs",
+                "hunks": [{
+                    "target": "fn compute() {",
+                    "endTarget": "    wrong_step();",
+                    "replacement": "fn compute() {\n    done();\n}"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(body_miss.is_error);
+    assert!(
+        body_miss.text.contains("endTarget not found after line 1")
+            && body_miss.text.contains("Nearby lines")
+            && body_miss.text.contains("4:     finish_step();"),
+        "expected nearby lines for endTarget content miss, got: {}",
+        body_miss.text
+    );
+}

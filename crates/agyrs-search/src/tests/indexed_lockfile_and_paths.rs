@@ -1,7 +1,7 @@
 //! Tests for hot-index ignored/hidden subdir fallback, 2 MiB parity, default lockfile skipping,
 //! `type: "glob"` default case-insensitivity, and checked path validation.
 
-use super::TempWorkspace;
+use super::{MockAstAnalyzer, TempWorkspace};
 use crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES;
 use crate::{
     BatchSearchRequest, SearchQuery, SearchQueryType, SearchRuntimeConfig, run_batch_search,
@@ -529,4 +529,238 @@ async fn checked_path_rejects_drive_relative_and_control_char_paths() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn non_git_workspace_first_search_on_subdir_honors_root_ignore() {
+    let ws = TempWorkspace::new("non-git-root-ignore");
+    ws.write_file(".ignore", "sub/ignored.txt\nsub/ignored_dir/\n");
+    ws.write_file(".antigravityignore", "sub/ag_ignored.txt\n");
+    ws.write_file("sub/keep.rs", "const NON_GIT_SUB_NEEDLE: usize = 1;\n");
+    ws.write_file("sub/ignored.txt", "const NON_GIT_SUB_NEEDLE: usize = 2;\n");
+    ws.write_file(
+        "sub/ignored_dir/deep.rs",
+        "const NON_GIT_SUB_NEEDLE: usize = 3;\n",
+    );
+    ws.write_file(
+        "sub/ag_ignored.txt",
+        "const NON_GIT_SUB_NEEDLE: usize = 4;\n",
+    );
+    ws.write_file("other/outside.rs", "const NON_GIT_SUB_NEEDLE: usize = 5;\n");
+
+    // Dedicated engine ensures this `path: "sub"` call is the very first indexed search.
+    static FIRST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = FIRST_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let fresh_hot = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "NON_GIT_SUB_NEEDLE", "path": "sub" },
+            { "type": "glob", "pattern": "*", "path": "sub" }
+        ]
+    });
+
+    let hot = run_batch_search(payload.clone(), &ws.root, fresh_hot, Arc::clone(&analyzer)).await;
+    let cold = run_batch_search(
+        payload,
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+
+    assert!(!hot.is_error, "hot err: {}", hot.text);
+    assert!(!cold.is_error, "cold err: {}", cold.text);
+    assert_eq!(hot.text, cold.text, "hot vs cold mismatch");
+    assert!(hot.text.contains("keep.rs"), "{}", hot.text);
+    for forbidden in ["ignored.txt", "ignored_dir", "ag_ignored.txt", "outside.rs"] {
+        assert!(
+            !hot.text.contains(forbidden),
+            "should exclude {forbidden}:\n{}",
+            hot.text
+        );
+    }
+
+    // Sibling path query against the same engine still works with root-level index.
+    let sibling = run_batch_search(
+        json!({ "queries": [{ "type": "text", "pattern": "NON_GIT_SUB_NEEDLE", "path": "other" }] }),
+        &ws.root,
+        fresh_hot,
+        analyzer,
+    )
+    .await;
+    assert!(!sibling.is_error, "{}", sibling.text);
+    assert!(sibling.text.contains("outside.rs"), "{}", sibling.text);
+    assert!(!sibling.text.contains("keep.rs"), "{}", sibling.text);
+}
+
+#[tokio::test]
+async fn single_file_exceeding_max_results_hot_and_cold_parity() {
+    let ws = TempWorkspace::new("single-file-cap-parity");
+    let mut heavy = String::new();
+    for _ in 0..55 {
+        heavy.push_str("/* M_NDL */ M_NDL;\n");
+    }
+    ws.write_file("f_0000.rs", &heavy);
+    for i in 1..80 {
+        if i == 70 {
+            ws.write_file(&format!("f_{i:04}.rs"), "const L: usize = M_NDL;\n");
+        } else {
+            ws.write_file(&format!("f_{i:04}.rs"), "const EMPTY: usize = 0;\n");
+        }
+    }
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
+    let payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "M_NDL" },
+            { "type": "text", "pattern": "M_NDL", "maxResults": 50 },
+            { "type": "text", "pattern": "M_NDL", "maxResults": 100 },
+            { "type": "text", "pattern": "M_NDL", "multiline": true },
+            { "type": "text", "pattern": "M_NDL", "excludeComments": true }
+        ]
+    });
+
+    let cold = run_batch_search(
+        payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(payload, &ws.root, hot_config(), Arc::clone(&analyzer)).await;
+
+    assert!(!cold.is_error, "cold err: {}", cold.text);
+    assert!(!hot.is_error, "hot err: {}", hot.text);
+    assert_eq!(hot.text, cold.text, "hot vs cold mismatch");
+
+    let cold_secs = split_sections(&cold.text, 5);
+    assert!(
+        cold_secs[0].contains("truncated at 40 matches; 2 files total (1 omitted)")
+            && !cold_secs[0].contains("per-file cap"),
+        "q1 (maxResults=40):\n{}",
+        cold_secs[0]
+    );
+    assert!(
+        cold_secs[1].contains("truncated at 50 matches; 2 files total (1 omitted)")
+            && cold_secs[1].contains("per-file cap (50) reached in: f_0000.rs"),
+        "q2 (maxResults=50):\n{}",
+        cold_secs[1]
+    );
+    assert!(
+        cold_secs[2].contains("truncated at 51 matches")
+            && cold_secs[2].contains("per-file cap (50) reached in: f_0000.rs"),
+        "q3 (maxResults=100):\n{}",
+        cold_secs[2]
+    );
+    assert!(
+        cold_secs[4].contains("1+ files total"),
+        "q5 (excludeComments AST early truncation):\n{}",
+        cold_secs[4]
+    );
+
+    // >2,000 non-matching files after a single >maxResults file: cold shifts into bounded probe
+    // mode just like hot (`1+ files total`).
+    let probe_ws = TempWorkspace::new("single-file-probe-cap");
+    let mut heavy_xy = String::new();
+    for i in 0..45 {
+        heavy_xy.push_str(&format!("let xy_{i:02} = 1;\n"));
+    }
+    probe_ws.write_file("a_0000.txt", &heavy_xy);
+    for i in 1..2_100 {
+        probe_ws.write_file(&format!("z_{i:04}.txt"), "plain\n");
+    }
+    let probe_payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "xy", "maxResults": 40 }
+        ]
+    });
+    let probe_cold = run_batch_search(
+        probe_payload.clone(),
+        &probe_ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let probe_hot = run_batch_search(probe_payload, &probe_ws.root, hot_config(), analyzer).await;
+    assert!(!probe_cold.is_error, "{}", probe_cold.text);
+    assert!(!probe_hot.is_error, "{}", probe_hot.text);
+    assert_eq!(
+        probe_hot.text, probe_cold.text,
+        "probe hot vs cold mismatch"
+    );
+    assert!(
+        probe_cold
+            .text
+            .contains("truncated at 40 matches; 1+ files total"),
+        "expected early probe lower-bound notice:\n{}",
+        probe_cold.text
+    );
+}
+
+#[tokio::test]
+async fn indexed_ast_filter_with_selective_glob_and_brace_lockfile_parity() {
+    let ws = TempWorkspace::new("selective-ast-brace-lock");
+    for i in 0..150 {
+        ws.write_file(&format!("pad_{i:03}.txt"), "const SEL_NEEDLE: usize = 1;\n");
+    }
+    for i in 0..12 {
+        ws.write_file(
+            &format!("src/m_{i:02}.rs"),
+            "fn SEL_NEEDLE() {}\nfn use_it() { SEL_NEEDLE(); }\n",
+        );
+    }
+    ws.write_file("Cargo.toml", "name = \"BRACE_LOCK_NEEDLE\"\n");
+    ws.write_file("Cargo.lock", "name = \"BRACE_LOCK_NEEDLE\"\n");
+    ws.write_file("package-lock.json", "\"BRACE_LOCK_NEEDLE\": \"1.0.0\"\n");
+    ws.write_file("config.yaml", "key: BRACE_LOCK_NEEDLE\n");
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
+    let payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "SEL_NEEDLE", "glob": "*.rs", "enclosingRole": "ref", "outputMode": "count" },
+            { "type": "text", "pattern": "BRACE_LOCK_NEEDLE", "glob": "*.{toml,lock}" },
+            { "type": "text", "pattern": "BRACE_LOCK_NEEDLE", "glob": "{Cargo.lock,package-lock.json}" },
+            { "type": "text", "pattern": "BRACE_LOCK_NEEDLE", "glob": "*.{toml,yaml}" }
+        ]
+    });
+
+    let cold = run_batch_search(
+        payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(payload, &ws.root, hot_config(), analyzer).await;
+
+    assert!(!cold.is_error, "cold err: {}", cold.text);
+    assert!(!hot.is_error, "hot err: {}", hot.text);
+    assert_eq!(hot.text, cold.text, "hot vs cold mismatch");
+
+    let secs = split_sections(&hot.text, 4);
+    assert!(
+        secs[0].contains("(0 def, 12 ref; filtered 12 def)"),
+        "{}",
+        secs[0]
+    );
+    assert!(
+        secs[1].contains("Cargo.toml") && secs[1].contains("Cargo.lock"),
+        "{}",
+        secs[1]
+    );
+    assert!(
+        secs[2].contains("Cargo.lock") && secs[2].contains("package-lock.json"),
+        "{}",
+        secs[2]
+    );
+    assert!(
+        secs[3].contains("Cargo.toml")
+            && secs[3].contains("config.yaml")
+            && !secs[3].contains("Cargo.lock")
+            && !secs[3].contains("package-lock.json"),
+        "{}",
+        secs[3]
+    );
 }

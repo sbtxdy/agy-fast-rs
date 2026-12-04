@@ -1,9 +1,13 @@
 //! Anchored range replacement (`endTarget`) and line insertion (`insert: before | after`).
 
-use crate::plan::closest_region::find_closest_region_snippet;
+use crate::plan::closest_region::{
+    MAX_NEARBY_LINES, find_closest_region_inline_diff, find_closest_region_snippet,
+    format_nearby_lines,
+};
 use crate::plan::diagnostics::{
-    clip_chars_with_ellipsis, format_ambiguous_match_snippets, get_content_line_count,
-    offset_to_line,
+    clip_chars_with_ellipsis, detect_eof_trailing_newline_mismatch_hint,
+    detect_whitespace_mismatch_hint, format_ambiguous_match_snippets, get_content_line_count,
+    get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
     HunkMatchContext, SingleHunkOutcome, disambiguate_by_start_line_only, get_line_info,
@@ -128,16 +132,88 @@ fn format_anchor_hit_lines(
 }
 
 fn build_anchored_miss_hint(
-    content: &str,
+    doc: &AnchoredDoc<'_>,
     norm_target: &str,
-    range_start: Option<usize>,
-    range_end: Option<usize>,
+    search_start: usize,
+    search_end: usize,
 ) -> String {
-    let mut snippet = find_closest_region_snippet(content, norm_target, range_start, range_end);
-    if snippet.is_empty() && (range_start.is_some() || range_end.is_some()) {
-        snippet = find_closest_region_snippet(content, norm_target, None, None);
+    let has_range = search_start > 1 || search_end < doc.line_count;
+    let (win_start, win_end) = if search_start <= search_end && search_start <= doc.line_count {
+        get_line_window_offsets(
+            doc.content,
+            doc.line_starts,
+            Some(search_start),
+            Some(search_end),
+        )
+        .unwrap_or((doc.content.len(), doc.content.len()))
+    } else {
+        (doc.content.len(), doc.content.len())
+    };
+    let ws_hint = if !doc.ignore_indentation {
+        detect_whitespace_mismatch_hint(
+            doc.content,
+            norm_target,
+            win_start,
+            win_end,
+            has_range,
+            doc.line_starts,
+        )
+        .map(|h| format!("\n  {h}"))
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let eof_nl_hint =
+        detect_eof_trailing_newline_mismatch_hint(doc.content, norm_target, win_start, win_end)
+            .map(|h| format!("\n  Hint: {h}"))
+            .unwrap_or_default();
+
+    if !has_range {
+        let snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
     }
-    snippet
+
+    if doc.line_count == 0 {
+        return format!("{ws_hint}{eof_nl_hint}");
+    }
+    if search_start > doc.line_count {
+        let mut snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
+        if snippet.is_empty() {
+            snippet = format_nearby_lines(
+                doc.content,
+                Some(doc.line_count.saturating_sub(5).max(1)),
+                Some(doc.line_count),
+                "",
+            );
+        }
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
+    }
+
+    let eff_end = search_end.min(doc.line_count);
+    if eff_end.saturating_sub(search_start) + 1 > MAX_NEARBY_LINES - 4 {
+        let mut snippet = find_closest_region_snippet(
+            doc.content,
+            norm_target,
+            Some(search_start),
+            Some(eff_end),
+        );
+        if snippet.is_empty() {
+            snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
+        }
+        if snippet.is_empty() {
+            snippet = format_nearby_lines(doc.content, Some(search_start), Some(eff_end), "");
+        }
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
+    }
+
+    let inline_diff = find_closest_region_inline_diff(
+        doc.content,
+        norm_target,
+        Some(search_start),
+        Some(eff_end),
+    );
+    let nearby = format_nearby_lines(doc.content, Some(search_start), Some(eff_end), &inline_diff);
+    format!("{ws_hint}{nearby}{eof_nl_hint}")
 }
 
 fn build_anchored_range_span(
@@ -319,7 +395,7 @@ pub(crate) fn match_anchored_range_hunk(
                 format_anchor_hit_lines(&global_hits, s_len, "L", 5)
             )
         } else {
-            build_anchored_miss_hint(doc.content, ctx.norm_target, Some(win_start), Some(win_end))
+            build_anchored_miss_hint(&doc, ctx.norm_target, win_start, win_end)
         };
         let extra = if let Some(req_start) = ctx.hunk.start_line
             && req_start <= doc.line_count
@@ -373,12 +449,7 @@ pub(crate) fn match_anchored_range_hunk(
                 format_anchor_hit_lines(&forward_hits, e_len, "L", 5)
             )
         } else {
-            build_anchored_miss_hint(
-                doc.content,
-                &norm_end_target,
-                Some(min_end_block_start),
-                Some(win_end),
-            )
+            build_anchored_miss_hint(&doc, &norm_end_target, min_end_block_start, win_end)
         };
         return SingleHunkOutcome::Error(format!(
             "{label}: endTarget not found after line {start_end_line}{}.{hint}",

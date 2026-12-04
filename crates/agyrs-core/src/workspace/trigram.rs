@@ -117,6 +117,9 @@ pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 impl TrigramIndex {
+    /// Minimum combined removal + upsert count that triggers parallel shard updates.
+    pub(super) const PARALLEL_BATCH_THRESHOLD: usize = 4;
+
     /// Bulk-builds a trigram index via two-phase parallel partitioning (1x scan instead of 16x).
     pub fn build_from_files(mut entries: Vec<(u32, Option<Vec<u32>>)>) -> Self {
         entries.sort_unstable_by_key(|(id, _)| *id);
@@ -280,12 +283,15 @@ impl TrigramIndex {
         if total_files == 0 {
             return;
         }
-        if total_files <= 3 {
+        if total_files < Self::PARALLEL_BATCH_THRESHOLD {
+            let remove_set: std::collections::HashSet<u32> = remove_ids.iter().copied().collect();
             for &id in remove_ids {
                 self.remove_file(id);
             }
             for (id, tris) in upserts {
-                self.upsert_file(id, tris);
+                if !remove_set.contains(&id) {
+                    self.upsert_file(id, tris);
+                }
             }
             return;
         }

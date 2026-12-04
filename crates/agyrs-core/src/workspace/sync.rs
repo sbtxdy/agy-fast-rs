@@ -6,13 +6,13 @@ use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_pa
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
 use crate::paths::find_git_root;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 /// Dedicated Rayon thread pool for workspace content/trigram sync.
-fn workspace_sync_pool() -> &'static rayon::ThreadPool {
+pub(super) fn workspace_sync_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
@@ -35,8 +35,12 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    let pool = workspace_sync_pool();
+    if pool.current_thread_index().is_some() {
+        return f();
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    workspace_sync_pool().spawn(move || {
+    pool.spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         let _ = tx.send(outcome);
     });
@@ -45,6 +49,39 @@ where
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(_) => panic!("workspace sync pool worker terminated before returning result"),
     }
+}
+
+/// Runs `TrigramIndex::batch_update_files` on `workspace_sync_pool()` whenever the batch reaches
+/// `PARALLEL_BATCH_THRESHOLD`, ensuring lock holders never enter global Rayon work-stealing.
+pub(super) fn batch_update_trigrams_on_sync_pool(
+    mut tri: TrigramIndex,
+    remove_ids: Vec<u32>,
+    upsert_entries: Vec<(u32, Option<Vec<u32>>)>,
+) -> TrigramIndex {
+    if remove_ids.len().saturating_add(upsert_entries.len())
+        < TrigramIndex::PARALLEL_BATCH_THRESHOLD
+    {
+        tri.batch_update_files(&remove_ids, upsert_entries);
+        tri
+    } else {
+        run_on_sync_pool(move || {
+            tri.batch_update_files(&remove_ids, upsert_entries);
+            tri
+        })
+    }
+}
+
+fn build_trigrams_from_texts_on_sync_pool(text_inputs: Vec<(u32, Arc<str>)>) -> TrigramIndex {
+    if text_inputs.is_empty() {
+        return TrigramIndex::build_from_files(Vec::new());
+    }
+    run_on_sync_pool(move || {
+        let all_entries: Vec<(u32, Option<Vec<u32>>)> = text_inputs
+            .par_iter()
+            .map(|(id, text)| (*id, extract_unique_trigrams(text.as_bytes())))
+            .collect();
+        TrigramIndex::build_from_files(all_entries)
+    })
 }
 
 /// Conservative memory estimate combining raw UTF-8 text and trigram posting/file-map entries.
@@ -305,8 +342,16 @@ impl RepoHandle {
                             || (mutated_count <= 64
                                 && fresh_tri_entries.len() <= new_files.len() / 2))
                     {
-                        let remove_ids: Vec<u32> =
-                            removed_ids.into_iter().chain(changed_ids_for_tri).collect();
+                        let upsert_ids: HashSet<u32> =
+                            fresh_tri_entries.iter().map(|(id, _)| *id).collect();
+                        let remove_ids: Vec<u32> = removed_ids
+                            .into_iter()
+                            .chain(
+                                changed_ids_for_tri
+                                    .into_iter()
+                                    .filter(|id| !upsert_ids.contains(id)),
+                            )
+                            .collect();
                         trigram_plan = TrigramPlan::Incremental {
                             remove_ids,
                             upsert_entries: fresh_tri_entries,
@@ -317,13 +362,7 @@ impl RepoHandle {
                             .iter()
                             .filter_map(|f| Some((f.id, Arc::clone(f.text.as_ref()?))))
                             .collect();
-                        let tri = run_on_sync_pool(move || {
-                            let all_entries: Vec<(u32, Option<Vec<u32>>)> = text_inputs
-                                .par_iter()
-                                .map(|(id, text)| (*id, extract_unique_trigrams(text.as_bytes())))
-                                .collect();
-                            TrigramIndex::build_from_files(all_entries)
-                        });
+                        let tri = build_trigrams_from_texts_on_sync_pool(text_inputs);
                         if total_content_bytes.saturating_add(tri.approx_bytes())
                             > self.max_content_bytes
                         {
@@ -348,18 +387,14 @@ impl RepoHandle {
                     remove_ids,
                     upsert_entries,
                 } => {
-                    let tri = if let Some(mut existing) = state.trigrams.take() {
-                        existing.batch_update_files(&remove_ids, upsert_entries);
-                        existing
+                    let tri = if let Some(existing) = state.trigrams.take() {
+                        batch_update_trigrams_on_sync_pool(existing, remove_ids, upsert_entries)
                     } else {
-                        let all_entries: Vec<(u32, Option<Vec<u32>>)> = new_files
+                        let text_inputs: Vec<(u32, Arc<str>)> = new_files
                             .iter()
-                            .filter_map(|f| {
-                                let text = f.text.as_ref()?;
-                                Some((f.id, extract_unique_trigrams(text.as_bytes())))
-                            })
+                            .filter_map(|f| Some((f.id, Arc::clone(f.text.as_ref()?))))
                             .collect();
-                        TrigramIndex::build_from_files(all_entries)
+                        build_trigrams_from_texts_on_sync_pool(text_inputs)
                     };
                     if total_content_bytes.saturating_add(tri.approx_bytes())
                         > self.max_content_bytes
@@ -521,6 +556,7 @@ impl RepoHandle {
             }
             file.text = text;
         }
+        state.refresh_decode_skip_indices();
         state.content_bytes = applied_bytes;
         state.content_partial = false;
         state.content_loaded = true;

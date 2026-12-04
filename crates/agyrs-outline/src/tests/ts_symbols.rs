@@ -730,3 +730,128 @@ namespace N1 {
             .any(|m| m.kind == "method" && m.name == "Execute" && m.exported)
     );
 }
+
+#[test]
+fn java_and_csharp_non_public_class_hides_public_members_under_exported_only() {
+    let java_src = "\
+class PackagePrivate {
+    public void leak() {}
+    public static class NestedPub {
+        public void deepLeak() {}
+    }
+}
+
+public class PublicOuter {
+    private static class PrivateInner {
+        public void innerLeak() {}
+    }
+    public void ok() {}
+}
+";
+    let java = extract("Pkg.java", java_src);
+    let pkg_priv = java
+        .iter()
+        .find(|s| s.name == "PackagePrivate")
+        .expect("PackagePrivate");
+    assert!(!pkg_priv.exported);
+    assert!(
+        pkg_priv.children.iter().all(|c| !c.exported),
+        "public members of package-private Java class must not be exported: {:?}",
+        pkg_priv.children
+    );
+    let nested_pub = pkg_priv
+        .children
+        .iter()
+        .find(|c| c.name == "NestedPub")
+        .expect("NestedPub");
+    assert!(!nested_pub.exported);
+    assert!(nested_pub.children.iter().all(|c| !c.exported));
+
+    let pub_outer = java
+        .iter()
+        .find(|s| s.name == "PublicOuter")
+        .expect("PublicOuter");
+    assert!(pub_outer.exported);
+    assert!(
+        pub_outer
+            .children
+            .iter()
+            .any(|c| c.name == "ok" && c.exported)
+    );
+    let priv_inner = pub_outer
+        .children
+        .iter()
+        .find(|c| c.name == "PrivateInner")
+        .expect("PrivateInner");
+    assert!(!priv_inner.exported);
+    assert!(
+        priv_inner.children.iter().all(|c| !c.exported),
+        "public method inside private Java inner class must not be exported: {:?}",
+        priv_inner.children
+    );
+
+    let cs_src = "\
+namespace Demo {
+    internal class InternalSvc {
+        public void Help() {}
+        public int Code { get; set; }
+        public delegate void OnDone();
+        public class NestedPublic {
+            public void Run() {}
+        }
+    }
+
+    public class PublicSvc {
+        private class Hidden {
+            public void Secret() {}
+            public delegate void HiddenCb();
+        }
+        public delegate void PublicCb();
+    }
+}
+";
+    let cs = extract("Svc.cs", cs_src);
+    let ns = cs.iter().find(|s| s.name == "Demo").expect("Demo");
+    let internal_svc = ns
+        .children
+        .iter()
+        .find(|s| s.name == "InternalSvc")
+        .expect("InternalSvc");
+    assert!(!internal_svc.exported);
+    assert!(
+        internal_svc.children.iter().all(|c| !c.exported),
+        "public members/delegates inside internal C# class must not be exported: {:?}",
+        internal_svc.children
+    );
+    let cs_nested = internal_svc
+        .children
+        .iter()
+        .find(|c| c.name == "NestedPublic")
+        .expect("NestedPublic");
+    assert!(!cs_nested.exported);
+    assert!(cs_nested.children.iter().all(|c| !c.exported));
+
+    let pub_svc = ns
+        .children
+        .iter()
+        .find(|s| s.name == "PublicSvc")
+        .expect("PublicSvc");
+    assert!(pub_svc.exported);
+    assert!(
+        pub_svc
+            .children
+            .iter()
+            .any(|c| c.kind == "delegate" && c.name == "PublicCb" && c.exported)
+    );
+    let hidden = pub_svc
+        .children
+        .iter()
+        .find(|c| c.name == "Hidden")
+        .expect("Hidden");
+    assert!(!hidden.exported);
+    assert!(
+        hidden.children.iter().all(|c| !c.exported),
+        "public members/delegates inside private C# class must not be exported: {:?}",
+        hidden.children
+    );
+}

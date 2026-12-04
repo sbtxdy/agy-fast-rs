@@ -74,6 +74,11 @@ async fn windows_readonly_file_rejected_with_zero_temp_residue() {
         "expected [effects: none] on read-only rejection: {}",
         out.text
     );
+    assert!(
+        !out.text.contains("agyrs file-locks") && !out.text.contains("Windows file lock suspected"),
+        "read-only rejection must not emit false Windows process-lock hint: {}",
+        out.text
+    );
     assert_eq!(bytes_after, orig, "read-only file bytes must remain intact");
     assert!(still_readonly, "read-only attribute must be preserved");
     assert_no_temp_residue(dir.path());
@@ -701,6 +706,64 @@ async fn cas_reread_attributes_locks_acquired_after_planning_on_rename_source_or
         assert_eq!(
             fs::read_to_string(&dst).expect("read destination"),
             "fn old_destination() {}"
+        );
+    }
+}
+
+#[test]
+fn format_io_error_only_suggests_file_locks_on_windows_os_sharing_codes() {
+    let synthetic = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Target file is read-only: readonly.txt",
+    );
+    let synthetic_msg = crate::lock_diagnostics::format_io_error(&synthetic);
+    assert!(
+        !synthetic_msg.contains("agyrs file-locks")
+            && !synthetic_msg.contains("Windows file lock suspected"),
+        "synthetic PermissionDenied must not suggest process-lock diagnostics: {synthetic_msg}"
+    );
+
+    #[cfg(windows)]
+    for code in [5, 32, 33] {
+        let os_err = std::io::Error::from_raw_os_error(code);
+        let os_msg = crate::lock_diagnostics::format_io_error(&os_err);
+        assert!(
+            os_msg.contains("agyrs file-locks"),
+            "Windows OS sharing/access code {code} should include file-locks hint: {os_msg}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_readonly_delete_and_rename_do_not_emit_process_lock_hint() {
+    let dir = TestDir::new("win-ro-no-lock-hint");
+    let target = dir.path().join("readonly_del.txt");
+    fs::write(&target, "locked\r\n").expect("write target");
+    set_readonly(&target, true);
+
+    let del_out = run_apply_edits(
+        json!({ "edits": [{ "path": "readonly_del.txt", "delete": true }] }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    let ren_out = run_apply_edits(
+        json!({ "edits": [{ "path": "readonly_del.txt", "renameTo": "moved.txt" }] }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    set_readonly(&target, false);
+
+    for (label, out) in [("delete", del_out), ("rename", ren_out)] {
+        assert!(out.is_error, "{label} on read-only file must fail");
+        assert!(
+            out.text.contains("Target file is read-only")
+                && !out.text.contains("agyrs file-locks")
+                && !out.text.contains("Windows file lock suspected"),
+            "{label} read-only rejection must not emit false process-lock hint: {}",
+            out.text
         );
     }
 }

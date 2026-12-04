@@ -322,6 +322,38 @@ fn is_colon_header_decl(trimmed: &str, lang: Option<FileLang>, next_lines: &[&st
     }
 }
 
+fn is_ruby_def_decl(trimmed: &str) -> bool {
+    let mut rest = trimmed;
+    while let Some((word, tail)) = rest.split_once(char::is_whitespace) {
+        if matches!(word, "private" | "protected" | "public" | "module_function") {
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    rest.starts_with("def ") || rest.starts_with("def\t")
+}
+
+fn is_ruby_endless_method_header(collected: &str, line_buf: &str) -> bool {
+    let mut before_eq = String::new();
+    if !collected.trim().is_empty() {
+        before_eq.push_str(collected.trim());
+        before_eq.push(' ');
+    }
+    before_eq.push_str(line_buf.trim());
+    let tokens: Vec<&str> = before_eq.split_whitespace().collect();
+    let mut idx = 0usize;
+    while idx < tokens.len()
+        && matches!(
+            tokens[idx],
+            "private" | "protected" | "public" | "module_function"
+        )
+    {
+        idx += 1;
+    }
+    tokens.get(idx) == Some(&"def") && tokens.len() == idx + 2
+}
+
 fn ends_with_word(collected: &str, line_buf: &str, word: &str) -> bool {
     let src = if line_buf.trim_end().is_empty() {
         collected.trim_end()
@@ -517,9 +549,16 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
     let track_angles = lang_has_angle_generics(lang);
     let js_ts_or_auto = is_js_ts_or_auto(lang);
     let mut in_type_annotation = false;
+    let mut in_return_type_annotation = false;
     let mut type_paren_closed = false;
+    let mut paren_was_empty = false;
+    let mut saw_param_colon_in_paren = false;
+    let mut saw_question_in_paren = false;
+    let mut last_non_ws_in_paren: Option<u8> = None;
     let mut last_was_type_arrow = false;
     let mut last_non_ws: Option<u8> = None;
+    let mut saw_closed_paren_at_top = false;
+    let mut is_ruby_def = false;
 
     'outer: for (offset, &orig_line) in lines[idx..max_scan_end].iter().enumerate() {
         sig_end_line = idx + offset + 1;
@@ -538,6 +577,7 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
                     effective_sq_mode = SingleQuoteMode::CharOnly;
                 }
                 decl_kind = classify_decl_kind(raw_trimmed, lang);
+                is_ruby_def = lang == Some(FileLang::Ruby) && is_ruby_def_decl(raw_trimmed);
                 is_colon_header = Some(is_colon_header_decl(
                     raw_trimmed,
                     lang,
@@ -558,6 +598,15 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
                     .rev()
                     .find(|b| !b.is_ascii_whitespace())
                 {
+                    if in_type_annotation
+                        && paren_depth == 1
+                        && bracket_depth == 0
+                        && brace_depth == 0
+                        && angle_depth == 0
+                    {
+                        paren_was_empty = false;
+                        last_non_ws_in_paren = Some(b);
+                    }
                     last_non_ws = Some(b);
                     last_was_type_arrow = false;
                 }
@@ -571,8 +620,17 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
                 let next_in_chunk = cb.get(k + 1).copied();
                 let at_top =
                     paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && angle_depth == 0;
+                let in_outer_type_paren = in_type_annotation
+                    && paren_depth == 1
+                    && bracket_depth == 0
+                    && brace_depth == 0
+                    && angle_depth == 0;
 
                 if b == b'-' && next_in_chunk == Some(b'>') {
+                    if in_outer_type_paren {
+                        paren_was_empty = false;
+                        last_non_ws_in_paren = Some(b'>');
+                    }
                     line_buf.push_str("->");
                     last_non_ws = Some(b'>');
                     last_was_type_arrow = false;
@@ -584,7 +642,9 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
                     if at_top {
                         let is_type_arrow = decl_kind == DeclKind::TypeOrInterface
                             || decl_kind == DeclKind::FunctionKeyword
-                            || (in_type_annotation && type_paren_closed);
+                            || (in_type_annotation
+                                && type_paren_closed
+                                && last_non_ws == Some(b')'));
                         if is_type_arrow {
                             line_buf.push_str("=>");
                             last_non_ws = Some(b'>');
@@ -597,23 +657,53 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
                         stopped = true;
                         return false;
                     }
+                    if in_outer_type_paren {
+                        paren_was_empty = false;
+                        last_non_ws_in_paren = Some(b'>');
+                    }
                     line_buf.push_str("=>");
                     last_non_ws = Some(b'>');
                     k += 2;
                     continue;
                 }
 
+                if in_outer_type_paren && b != b')' && !b.is_ascii_whitespace() {
+                    paren_was_empty = false;
+                    if b == b'?' {
+                        saw_question_in_paren = true;
+                    } else if b == b':'
+                        && next_in_chunk != Some(b':')
+                        && prev_in_chunk != Some(b':')
+                        && !(saw_question_in_paren && last_non_ws_in_paren != Some(b'?'))
+                    {
+                        saw_param_colon_in_paren = true;
+                    }
+                    last_non_ws_in_paren = Some(b);
+                }
+
                 match b {
-                    b'(' => paren_depth += 1,
+                    b'(' => {
+                        if in_type_annotation && at_top {
+                            paren_was_empty = true;
+                            saw_param_colon_in_paren = false;
+                            saw_question_in_paren = false;
+                            last_non_ws_in_paren = None;
+                        }
+                        paren_depth += 1;
+                    }
                     b')' => {
                         paren_depth = paren_depth.saturating_sub(1);
-                        if in_type_annotation
-                            && paren_depth == 0
+                        if paren_depth == 0
                             && bracket_depth == 0
                             && brace_depth == 0
                             && angle_depth == 0
                         {
-                            type_paren_closed = true;
+                            saw_closed_paren_at_top = true;
+                            if in_type_annotation {
+                                type_paren_closed = !in_return_type_annotation
+                                    || paren_was_empty
+                                    || saw_param_colon_in_paren;
+                            }
                         }
                     }
                     b'[' => bracket_depth += 1,
@@ -645,15 +735,29 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
                         && prev_in_chunk != Some(b':') =>
                     {
                         if js_ts_or_auto {
+                            in_return_type_annotation = last_non_ws == Some(b')');
                             in_type_annotation = true;
                             type_paren_closed = false;
                         }
                     }
                     b'=' if at_top
                         && next_in_chunk != Some(b'=')
+                        && next_in_chunk != Some(b'>')
                         && !matches!(prev_in_chunk, Some(b'=' | b'!' | b'<' | b'>')) =>
                     {
+                        if is_ruby_def
+                            && (saw_closed_paren_at_top
+                                || ((prev_in_chunk.is_some_and(|b| b.is_ascii_whitespace())
+                                    || (prev_in_chunk.is_none()
+                                        && line_buf.ends_with(char::is_whitespace)))
+                                    && is_ruby_endless_method_header(&collected, &line_buf)))
+                        {
+                            line_buf.push('=');
+                            stopped = true;
+                            return false;
+                        }
                         in_type_annotation = false;
+                        in_return_type_annotation = false;
                         type_paren_closed = false;
                     }
                     b'{' => {
@@ -706,6 +810,21 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
 
         if stopped {
             break 'outer;
+        }
+        if lang == Some(FileLang::Ruby)
+            && !collected.is_empty()
+            && paren_depth == 0
+            && bracket_depth == 0
+            && brace_depth == 0
+        {
+            let tail = if trimmed.is_empty() {
+                collected.trim_end()
+            } else {
+                trimmed
+            };
+            if !tail.ends_with([',', '\\', '<']) {
+                break 'outer;
+            }
         }
     }
 

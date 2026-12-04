@@ -825,3 +825,173 @@ func main() {
         );
     }
 }
+
+#[test]
+fn resolves_python_monorepo_subpackages_and_incremental_refresh() {
+    let dir = TempDirGuard::new("resolve-python-monorepo");
+    let base_files: Vec<String> = [
+        "backend/pyproject.toml",
+        "backend/app/__init__.py",
+        "backend/app/main.py",
+        "backend/app/utils.py",
+        "services/pyproject.toml",
+        "services/worker.py",
+        "services/core/helper.py",
+        "services/api/pyproject.toml",
+        "services/api/src/api/__init__.py",
+        "services/api/src/api/main.py",
+        "services/api/src/api/models.py",
+        "services/api/src/core/helper.py",
+        "legacy/pkg_cfg/setup.cfg",
+        "legacy/pkg_cfg/legacy_mod.py",
+        "legacy/pkg_cfg/entry.py",
+        "tools/cli/setup.py",
+        "tools/cli/src/cli/run.py",
+        "tools/cli/src/cli/entry.py",
+        "shared/config.py",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let ctx = ImportResolver::build(dir.path(), base_files.iter().cloned().collect());
+    let py_imp = |spec: &str| ImportedModule {
+        specifier: spec.to_string(),
+        kind: "import".to_string(),
+        line: 1,
+        end_line: 1,
+        is_reexport: false,
+    };
+
+    // Flat subpackage (`backend/pyproject.toml`)
+    assert_eq!(
+        ctx.resolve("backend/app/main.py", &py_imp("app.utils")),
+        ResolvedImport::Local(vec!["backend/app/utils.py".to_string()])
+    );
+    // `src/`-layout subpackage (`services/api/pyproject.toml`)
+    assert_eq!(
+        ctx.resolve("services/api/src/api/main.py", &py_imp("api.models")),
+        ResolvedImport::Local(vec!["services/api/src/api/models.py".to_string()])
+    );
+    // `setup.cfg` and `setup.py` subpackage root discovery
+    assert_eq!(
+        ctx.resolve("legacy/pkg_cfg/entry.py", &py_imp("legacy_mod")),
+        ResolvedImport::Local(vec!["legacy/pkg_cfg/legacy_mod.py".to_string()])
+    );
+    assert_eq!(
+        ctx.resolve("tools/cli/src/cli/entry.py", &py_imp("cli.run")),
+        ResolvedImport::Local(vec!["tools/cli/src/cli/run.py".to_string()])
+    );
+    // Longest-prefix enclosing package wins over ancestor package (`services/api` vs `services`).
+    assert_eq!(
+        ctx.resolve("services/api/src/api/main.py", &py_imp("core.helper")),
+        ResolvedImport::Local(vec!["services/api/src/core/helper.py".to_string()])
+    );
+    assert_eq!(
+        ctx.resolve("services/worker.py", &py_imp("core.helper")),
+        ResolvedImport::Local(vec!["services/core/helper.py".to_string()])
+    );
+    // Sibling cross-subpackage and repo-root imports
+    assert_eq!(
+        ctx.resolve("backend/app/main.py", &py_imp("api.models")),
+        ResolvedImport::Local(vec!["services/api/src/api/models.py".to_string()])
+    );
+    assert_eq!(
+        ctx.resolve("backend/app/main.py", &py_imp("shared.config")),
+        ResolvedImport::Local(vec!["shared/config.py".to_string()])
+    );
+    // External stdlib / third-party fallback
+    assert_eq!(
+        ctx.resolve("backend/app/main.py", &py_imp("typing.Optional")),
+        ResolvedImport::External("typing".to_string())
+    );
+    assert_eq!(
+        ctx.resolve("backend/app/main.py", &py_imp("fastapi.FastAPI")),
+        ResolvedImport::External("fastapi".to_string())
+    );
+
+    // `with_updated_known_files` refreshes Python roots purely from `known_files`.
+    assert_eq!(
+        ctx.resolve("backend/app/main.py", &py_imp("billing.tax")),
+        ResolvedImport::External("billing".to_string())
+    );
+    let mut added_files: HashSet<String> = base_files.iter().cloned().collect();
+    added_files.insert("services/billing/pyproject.toml".to_string());
+    added_files.insert("services/billing/billing/tax.py".to_string());
+    let refreshed = ctx.with_updated_known_files(added_files);
+    assert_eq!(
+        refreshed.resolve("backend/app/main.py", &py_imp("billing.tax")),
+        ResolvedImport::Local(vec!["services/billing/billing/tax.py".to_string()])
+    );
+
+    let mut removed_manifest: HashSet<String> = base_files.into_iter().collect();
+    removed_manifest.insert("services/billing/billing/tax.py".to_string());
+    let after_removal = refreshed.with_updated_known_files(removed_manifest);
+    assert_eq!(
+        after_removal.resolve("backend/app/main.py", &py_imp("billing.tax")),
+        ResolvedImport::External("billing".to_string())
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_discovers_python_monorepo_subpackages_end_to_end() {
+    use agyrs_core::workspace::WorkspaceEngine;
+
+    let dir = TempDirGuard::new("dep-graph-python-monorepo");
+    dir.write("backend/pyproject.toml", "[project]\nname = \"backend\"\n");
+    dir.write("backend/app/__init__.py", "");
+    dir.write(
+        "backend/app/utils.py",
+        "def fmt(s: str) -> str:\n    return s\n",
+    );
+    dir.write(
+        "backend/app/main.py",
+        "import typing\nimport app.utils\nfrom api.models import User\n",
+    );
+    dir.write("services/api/pyproject.toml", "[project]\nname = \"api\"\n");
+    dir.write("services/api/src/api/__init__.py", "");
+    dir.write("services/api/src/api/models.py", "class User:\n    pass\n");
+    dir.write(
+        "services/api/src/api/main.py",
+        "from api.models import User\n",
+    );
+
+    static ENGINE: std::sync::OnceLock<WorkspaceEngine> = std::sync::OnceLock::new();
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    for (label, cfg) in [
+        ("uncached", AnalyzeRuntimeConfig::default()),
+        (
+            "cached",
+            AnalyzeRuntimeConfig {
+                workspace_engine: Some(engine),
+                ..AnalyzeRuntimeConfig::default()
+            },
+        ),
+    ] {
+        let out = run_dep_graph(
+            json!({
+                "paths": ["backend/app/main.py", "services/api/src/api/main.py"],
+                "direction": "both",
+                "includeExternal": true
+            }),
+            dir.path(),
+            cfg,
+            analyzer.clone(),
+        )
+        .await;
+        assert!(!out.is_error, "{label} unexpected error: {}", out.text);
+        for expected in [
+            "backend/app/utils.py",
+            "services/api/src/api/models.py",
+            "External (1): typing",
+        ] {
+            assert!(
+                out.text.contains(expected),
+                "{label}: missing {expected:?} in Python monorepo dep_graph:\n{}",
+                out.text
+            );
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! Foreground completion and handoff result assembly: preview rendering, line selection,
-//! failure diagnostics, 4 KiB compact-screen log retention, and silence/prompt reporting.
+//! failure diagnostics, compact-screen log retention (1024..=9800 B, plugin default 9216 B),
+//! and silence/prompt reporting.
 
 mod handoff_hint;
 mod screen_fit;
@@ -15,6 +16,7 @@ use crate::exec::{
     is_long_standalone_sleep,
 };
 use crate::jobs::{JobRecord, JobRegistry, ReadTarget, StreamPair, suggested_log_page_bytes};
+use crate::output::BuildOutputCompactor;
 use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint, decode_bytes,
     describe_fatal_exit_code, probe_silence_with_elapsed, read_retained_tail_text, read_window,
@@ -24,13 +26,13 @@ use crate::session::admission::{AdmittedLaunch, elapsed_ms_since};
 use crate::session::foreground::ForegroundRunOpts;
 use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
 use crate::session::validate::ExecuteRequest;
-use crate::session::verify_compact::{BuildOutputCompactor, apply_verify_compact};
+use crate::session::verify_compact::apply_verify_compact;
 use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
 use handoff_hint::{HandoffHintArgs, build_handoff_hint};
 use screen_fit::{
     DeferredScreenSpec, exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
-    retain_completed_log, tighten_handoff_to_compact_screen,
+    retain_completed_log, shrink_non_head_outcome_to_budget, tighten_handoff_to_compact_screen,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -435,6 +437,8 @@ pub(crate) fn assemble_completed_result(
                         &mut outcome,
                         budget,
                     );
+                } else {
+                    shrink_non_head_outcome_to_budget(&mut outcome, ctx, budget);
                 }
             }
         }
@@ -600,6 +604,10 @@ pub(crate) fn assemble_handoff_result(
                 page_bytes,
                 strip_ansi: strip_ansi_out,
                 compact: req.compact,
+                filter_regex: None,
+                case_insensitive: None,
+                context_lines: None,
+                max_matches: None,
             }));
         }
     }
@@ -615,6 +623,7 @@ pub(crate) fn assemble_handoff_result(
         kill_failed,
         reachable_exits,
         silence_diag,
+        verify_compact: req.options.verify_compact == Some(true),
     }));
     if !line_selection
         && req.compact != Some(false)

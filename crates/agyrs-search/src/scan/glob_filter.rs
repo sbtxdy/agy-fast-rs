@@ -229,9 +229,76 @@ const LOCKFILE_GLOB_MARKERS: &[&str] = &[
     ".sum",
 ];
 
+const MAX_BRACE_EXPANSIONS: usize = 128;
+
+fn expand_one_brace_level(pattern: &str, max_out: usize) -> Option<Vec<String>> {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut open = None;
+    let mut depth = 0usize;
+    let mut alts_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut alt_start = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                if let Some(close) = find_closing_bracket(bytes, i) {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            b'{' => {
+                if depth == 0 {
+                    open = Some(i);
+                    alt_start = i + 1;
+                }
+                depth += 1;
+            }
+            b',' if depth == 1 => {
+                alts_ranges.push((alt_start, i));
+                alt_start = i + 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let open_idx = open?;
+                    alts_ranges.push((alt_start, i));
+                    if alts_ranges.len() > max_out {
+                        return None;
+                    }
+                    let prefix = &pattern[..open_idx];
+                    let suffix = &pattern[i + 1..];
+                    let out = alts_ranges
+                        .into_iter()
+                        .map(|(s, e)| format!("{prefix}{}{suffix}", &pattern[s..e]))
+                        .collect();
+                    return Some(out);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_glob_braces(pattern: &str) -> Vec<String> {
+    let mut pending = vec![pattern.to_string()];
+    let mut expanded = Vec::new();
+    while let Some(item) = pending.pop() {
+        let remaining_budget = MAX_BRACE_EXPANSIONS.saturating_sub(expanded.len() + pending.len());
+        if let Some(parts) = expand_one_brace_level(&item, remaining_budget + 1) {
+            pending.extend(parts.into_iter().rev());
+        } else {
+            expanded.push(item);
+        }
+    }
+    expanded
+}
+
 /// Returns `true` when any positive (non-`!`) segment in `raw_glob` explicitly targets lockfiles
-/// (e.g. `*.lock`, `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`), rather than
-/// generic wildcards like `*`, `**/*`, `*.json`, or `*.yaml`.
+/// (e.g. `*.lock`, `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`, `*.{toml,lock}`),
+/// rather than generic wildcards like `*`, `**/*`, `*.json`, or `*.yaml`.
 pub(crate) fn glob_explicitly_targets_lockfile(raw_glob: Option<&str>) -> bool {
     let Some(raw) = raw_glob else {
         return false;
@@ -241,10 +308,12 @@ pub(crate) fn glob_explicitly_targets_lockfile(raw_glob: Option<&str>) -> bool {
         if trimmed.is_empty() || trimmed.starts_with('!') {
             return false;
         }
-        let lower = to_posix_path(trimmed).to_ascii_lowercase();
-        LOCKFILE_GLOB_MARKERS
-            .iter()
-            .any(|marker| lower.contains(marker))
+        expand_glob_braces(trimmed).into_iter().any(|variant| {
+            let lower = to_posix_path(variant.trim()).to_ascii_lowercase();
+            LOCKFILE_GLOB_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker))
+        })
     })
 }
 
@@ -518,5 +587,43 @@ pub fn build_glob_path_mismatch_hint(
         ))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_explicitly_targets_lockfile;
+
+    #[test]
+    fn brace_expanded_lockfile_globs_recognized() {
+        for pattern in [
+            "*.{toml,lock}",
+            "{Cargo.lock,package-lock.json}",
+            "Cargo.{toml,lock}",
+            "go.{mod,sum}",
+            "pnpm-lock.{yaml,yml}",
+            "package{-lock,}.json",
+            "{src/*.rs,{Cargo,poetry}.lock}",
+            "*.rs,*.{toml,lock}",
+        ] {
+            assert!(
+                glob_explicitly_targets_lockfile(Some(pattern)),
+                "expected lockfile opt-in for {pattern}"
+            );
+        }
+
+        for pattern in [
+            "*.{json,yaml}",
+            "{*.toml,*.yaml}",
+            "src/{a,b}.{ts,tsx}",
+            "!*.{toml,lock}",
+            "[a{b,c}].txt",
+            "*",
+        ] {
+            assert!(
+                !glob_explicitly_targets_lockfile(Some(pattern)),
+                "unexpected lockfile opt-in for {pattern}"
+            );
+        }
     }
 }

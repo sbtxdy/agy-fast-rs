@@ -313,7 +313,7 @@ impl OoDialect {
         if default_pub_in_iface {
             vis.parent_exported && !self.is_non_public(node, ctx)
         } else {
-            self.is_public(node, ctx)
+            vis.parent_exported && self.is_public(node, ctx)
         }
     }
 
@@ -450,7 +450,8 @@ fn collect_oo_nodes(
             }
             "delegate_declaration" => {
                 if let Some(name) = ctx.field_text(node, "name") {
-                    let mut sym = leaf_symbol("delegate", name, span, dialect.is_public(node, ctx));
+                    let exported = vis.parent_exported && dialect.is_public(node, ctx);
+                    let mut sym = leaf_symbol("delegate", name, span, exported);
                     sym.decl_line = dialect.decl_line(node);
                     out.push(sym);
                 }

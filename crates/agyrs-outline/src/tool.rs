@@ -27,10 +27,13 @@ use crate::render::budget_pack::{
 };
 use crate::render::filter::{
     FlatSymbol, KindFilter, LineRange, SymbolFilter, collect_available_kinds_into, count_symbols,
-    filter_and_flatten_symbols, format_available_kinds,
+    filter_and_flatten_symbols,
 };
 use crate::render::names::{assemble_names_sections, format_names_section};
 use crate::render::signatures::format_signature_item;
+use crate::tool_notes::{
+    DirOmittedNote, EmptyMatchNoteCtx, format_dir_omitted_note, format_empty_match_note,
+};
 
 pub use crate::parse::{
     EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode,
@@ -281,85 +284,24 @@ fn load_file_target(
     })
 }
 
-fn format_empty_match_note(
+fn render_empty_match_note(
     parsed: &ParsedFileData,
     exported_only: bool,
     allow_auto_fallback: bool,
     opts: &OutlineExecutionOpts,
 ) -> String {
-    let total_detected = parsed.total_detected;
-    let line_count = parsed.line_count;
-    if let Some(range) = opts.line_range
-        && total_detected == 0
-    {
-        return if range.start_bound() > line_count {
-            format!(
-                "(no symbols in {}; file has {line_count} lines)",
-                range.format_label()
-            )
-        } else {
-            "(no top-level symbols detected)".to_string()
-        };
-    }
-    if total_detected > 0
-        && (opts.raw_filter.is_some()
-            || opts.raw_kinds.is_some()
-            || opts.line_range.is_some()
-            || exported_only)
-    {
-        let exp_part = if exported_only { " exportedOnly" } else { "" };
-        let kinds_part = match opts.raw_kinds.as_deref() {
-            Some(k) => format!(" kinds \"{k}\""),
-            None => String::new(),
-        };
-        let filt_part = match opts.raw_filter.as_deref() {
-            Some(f) => {
-                let quoted = serde_json::to_string(f).unwrap_or_else(|_| format!("\"{f}\""));
-                format!(" filter {quoted}")
-            }
-            None => String::new(),
-        };
-        let range_part = match opts.line_range {
-            Some(range) => {
-                let label = range.format_label();
-                if range.start_bound() > line_count {
-                    format!(" in {label}; file has {line_count} lines")
-                } else {
-                    format!(" in {label}")
-                }
-            }
-            None => String::new(),
-        };
-        let avail_part = if opts.kind_filter.is_some() {
-            let mut kinds = BTreeSet::new();
-            collect_available_kinds_into(
-                &parsed.symbols,
-                exported_only,
-                opts.filter_matcher.as_ref(),
-                opts.line_range,
-                &mut kinds,
-            );
-            if kinds.is_empty() && allow_auto_fallback && exported_only {
-                collect_available_kinds_into(
-                    &parsed.symbols,
-                    false,
-                    opts.filter_matcher.as_ref(),
-                    opts.line_range,
-                    &mut kinds,
-                );
-            }
-            format_available_kinds(&kinds)
-                .map(|list| format!("; available kinds: {list}"))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        format!(
-            "(0 of {total_detected} symbols matched{exp_part}{kinds_part}{filt_part}{range_part}{avail_part})"
-        )
-    } else {
-        "(no top-level symbols detected)".to_string()
-    }
+    format_empty_match_note(&EmptyMatchNoteCtx {
+        symbols: &parsed.symbols,
+        total_detected: parsed.total_detected,
+        line_count: parsed.line_count,
+        exported_only,
+        allow_auto_fallback,
+        raw_filter: opts.raw_filter.as_deref(),
+        raw_kinds: opts.raw_kinds.as_deref(),
+        filter_matcher: opts.filter_matcher.as_ref(),
+        kind_filter: opts.kind_filter.as_ref(),
+        line_range: opts.line_range,
+    })
 }
 
 fn render_detailed_section(
@@ -381,7 +323,7 @@ fn render_detailed_section(
     };
     if flat.is_empty() {
         let empty_note =
-            format_empty_match_note(parsed, effective_exported_only, allow_auto_fallback, opts);
+            render_empty_match_note(parsed, effective_exported_only, allow_auto_fallback, opts);
         return RenderedSection::Static {
             full_text: format!("{header}\n{empty_note}"),
         };
@@ -664,6 +606,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         effective_exported_only
     };
 
+    let implicit_dir_exported_only = allow_auto_fallback && effective_exported_only;
     let body = if effective_mode == OutlineRenderMode::Names {
         let include_nested_matches = opts.filter_matcher.is_some()
             || opts.kind_filter.is_some()
@@ -672,6 +615,8 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         let mut sections: Vec<String> = Vec::with_capacity(loaded.len());
         let mut matched_dir_files = 0usize;
         let mut omitted_dir_files = 0usize;
+        let mut omitted_private_in_shown = 0usize;
+        let mut omitted_private_in_omitted = 0usize;
         let mut omitted_dir_kinds: BTreeSet<String> = BTreeSet::new();
 
         for (idx, (item, flat_opt)) in loaded.into_iter().zip(filtered).enumerate() {
@@ -684,6 +629,22 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                         p.rel_display.as_str(),
                     );
                     let flat = flat_opt.unwrap_or_default();
+                    let omitted_here = if implicit_dir_exported_only && p.from_dir {
+                        let exp_matches = flat.iter().filter(|s| s.is_match).count();
+                        let all_matches = filter_and_flatten_symbols(
+                            &p.symbols,
+                            false,
+                            opts.filter_matcher.as_ref(),
+                            opts.kind_filter.as_ref(),
+                            opts.line_range,
+                        )
+                        .into_iter()
+                        .filter(|s| s.is_match)
+                        .count();
+                        all_matches.saturating_sub(exp_matches)
+                    } else {
+                        0
+                    };
                     if let Some(sec) = format_names_section(
                         display,
                         p.line_count,
@@ -693,10 +654,12 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     ) {
                         if p.from_dir {
                             matched_dir_files += 1;
+                            omitted_private_in_shown += omitted_here;
                         }
                         sections.push(sec);
                     } else if p.from_dir {
                         omitted_dir_files += 1;
+                        omitted_private_in_omitted += omitted_here;
                         if matched_dir_files == 0 && opts.kind_filter.is_some() {
                             collect_available_kinds_into(
                                 &p.symbols,
@@ -707,7 +670,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                             );
                         }
                     } else {
-                        let empty_note = format_empty_match_note(
+                        let empty_note = render_empty_match_note(
                             &p,
                             effective_exported_only,
                             allow_auto_fallback,
@@ -723,15 +686,19 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             }
         }
 
-        let exported_only_no_filters =
-            effective_exported_only && opts.raw_filter.is_none() && opts.kind_filter.is_none();
-        let trailing_note = format_dir_omitted_note(
+        let has_query_filters = opts.raw_filter.is_some() || opts.kind_filter.is_some();
+        let omitted_private_symbols = omitted_private_in_shown + omitted_private_in_omitted;
+        let trailing_note = format_dir_omitted_note(&DirOmittedNote {
             omitted_dir_files,
-            sections.is_empty(),
-            exported_only_no_filters,
-            matched_dir_files == 0 && opts.kind_filter.is_some(),
-            &omitted_dir_kinds,
-        );
+            omitted_private_symbols,
+            omitted_private_in_shown,
+            sections_empty: sections.is_empty(),
+            effective_exported_only,
+            implicit_dir_exported_only,
+            has_query_filters,
+            include_avail_kinds: matched_dir_files == 0 && opts.kind_filter.is_some(),
+            omitted_dir_kinds: &omitted_dir_kinds,
+        });
 
         assemble_names_sections(&sections, trailing_note.as_deref(), rem_chars, rem_bytes)
     } else {
@@ -804,13 +771,17 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             sections.push(RenderedSection::Static { full_text: note });
         }
 
-        if let Some(note) = format_dir_omitted_note(
+        if let Some(note) = format_dir_omitted_note(&DirOmittedNote {
             omitted_dir_files,
-            sections.is_empty(),
-            false,
-            matched_dir_files == 0 && opts.kind_filter.is_some(),
-            &omitted_dir_kinds,
-        ) {
+            omitted_private_symbols: 0,
+            omitted_private_in_shown: 0,
+            sections_empty: sections.is_empty(),
+            effective_exported_only: false,
+            implicit_dir_exported_only: false,
+            has_query_filters: true,
+            include_avail_kinds: matched_dir_files == 0 && opts.kind_filter.is_some(),
+            omitted_dir_kinds: &omitted_dir_kinds,
+        }) {
             sections.push(RenderedSection::Static { full_text: note });
         }
 
@@ -834,41 +805,6 @@ fn resolve_short_display<'a>(
         .and_then(|v| v.get(idx))
         .and_then(Option::as_deref)
         .unwrap_or(fallback)
-}
-
-fn format_dir_omitted_note(
-    omitted_dir_files: usize,
-    sections_empty: bool,
-    exported_only_no_filters: bool,
-    include_avail_kinds: bool,
-    omitted_dir_kinds: &BTreeSet<String>,
-) -> Option<String> {
-    if omitted_dir_files == 0 {
-        return None;
-    }
-    if exported_only_no_filters {
-        return Some(if sections_empty {
-            format!(
-                "(0 exported symbols across {omitted_dir_files} files in directory; pass exportedOnly=false to include private symbols)"
-            )
-        } else {
-            format!(
-                "({omitted_dir_files} files with no exported symbols omitted; pass exportedOnly=false to include)"
-            )
-        });
-    }
-    let avail = if include_avail_kinds {
-        format_available_kinds(omitted_dir_kinds)
-            .map(|list| format!("; available kinds: {list}"))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    Some(if sections_empty {
-        format!("(0 matching symbols across {omitted_dir_files} files in directory{avail})")
-    } else {
-        format!("({omitted_dir_files} files had 0 matching symbols{avail})")
-    })
 }
 
 async fn run_quick_outline_request_inner(

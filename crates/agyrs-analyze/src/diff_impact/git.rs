@@ -39,6 +39,21 @@ pub(crate) enum BaseRefSpec {
     },
 }
 
+fn format_literal_git_pathspec(raw: &str) -> String {
+    let mut normalized = raw.replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+    let trimmed = normalized.trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        ".".to_string()
+    } else if trimmed.starts_with(":(") {
+        trimmed.to_string()
+    } else {
+        format!(":(literal){trimmed}")
+    }
+}
+
 /// Builds git pathspec arguments (`-- ...`) that exclude common lockfiles upfront
 /// unless a user path explicitly targets that lockfile.
 pub(crate) fn build_diff_pathspec_args(repo_paths: &[String]) -> Vec<String> {
@@ -47,13 +62,14 @@ pub(crate) fn build_diff_pathspec_args(repo_paths: &[String]) -> Vec<String> {
     if repo_paths.is_empty() {
         args.push(".".to_string());
     } else {
-        args.extend(repo_paths.iter().cloned());
+        args.extend(repo_paths.iter().map(|p| format_literal_git_pathspec(p)));
     }
     for &lock in LOCKFILE_NAMES {
         let explicitly_requested = repo_paths.iter().any(|p| {
-            Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
+            let norm = p.replace('\\', "/");
+            norm.trim_end_matches('/')
+                .rsplit('/')
+                .next()
                 .is_some_and(|name| name.eq_ignore_ascii_case(lock))
         });
         if !explicitly_requested {
@@ -303,7 +319,7 @@ pub(super) async fn list_untracked_files(
     ];
     if !repo_paths.is_empty() {
         args.push("--".to_string());
-        args.extend(repo_paths.iter().cloned());
+        args.extend(repo_paths.iter().map(|p| format_literal_git_pathspec(p)));
     }
     let out = run_git(
         repo_root,

@@ -10,8 +10,10 @@ use crate::jobs::text_wait::{
 use crate::win32::{PortOwnerInfo, lookup_port_owner, probe_loopback_port_owners};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const CONNECT_TIMEOUT_MS: u64 = 350;
@@ -247,9 +249,11 @@ async fn probe_single_host_fallback(
     ip: IpAddr,
     port: u16,
     last_owner: Arc<Mutex<Option<PortOwnerInfo>>>,
+    fallback_first: (Arc<AtomicUsize>, watch::Sender<bool>),
 ) -> ProbeResult {
     let addr = SocketAddr::new(ip, port);
     let mut foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
+    let mut reported_first = false;
 
     loop {
         if job.handle.is_exited() || !job.is_running() {
@@ -282,10 +286,22 @@ async fn probe_single_host_fallback(
                 return ProbeResult::Listening { host, owner };
             }
 
+            if !reported_first {
+                reported_first = true;
+                if fallback_first.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _ = fallback_first.1.send(true);
+                }
+            }
             let wait = Duration::from_millis(foreign_backoff_ms);
             foreign_backoff_ms = (foreign_backoff_ms.saturating_mul(2)).min(FOREIGN_BACKOFF_MAX_MS);
             tokio::time::sleep(wait).await;
         } else {
+            if !reported_first {
+                reported_first = true;
+                if fallback_first.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _ = fallback_first.1.send(true);
+                }
+            }
             foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
             tokio::time::sleep(Duration::from_millis(RETRY_DISCONNECTED_MS)).await;
         }
@@ -296,6 +312,7 @@ async fn probe_dual_stack(
     job: &JobRecord,
     port: u16,
     last_owner: Arc<Mutex<Option<PortOwnerInfo>>>,
+    first_probe_tx: watch::Sender<bool>,
 ) -> ProbeResult {
     let mut poll_step = 0usize;
     let mut foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
@@ -328,6 +345,7 @@ async fn probe_dual_stack(
                     let mut slot = last_owner.lock().unwrap_or_else(|e| e.into_inner());
                     *slot = Some(owner);
                 }
+                let _ = first_probe_tx.send(true);
                 poll_step = 0;
                 let wait = Duration::from_millis(foreign_backoff_ms);
                 foreign_backoff_ms =
@@ -335,6 +353,7 @@ async fn probe_dual_stack(
                 tokio::time::sleep(wait).await;
             }
             DualProbeStep::Unbound => {
+                let _ = first_probe_tx.send(true);
                 foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
                 let wait_ms =
                     TABLE_POLL_SCHEDULE_MS[poll_step.min(TABLE_POLL_SCHEDULE_MS.len() - 1)];
@@ -342,12 +361,14 @@ async fn probe_dual_stack(
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
             DualProbeStep::TableUnavailable => {
+                let pending = Arc::new(AtomicUsize::new(2));
                 let probe_v4 = probe_single_host_fallback(
                     job,
                     "127.0.0.1",
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     port,
                     Arc::clone(&last_owner),
+                    (Arc::clone(&pending), first_probe_tx.clone()),
                 );
                 let probe_v6 = probe_single_host_fallback(
                     job,
@@ -355,6 +376,7 @@ async fn probe_dual_stack(
                     IpAddr::V6(Ipv6Addr::LOCALHOST),
                     port,
                     Arc::clone(&last_owner),
+                    (pending, first_probe_tx),
                 );
                 return tokio::select! {
                     biased;
@@ -385,18 +407,45 @@ async fn wait_for_port_only(
     let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(sleep);
 
-    let probe = probe_dual_stack(job, port, Arc::clone(&last_owner));
+    let (first_probe_tx, mut first_probe_rx) = watch::channel(false);
+    let probe = probe_dual_stack(job, port, Arc::clone(&last_owner), first_probe_tx);
     tokio::pin!(probe);
 
-    let outcome = tokio::select! {
+    let mut timed_out_waiting_probe = false;
+    let first_outcome = tokio::select! {
         biased;
         () = cancel.cancelled() => ("cancelled", None, None),
         _ = finished_rx.wait_for(|done| *done) => ("exited", None, None),
         res = &mut probe => match res {
-            ProbeResult::Listening { host, owner } => ("listening", Some(host), Some(owner)),
+            ProbeResult::Listening { host, owner } => {
+                ("listening", Some(host), Some(owner))
+            }
             ProbeResult::Exited => ("exited", None, None),
         },
-        () = &mut sleep => ("timeout", None, None),
+        () = &mut sleep => {
+            if *first_probe_rx.borrow() {
+                ("timeout", None, None)
+            } else {
+                timed_out_waiting_probe = true;
+                ("timeout", None, None)
+            }
+        }
+    };
+    let outcome = if timed_out_waiting_probe {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => ("cancelled", None, None),
+            _ = finished_rx.wait_for(|done| *done) => ("exited", None, None),
+            res = &mut probe => match res {
+                ProbeResult::Listening { host, owner } => {
+                    ("listening", Some(host), Some(owner))
+                }
+                ProbeResult::Exited => ("exited", None, None),
+            },
+            _ = first_probe_rx.wait_for(|done| *done) => ("timeout", None, None),
+        }
+    } else {
+        first_outcome
     };
 
     let owner_info = outcome

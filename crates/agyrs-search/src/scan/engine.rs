@@ -114,6 +114,7 @@ impl<'a> ScanContext<'a> {
         ast_filter: Option<&'a AstBatchFilter<'a>>,
         budget: &'a QueryBudget,
     ) -> (Self, usize) {
+        let summary_like = query.output_mode.is_summary_like();
         let has_ast_filters = query.has_ast_filters();
         let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
         let collect_lines =
@@ -123,12 +124,14 @@ impl<'a> ScanContext<'a> {
         } else {
             DIR_SEARCH_MAX_FILE_BYTES
         };
-        let post_per_file_cap = if is_file_target {
+        let post_per_file_cap = if summary_like {
+            usize::MAX
+        } else if is_file_target {
             query.max_results
         } else {
             query.max_results.min(DIR_PER_FILE_CAP)
         };
-        let per_file_cap = if has_ast_filters || needs_count_enclosing {
+        let per_file_cap = if has_ast_filters || summary_like {
             usize::MAX
         } else {
             post_per_file_cap
@@ -663,7 +666,11 @@ impl<'a> QueryAccumulator<'a> {
                 let m = *matched;
                 if self.truncated {
                     if m.count > 0 {
-                        self.omitted_names.push(m.rel_file);
+                        if self.has_ast_filters {
+                            self.probe_incomplete = true;
+                        } else {
+                            self.omitted_names.push(m.rel_file);
+                        }
                     }
                     return false;
                 }
@@ -753,11 +760,8 @@ impl<'a> QueryAccumulator<'a> {
                     });
                     self.total_matches += kept_count;
                 }
-                let exceeded_remaining = if self.has_ast_filters {
-                    m.count > remaining && remaining <= self.post_per_file_cap
-                } else {
-                    m.count > remaining
-                };
+                let exceeded_remaining =
+                    keep_limit == remaining && (m.count > keep_limit || m.file_truncated);
                 if exceeded_remaining {
                     self.truncated = true;
                 }

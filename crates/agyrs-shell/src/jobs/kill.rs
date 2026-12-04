@@ -77,13 +77,14 @@ async fn stop_and_summarize(
     let settle_wait_ms = KILL_SETTLE_WAIT_MS + graceful_ms;
 
     if !already_finished {
+        job.handle.prepare_stop();
+        let mut finished_rx = job.subscribe_finished();
+        let mut kill_fail_rx = job.handle.subscribe_kill_failure();
         // Spawn stop task so an in-flight kill continues to completion even if `settle_wait_ms` elapses.
         let stop_handle = Arc::clone(&job.handle);
         let mut stop_task =
             tokio::spawn(async move { stop_handle.stop(KillReason::Kill, graceful_ms).await });
 
-        let mut finished_rx = job.subscribe_finished();
-        let mut kill_fail_rx = job.handle.subscribe_kill_failure();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(settle_wait_ms);
         let sleep = tokio::time::sleep_until(deadline);
         tokio::pin!(sleep);
@@ -373,5 +374,55 @@ mod tests {
             "discard: true must remove stopped job from registry"
         );
         assert_eq!(results[1]["error_code"], "JOB_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn retry_stop_job_clears_stale_kill_failed_before_waiting() {
+        let reg = test_registry();
+        let handle = spawn_test_handle(
+            system_exe("ping.exe"),
+            vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+            true,
+            None,
+        );
+        let running_job = reg
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: Some("k-retry".to_string()),
+                runtime: Runtime::Bash,
+                distro: None,
+                command: "ping 30".to_string(),
+                cwd: r"C:\Temp".to_string(),
+                handle,
+                requested_timeout_ms: 0,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+
+        running_job.handle.simulate_kill_failure_for_test();
+        assert!(running_job.kill_failed());
+
+        let summary = stop_job_summary(
+            &StopJobRequest {
+                job_id: running_job.job_id.clone(),
+                graceful_ms: 0,
+                discard: false,
+                include_command: Some(false),
+            },
+            &reg,
+        )
+        .await;
+        assert!(
+            !summary.kill_failed,
+            "retry job_kill must clear stale kill_failed before polling: {:?}",
+            summary.payload
+        );
+        assert_eq!(summary.payload["still_running"], false);
+        assert_eq!(summary.payload["killed_by"], "kill");
+        assert_eq!(summary.payload["kill_failed"], false);
+
+        reg.kill_all_jobs().await;
     }
 }

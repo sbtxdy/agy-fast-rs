@@ -450,9 +450,7 @@ impl<'a> StreamScanner<'a> {
         cfg: PageCfg,
     ) -> ScanHit {
         if let Some(abort_engine) = &mut self.abort
-            && let Some(a) =
-                abort_engine.drain_buffered(&query.abort, cfg.with_limit(ready_match.next_offset))
-            && a.matched.next_offset <= ready_match.next_offset
+            && let Some(a) = abort_engine.drain_before_ready(&query.abort, cfg, &ready_match)
         {
             return ScanHit::Abort(a);
         }

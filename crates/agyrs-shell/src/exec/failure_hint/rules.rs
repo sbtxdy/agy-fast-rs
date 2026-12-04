@@ -60,6 +60,11 @@ static ACCESS_DENIED_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid access denied regex")
 });
 
+static SSH_AUTH_DENIED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Permission\s+denied\s*\([^)\r\n]*\bpublickey\b")
+        .expect("valid ssh publickey auth denied regex")
+});
+
 static PATH_TOO_LONG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\bENAMETOOLONG\b|(?i:filename (?:or extension is )?too long|file name too long|文件名或扩展名太长)",
@@ -77,6 +82,13 @@ static PORT_CONFLICT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PORT_ENDPOINT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:\bport\s+|(?:\[[a-f\d:.]+\]|localhost|\d+(?:\.\d+){3}|::)?\s*:)(\d{1,5})\b")
         .expect("valid port endpoint regex")
+});
+
+static TIMESTAMP_HMS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:[01]?\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?",
+    )
+    .expect("valid HH:MM:SS timestamp regex")
 });
 
 static BASH_SLEEP_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -159,7 +171,9 @@ pub(super) fn match_runtime_hint(
     }
 
     // Microsoft Store WindowsApps Python placeholder alias
-    if ctx.runtime == Runtime::Bash && program_base_in(programs, &["python", "python3"]) {
+    if matches!(ctx.runtime, Runtime::Bash | Runtime::Pwsh)
+        && program_base_in(programs, &["python", "python3"])
+    {
         let output = if ctx.merge_stderr {
             detail.to_string()
         } else {
@@ -213,7 +227,8 @@ pub(super) fn match_permission_lock_path_hint(
         });
     }
 
-    if ACCESS_DENIED_RE.is_match(detail) {
+    let access_detail = SSH_AUTH_DENIED_RE.replace_all(detail, "");
+    if ACCESS_DENIED_RE.is_match(&access_detail) {
         return Some(
             "Windows refused access to that path. Check file/directory permissions, whether antivirus blocked execution, or if the directory carries a Low Mandatory Level integrity label (inspect with icacls)."
                 .to_string(),
@@ -227,6 +242,27 @@ pub(super) fn match_permission_lock_path_hint(
     None
 }
 
+fn hms_timestamp_ranges(line: &str) -> Vec<(usize, usize)> {
+    TIMESTAMP_HMS_RE
+        .find_iter(line)
+        .filter(|m| {
+            let before = line[..m.start()].bytes().next_back();
+            let after = line[m.end()..].bytes().next();
+            let before_ok = before.is_none_or(|b| !b.is_ascii_hexdigit() && b != b':');
+            let after_ok = after.is_none_or(|b| {
+                (!b.is_ascii_hexdigit() && b != b':')
+                    || (b == b':'
+                        && line[m.end() + 1..]
+                            .bytes()
+                            .next()
+                            .is_none_or(|n| !n.is_ascii_hexdigit() && n != b':'))
+            });
+            before_ok && after_ok
+        })
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
 pub(super) fn match_port_conflict_hint(detail: &str, exits: ReachableExits) -> Option<String> {
     let mut ports: BTreeSet<u16> = BTreeSet::new();
     let mut conflict = false;
@@ -235,8 +271,18 @@ pub(super) fn match_port_conflict_hint(detail: &str, exits: ReachableExits) -> O
             continue;
         }
         conflict = true;
+        let ts_ranges = hms_timestamp_ranges(line);
         for caps in PORT_ENDPOINT_RE.captures_iter(line) {
-            if let Ok(port) = caps[1].parse::<u32>()
+            let Some(port_match) = caps.get(1) else {
+                continue;
+            };
+            if ts_ranges
+                .iter()
+                .any(|&(start, end)| port_match.start() >= start && port_match.end() <= end)
+            {
+                continue;
+            }
+            if let Ok(port) = port_match.as_str().parse::<u32>()
                 && (1..=u32::from(MAX_PORT)).contains(&port)
             {
                 ports.insert(port as u16);

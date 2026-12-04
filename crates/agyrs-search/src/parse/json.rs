@@ -126,26 +126,19 @@ fn parse_opt_enum<T: FromStr>(
     raw: &Map<String, Value>,
     field: &str,
     default: T,
-    supported: Option<&str>,
+    supported: &str,
 ) -> Result<T, String> {
-    let suffix = supported
-        .map(|s| format!(" (supported: {s})"))
-        .unwrap_or_default();
     match raw.get(field) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) => s.parse::<T>().map_err(|_| {
-            let msg = if supported.is_some() {
-                format!(
-                    "Invalid {field} '{}'{}",
-                    s.trim().to_ascii_lowercase(),
-                    suffix
-                )
-            } else {
-                format!("Invalid {field}")
-            };
-            example_err(&msg)
+            example_err(&format!(
+                "Invalid {field} '{}' (supported: {supported})",
+                s.trim().to_ascii_lowercase()
+            ))
         }),
-        Some(_) => Err(example_err(&format!("Invalid {field}{suffix}"))),
+        Some(_) => Err(example_err(&format!(
+            "Invalid {field} (supported: {supported})"
+        ))),
     }
 }
 
@@ -193,15 +186,16 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         None => return Err(example_err("Unsupported query type: undefined")),
     };
 
-    let output_mode: OutputMode = parse_opt_enum(raw, "outputMode", OutputMode::Content, None)?;
-    let sort_by: SortBy = parse_opt_enum(raw, "sortBy", SortBy::Path, None)?;
-    let kind: GlobKind = parse_opt_enum(raw, "kind", GlobKind::File, Some("file, directory, all"))?;
-    let enclosing_role: EnclosingRole = parse_opt_enum(
+    let output_mode: OutputMode = parse_opt_enum(
         raw,
-        "enclosingRole",
-        EnclosingRole::All,
-        Some("all, def, ref"),
+        "outputMode",
+        OutputMode::Content,
+        "content, files_with_matches, count, summary",
     )?;
+    let sort_by: SortBy = parse_opt_enum(raw, "sortBy", SortBy::Path, "path, mtime")?;
+    let kind: GlobKind = parse_opt_enum(raw, "kind", GlobKind::File, "file, directory, all")?;
+    let enclosing_role: EnclosingRole =
+        parse_opt_enum(raw, "enclosingRole", EnclosingRole::All, "all, def, ref")?;
 
     let path = parse_opt_string(raw, "path", "Query 'path' must be a string")?;
     let glob = parse_opt_string(raw, "glob", "Query 'glob' must be a string")?;
@@ -287,5 +281,31 @@ mod strict_arg_tests {
         let bad_num = json!({ "type": "text", "pattern": "foo", "maxResults": "many" });
         let err_num = parse_single_query(bad_num.as_object().expect("obj")).unwrap_err();
         assert!(err_num.contains("'maxResults'"), "{err_num}");
+    }
+
+    #[test]
+    fn batch_search_query_enum_errors_list_supported_values() {
+        for bad in [
+            json!({ "type": "text", "pattern": "foo", "outputMode": "bad" }),
+            json!({ "type": "text", "pattern": "foo", "outputMode": 123 }),
+        ] {
+            let err = parse_single_query(bad.as_object().expect("obj")).unwrap_err();
+            assert!(
+                err.contains("Invalid outputMode")
+                    && err.contains("(supported: content, files_with_matches, count, summary)"),
+                "{err}"
+            );
+        }
+
+        for bad in [
+            json!({ "type": "text", "pattern": "foo", "sortBy": "size" }),
+            json!({ "type": "text", "pattern": "foo", "sortBy": true }),
+        ] {
+            let err = parse_single_query(bad.as_object().expect("obj")).unwrap_err();
+            assert!(
+                err.contains("Invalid sortBy") && err.contains("(supported: path, mtime)"),
+                "{err}"
+            );
+        }
     }
 }

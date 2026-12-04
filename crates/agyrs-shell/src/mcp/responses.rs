@@ -1,7 +1,7 @@
 //! MCP tool response formatting, `structuredContent` envelope wrapping, and error responses.
 //!
 //! All payload compacting, healthy `doctor` projection, `previewOverlap` deduplication,
-//! canonical key ordering, and 4 KiB screen checks live in [`crate::shared::present`].
+//! canonical key ordering, and compact screen checks (1024..=9800 B, plugin default 9216 B) live in [`crate::shared::present`].
 
 use crate::diag::PidSummary;
 use crate::jobs::StreamSelection;
@@ -91,7 +91,7 @@ pub fn tool_ok_json(payload: Value, compact: Option<bool>, omit_unselected_curso
 }
 
 /// Format a diagnostic JSON tool result, injecting `pid_summary` ahead of long listener/owner
-/// lists when 4 KiB compact text mode overflows.
+/// lists when compact text mode overflows.
 pub(crate) fn tool_ok_json_with_pid_summary(
     mut payload: Value,
     compact: Option<bool>,

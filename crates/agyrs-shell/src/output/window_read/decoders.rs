@@ -529,9 +529,15 @@ where
         && std::str::from_utf8(&view).is_err()
         && !view[..look_back.min(view.len())].contains(&b'\n')
     {
-        let back_limit = probe_start
-            .saturating_sub(opts.min_offset)
-            .min(OUTPUT_CAP_BYTES as u64) as usize;
+        let max_back = if is_gb_encoding(opts.fallback)
+            && opts.min_offset == 0
+            && probe_start <= (OUTPUT_CAP_BYTES as u64) * 2
+        {
+            probe_start
+        } else {
+            OUTPUT_CAP_BYTES as u64
+        };
+        let back_limit = probe_start.saturating_sub(opts.min_offset).min(max_back) as usize;
         if back_limit > 0 {
             let scan_from = probe_start - back_limit as u64;
             let prefix = read_at(scan_from, back_limit);
@@ -566,21 +572,39 @@ where
         };
     }
 
-    let mut head = bom;
-    while !anchored
-        && probe_start > 0
-        && head < 3
-        && head < view.len()
-        && (view[head] & 0xC0) == 0x80
-    {
-        head += 1;
-    }
     let at_eof = opts.is_final && probe_start + view.len() as u64 == total;
     let complete_end = if at_eof {
         view.len()
     } else {
         complete_utf8_end(&view)
     };
+
+    let mut head = bom;
+    if !anchored && probe_start > 0 && bom < complete_end {
+        let first_end = view[bom..complete_end]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(complete_end, |r| bom + r);
+        if std::str::from_utf8(&view[bom..first_end]).is_err() {
+            let mut skip = 0usize;
+            while skip < 3 && bom + skip < first_end && (view[bom + skip] & 0xC0) == 0x80 {
+                skip += 1;
+            }
+            if skip > 0 {
+                let tail = &view[bom + skip..first_end];
+                let confirm_utf8 = if !tail.is_empty() {
+                    std::str::from_utf8(tail).is_ok() && (!use_multibyte || !tail.is_ascii())
+                } else {
+                    !use_multibyte
+                        && first_end < complete_end
+                        && std::str::from_utf8(&view[first_end..complete_end]).is_ok()
+                };
+                if confirm_utf8 {
+                    head += skip;
+                }
+            }
+        }
+    }
 
     let effective_cap = if from_bom && !opts.tail {
         cap.saturating_sub(bom).max(1)

@@ -1721,3 +1721,192 @@ async fn real_git_bash_progress_collapse_binary_guard_and_silent_handoff_process
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn verify_compact_handoff_auto_compacts_on_job_wait_once_finished() {
+    use crate::exec::ExecOptions;
+    use crate::jobs::ReadJobRequest;
+    use crate::session::{BuildOutputCompactor, CompactCommandInput};
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    struct HandoffCompactor;
+    impl BuildOutputCompactor for HandoffCompactor {
+        fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
+            let line = input
+                .stderr
+                .lines()
+                .find(|l| l.contains("HANDOFF_ERR"))
+                .unwrap_or("OK");
+            Some(format!(
+                "HANDOFF_COMPACT(code={:?}): {line}",
+                input.exit_code
+            ))
+        }
+    }
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-handoff-verify-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    }));
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs,
+        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        output_compactor: Some(Arc::new(HandoffCompactor)),
+        ..ExecutionServiceConfig::default()
+    });
+
+    let handoff = svc
+        .execute(
+            ExecuteRequest {
+                command: "sleep 0.6; echo NOISE_OUT; echo 'HANDOFF_ERR: boom' >&2; exit 3"
+                    .to_string(),
+                foreground_wait_ms: Some(150),
+                options: ExecOptions {
+                    verify_compact: Some(true),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff["still_running"], true, "{handoff}");
+    assert!(
+        handoff["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("verify_compact"),
+        "handoff hint should note verify_compact: {handoff}"
+    );
+    let job_id = handoff["job_id"].as_str().unwrap().to_string();
+
+    let wait_req = ReadJobRequest {
+        job_id: Some(job_id),
+        wait_ms: Some(10_000),
+        compact: Some(true),
+        ..ReadJobRequest::default()
+    };
+    let prepared = svc.prepare_read(&wait_req).unwrap();
+    let waited = svc
+        .read_prepared(
+            &wait_req,
+            prepared,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await;
+    assert_eq!(waited["still_running"], false);
+    assert_eq!(waited["exit_code"], 3);
+    let (compact, wire) = present_to_json_string(waited, PresentOptions::new(true, false, None));
+    assert!(wire.len() <= COMPACT_SCREEN_BYTES, "wire={}", wire.len());
+    assert_eq!(compact["status"], "exited");
+    assert!(compact.get("still_running").is_none());
+    assert_eq!(compact["exit_code"], 3);
+    assert_eq!(
+        compact["verify_summary"].as_str(),
+        Some("HANDOFF_COMPACT(code=Some(3)): HANDOFF_ERR: boom")
+    );
+    assert!(compact.get("stdout").is_none());
+    assert!(compact.get("stderr").is_none());
+    assert!(compact["read_hint"].as_str().is_some());
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn exec_non_head_tail_lines_and_filter_regex_fit_compact_screen_budget() {
+    use crate::exec::ExecOptions;
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-nonhead-fit-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    let cmd = "for i in $(seq 1 180); do echo \"MATCH_${i}: payload_0123456789_payload_0123456789\"; done";
+    let tail_res = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd.to_string(),
+                compact: Some(true),
+                options: ExecOptions {
+                    tail_lines: Some(180),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let (tail_compact, tail_wire) =
+        present_to_json_string(tail_res, PresentOptions::new(true, false, None));
+    assert!(
+        tail_wire.len() <= COMPACT_SCREEN_BYTES,
+        "tail_lines must fit <= 4096 B, got {}",
+        tail_wire.len()
+    );
+    assert_eq!(tail_compact["truncated"], true);
+    assert!(tail_compact["log_id"].as_str().is_some());
+    let tail_out = tail_compact["stdout"].as_str().unwrap_or("");
+    assert!(
+        tail_out.contains("MATCH_180:"),
+        "must keep tail: {tail_out}"
+    );
+    assert!(!tail_out.contains("MATCH_1:"), "must trim head: {tail_out}");
+
+    let filter_res = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd.to_string(),
+                compact: Some(true),
+                options: ExecOptions {
+                    filter_regex: Some("MATCH_".to_string()),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let (filter_compact, filter_wire) =
+        present_to_json_string(filter_res, PresentOptions::new(true, false, None));
+    assert!(
+        filter_wire.len() <= COMPACT_SCREEN_BYTES,
+        "filter_regex must fit <= 4096 B, got {}",
+        filter_wire.len()
+    );
+    assert_eq!(filter_compact["truncated"], true);
+    assert!(filter_compact["log_id"].as_str().is_some());
+    let filter_out = filter_compact["stdout"].as_str().unwrap_or("");
+    assert!(
+        filter_out.contains("MATCH_1:"),
+        "must keep earliest match head: {filter_out}"
+    );
+    assert!(
+        !filter_out.contains("MATCH_180:"),
+        "must trim tail: {filter_out}"
+    );
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -10,7 +10,7 @@ use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
 };
-use ignore::gitignore::GitignoreBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -206,6 +206,7 @@ where
         };
     let in_git_repo = find_git_root(opts.search_root).is_some();
 
+    let mut ancestor_ignores: Vec<Gitignore> = Vec::new();
     let effective_depth = opts.max_depth.unwrap_or(MAX_WALK_DEPTH).min(MAX_WALK_DEPTH);
     let mut builder = WalkBuilder::new(opts.search_root);
     builder
@@ -241,38 +242,46 @@ where
             .git_exclude(false)
             .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
             .require_git(false);
+        let canon_base = canonicalize_best_effort(opts.base_cwd);
+        let canon_search = canonicalize_best_effort(opts.search_root);
         if !penetrate_ignored
-            && opts.search_root != opts.base_cwd
-            && opts.search_root.starts_with(opts.base_cwd)
+            && rel_posix_under(&canon_base, &canon_search).is_some_and(|r| !r.is_empty())
         {
-            let mut ancestor_dirs = Vec::new();
+            let mut seen_ig_errors: HashSet<String> = HashSet::new();
             let mut cur = opts.search_root.parent();
             while let Some(dir) = cur {
-                ancestor_dirs.push(dir);
-                if dir == opts.base_cwd
-                    || rel_posix_under(opts.base_cwd, dir).is_none_or(|r| r.is_empty())
+                let mut ig_builder = GitignoreBuilder::new(dir);
+                let mut added_any = false;
+                for ignore_name in STANDARD_IGNORE_FILENAMES {
+                    let ancestor_ignore = dir.join(ignore_name);
+                    if ancestor_ignore.is_file() {
+                        match ig_builder.add(&ancestor_ignore) {
+                            None | Some(ignore::Error::Partial(_)) => added_any = true,
+                            Some(err) => {
+                                record_walk_error(
+                                    &mut result,
+                                    &mut seen_ig_errors,
+                                    err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                if added_any && let Ok(gi) = ig_builder.build() {
+                    ancestor_ignores.push(gi);
+                }
+                let canon_dir = canonicalize_best_effort(dir);
+                if canon_dir == canon_base
+                    || rel_posix_under(&canon_base, &canon_dir).is_none_or(|r| r.is_empty())
                 {
                     break;
                 }
                 cur = dir.parent();
             }
-            for dir in ancestor_dirs.into_iter().rev() {
-                for ignore_name in STANDARD_IGNORE_FILENAMES {
-                    let ancestor_ignore = dir.join(ignore_name);
-                    if ancestor_ignore.is_file()
-                        && let Some(err) = builder.add_ignore(&ancestor_ignore)
-                        && !matches!(err, ignore::Error::Partial(_))
-                    {
-                        result.skipped_errors += 1;
-                        if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
-                            result.skipped_samples.push(err.to_string());
-                        }
-                    }
-                }
-            }
         }
     }
 
+    let filter_ancestor_ignores = Arc::new(ancestor_ignores);
     let canon_root = canonicalize_best_effort(opts.search_root);
     let visited_shards: Arc<[Mutex<HashSet<PathBuf>>; 16]> =
         Arc::new(std::array::from_fn(|_| Mutex::new(HashSet::new())));
@@ -327,6 +336,13 @@ where
             return false;
         }
         let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        for gi in filter_ancestor_ignores.iter() {
+            match gi.matched_path_or_any_parents(entry.path(), is_dir) {
+                ignore::Match::Ignore(_) => return false,
+                ignore::Match::Whitelist(_) => break,
+                ignore::Match::None => {}
+            }
+        }
         if !is_dir {
             return true;
         }

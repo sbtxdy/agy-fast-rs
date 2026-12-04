@@ -279,6 +279,54 @@ fn format_changed_symbols_full(
     out.trim_end().to_string()
 }
 
+fn pack_partial_breaking_file(
+    s: &FileImpactSummary,
+    header_path: &str,
+    avail: DualBudget,
+) -> Option<String> {
+    let breaking: Vec<&SymbolChange> = s.changes.iter().filter(|c| is_breaking_change(c)).collect();
+    if breaking.is_empty() {
+        return None;
+    }
+
+    let mut file_buf = format!("\n### {header_path} ({})", format_file_tags(s));
+    let sym_footer = |rem: usize| {
+        if rem > 0 {
+            format!("\n- ... (+{rem} more symbols omitted)")
+        } else {
+            String::new()
+        }
+    };
+
+    let mut shown_syms = 0usize;
+    for (i, c) in breaking.iter().enumerate() {
+        let entry = format!("\n{}", format_symbol_change_line(c, false).trim_end());
+        let reserve = sym_footer(breaking.len().saturating_sub(i + 1));
+        if avail.fits_joined(&file_buf, &entry, &reserve) {
+            file_buf.push_str(&entry);
+            shown_syms += 1;
+        } else {
+            break;
+        }
+    }
+
+    if shown_syms == 0 {
+        return None;
+    }
+    let omitted_syms = breaking.len().saturating_sub(shown_syms);
+    if omitted_syms > 0 {
+        file_buf.push_str(&sym_footer(omitted_syms));
+    }
+    let extras = count_non_breaking_parts(&s.changes);
+    if !extras.is_empty() {
+        let extras_line = format!("\n- (also: {})", extras.join(", "));
+        if avail.sub(&file_buf).fits(&extras_line) {
+            file_buf.push_str(&extras_line);
+        }
+    }
+    Some(file_buf)
+}
+
 fn format_changed_symbols_budgeted(
     summaries: &[FileImpactSummary],
     base_compact: Option<&(String, Vec<&str>)>,
@@ -335,22 +383,41 @@ fn format_changed_symbols_budgeted(
         }
     };
 
+    let mut packed_partial = false;
     for &idx in &breaking_indices {
-        let block = format_file_summary_compact_breaking(
-            &summaries[idx],
-            compact_display(&summaries[idx].display_path, base_compact, idx),
-            include_sig_diff,
-        );
-        if !try_push(
+        let header_path = compact_display(&summaries[idx].display_path, base_compact, idx);
+        let block =
+            format_file_summary_compact_breaking(&summaries[idx], header_path, include_sig_diff);
+        if try_push(
             &mut out,
             &mut shown_files,
             &format!("\n{}", block.trim_end()),
         ) {
-            break;
+            continue;
         }
+        if include_sig_diff {
+            let compact_block =
+                format_file_summary_compact_breaking(&summaries[idx], header_path, false);
+            if try_push(
+                &mut out,
+                &mut shown_files,
+                &format!("\n{}", compact_block.trim_end()),
+            ) {
+                continue;
+            }
+        }
+        let reserve = omitted_footer(total_files.saturating_sub(shown_files + 1));
+        if let Some(partial) =
+            pack_partial_breaking_file(&summaries[idx], header_path, budget.sub(&out).sub(&reserve))
+        {
+            out.push_str(&partial);
+            shown_files += 1;
+            packed_partial = true;
+        }
+        break;
     }
 
-    if shown_files == breaking_indices.len() && !other_indices.is_empty() {
+    if !packed_partial && shown_files == breaking_indices.len() && !other_indices.is_empty() {
         let subheader = "\n### Other Changed Files (compact)";
         let rem_budget = budget.sub(&out);
         if rem_budget.chars >= subheader.chars().count() + 64

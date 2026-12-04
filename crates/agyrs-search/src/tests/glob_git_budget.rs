@@ -238,3 +238,29 @@ async fn enforces_hard_byte_ceiling_and_broad_scan_tip() {
         out_tight.text
     );
 }
+
+#[tokio::test]
+async fn git_query_rejects_regular_file_path_with_actionable_error() {
+    let ws = TempWorkspace::new("git-file-path-err");
+    ws.write_file("src/main.rs", "fn main() {}\n");
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "git", "pattern": "log -n 5", "path": "src/main.rs" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(out.is_error, "expected git file path error:\n{}", out.text);
+    assert!(
+        out.text.contains("-- <file>") && out.text.contains("src/main.rs"),
+        "expected actionable '-- <file>' instruction:\n{}",
+        out.text
+    );
+}

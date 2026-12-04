@@ -1,5 +1,6 @@
 //! Protocol-independent `log_read` and `job_wait` request validation, paged/filtered
-//! reading, missing-handle wrong-kind hints, and 4 KiB screen-budget `read_hint` guidance.
+//! reading, missing-handle wrong-kind hints, and compact screen-budget `read_hint` guidance
+//! (1024..=9800 B, plugin default 9216 B).
 
 use crate::exec::{Heartbeat, Runtime, validate_common_option_bounds};
 use crate::jobs::outcomes::MissingHandleOutcome;
@@ -17,7 +18,9 @@ use crate::jobs::wait::{
     observe_readiness, validate_merged_readiness, validate_readiness, wait_for_new_output,
     with_heartbeat,
 };
-use crate::output::{ReadHintArgs, ReadHintHandle, build_read_hint, compile_log_pattern};
+use crate::output::{
+    BuildOutputCompactor, ReadHintArgs, ReadHintHandle, build_read_hint, compile_log_pattern,
+};
 use crate::shared::limits::{
     COMPACT_SCREEN_BYTES, DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP,
 };
@@ -105,6 +108,21 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
         None => None,
     };
     validate_read_options(&req.options)?;
+    if req.options.verify_compact == Some(true)
+        && (req.options.filter_regex.is_some()
+            || req.options.tail_bytes.is_some()
+            || req.options.tail_lines.is_some()
+            || req.options.context_lines.is_some()
+            || req.options.max_matches.is_some()
+            || req.offset_bytes.is_some()
+            || req.stderr_offset_bytes.is_some()
+            || req.include_output == Some(false))
+    {
+        return Err(
+            "options.verify_compact cannot be combined with filter_regex, tail_bytes, tail_lines, context_lines, max_matches, byte offsets, or include_output: false."
+                .to_string(),
+        );
+    }
 
     if req.wait_for_output && (readiness || req.options.tail_lines.is_some()) {
         return Err(
@@ -224,6 +242,26 @@ pub async fn read_job(
     heartbeat: Option<&dyn Heartbeat>,
     compact_screen_budget: Option<usize>,
 ) -> Result<Value, String> {
+    read_job_with_compactor(
+        req,
+        registry,
+        cancel,
+        heartbeat,
+        compact_screen_budget,
+        None,
+    )
+    .await
+}
+
+/// Validate and execute a `log_read` or `job_wait` request with an optional `BuildOutputCompactor`.
+pub async fn read_job_with_compactor(
+    req: &ReadJobRequest,
+    registry: &JobRegistry,
+    cancel: CancellationToken,
+    heartbeat: Option<&dyn Heartbeat>,
+    compact_screen_budget: Option<usize>,
+    compactor: Option<&dyn BuildOutputCompactor>,
+) -> Result<Value, String> {
     let prepared = prepare_read(req, registry)?;
     Ok(read_prepared_job(
         req,
@@ -232,6 +270,7 @@ pub async fn read_job(
         cancel,
         heartbeat,
         compact_screen_budget,
+        compactor,
     )
     .await)
 }
@@ -244,6 +283,7 @@ pub async fn read_prepared_job(
     cancel: CancellationToken,
     heartbeat: Option<&dyn Heartbeat>,
     compact_screen_budget: Option<usize>,
+    compactor: Option<&dyn BuildOutputCompactor>,
 ) -> Value {
     let phase = if req.ready.is_some() {
         "waiting_ready"
@@ -276,23 +316,32 @@ pub async fn read_prepared_job(
     };
 
     if !matches!(prepared.target, ReadTarget::Missing) {
-        attach_job_read_hint(
+        let used_verify_compact = crate::jobs::verify_compact::maybe_apply_verify_compact(
             &prepared.target,
             req,
-            &prepared,
             &mut body,
             compact_screen_budget,
+            compactor,
         );
+        if !used_verify_compact {
+            attach_job_read_hint(
+                &prepared.target,
+                req,
+                &prepared,
+                &mut body,
+                compact_screen_budget,
+            );
+        }
     }
 
     body.payload
 }
 
-struct ReadBody {
-    payload: Value,
+pub(super) struct ReadBody {
+    pub(super) payload: Value,
     clipped_starts: ClippedLineStarts,
-    render_opts: PayloadRenderOptions,
-    observation: Map<String, Value>,
+    pub(super) render_opts: PayloadRenderOptions,
+    pub(super) observation: Map<String, Value>,
     pages_snapshot: Option<SelectedPagesSnapshot>,
 }
 
@@ -493,15 +542,23 @@ fn attach_job_read_hint(
                      stdout_offset: Option<u64>,
                      stderr_offset: Option<u64>,
                      page_bytes: Option<usize>| {
-        let hint = build_read_hint(&ReadHintArgs::for_streams(
-            handle.clone(),
-            (include_stdout, include_stderr),
-            (stdout_offset, stderr_offset),
-            (clipped.stdout, clipped.stderr),
-            page_bytes,
-            strip_ansi,
-            req.compact,
-        ));
+        let hint = build_read_hint(
+            &ReadHintArgs::for_streams(
+                handle.clone(),
+                (include_stdout, include_stderr),
+                (stdout_offset, stderr_offset),
+                (clipped.stdout, clipped.stderr),
+                page_bytes,
+                strip_ansi,
+                req.compact,
+            )
+            .with_filter(
+                req.options.filter_regex.as_deref(),
+                req.options.case_insensitive,
+                req.options.context_lines,
+                req.options.max_matches,
+            ),
+        );
         if let Some(obj) = result.as_object_mut() {
             obj.insert("read_hint".to_string(), json!(hint));
         }
@@ -550,13 +607,21 @@ fn attach_job_read_hint(
     }
 
     let mut streams = Vec::new();
-    for stream in ["stdout", "stderr"] {
-        let readable = result
-            .get(format!("{stream}_readable_bytes"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if readable > 0 && result.get(format!("{stream}_offset")).is_some() {
-            streams.push(stream);
+    if let Some((stdout_ch, stderr_ch)) = target.channels() {
+        for (stream, ch, offset_key) in [
+            ("stdout", stdout_ch, "stdout_offset"),
+            ("stderr", stderr_ch, "stderr_offset"),
+        ] {
+            let readable = result
+                .get(format!("{stream}_readable_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let Some(offset) = result.get(offset_key).and_then(Value::as_u64) else {
+                continue;
+            };
+            if readable > 0 && !(paging && ch.is_finished() && offset >= readable) {
+                streams.push(stream);
+            }
         }
     }
     if streams.is_empty() {
@@ -567,15 +632,15 @@ fn attach_job_read_hint(
         Some((ref cached_streams, cached)) if *cached_streams == streams => cached,
         _ => suggested_log_page_bytes(target, &streams, screen_budget),
     };
-    let raw_page = req.ready.is_none()
+    let scalable_page = req.ready.is_none()
         && !req.wait_for_output
-        && req.options.filter_regex.is_none()
+        && req.options.tail_lines.is_none()
         && result.get("command").is_none();
     let caller_budget = req
         .options
         .tail_bytes
         .unwrap_or_else(configured_preview_bytes);
-    let effective_page = if paging && raw_page && page_bytes >= caller_budget {
+    let effective_page = if paging && scalable_page && page_bytes >= caller_budget {
         if caller_budget <= 64 {
             return;
         }

@@ -571,7 +571,10 @@ impl<'a> SelectionState<'a> {
         }
 
         if self.resume_at.is_some()
-            || (self.bytes > 0 && line.end.saturating_sub(begin) > (self.limit - self.bytes) as u64)
+            || (self.bytes > 0
+                && (self.bytes >= self.limit
+                    || line.end.saturating_sub(begin)
+                        > self.limit.saturating_sub(self.bytes) as u64))
         {
             self.resume_at.get_or_insert(begin);
             self.clipped = true;
@@ -580,8 +583,9 @@ impl<'a> SelectionState<'a> {
 
         self.last_end = Some(line.end);
         let mut to = line.raw_line.len();
-        if line.end.saturating_sub(begin) > (self.limit - self.bytes) as u64 {
-            let target = begin + (self.limit - self.bytes) as u64;
+        let rem = self.limit.saturating_sub(self.bytes) as u64;
+        if line.end.saturating_sub(begin) > rem {
+            let target = begin + rem;
             to = next_char_index(&line.raw_line, from).max(line.index_at_byte(target));
             if to < line.raw_line.len() {
                 self.resume_at.get_or_insert(line.byte_at(to));

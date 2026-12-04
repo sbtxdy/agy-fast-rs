@@ -5,7 +5,9 @@ use super::catalog::{LoadedFileContent, read_and_decode_for_index};
 use super::repo::{
     IndexedDecodeKind, RepoHandle, abs_lookup_key, is_manifest_rel_path, normalize_event_path,
 };
-use super::sync::{LoadTarget, load_targets_on_sync_pool, run_on_sync_pool};
+use super::sync::{
+    LoadTarget, batch_update_trigrams_on_sync_pool, load_targets_on_sync_pool, run_on_sync_pool,
+};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -276,9 +278,14 @@ impl RepoHandle {
             state.clear_content(true);
         } else if !tri_remove_ids.is_empty() || !tri_upserts.is_empty() {
             let content_bytes = state.content_bytes;
-            let over_after_tri = if let Some(ref mut tri) = state.trigrams {
-                tri.batch_update_files(&tri_remove_ids, tri_upserts);
-                content_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes
+            let over_after_tri = if let Some(tri) = state.trigrams.take() {
+                let tri = batch_update_trigrams_on_sync_pool(tri, tri_remove_ids, tri_upserts);
+                let over =
+                    content_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes;
+                if !over {
+                    state.trigrams = Some(tri);
+                }
+                over
             } else {
                 false
             };

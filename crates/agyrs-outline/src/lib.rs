@@ -8,6 +8,7 @@ mod parse;
 mod render;
 mod sfc;
 mod tool;
+mod tool_notes;
 mod ts;
 
 #[cfg(test)]

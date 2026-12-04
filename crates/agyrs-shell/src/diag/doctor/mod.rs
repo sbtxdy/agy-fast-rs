@@ -124,7 +124,7 @@ pub struct JobObjectCheck {
     pub error: Option<String>,
 }
 
-/// Native Windows host diagnostics (zero C# compiler / helper cache legacy fields).
+/// Native Windows host diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowsHostChecks {
     #[serde(skip_serializing_if = "Option::is_none")]

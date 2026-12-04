@@ -107,6 +107,7 @@ pub struct JobRecord {
     pub spawn_error: Option<(ErrorCode, String)>,
     pub retained_descendants: AtomicBool,
     pub evicted_control: AtomicBool,
+    pub default_verify_compact: AtomicBool,
     state: Mutex<JobMutableState>,
     finished_tx: watch::Sender<bool>,
     finished_rx: watch::Receiver<bool>,
@@ -155,6 +156,7 @@ impl JobRecord {
             spawn_error: reg.spawn_error,
             retained_descendants: AtomicBool::new(false),
             evicted_control: AtomicBool::new(false),
+            default_verify_compact: AtomicBool::new(false),
             state: Mutex::new(JobMutableState {
                 status: JobStatus::Running,
                 exit_code: None,
@@ -236,6 +238,14 @@ impl JobRecord {
 
     pub fn clear_retained_descendants(&self) {
         self.retained_descendants.store(false, Ordering::Release);
+    }
+    pub fn set_default_verify_compact(&self, enabled: bool) {
+        self.default_verify_compact
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn default_verify_compact(&self) -> bool {
+        self.default_verify_compact.load(Ordering::Acquire)
     }
 
     pub fn state_snapshot(&self) -> JobStateSnapshot {

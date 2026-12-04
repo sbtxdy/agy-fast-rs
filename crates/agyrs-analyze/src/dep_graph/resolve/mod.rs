@@ -12,6 +12,7 @@ use agyrs_core::lang::{DepLangFamily, FileLang, detect_file_lang};
 use go::{GoModuleEntry, index_go_files, load_go_modules};
 use js_ts::{TsConfigPaths, load_tsconfig_paths};
 use js_workspace::{JsWorkspacePackage, discover_js_workspaces};
+use python::discover_python_roots;
 use rust::{RustWorkspaceInfo, discover_rust_workspace};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -35,6 +36,7 @@ pub(crate) struct ImportResolver {
     js_workspaces: HashMap<String, JsWorkspacePackage>,
     rust_workspace: RustWorkspaceInfo,
     go_modules: Vec<GoModuleEntry>,
+    python_roots: Vec<String>,
 }
 
 impl ImportResolver {
@@ -45,6 +47,7 @@ impl ImportResolver {
         let js_workspaces = discover_js_workspaces(root);
         let rust_workspace = discover_rust_workspace(root, &known_files);
         let go_modules = load_go_modules(root, &known_files);
+        let python_roots = discover_python_roots(&known_files);
 
         Self {
             known_files,
@@ -54,15 +57,18 @@ impl ImportResolver {
             js_workspaces,
             rust_workspace,
             go_modules,
+            python_roots,
         }
     }
 
     /// Reuses parsed manifest metadata (`tsconfig.json`, `package.json`, `Cargo.toml`, `go.mod`)
-    /// when only source file membership changed, avoiding all manifest disk IO.
+    /// and refreshes Python subpackage roots from `known_files` when only file membership changed,
+    /// avoiding all manifest disk IO.
     pub(crate) fn with_updated_known_files(&self, known_files: HashSet<String>) -> Self {
         let known_files_lower = build_known_files_lower(&known_files);
         let dir_go_files = index_go_files(&known_files);
         let rust_workspace = self.rust_workspace.with_updated_known_files(&known_files);
+        let python_roots = discover_python_roots(&known_files);
         Self {
             known_files,
             known_files_lower,
@@ -71,6 +77,7 @@ impl ImportResolver {
             js_workspaces: self.js_workspaces.clone(),
             rust_workspace,
             go_modules: self.go_modules.clone(),
+            python_roots,
         }
     }
 

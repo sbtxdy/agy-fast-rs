@@ -325,6 +325,79 @@ pub fn scan_multiline_content(
         return (Vec::new(), count, false);
     }
 
+    // In summary-like modes (`count`, `summary`, `files_with_matches`), emit one `SearchLine` per
+    // regex match so AST filtering and `enclosing` preserve true match counts rather than
+    // deduplicated physical line counts.
+    if params.collect_lines && params.output_mode.is_summary_like() {
+        let mut lines = Vec::new();
+        let mut line_idx = 0usize;
+        let mut line_start = 0usize;
+        let mut next_break = content.find('\n');
+
+        for m in regex.find_iter(content) {
+            let (start, raw_end) = match classify_multiline_match(
+                content,
+                m,
+                &mut previous_end,
+                params.enforce_word_boundary,
+            ) {
+                MultilineStep::Break => break,
+                MultilineStep::Skip => continue,
+                MultilineStep::Match(s, e) => (s, e),
+            };
+
+            let end = start + raw_end.saturating_sub(start).saturating_sub(1);
+            while let Some(nb) = next_break
+                && nb < start
+            {
+                line_idx += 1;
+                line_start = nb + 1;
+                next_break = content[line_start..].find('\n').map(|o| line_start + o);
+            }
+
+            let mut chosen: Option<(usize, &str, usize, usize)> = None;
+            loop {
+                let raw_line_end = next_break.unwrap_or(content.len());
+                let line_end = if raw_line_end > line_start && bytes[raw_line_end - 1] == b'\r' {
+                    raw_line_end - 1
+                } else {
+                    raw_line_end
+                };
+                let line_len = line_end.saturating_sub(line_start);
+                let m_start = start.saturating_sub(line_start).min(line_len);
+                let m_end = raw_end.saturating_sub(line_start).clamp(m_start, line_len);
+                let line_str = &content[line_start..line_end];
+
+                if chosen.is_none() || m_end > m_start {
+                    chosen = Some((line_idx + 1, line_str, m_start, m_end));
+                }
+                if m_end > m_start {
+                    break;
+                }
+                let Some(nb) = next_break else {
+                    break;
+                };
+                if nb >= end {
+                    break;
+                }
+                line_idx += 1;
+                line_start = nb + 1;
+                next_break = content[line_start..].find('\n').map(|o| line_start + o);
+            }
+
+            if let Some((ln, text, m_start, m_end)) = chosen {
+                lines.push(SearchLine::matched(
+                    ln,
+                    text.to_string(),
+                    Some((m_start, m_end)),
+                    Vec::new(),
+                ));
+            }
+        }
+        let count = lines.len();
+        return (lines, count, false);
+    }
+
     let mut matched_spans: Vec<MatchedLineSpans> = Vec::new();
     let mut line_idx = 0usize;
     let mut line_start = 0usize;

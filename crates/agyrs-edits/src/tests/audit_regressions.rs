@@ -1354,3 +1354,134 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
         cwd_escape.errors
     );
 }
+
+#[tokio::test]
+async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_commit() {
+    use crate::commit::cas::{LockBoundaryPolicy, verify_plans_boundaries_under_lock};
+    use crate::commit::fs_ops::anchor_workspace_boundary;
+
+    let root = TestDir::new("create-overwrite-symlink-parity");
+    let workspace = root.path().join("workspace");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&workspace).expect("mkdir workspace");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    let out_file = outside.join("secret.txt");
+    fs::write(&out_file, "secret = 1\n").expect("seed outside");
+
+    #[cfg(unix)]
+    let mk_file_link =
+        |orig: &std::path::Path, link: &std::path::Path| std::os::unix::fs::symlink(orig, link);
+    #[cfg(windows)]
+    let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
+        std::os::windows::fs::symlink_file(orig, link)
+    };
+
+    let replace_link = workspace.join("replace_link.txt");
+    if mk_file_link(&out_file, &replace_link).is_ok() {
+        let mut create_plan = crate::types::PlannedWrite::new(
+            crate::types::PlanKind::Write,
+            replace_link.clone(),
+            "replace_link.txt".to_string(),
+        );
+        create_plan.hunk_count = 1;
+        create_plan.replace_symlink_entry = true;
+        let (norm_ws, canon_ws) = anchor_workspace_boundary(&workspace);
+        assert_eq!(
+            verify_plans_boundaries_under_lock(
+                vec![create_plan],
+                &LockBoundaryPolicy {
+                    cwd_boundary: Some((&norm_ws, &canon_ws)),
+                    read_only_dirs: &[],
+                },
+            )
+            .stale_count,
+            0
+        );
+        let dry = run_apply_edits_with_outside_cwd(
+            json!({
+                "dryRun": true,
+                "edits": [{
+                    "path": "replace_link.txt",
+                    "create": "replaced = true\n",
+                    "overwrite": true
+                }]
+            }),
+            &workspace,
+            default_cfg(),
+            false,
+        )
+        .await;
+        assert!(
+            !dry.is_error,
+            "dryRun create+overwrite over symlink must succeed: {}",
+            dry.text
+        );
+
+        let real = run_apply_edits_with_outside_cwd(
+            json!({
+                "edits": [{
+                    "path": "replace_link.txt",
+                    "create": "replaced = true\n",
+                    "overwrite": true
+                }]
+            }),
+            &workspace,
+            default_cfg(),
+            false,
+        )
+        .await;
+        assert!(
+            !real.is_error,
+            "real commit create+overwrite over symlink must match dryRun: {}",
+            real.text
+        );
+        let meta = fs::symlink_metadata(&replace_link).expect("meta after replace");
+        assert!(
+            !meta.file_type().is_symlink(),
+            "symlink entry must be replaced with a regular file"
+        );
+        assert_eq!(
+            fs::read_to_string(&replace_link).expect("read replaced"),
+            "replaced = true\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&out_file).expect("outside target untouched"),
+            "secret = 1\n"
+        );
+    }
+
+    let edit_link = workspace.join("edit_link.txt");
+    if mk_file_link(&out_file, &edit_link).is_ok() {
+        let dry_edit = run_apply_edits_with_outside_cwd(
+            json!({
+                "dryRun": true,
+                "edits": [{
+                    "path": "edit_link.txt",
+                    "hunks": [{ "target": "secret = 1", "replacement": "pwn = 1" }]
+                }]
+            }),
+            &workspace,
+            default_cfg(),
+            false,
+        )
+        .await;
+        let real_edit = run_apply_edits_with_outside_cwd(
+            json!({
+                "edits": [{
+                    "path": "edit_link.txt",
+                    "hunks": [{ "target": "secret = 1", "replacement": "pwn = 1" }]
+                }]
+            }),
+            &workspace,
+            default_cfg(),
+            false,
+        )
+        .await;
+        assert!(dry_edit.is_error && real_edit.is_error);
+        assert_eq!(
+            fs::read_to_string(&out_file).expect("outside target untouched"),
+            "secret = 1\n"
+        );
+    }
+}

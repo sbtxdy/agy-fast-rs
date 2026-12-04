@@ -1,5 +1,6 @@
 //! Paginated `job_list` query service supporting status/audit/cwd filtering,
-//! sequence-cursor paging, 256 UTF-16 field previews, and 4 KiB screen-budget fitting.
+//! sequence-cursor paging, 256 UTF-16 field previews, and compact screen-budget fitting
+//! (1024..=9800 B, plugin default 9216 B).
 
 use crate::exec::Runtime;
 use crate::jobs::registry::{JobRecord, JobRegistry, JobStatus, RetainedLogRecord};
@@ -127,7 +128,7 @@ fn log_summary_value(log: &RetainedLogRecord) -> Value {
 
 /// Paginated `job_list` query supporting `status`, `audit_id`, `cwd`, `include_logs`,
 /// sequence-based `cursor` + `page_size` (1–32), 256 UTF-16 field previews, and optional
-/// 4 KiB screen budget auto-truncation.
+/// compact screen budget auto-truncation (1024..=9800 B, plugin default 9216 B).
 pub fn list_job_summaries(
     registry: &JobRegistry,
     req: &JobListRequest,
