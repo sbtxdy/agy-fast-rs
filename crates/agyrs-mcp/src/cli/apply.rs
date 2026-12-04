@@ -260,6 +260,67 @@ async fn prepare_apply_cli(
     })))
 }
 
+fn collect_mutated_path_groups(
+    request: &ApplyEditsRequest,
+    base_cwd: &std::path::Path,
+    writable_dirs: &[PathBuf],
+) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    use agyrs_core::paths::{
+        canonicalize_best_effort, normalize_lexical, rel_posix_under, resolve_path,
+        strip_windows_verbatim,
+    };
+
+    let norm_base = normalize_lexical(&strip_windows_verbatim(base_cwd.to_path_buf()));
+    let canon_base = canonicalize_best_effort(&norm_base);
+    let resolved_writable: Vec<(PathBuf, PathBuf)> = writable_dirs
+        .iter()
+        .map(|dir| {
+            let lex = resolve_path(&dir.to_string_lossy(), &norm_base);
+            let canon = canonicalize_best_effort(&lex);
+            (lex, canon)
+        })
+        .collect();
+
+    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut push_to_group = |root: PathBuf, path: PathBuf| {
+        if let Some((_, list)) = groups.iter_mut().find(|(r, _)| *r == root) {
+            if !list.contains(&path) {
+                list.push(path);
+            }
+        } else {
+            groups.push((root, vec![path]));
+        }
+    };
+
+    let raw_iter = request
+        .edits
+        .iter()
+        .flat_map(|edit| std::iter::once(edit.path.as_str()).chain(edit.rename_to.as_deref()));
+
+    for raw in raw_iter {
+        let resolved = resolve_path(raw, &norm_base);
+        if rel_posix_under(&norm_base, &resolved).is_some()
+            || rel_posix_under(&canon_base, &canonicalize_best_effort(&resolved)).is_some()
+        {
+            push_to_group(base_cwd.to_path_buf(), resolved);
+            continue;
+        }
+        let canon_resolved = canonicalize_best_effort(&resolved);
+        if let Some((w_lex, _)) = resolved_writable.iter().find(|(w_lex, w_canon)| {
+            rel_posix_under(w_lex, &resolved).is_some()
+                || rel_posix_under(w_canon, &canon_resolved).is_some()
+        }) {
+            push_to_group(w_lex.clone(), resolved);
+            continue;
+        }
+        if let Some(parent) = resolved.parent().filter(|p| p.is_absolute()) {
+            push_to_group(parent.to_path_buf(), resolved);
+        }
+    }
+
+    groups
+}
+
 pub(crate) async fn run_apply_cli(
     args: &[String],
     stdin_override: Option<&str>,
@@ -271,6 +332,15 @@ pub(super) async fn run_apply_cli_with_services(
     args: &[String],
     stdin_override: Option<&str>,
     services: &EditServices,
+) -> Result<CliOutcome, CliOutcome> {
+    run_apply_cli_with_services_and_ipc_dir(args, stdin_override, services, None).await
+}
+
+async fn run_apply_cli_with_services_and_ipc_dir(
+    args: &[String],
+    stdin_override: Option<&str>,
+    services: &EditServices,
+    ipc_runtime_dir: Option<&std::path::Path>,
 ) -> Result<CliOutcome, CliOutcome> {
     let entered_at = Instant::now();
     let mut prepared = match prepare_apply_cli(
@@ -286,9 +356,10 @@ pub(super) async fn run_apply_cli_with_services(
 
     let has_env_ro_dirs =
         std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
-    if prepared.read_only_dirs.is_empty()
-        && prepared.writable_dirs.is_empty()
-        && !has_env_ro_dirs
+    let bypassed_ipc_for_dir_policy = !prepared.read_only_dirs.is_empty()
+        || !prepared.writable_dirs.is_empty()
+        || has_env_ro_dirs;
+    if !bypassed_ipc_for_dir_policy
         && let Some(out) = try_forward_cli_ipc(
             "apply_edits",
             &mut prepared.ipc_payload,
@@ -301,6 +372,17 @@ pub(super) async fn run_apply_cli_with_services(
         return Ok(out);
     }
 
+    let dry_run = prepared.request.dry_run;
+    let mutated_groups = if !prepared.no_ipc && bypassed_ipc_for_dir_policy && !dry_run {
+        collect_mutated_path_groups(
+            &prepared.request,
+            &prepared.base_cwd,
+            &prepared.writable_dirs,
+        )
+    } else {
+        Vec::new()
+    };
+
     let out = services
         .apply_request(
             prepared.request,
@@ -311,6 +393,16 @@ pub(super) async fn run_apply_cli_with_services(
             entered_at,
         )
         .await;
+    if !dry_run && !out.is_error {
+        for (target_cwd, paths) in mutated_groups {
+            if let Some(dir) = ipc_runtime_dir {
+                crate::ipc::client::notify_external_writes_in_dir(&target_cwd, &paths, Some(dir))
+                    .await;
+            } else {
+                crate::ipc::client::notify_external_writes(&target_cwd, &paths).await;
+            }
+        }
+    }
     Ok(CliOutcome::from_tool_output(out))
 }
 
@@ -477,6 +569,139 @@ mod tests {
         assert_eq!(capped.runtime_cfg.inline_max_bytes, 9_800);
         assert_eq!(capped.request.max_verify_chars, Some(8_500));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn local_apply_with_dir_policy_notifies_cache_and_skips_dry_run_or_errors() {
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::McpServer;
+        use agyrs_core::paths::canonicalize_best_effort;
+        use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+        use std::sync::Arc;
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-apply-dir-policy-unit-{}",
+            std::process::id()
+        ));
+        let ws = base.join("ws");
+        let ro = ws.join("ro");
+        let extra = base.join("extra");
+        let ipc_dir = base.join("rt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ro).expect("mkdir ro");
+        fs::create_dir_all(&extra).expect("mkdir extra");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+
+        let file_a = ws.join("a.txt");
+        let file_b = ws.join("b.txt");
+        let file_c = ws.join("c.txt");
+        let file_ro = ro.join("locked.txt");
+        let file_ext = extra.join("ext.txt");
+        fs::write(&file_a, "alpha\n").expect("write a");
+        fs::write(&file_b, "beta\n").expect("write b");
+        fs::write(&file_ro, "locked\n").expect("write ro");
+        fs::write(&file_ext, "ext_v1\n").expect("write ext");
+
+        let handle = start_ipc_server_with_options(
+            Arc::new(McpServer::new(vec![])),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![ws.clone(), extra.clone()]),
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc");
+
+        let ast_cache = WorkspaceEngine::global().ast_cache();
+        let canon_a = canonicalize_best_effort(&file_a);
+        let canon_b = canonicalize_best_effort(&file_b);
+        let canon_c = canonicalize_best_effort(&file_c);
+        let canon_ro = canonicalize_best_effort(&file_ro);
+        let canon_ext = canonicalize_best_effort(&file_ext);
+
+        let fp_a = FileFingerprint::from_path(&canon_a).expect("stat a");
+        let fp_b = FileFingerprint::from_path(&canon_b).expect("stat b");
+        let fp_ro = FileFingerprint::from_path(&canon_ro).expect("stat ro");
+        let fp_ext = FileFingerprint::from_path(&canon_ext).expect("stat ext");
+
+        for (p, fp) in [
+            (&canon_a, fp_a),
+            (&canon_b, fp_b),
+            (&canon_ro, fp_ro),
+            (&canon_ext, fp_ext),
+        ] {
+            ast_cache.put_outline_canonical(p, fp, Arc::from("cached"), Arc::new(vec![]));
+        }
+
+        let cwd_str = ws.to_string_lossy().into_owned();
+        let ro_str = ro.to_string_lossy().into_owned();
+        let extra_str = extra.to_string_lossy().into_owned();
+        let services = EditServices::default();
+
+        // 1. Dry-run with dir policy must NOT invalidate cache.
+        let dry_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&["--cwd", &cwd_str, "--read-only-dir", &ro_str, "--dry-run"]),
+            Some(r#"{"edits":[{"path":"a.txt","hunks":[{"target":"alpha","replacement":"alpha2"}]}]}"#),
+            &services,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("dry run ok");
+        assert_eq!(dry_res.exit_code, 0);
+        assert!(ast_cache.get_outline_canonical(&canon_a, fp_a).is_some());
+
+        // 2. Failing apply against --read-only-dir must NOT invalidate cache.
+        let fail_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&["--cwd", &cwd_str, "--read-only-dir", &ro_str]),
+            Some(r#"{"edits":[{"path":"ro/locked.txt","hunks":[{"target":"locked","replacement":"nope"}]}]}"#),
+            &services,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("fail outcome");
+        assert_eq!(fail_res.exit_code, 1);
+        assert!(ast_cache.get_outline_canonical(&canon_ro, fp_ro).is_some());
+
+        // 3. Successful apply bypassing IPC via --read-only-dir + --writable-dir notifies both path and renameTo.
+        fs::write(&file_c, "pre_c\n").expect("seed c for fp");
+        let fp_c = FileFingerprint::from_path(&canon_c).expect("stat c");
+        ast_cache.put_outline_canonical(&canon_c, fp_c, Arc::from("cached c"), Arc::new(vec![]));
+        fs::remove_file(&file_c).expect("remove seed c");
+
+        let ok_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&[
+                "--cwd",
+                &cwd_str,
+                "--read-only-dir",
+                &ro_str,
+                "--writable-dir",
+                &extra_str,
+            ]),
+            Some(
+                r#"{"edits":[
+                    {"path":"a.txt","hunks":[{"target":"alpha","replacement":"alpha_v2"}]},
+                    {"path":"b.txt","renameTo":"c.txt"},
+                    {"path":"../extra/ext.txt","hunks":[{"target":"ext_v1","replacement":"ext_v2"}]}
+                ]}"#,
+            ),
+            &services,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("apply ok");
+        assert_eq!(ok_res.exit_code, 0, "stderr: {}", ok_res.stderr);
+        assert!(ast_cache.get_outline_canonical(&canon_a, fp_a).is_none());
+        assert!(ast_cache.get_outline_canonical(&canon_b, fp_b).is_none());
+        assert!(ast_cache.get_outline_canonical(&canon_c, fp_c).is_none());
+        assert!(
+            ast_cache
+                .get_outline_canonical(&canon_ext, fp_ext)
+                .is_none()
+        );
+
+        handle.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
 }

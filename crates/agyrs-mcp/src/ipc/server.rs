@@ -877,22 +877,14 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
     let Some(raw) = frame
         .get("paths")
         .and_then(Value::as_array)
-        .filter(|p| !p.is_empty() && p.len() <= 30)
+        .filter(|p| !p.is_empty())
     else {
-        return protocol_error("Expected 1-30 paths");
+        return protocol_error("Expected non-empty paths array");
     };
-    let cwd = canonicalize_best_effort(cwd);
-    let mut paths = Vec::with_capacity(raw.len());
-    for value in raw {
-        let Some(path) = value.as_str().filter(|s| !s.trim().is_empty()) else {
-            return protocol_error("Invalid path");
-        };
-        let path = canonicalize_best_effort(&cwd.join(path));
-        if agyrs_core::paths::rel_posix_under(&cwd, &path).is_none() {
-            return protocol_error("Path outside cwd");
-        }
-        paths.push(path);
-    }
+    let paths = match super::extract_validated_invalidate_paths(cwd, raw) {
+        Ok(paths) => paths,
+        Err(err) => return protocol_error(err),
+    };
     match tokio::task::spawn_blocking(move || {
         agyrs_core::workspace::WorkspaceEngine::global().invalidate_paths(&paths);
     })

@@ -4,8 +4,8 @@ use crate::commit::cas::{
 };
 use crate::commit::file_lock::{DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout};
 use crate::commit::fs_ops::{
-    anchor_workspace_boundary, canonicalize_link_path, collect_read_only_dir_boundaries,
-    collect_writable_roots, is_path_within_dir, normalize_path_key, read_file_bytes_capped,
+    canonicalize_link_path, collect_read_only_dir_boundaries, collect_writable_roots,
+    is_path_within_dir, is_within_boundary_root, normalize_path_key, read_file_bytes_capped,
     resolve_actual_disk_path,
 };
 use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
@@ -13,48 +13,64 @@ use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::cas_meta_from_fs;
 use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, PlanKind, PlannedWrite};
 use agyrs_core::ToolRuntimeConfig;
-use agyrs_core::paths::resolve_checked_path;
+use agyrs_core::paths::{is_windows_unc_path, resolve_checked_path};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(super) fn since(
     s: &Session,
-    root: &Path,
+    roots: (&Path, &Path),
     id: u64,
     paths: Option<&[String]>,
     force: bool,
     rolling: bool,
+    allow_outside_cwd: bool,
 ) -> Result<Vec<Change>, String> {
+    let (norm_root, canon_root) = roots;
     if paths.is_some_and(|p| p.is_empty() || p.len() > 500 || p.iter().any(|p| p.trim().is_empty()))
     {
         return Err("paths must contain 1-500 file paths".into());
     }
     let selected = if let Some(paths) = paths {
-        let (norm, canon) = anchor_workspace_boundary(root);
-        let roots = collect_writable_roots((&norm, &canon), &[])?;
+        let roots = (!allow_outside_cwd)
+            .then(|| collect_writable_roots((norm_root, canon_root), &[]))
+            .transpose()?;
         let mut keys = BTreeSet::new();
         for raw in paths {
-            let path = resolve_checked_path(raw, root)?;
-            // Only probe parents inside an authorized spelling. A delete/rename
-            // checkpoint records a leaf symlink as an entry, never as its referent.
-            let scope = |norm: &Path, canon: &Path| {
-                is_path_within_dir(&path, norm) || is_path_within_dir(&path, canon)
+            let path = resolve_checked_path(raw, norm_root)?;
+            let entry = if let Some(roots) = roots.as_deref() {
+                // Only probe parents inside an authorized spelling. A delete/rename
+                // checkpoint records a leaf symlink as an entry, never as its referent.
+                if is_windows_unc_path(&path.to_string_lossy())
+                    && !roots.iter().any(|(norm, canon)| {
+                        is_path_within_dir(&path, norm) || is_path_within_dir(&path, canon)
+                    })
+                {
+                    return Err(format!(
+                        "Path outside workspace and configured writable directories: {raw}"
+                    ));
+                }
+                let entry = canonicalize_link_path(&path);
+                if !roots.iter().any(|(norm, canon)| {
+                    is_within_boundary_root(&path, norm, canon, is_path_within_dir(&entry, canon))
+                }) {
+                    return Err(format!(
+                        "Path outside workspace and configured writable directories: {raw}"
+                    ));
+                }
+                if !roots.iter().any(|(norm, canon)| {
+                    let canon_ok = is_path_within_dir(&entry, canon);
+                    is_within_boundary_root(&path, norm, canon, canon_ok) && canon_ok
+                }) {
+                    return Err(format!(
+                        "Checkpoint path resolves outside its authorized directory: {raw}"
+                    ));
+                }
+                entry
+            } else {
+                canonicalize_link_path(&path)
             };
-            if !roots.iter().any(|(norm, canon)| scope(norm, canon)) {
-                return Err(format!(
-                    "Path outside workspace and configured writable directories: {raw}"
-                ));
-            }
-            let entry = canonicalize_link_path(&path);
-            if !roots
-                .iter()
-                .any(|(norm, canon)| scope(norm, canon) && is_path_within_dir(&entry, canon))
-            {
-                return Err(format!(
-                    "Checkpoint path resolves outside its authorized directory: {raw}"
-                ));
-            }
             keys.insert(normalize_path_key(&entry));
         }
         Some(keys)
@@ -62,7 +78,11 @@ pub(super) fn since(
         None
     };
     let mut net: BTreeMap<String, Change> = BTreeMap::new();
-    for record in s.records.iter().filter(|r| r.id > id && r.root == root) {
+    for record in s
+        .records
+        .iter()
+        .filter(|r| r.id > id && r.root == canon_root)
+    {
         for change in &record.changes {
             let key = normalize_path_key(&change.after_path);
             if selected.as_ref().is_some_and(|p| !p.contains(&key)) {
@@ -342,22 +362,25 @@ pub(super) fn preflight_restore_size(
 
 pub(super) fn rollback(
     s: &mut Session,
-    root: &Path,
+    roots: (&Path, &Path),
     changes: &[Change],
     force: bool,
     dry: bool,
     cfg: ToolRuntimeConfig,
+    allow_outside_cwd: bool,
 ) -> Result<String, String> {
+    let (norm_root, canon_root) = roots;
     let mut refs = Vec::new();
     for c in changes {
         refs.extend([c.before_path.as_path(), c.after_path.as_path()]);
     }
     let _locks = acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)?;
-    let (norm, canon) = anchor_workspace_boundary(root);
-    let readonly = collect_read_only_dir_boundaries(&norm, &[]);
-    let writable_roots = collect_writable_roots((&norm, &canon), &[])?;
+    let readonly = collect_read_only_dir_boundaries(norm_root, &[]);
+    let writable_roots = (!allow_outside_cwd)
+        .then(|| collect_writable_roots((norm_root, canon_root), &[]))
+        .transpose()?;
     let policy = LockBoundaryPolicy {
-        writable_roots: Some(&writable_roots),
+        writable_roots: writable_roots.as_deref(),
         read_only_dirs: &readonly,
     };
     // Check parent confinement and read-only roots before reading potentially retargeted paths.
@@ -493,7 +516,7 @@ pub(super) fn rollback(
     if let Some(engine) = cfg.workspace_engine {
         engine.notify_paths_mutated(&refs.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>());
     }
-    let suffix = match s.record(root, &plans, &created_dirs, &remove_dirs) {
+    let suffix = match s.record(canon_root, &plans, &created_dirs, &remove_dirs) {
         Ok(id) => format!(" [tx: t{id:03}]"),
         Err(e) => format!(" [checkpoint unavailable: {e}]"),
     };

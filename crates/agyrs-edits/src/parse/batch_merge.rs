@@ -91,7 +91,7 @@ fn check_outside_cwd_boundary(
     for (norm, canon) in roots {
         let canon_ok = is_path_within_dir(chosen, canon)
             && extra_target_to_check.is_none_or(|other| is_path_within_dir(other, canon));
-        if crate::commit::fs_ops::is_lexical_boundary_ok(abs_path, norm, canon_ok) {
+        if crate::commit::fs_ops::is_within_boundary_root(abs_path, norm, canon, canon_ok) {
             if canon_ok {
                 return Ok(());
             }
@@ -122,9 +122,9 @@ fn resolve_safe_paths(
     // so out-of-workspace SMB paths never trigger network stalls or NTLM auth probes.
     if let Some(bound) = boundary
         && is_windows_unc_path(&abs_path.to_string_lossy())
-        && !bound
-            .iter()
-            .any(|(norm, _)| is_path_within_dir(abs_path, norm))
+        && !bound.iter().any(|(norm, canon)| {
+            is_path_within_dir(abs_path, norm) || is_path_within_dir(abs_path, canon)
+        })
     {
         let verb = if is_rename { "rename into" } else { "modify" };
         return Err(format!(

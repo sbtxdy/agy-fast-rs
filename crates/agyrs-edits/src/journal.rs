@@ -350,9 +350,11 @@ impl Request {
     fn execute(
         self,
         s: &mut Session,
-        root: &Path,
+        norm_root: &Path,
+        canon_root: &Path,
         max_bytes: usize,
         config: ToolRuntimeConfig,
+        allow_outside_cwd: bool,
     ) -> Result<String, String> {
         if self.action != Action::Rollback && (self.paths.is_some() || self.force || self.dry_run) {
             return Err("paths, dryRun and force apply only to rollback".into());
@@ -380,7 +382,7 @@ impl Request {
                 if s.labels.len() >= 1024 {
                     return Err("Session checkpoint label limit reached".into());
                 }
-                let key = (root.to_owned(), label.clone());
+                let key = (canon_root.to_owned(), label.clone());
                 if s.labels.contains_key(&key) {
                     return Err(format!("Checkpoint '{label}' already exists"));
                 }
@@ -388,30 +390,39 @@ impl Request {
                     .records
                     .iter()
                     .rev()
-                    .find(|r| r.root == root)
+                    .find(|r| r.root == canon_root)
                     .map_or(s.floor, |r| r.id.max(s.floor));
                 s.labels.insert(key, id);
                 Ok(format!("Marked {label} at t{id:03}"))
             }
-            Action::List => Ok(s.list(root)),
+            Action::List => Ok(s.list(canon_root)),
             Action::Rollback | Action::Diff => {
                 let target = self
                     .target
                     .as_deref()
                     .ok_or("target must name a checkpoint or transaction")?;
-                let id = s.resolve(root, target)?;
+                let id = s.resolve(canon_root, target)?;
                 let changes = restore::since(
                     s,
-                    root,
+                    (norm_root, canon_root),
                     id,
                     self.paths.as_deref(),
                     self.force,
                     self.action == Action::Rollback,
+                    allow_outside_cwd,
                 )?;
                 if self.action == Action::Diff {
                     restore::summarize(s, &changes, max_bytes)
                 } else {
-                    restore::rollback(s, root, &changes, self.force, self.dry_run, config)
+                    restore::rollback(
+                        s,
+                        (norm_root, canon_root),
+                        &changes,
+                        self.force,
+                        self.dry_run,
+                        config,
+                        allow_outside_cwd,
+                    )
                 }
             }
         }
@@ -419,10 +430,31 @@ impl Request {
 }
 
 /// Executes a checkpoint action in the same resident session as apply_edits.
-pub async fn run_checkpoint(
+pub async fn run_checkpoint(args: Value, base_cwd: &Path, config: ToolRuntimeConfig) -> ToolOutput {
+    run_checkpoint_inner(
+        args,
+        base_cwd,
+        config,
+        crate::commit::fs_ops::is_outside_cwd_write_allowed(),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_checkpoint_with_outside_cwd(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    allow_outside_cwd: bool,
+) -> ToolOutput {
+    run_checkpoint_inner(args, base_cwd, config, allow_outside_cwd).await
+}
+
+async fn run_checkpoint_inner(
     mut args: Value,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
+    allow_outside_cwd: bool,
 ) -> ToolOutput {
     if let Some(obj) = args.as_object_mut() {
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
@@ -438,11 +470,20 @@ pub async fn run_checkpoint(
             "Checkpoint requires a resident MCP session. Connect with agyrs mcp --ipc.",
         );
     }
-    let cwd = canonicalize_best_effort(base_cwd);
+    let (norm_cwd, canon_cwd) = crate::commit::fs_ops::anchor_workspace_boundary(base_cwd);
     let max_bytes = config.inline_max_bytes;
     let result = tokio::task::spawn_blocking(move || {
         let _commit = commit_mutex().blocking_lock();
-        with_session(Some(&cwd), |s| req.execute(s, &cwd, max_bytes, config))
+        with_session(Some(&canon_cwd), |s| {
+            req.execute(
+                s,
+                &norm_cwd,
+                &canon_cwd,
+                max_bytes,
+                config,
+                allow_outside_cwd,
+            )
+        })
     })
     .await;
     let out = match result {

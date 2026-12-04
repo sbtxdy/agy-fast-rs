@@ -215,10 +215,25 @@ impl RepoState {
 pub(super) struct DirtyState {
     pub(super) full_rescan: bool,
     pub(super) dirty_paths: HashSet<PathBuf>,
+    pub(super) pending_unreadable: HashMap<PathBuf, (PathBuf, Instant, u8)>,
     pub(super) git_meta_dirty: bool,
     pub(super) worktree_event_dirty: bool,
     pub(super) root_removed: bool,
     restart_watcher: bool,
+}
+
+const MAX_UNREADABLE_RETRY_ATTEMPTS: u8 = 8;
+
+fn unreadable_retry_delay(prev_attempts: u8) -> Duration {
+    match prev_attempts {
+        0 => Duration::ZERO,
+        1 => Duration::from_millis(50),
+        2 => Duration::from_millis(200),
+        3 => Duration::from_millis(500),
+        4 => Duration::from_secs(1),
+        5 => Duration::from_secs(2),
+        _ => Duration::from_secs(5),
+    }
 }
 
 /// RAII guard ensuring `RepoHandle::sync_in_flight` resets to `false` even on panic.
@@ -415,11 +430,18 @@ impl RepoHandle {
             let content_ready = state.content_loaded || state.content_partial;
             if state.initialized && state.watcher_active && (!want_content || content_ready) {
                 let dirty = self.dirty.lock();
+                let now = Instant::now();
+                let unreadable_due = (want_content || state.content_loaded)
+                    && dirty
+                        .pending_unreadable
+                        .values()
+                        .any(|(_, retry_after, _)| *retry_after <= now);
                 if !self.sync_in_flight.load(Ordering::Acquire)
                     && !dirty.full_rescan
                     && dirty.dirty_paths.is_empty()
                     && !dirty.git_meta_dirty
                     && !dirty.worktree_event_dirty
+                    && !unreadable_due
                 {
                     return;
                 }
@@ -465,7 +487,7 @@ impl RepoHandle {
                     d.worktree_event_dirty = false;
                     (gm, we)
                 };
-                self.full_catalog_sync(watcher_ok, want_content);
+                self.full_catalog_sync_with_retries(watcher_ok, want_content, &HashMap::new());
                 if pre_git_meta_dirty || pre_worktree_event_dirty {
                     let mut state = self.state.write();
                     if pre_git_meta_dirty {
@@ -483,16 +505,45 @@ impl RepoHandle {
                     git_meta_dirty,
                     worktree_event_dirty,
                     restart_watcher,
+                    due_unreadable_attempts,
                 ) = {
                     let mut d = self.dirty.lock();
                     let fr = d.full_rescan;
-                    let dp = std::mem::take(&mut d.dirty_paths);
+                    let mut dp = std::mem::take(&mut d.dirty_paths);
                     let gm = d.git_meta_dirty;
                     let we = d.worktree_event_dirty;
                     d.full_rescan = false;
                     d.git_meta_dirty = false;
                     d.worktree_event_dirty = false;
-                    (fr, dp, gm, we, std::mem::take(&mut d.restart_watcher))
+                    let now = Instant::now();
+                    let mut due_attempts = HashMap::new();
+                    if fr {
+                        for (key, (_, _, attempts)) in d.pending_unreadable.drain() {
+                            due_attempts.insert(key, attempts);
+                        }
+                    } else if (want_content || content_loaded) && !d.pending_unreadable.is_empty() {
+                        let due_keys: Vec<PathBuf> = d
+                            .pending_unreadable
+                            .iter()
+                            .filter(|(_, (_, retry_after, _))| *retry_after <= now)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for key in due_keys {
+                            if let Some((abs_path, _, attempts)) = d.pending_unreadable.remove(&key)
+                            {
+                                due_attempts.insert(key, attempts);
+                                dp.insert(abs_path);
+                            }
+                        }
+                    }
+                    (
+                        fr,
+                        dp,
+                        gm,
+                        we,
+                        std::mem::take(&mut d.restart_watcher),
+                        due_attempts,
+                    )
                 };
 
                 if git_meta_dirty || worktree_event_dirty {
@@ -509,20 +560,27 @@ impl RepoHandle {
                 if !watcher_active {
                     // A directory without a watcher uses a parallel diff walk on every access.
                     let load = want_content || content_loaded;
-                    self.full_catalog_sync(false, load);
+                    self.full_catalog_sync_with_retries(false, load, &due_unreadable_attempts);
                     load
                 } else if full_rescan {
                     let load = want_content || content_loaded;
-                    self.full_catalog_sync(true, load);
+                    self.full_catalog_sync_with_retries(true, load, &due_unreadable_attempts);
                     load
                 } else {
                     let mut ran_full = false;
                     let mut updated_content = false;
                     if !dirty_paths.is_empty() {
-                        let need_full = self.apply_incremental_dirty_paths(&dirty_paths);
+                        let need_full = self.apply_incremental_dirty_paths_with_retries(
+                            &dirty_paths,
+                            &due_unreadable_attempts,
+                        );
                         if need_full {
                             let load = want_content || content_loaded;
-                            self.full_catalog_sync(true, load);
+                            self.full_catalog_sync_with_retries(
+                                true,
+                                load,
+                                &due_unreadable_attempts,
+                            );
                             ran_full = true;
                             updated_content = load;
                         } else {
@@ -603,6 +661,62 @@ impl RepoHandle {
         if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
             d.full_rescan = true;
             d.dirty_paths.clear();
+        }
+    }
+
+    pub(super) fn sync_unreadable_retries(
+        &self,
+        schedule_retries: bool,
+        resolved_paths: &[PathBuf],
+        still_unreadable: &[PathBuf],
+        due_attempts: &HashMap<PathBuf, u8>,
+    ) {
+        if resolved_paths.is_empty() && still_unreadable.is_empty() {
+            return;
+        }
+        let existing_unreadable: Vec<(PathBuf, PathBuf)> = if schedule_retries {
+            still_unreadable
+                .iter()
+                .filter(|p| p.symlink_metadata().is_ok())
+                .map(|p| (abs_lookup_key(p), p.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut d = self.dirty.lock();
+        for p in resolved_paths {
+            d.pending_unreadable.remove(&abs_lookup_key(p));
+        }
+        if !schedule_retries {
+            for p in still_unreadable {
+                d.pending_unreadable.remove(&abs_lookup_key(p));
+            }
+            return;
+        }
+        let now = Instant::now();
+        for (key, abs_path) in existing_unreadable {
+            let prev = due_attempts.get(&key).copied().unwrap_or(0);
+            if prev >= MAX_UNREADABLE_RETRY_ATTEMPTS {
+                d.pending_unreadable.remove(&key);
+                continue;
+            }
+            let delay = unreadable_retry_delay(prev);
+            d.pending_unreadable
+                .insert(key, (abs_path, now + delay, prev.saturating_add(1)));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_unreadable_count(&self) -> usize {
+        self.dirty.lock().pending_unreadable.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_pending_unreadable_for_test(&self) {
+        let past = Instant::now() - Duration::from_secs(1);
+        for (_, retry_after, _) in self.dirty.lock().pending_unreadable.values_mut() {
+            *retry_after = past;
         }
     }
 

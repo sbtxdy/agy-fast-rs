@@ -328,12 +328,24 @@ async fn batch_cat_file_fallback(
     specs: &[&str],
     deadline: Instant,
 ) -> Vec<Option<Result<Option<String>, String>>> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let cmd = hardened_git_command(repo_root, &["cat-file", "--batch"]);
+    let timeout_ms = remaining_timeout_ms(deadline, GIT_SHOW_TIMEOUT_MS.saturating_mul(2));
+    run_batch_cat_file_cmd(cmd, specs, timeout_ms).await
+}
+
+async fn run_batch_cat_file_cmd(
+    mut cmd: tokio::process::Command,
+    specs: &[&str],
+    timeout_ms: u64,
+) -> Vec<Option<Result<Option<String>, String>>> {
     let mut out: Vec<Option<Result<Option<String>, String>>> = vec![None; specs.len()];
     if specs.is_empty() {
         return out;
     }
 
-    let mut cmd = hardened_git_command(repo_root, &["cat-file", "--batch"]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -344,10 +356,12 @@ async fn batch_cat_file_fallback(
 
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
         return out;
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
         return out;
     };
 
@@ -357,19 +371,20 @@ async fn batch_cat_file_fallback(
         input_bytes.push(b'\n');
     }
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let _ = stdin.write_all(&input_bytes).await;
         let _ = stdin.shutdown().await;
     });
 
-    let timeout_ms = remaining_timeout_ms(deadline, GIT_SHOW_TIMEOUT_MS.saturating_mul(2));
     let read_res = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
         let mut header_line = String::new();
+        let mut completed_all = true;
         for (idx, &spec) in specs.iter().enumerate() {
             header_line.clear();
             let n = reader.read_line(&mut header_line).await?;
             if n == 0 {
+                completed_all = false;
                 break;
             }
             let trimmed = header_line.trim_end_matches(['\r', '\n']);
@@ -402,15 +417,37 @@ async fn batch_cat_file_fallback(
                 false,
             )));
         }
-        Ok::<(), std::io::Error>(())
+        Ok::<bool, std::io::Error>(completed_all)
     })
     .await;
 
-    let _ = writer_task.await;
-    if read_res.is_err() {
+    if matches!(read_res, Ok(Ok(true))) {
+        if tokio::time::timeout(Duration::from_millis(500), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+            let _ = child.start_kill();
+        }
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+        }
+    } else {
+        // Kill & reap the child BEFORE awaiting `writer_task` so the OS closes child's stdin
+        // pipe and `writer_task` cannot deadlock on a full pipe buffer.
         let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        if tokio::time::timeout(Duration::from_millis(500), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
     out
 }
 
@@ -585,5 +622,38 @@ mod tests {
 
         let _ = fs::remove_dir_all(&wt);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn batch_cat_file_kills_stalled_child_without_stdin_pipe_deadlock() {
+        let specs_owned: Vec<String> = (0..2500)
+            .map(|i| format!("HEAD:src/module_{i:04}/some_long_path_entry.rs"))
+            .collect();
+        let specs: Vec<&str> = specs_owned.iter().map(String::as_str).collect();
+
+        // Child holds stdin open without reading while sleeping much longer than the timeout.
+        #[cfg(windows)]
+        let mut stalled_cmd = {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.args(["/d", "/c", "ping -n 11 127.0.0.1 >NUL"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut stalled_cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", "sleep 10"]);
+            c
+        };
+        stalled_cmd.kill_on_drop(true);
+
+        let started = Instant::now();
+        let out = run_batch_cat_file_cmd(stalled_cmd, &specs, 120).await;
+        assert_eq!(out.len(), specs.len());
+        assert!(out.iter().all(Option::is_none));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stalled child with >100 KiB unread stdin deadlocked writer_task: elapsed={:?}",
+            started.elapsed()
+        );
     }
 }

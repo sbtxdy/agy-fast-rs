@@ -24,6 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
 
 const SESSION_START_STDIN_CAP: usize = 256 * 1024;
+const HOOK_POST_TOOL_STDIN_CAP: usize = 8 * 1024 * 1024;
 
 fn parse_tool_filter(raw: &str) -> Result<HashSet<String>, String> {
     let mut set = HashSet::new();
@@ -47,21 +48,21 @@ fn parse_tool_filter(raw: &str) -> Result<HashSet<String>, String> {
     Ok(set)
 }
 
-async fn read_hook_stdin(read_budget: Duration) -> String {
+async fn read_hook_stdin(read_budget: Duration, max_bytes: usize) -> String {
     let mut stdin = tokio::io::stdin();
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 64 * 1024];
     let _ = timeout(read_budget, async {
         loop {
             match stdin.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let rem = SESSION_START_STDIN_CAP.saturating_sub(buf.len());
+                    let rem = max_bytes.saturating_sub(buf.len());
                     if rem == 0 {
                         break;
                     }
                     buf.extend_from_slice(&chunk[..n.min(rem)]);
-                    if buf.len() >= SESSION_START_STDIN_CAP {
+                    if buf.len() >= max_bytes {
                         break;
                     }
                     // Return early once a complete JSON object arrives even if host omits EOF.
@@ -94,34 +95,280 @@ fn hook_failed(error: &serde_json::Value) -> bool {
     }
 }
 
-fn hook_workspace<'a>(
-    payload: &'a serde_json::Value,
-    path: &'a std::path::Path,
-) -> Option<&'a std::path::Path> {
+fn extract_hook_target_path(payload: &serde_json::Value) -> Option<&str> {
+    const POINTERS: &[&str] = &[
+        "/toolCall/args/Path",
+        "/toolCall/args/path",
+        "/toolCall/args/file_path",
+        "/toolCall/args/TargetFile",
+        "/tool_input/Path",
+        "/tool_input/path",
+        "/tool_input/file_path",
+        "/tool_input/TargetFile",
+        "/Path",
+        "/path",
+        "/file_path",
+        "/TargetFile",
+    ];
+    POINTERS.iter().find_map(|ptr| {
+        payload
+            .pointer(ptr)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+    })
+}
+
+fn skip_ascii_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn find_json_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    if bytes.get(start_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+struct TruncatedHookFields {
+    cwd: Option<String>,
+    workspace_paths: Vec<String>,
+    target_path: String,
+}
+
+fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    const PATH_KEYS: [&str; 4] = ["Path", "path", "file_path", "TargetFile"];
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut cwd: Option<String> = None;
+    let mut workspace_paths: Vec<String> = Vec::new();
+    let mut found_keys: [Option<String>; 4] = [None, None, None, None];
+
+    while pos < bytes.len() {
+        skip_ascii_ws(bytes, &mut pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        match bytes[pos] {
+            b'{' | b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+            }
+            b'"' => {
+                let Some(end) = find_json_string_end(bytes, pos) else {
+                    break;
+                };
+                let key_opt = std::str::from_utf8(&bytes[pos..=end])
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<String>(s).ok());
+                pos = end + 1;
+                skip_ascii_ws(bytes, &mut pos);
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    pos += 1;
+                    skip_ascii_ws(bytes, &mut pos);
+                    let Some(key) = key_opt else {
+                        continue;
+                    };
+                    if depth == 1 && key == "error" {
+                        if pos >= bytes.len() {
+                            return None;
+                        }
+                        if bytes[pos..].starts_with(b"null") {
+                            pos += 4;
+                        } else if bytes[pos..].starts_with(b"false") {
+                            pos += 5;
+                        } else if bytes[pos] == b'"' {
+                            let vend = find_json_string_end(bytes, pos)?;
+                            let val = std::str::from_utf8(&bytes[pos..=vend])
+                                .ok()
+                                .and_then(|s| serde_json::from_str::<String>(s).ok())?;
+                            if !val.trim().is_empty() {
+                                return None;
+                            }
+                            pos = vend + 1;
+                        } else if bytes[pos] == b'{' || bytes[pos] == b'[' {
+                            let closer = if bytes[pos] == b'{' { b'}' } else { b']' };
+                            let mut probe = pos + 1;
+                            skip_ascii_ws(bytes, &mut probe);
+                            if probe < bytes.len() && bytes[probe] == closer {
+                                pos = probe + 1;
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            return None;
+                        }
+                    } else if depth == 1 && key == "cwd" && bytes.get(pos) == Some(&b'"') {
+                        let Some(vend) = find_json_string_end(bytes, pos) else {
+                            break;
+                        };
+                        if cwd.is_none()
+                            && let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
+                            && let Ok(decoded) = serde_json::from_str::<String>(s)
+                            && !decoded.trim().is_empty()
+                        {
+                            cwd = Some(decoded);
+                        }
+                        pos = vend + 1;
+                    } else if depth == 1 && key == "workspacePaths" && bytes.get(pos) == Some(&b'[')
+                    {
+                        pos += 1;
+                        while pos < bytes.len() {
+                            skip_ascii_ws(bytes, &mut pos);
+                            if pos >= bytes.len() {
+                                break;
+                            }
+                            match bytes[pos] {
+                                b']' => {
+                                    pos += 1;
+                                    break;
+                                }
+                                b',' => pos += 1,
+                                b'"' => {
+                                    let Some(vend) = find_json_string_end(bytes, pos) else {
+                                        pos = bytes.len();
+                                        break;
+                                    };
+                                    if let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
+                                        && let Ok(decoded) = serde_json::from_str::<String>(s)
+                                        && !decoded.trim().is_empty()
+                                    {
+                                        workspace_paths.push(decoded);
+                                    }
+                                    pos = vend + 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                    } else if let Some(slot_idx) = PATH_KEYS.iter().position(|k| *k == key)
+                        && bytes.get(pos) == Some(&b'"')
+                    {
+                        let Some(vend) = find_json_string_end(bytes, pos) else {
+                            break;
+                        };
+                        if found_keys[slot_idx].is_none()
+                            && let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
+                            && let Ok(decoded) = serde_json::from_str::<String>(s)
+                            && !decoded.trim().is_empty()
+                        {
+                            found_keys[slot_idx] = Some(decoded);
+                        }
+                        pos = vend + 1;
+                    }
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+
+    let target_path = found_keys.into_iter().flatten().next()?;
+    Some(TruncatedHookFields {
+        cwd,
+        workspace_paths,
+        target_path,
+    })
+}
+
+fn hook_workspace_from_fields(
+    cwd: Option<&str>,
+    workspace_paths: &[&str],
+    path: &std::path::Path,
+) -> Option<PathBuf> {
     use std::path::Path;
     let accepts = |root: &Path| {
         root.is_absolute()
-            && (!path.is_absolute() || agyrs_core::paths::rel_posix_under(root, path).is_some())
+            && (!path.is_absolute()
+                || agyrs_core::paths::rel_posix_under(root, path).is_some()
+                || agyrs_core::paths::rel_posix_under(
+                    &agyrs_core::paths::canonicalize_best_effort(root),
+                    &agyrs_core::paths::canonicalize_best_effort(path),
+                )
+                .is_some())
     };
-    if let Some(cwd) = payload["cwd"]
-        .as_str()
-        .map(Path::new)
-        .filter(|p| accepts(p))
-    {
-        return Some(cwd);
-    }
-    if let Some(roots) = payload["workspacePaths"].as_array() {
-        let mut matching = roots
-            .iter()
-            .filter_map(|v| v.as_str().map(Path::new))
-            .filter(|p| accepts(p));
-        if path.is_absolute() {
-            return matching.max_by_key(|p| p.components().count());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_candidate = |raw: &str| {
+        let norm = agyrs_core::paths::normalize_msys_path(raw);
+        let p = Path::new(norm.as_ref());
+        if accepts(p) && !candidates.iter().any(|existing| existing == p) {
+            candidates.push(p.to_path_buf());
         }
-        let single = matching.next()?;
-        return matching.next().is_none().then_some(single);
+    };
+    if let Some(c) = cwd {
+        push_candidate(c);
     }
-    path.parent().filter(|p| p.is_absolute())
+    for root in workspace_paths {
+        push_candidate(root);
+    }
+    if candidates.is_empty() {
+        return path
+            .parent()
+            .filter(|p| p.is_absolute())
+            .map(Path::to_path_buf);
+    }
+    if path.is_absolute() {
+        return candidates
+            .into_iter()
+            .max_by_key(|p| p.components().count());
+    }
+    if let Some(found) = candidates
+        .iter()
+        .find(|root| root.join(path).symlink_metadata().is_ok())
+    {
+        return Some(found.clone());
+    }
+    if let Some(found_parent) = candidates.iter().find(|root| {
+        agyrs_core::paths::normalize_lexical(&root.join(path))
+            .parent()
+            .is_some_and(|parent| parent.is_dir())
+    }) {
+        return Some(found_parent.clone());
+    }
+    candidates.into_iter().next()
+}
+
+fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, PathBuf)> {
+    let trimmed = input.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if hook_failed(&payload["error"]) {
+            return None;
+        }
+        let raw_path = extract_hook_target_path(&payload)?;
+        let norm_path = agyrs_core::paths::normalize_msys_path(raw_path);
+        let path = PathBuf::from(norm_path.as_ref());
+        let cwd = payload["cwd"].as_str();
+        let ws_roots: Vec<&str> = payload["workspacePaths"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let ws = hook_workspace_from_fields(cwd, &ws_roots, &path)?;
+        return Some((ws, path));
+    }
+    let scanned = scan_truncated_hook_payload(trimmed)?;
+    let norm_path = agyrs_core::paths::normalize_msys_path(&scanned.target_path);
+    let path = PathBuf::from(norm_path.as_ref());
+    let ws_refs: Vec<&str> = scanned.workspace_paths.iter().map(String::as_str).collect();
+    let ws = hook_workspace_from_fields(scanned.cwd.as_deref(), &ws_refs, &path)?;
+    Some((ws, path))
 }
 
 pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
@@ -215,19 +462,10 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             "hook-post-tool" => {
                 let rt = build_cli_runtime();
                 rt.block_on(async {
-                    let input = read_hook_stdin(Duration::from_millis(100)).await;
-                    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(
-                        input.trim_start_matches('\u{feff}'),
-                    ) && !hook_failed(&payload["error"])
-                        && let Some(raw) = payload
-                            .pointer("/toolCall/args/Path")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                    {
-                        let path = std::path::Path::new(raw);
-                        if let Some(cwd) = hook_workspace(&payload, path) {
-                            ipc::client::notify_external_write(cwd, path).await;
-                        }
+                    let input =
+                        read_hook_stdin(Duration::from_millis(500), HOOK_POST_TOOL_STDIN_CAP).await;
+                    if let Some((cwd, path)) = resolve_hook_post_tool_target(&input) {
+                        ipc::client::notify_external_write(&cwd, &path).await;
                     }
                 });
                 emit_cli_outcome_sync(CliOutcome::ok("{}"));
@@ -240,7 +478,8 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                 }
                 let rt = build_cli_runtime();
                 rt.block_on(async {
-                    let raw_stdin = read_hook_stdin(Duration::from_millis(1500)).await;
+                    let raw_stdin =
+                        read_hook_stdin(Duration::from_millis(1500), SESSION_START_STDIN_CAP).await;
                     let out = agyrs_snapshot::run_session_start_from_stdin(&raw_stdin).await;
                     let mut stdout = tokio::io::stdout();
                     let _ = stdout.write_all(out.as_bytes()).await;
@@ -527,5 +766,69 @@ mod contract_snapshot_tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["error"]["code"], -32700);
         assert_eq!(msgs[1]["id"], 99);
+    }
+
+    #[test]
+    fn hook_post_tool_multi_root_probing_and_truncated_json_scanner() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-hook-post-tool-unit-{}", std::process::id()));
+        let root_a = base.join("root-a");
+        let root_b = base.join("root-b");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root_a.join("src")).expect("mkdir a/src");
+        std::fs::create_dir_all(root_b.join("pkg")).expect("mkdir b/pkg");
+        std::fs::write(root_b.join("pkg/only_b.rs"), "pub fn b() {}\n").expect("write b");
+
+        // 1. Multi-root: relative file exists in root_b -> resolves to root_b.
+        let p1 = json!({
+            "workspacePaths": [root_a, root_b],
+            "toolCall": { "args": { "Path": "pkg/only_b.rs" } }
+        })
+        .to_string();
+        assert_eq!(
+            resolve_hook_post_tool_target(&p1),
+            Some((root_b.clone(), PathBuf::from("pkg/only_b.rs")))
+        );
+
+        // 2. Multi-root: deleted file missing, parent dir `pkg` exists only in root_b -> resolves to root_b.
+        let p2 = json!({
+            "workspacePaths": [root_a, root_b],
+            "toolCall": { "args": { "file_path": "pkg/deleted.rs" } }
+        })
+        .to_string();
+        assert_eq!(
+            resolve_hook_post_tool_target(&p2),
+            Some((root_b.clone(), PathBuf::from("pkg/deleted.rs")))
+        );
+
+        // 3. Multi-root: neither file nor parent exists anywhere -> falls back to first root (root_a).
+        let p3 = json!({
+            "workspacePaths": [root_a, root_b],
+            "toolCall": { "args": { "TargetFile": "nowhere/ghost.rs" } }
+        })
+        .to_string();
+        assert_eq!(
+            resolve_hook_post_tool_target(&p3),
+            Some((root_a.clone(), PathBuf::from("nowhere/ghost.rs")))
+        );
+
+        // 4. Truncated mid-JSON scanner: ignores fake quoted keys, handles escaped quotes/backslashes.
+        let truncated = format!(
+            "{{\"cwd\":{},\"error\":null,\"toolCall\":{{\"args\":{{\"note\":\"\\\"Path\\\": \\\"fake.rs\\\"\",\"TargetFile\":\"dir\\\\sub\\\"q.rs\",\"CodeContent\":\"unclosed...",
+            json!(root_b.to_string_lossy().into_owned()),
+        );
+        assert_eq!(
+            resolve_hook_post_tool_target(&truncated),
+            Some((root_b.clone(), PathBuf::from(r#"dir\sub"q.rs"#)))
+        );
+
+        // 5. Truncated payload with non-empty error suppresses invalidation.
+        let failed = format!(
+            "{{\"cwd\":{},\"error\":\"boom\",\"toolCall\":{{\"args\":{{\"path\":\"pkg/only_b.rs\",\"content\":\"trunc...",
+            json!(root_b.to_string_lossy().into_owned()),
+        );
+        assert_eq!(resolve_hook_post_tool_target(&failed), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -12,6 +12,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
+pub(crate) fn parse_outside_cwd_env_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+pub(crate) fn is_outside_cwd_write_allowed() -> bool {
+    std::env::var("AGYRS_ALLOW_OUTSIDE_CWD")
+        .ok()
+        .is_some_and(|v| parse_outside_cwd_env_value(&v))
+}
 
 static PROCESS_READ_ONLY_DIRS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
@@ -317,6 +329,17 @@ pub(crate) fn is_lexical_boundary_ok(target: &Path, root: &Path, canon_ok: bool)
     }
     let _ = canon_ok;
     false
+}
+/// Returns true if `target` lies lexically within either `norm_root` or `canon_root`
+/// (with Windows 8.3 short-path allowance when `canon_ok` holds).
+pub(crate) fn is_within_boundary_root(
+    target: &Path,
+    norm_root: &Path,
+    canon_root: &Path,
+    canon_ok: bool,
+) -> bool {
+    is_lexical_boundary_ok(target, norm_root, canon_ok)
+        || is_lexical_boundary_ok(target, canon_root, canon_ok)
 }
 
 #[cfg(windows)]

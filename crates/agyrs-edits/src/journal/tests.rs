@@ -271,3 +271,372 @@ fn check_workspace_rejects_aliased_workspace_root_containing_journal() {
     remove_dir_alias(&alias_root);
     remove_dir_alias(&outside_alias);
 }
+
+#[tokio::test]
+async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readonly_guards() {
+    struct ResetReadOnlyDirs;
+    impl Drop for ResetReadOnlyDirs {
+        fn drop(&mut self) {
+            crate::set_process_read_only_dirs(Vec::new());
+        }
+    }
+
+    let dir = TestDir::new("checkpoint-outside-cwd-ro");
+    let ws = dir.path().join("ws");
+    let outside = dir.path().join("outside");
+    let outside_ro = dir.path().join("outside_ro");
+    let ws_git = ws.join(".git");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::create_dir_all(&outside_ro).expect("mkdir outside_ro");
+    fs::create_dir_all(&ws_git).expect("mkdir .git");
+
+    let in_file = ws.join("in.txt");
+    let ext_file = outside.join("ext.txt");
+    let guarded_file = outside_ro.join("guarded.txt");
+    fs::write(&in_file, "in-v1\n").expect("seed in");
+    fs::write(&ext_file, "ext-v1\n").expect("seed ext");
+    fs::write(&guarded_file, "guard-v1\n").expect("seed guarded");
+
+    let mark = run_checkpoint_with_outside_cwd(
+        json!({"action": "mark", "label": "start"}),
+        &ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(!mark.is_error, "{}", mark.text);
+
+    let applied = crate::run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [
+                {"path": "in.txt", "hunks": [{"target": "in-v1", "replacement": "in-v2"}]},
+                {"path": "../outside/ext.txt", "hunks": [{"target": "ext-v1", "replacement": "ext-v2"}]},
+                {"path": "../outside_ro/guarded.txt", "hunks": [{"target": "guard-v1", "replacement": "guard-v2"}]}
+            ]
+        }),
+        &ws,
+        cfg(),
+        true,
+    )
+    .await;
+    assert!(!applied.is_error, "{}", applied.text);
+
+    // 1. With allow_outside_cwd = false, rollback touching outside-cwd paths must fail closed.
+    let dry_denied = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "start", "dryRun": true, "paths": ["../outside/ext.txt"]}),
+        &ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        dry_denied.is_error && dry_denied.text.contains("outside workspace"),
+        "{}",
+        dry_denied.text
+    );
+
+    let rb_denied = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "start"}),
+        &ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(rb_denied.is_error, "{}", rb_denied.text);
+    assert_eq!(fs::read_to_string(&in_file).expect("in"), "in-v2\n");
+    assert_eq!(fs::read_to_string(&ext_file).expect("ext"), "ext-v2\n");
+
+    let rb_path_denied = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "start", "paths": ["../outside/ext.txt"]}),
+        &ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        rb_path_denied.is_error && rb_path_denied.text.contains("outside workspace"),
+        "{}",
+        rb_path_denied.text
+    );
+    assert_eq!(fs::read_to_string(&ext_file).expect("ext"), "ext-v2\n");
+
+    // 2. With allow_outside_cwd = true, read_only_dirs remains strictly blocked.
+    {
+        crate::set_process_read_only_dirs(vec![outside_ro.clone()]);
+        let _ro_guard = ResetReadOnlyDirs;
+
+        let ro_blocked = run_checkpoint_with_outside_cwd(
+            json!({"action": "rollback", "target": "start"}),
+            &ws,
+            cfg(),
+            true,
+        )
+        .await;
+        assert!(
+            ro_blocked.is_error && ro_blocked.text.contains("read-only directory"),
+            "{}",
+            ro_blocked.text
+        );
+        assert_eq!(
+            fs::read_to_string(&guarded_file).expect("guarded"),
+            "guard-v2\n"
+        );
+        assert_eq!(fs::read_to_string(&ext_file).expect("ext"), "ext-v2\n");
+        assert_eq!(fs::read_to_string(&in_file).expect("in"), "in-v2\n");
+
+        let ro_path_blocked = run_checkpoint_with_outside_cwd(
+            json!({"action": "rollback", "target": "start", "paths": ["../outside_ro/guarded.txt"]}),
+            &ws,
+            cfg(),
+            true,
+        )
+        .await;
+        assert!(
+            ro_path_blocked.is_error && ro_path_blocked.text.contains("read-only directory"),
+            "{}",
+            ro_path_blocked.text
+        );
+
+        // 3. Opt-in allow_outside_cwd = true allows dryRun & selective rollback on non-read-only external files.
+        let dry_ok = run_checkpoint_with_outside_cwd(
+            json!({"action": "rollback", "target": "start", "dryRun": true, "paths": ["../outside/ext.txt"]}),
+            &ws,
+            cfg(),
+            true,
+        )
+        .await;
+        assert!(
+            !dry_ok.is_error
+                && dry_ok.text.contains("Would restore")
+                && dry_ok.text.contains("ext.txt"),
+            "{}",
+            dry_ok.text
+        );
+
+        let rb_ok = run_checkpoint_with_outside_cwd(
+            json!({"action": "rollback", "target": "start", "paths": ["in.txt", "../outside/ext.txt"]}),
+            &ws,
+            cfg(),
+            true,
+        )
+        .await;
+        assert!(!rb_ok.is_error, "{}", rb_ok.text);
+        assert_eq!(fs::read_to_string(&in_file).expect("in"), "in-v1\n");
+        assert_eq!(fs::read_to_string(&ext_file).expect("ext"), "ext-v1\n");
+        assert_eq!(
+            fs::read_to_string(&guarded_file).expect("guarded still protected"),
+            "guard-v2\n"
+        );
+    }
+
+    // 4. .git paths remain strictly blocked even when allow_outside_cwd = true.
+    let git_head = ws_git.join("HEAD");
+    fs::write(&git_head, "corrupted\n").expect("seed HEAD");
+    let mut local_session =
+        Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open session");
+    let mut git_change = Change::new(
+        &git_head,
+        Image::File {
+            hash: digest(b"ref: refs/heads/main\n").expect("hash"),
+            mode: None,
+        },
+    );
+    git_change.after = Image::File {
+        hash: digest(b"corrupted\n").expect("hash"),
+        mode: None,
+    };
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let git_err = restore::rollback(
+        &mut local_session,
+        (&ws, &canon_ws),
+        &[git_change],
+        true,
+        false,
+        cfg(),
+        true,
+    )
+    .expect_err(".git rollback must stay blocked even when allow_outside_cwd is true");
+    assert!(
+        git_err.contains("Git internal metadata") || git_err.contains(".git"),
+        "unexpected git error: {git_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&git_head).expect("HEAD untouched"),
+        "corrupted\n"
+    );
+}
+
+#[tokio::test]
+async fn aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_paths() {
+    use crate::commit::fs_ops::{create_dir_alias, remove_dir_alias};
+
+    struct AliasGuard(Vec<PathBuf>);
+    impl Drop for AliasGuard {
+        fn drop(&mut self) {
+            for p in self.0.iter().rev() {
+                remove_dir_alias(p);
+            }
+        }
+    }
+
+    let dir = TestDir::new("aliased-ws-canon");
+    let real_ws = dir.path().join("real_ws");
+    let real_sub = real_ws.join("sub");
+    let outside = dir.path().join("outside");
+    let alias_ws = dir.path().join("alias_ws");
+    let escape_dir = real_ws.join("escape_dir");
+    fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    create_dir_alias(&real_ws, &alias_ws);
+    create_dir_alias(&outside, &escape_dir);
+    let _aliases = AliasGuard(vec![alias_ws.clone(), escape_dir.clone()]);
+
+    let file_a = real_ws.join("a.txt");
+    let file_b = real_sub.join("b.txt");
+    let file_c = real_sub.join("c.txt");
+    let secret = outside.join("secret.txt");
+    fs::write(&file_a, "a = 1\n").expect("seed a");
+    fs::write(&file_b, "b = 1\n").expect("seed b");
+    fs::write(&file_c, "c = 1\n").expect("seed c");
+    fs::write(&secret, "s = 1\n").expect("seed secret");
+
+    let mark = run_checkpoint_with_outside_cwd(
+        json!({"action": "mark", "label": "base"}),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(!mark.is_error, "{}", mark.text);
+
+    // 1. Canonical path, alias path, relative path, and canonical verify.cwd all succeed under aliased cwd.
+    let edit_out = crate::run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [
+                {"path": file_a.to_string_lossy(), "hunks": [{"target": "a = 1", "replacement": "a = 2"}]},
+                {"path": alias_ws.join("sub").join("b.txt").to_string_lossy(), "hunks": [{"target": "b = 1", "replacement": "b = 2"}]},
+                {"path": "sub/c.txt", "hunks": [{"target": "c = 1", "replacement": "c = 2"}]}
+            ],
+            "verify": {
+                "command": "echo verify-ok",
+                "cwd": real_sub.to_string_lossy()
+            }
+        }),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(!edit_out.is_error, "{}", edit_out.text);
+    assert!(edit_out.text.contains("Verify [PASS"), "{}", edit_out.text);
+    assert_eq!(fs::read_to_string(&file_a).expect("a"), "a = 2\n");
+    assert_eq!(fs::read_to_string(&file_b).expect("b"), "b = 2\n");
+    assert_eq!(fs::read_to_string(&file_c).expect("c"), "c = 2\n");
+
+    // 2. Directory-alias escapes inside the aliased workspace remain strictly rejected.
+    let escape_edit = crate::run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{"path": "escape_dir/secret.txt", "hunks": [{"target": "s = 1", "replacement": "s = 2"}]}]
+        }),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        escape_edit.is_error && escape_edit.text.contains("via symlink"),
+        "{}",
+        escape_edit.text
+    );
+    assert_eq!(fs::read_to_string(&secret).expect("secret"), "s = 1\n");
+
+    let escape_verify = crate::run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{"path": "a.txt", "hunks": [{"target": "a = 2", "replacement": "a = 3"}]}],
+            "verify": {"command": "echo nope", "cwd": "escape_dir"}
+        }),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        escape_verify.is_error
+            && escape_verify.text.contains("verify.cwd")
+            && escape_verify.text.contains("via symlink"),
+        "{}",
+        escape_verify.text
+    );
+
+    let escape_ckpt = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "base", "dryRun": true, "paths": ["escape_dir/secret.txt"]}),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        escape_ckpt.is_error && escape_ckpt.text.contains("outside"),
+        "{}",
+        escape_ckpt.text
+    );
+
+    // 3. list shares canonical workspace key across alias/real roots; checkpoint paths accept all 3 spellings.
+    for root in [&alias_ws, &real_ws] {
+        let listed =
+            run_checkpoint_with_outside_cwd(json!({"action": "list"}), root, cfg(), false).await;
+        assert!(
+            !listed.is_error && listed.text.contains("base ->"),
+            "{}",
+            listed.text
+        );
+    }
+
+    let dry_canon = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "base", "dryRun": true, "paths": [file_a.to_string_lossy()]}),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(
+        !dry_canon.is_error
+            && dry_canon.text.contains("Would restore")
+            && dry_canon.text.contains("a.txt"),
+        "{}",
+        dry_canon.text
+    );
+
+    let rb_canon = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "base", "paths": [file_a.to_string_lossy()]}),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(!rb_canon.is_error, "{}", rb_canon.text);
+    assert_eq!(fs::read_to_string(&file_a).expect("a restored"), "a = 1\n");
+    assert_eq!(fs::read_to_string(&file_b).expect("b intact"), "b = 2\n");
+
+    let rb_alias = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "base", "paths": [alias_ws.join("sub").join("b.txt").to_string_lossy()]}),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(!rb_alias.is_error, "{}", rb_alias.text);
+    assert_eq!(fs::read_to_string(&file_b).expect("b restored"), "b = 1\n");
+    assert_eq!(fs::read_to_string(&file_c).expect("c intact"), "c = 2\n");
+
+    let rb_rel = run_checkpoint_with_outside_cwd(
+        json!({"action": "rollback", "target": "base", "paths": ["sub/c.txt"]}),
+        &alias_ws,
+        cfg(),
+        false,
+    )
+    .await;
+    assert!(!rb_rel.is_error, "{}", rb_rel.text);
+    assert_eq!(fs::read_to_string(&file_c).expect("c restored"), "c = 1\n");
+}

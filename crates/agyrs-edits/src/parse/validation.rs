@@ -1,8 +1,11 @@
 //! Phase 0 argument parsing, option validation, and typed batch preparation.
 
+pub(crate) use crate::commit::fs_ops::is_outside_cwd_write_allowed;
+#[cfg(test)]
+pub(crate) use crate::commit::fs_ops::parse_outside_cwd_env_value;
 use crate::commit::fs_ops::{
     anchor_workspace_boundary, canonicalize_target_path, collect_read_only_dir_boundaries,
-    is_path_within_dir,
+    is_path_within_dir, is_within_boundary_root,
 };
 use crate::parse::batch_merge::merge_and_validate_entries;
 use crate::parse::diagnostics::{
@@ -354,19 +357,6 @@ pub fn parse_apply_edits_from_json(
     })
 }
 
-pub(crate) fn parse_outside_cwd_env_value(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
-pub(crate) fn is_outside_cwd_write_allowed() -> bool {
-    std::env::var("AGYRS_ALLOW_OUTSIDE_CWD")
-        .ok()
-        .is_some_and(|v| parse_outside_cwd_env_value(&v))
-}
-
 pub(crate) fn prepare_request_batch(
     request: ApplyEditsRequest,
     base_cwd: &Path,
@@ -421,6 +411,7 @@ pub(crate) fn prepare_request_batch(
             if !allow_outside_cwd {
                 if is_windows_unc_path(&resolved.to_string_lossy())
                     && !is_path_within_dir(&resolved, &norm_base)
+                    && !is_path_within_dir(&resolved, &canon_base)
                 {
                     let cwd_display = to_posix_path(&norm_base.to_string_lossy());
                     return Err(validation_plain_err(
@@ -433,7 +424,7 @@ pub(crate) fn prepare_request_batch(
                 let canon_verify = canonicalize_target_path(&resolved);
                 let canon_ok = is_path_within_dir(&canon_verify, &canon_base);
                 let lexical_ok =
-                    crate::commit::fs_ops::is_lexical_boundary_ok(&resolved, &norm_base, canon_ok);
+                    is_within_boundary_root(&resolved, &norm_base, &canon_base, canon_ok);
                 if !lexical_ok || !canon_ok {
                     let via_symlink = if lexical_ok && !canon_ok {
                         " (resolved target escapes cwd via symlink)"

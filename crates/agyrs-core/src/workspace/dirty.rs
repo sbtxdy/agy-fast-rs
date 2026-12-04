@@ -9,7 +9,7 @@ use super::sync::{
     LoadTarget, batch_update_trigrams_on_sync_pool, load_targets_on_sync_pool, run_on_sync_pool,
 };
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -21,7 +21,16 @@ impl RepoHandle {
     /// Runs metadata probing and file reading/decoding/trigram extraction OUTSIDE `state.write()`
     /// in parallel, then commits all updates, removals, and sharded trigram deltas atomically
     /// under a single brief write lock.
+    #[cfg(test)]
     pub(super) fn apply_incremental_dirty_paths(&self, dirty_paths: &HashSet<PathBuf>) -> bool {
+        self.apply_incremental_dirty_paths_with_retries(dirty_paths, &HashMap::new())
+    }
+
+    pub(super) fn apply_incremental_dirty_paths_with_retries(
+        &self,
+        dirty_paths: &HashSet<PathBuf>,
+        due_attempts: &HashMap<PathBuf, u8>,
+    ) -> bool {
         struct PendingUpdate {
             idx: usize,
             file_id: u32,
@@ -33,6 +42,7 @@ impl RepoHandle {
         struct PendingRemove {
             file_id: u32,
             rel_posix: String,
+            abs_path: PathBuf,
         }
 
         // Deduplicate & normalize dirty paths without holding `state.write()`.
@@ -132,6 +142,7 @@ impl RepoHandle {
                                 removals.push(PendingRemove {
                                     file_id: f.id,
                                     rel_posix: f.rel_posix.clone(),
+                                    abs_path: f.abs_path.clone(),
                                 });
                             }
                         } else if state
@@ -175,140 +186,156 @@ impl RepoHandle {
         };
 
         // Pass 3: single brief write lock committing all updates, removals, and sharded trigrams.
-        let mut state = self.state.write();
-        let mut removed_any = false;
-        let mut content_changed = false;
-        let mut manifest_changed = false;
-        let mut tri_remove_ids: Vec<u32> = Vec::with_capacity(removals.len());
-        let mut tri_upserts: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(updates.len());
-        let mut budget_exceeded = false;
+        let mut resolved_paths: Vec<PathBuf> = Vec::new();
+        let mut still_unreadable: Vec<PathBuf> = Vec::new();
+        let schedule_retries = {
+            let mut state = self.state.write();
+            let mut removed_any = false;
+            let mut content_changed = false;
+            let mut manifest_changed = false;
+            let mut tri_remove_ids: Vec<u32> = Vec::with_capacity(removals.len());
+            let mut tri_upserts: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(updates.len());
+            let mut budget_exceeded = false;
 
-        let mut loaded_iter = loaded_by_pos.into_iter();
-        for upd in updates {
-            let Some(file) = state.files.get_mut(upd.idx) else {
-                let _ = loaded_iter.next();
-                continue;
-            };
-            if file.id != upd.file_id {
-                let _ = loaded_iter.next();
-                continue;
-            }
-            let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
-            content_changed = true;
-            if is_manifest_rel_path(&upd.rel_posix) {
-                manifest_changed = true;
-            }
-
-            if state.content_loaded && !budget_exceeded {
-                let loaded = loaded_iter.next().flatten().unwrap_or_else(|| {
-                    read_and_decode_for_index(&upd.abs_path, &upd.rel_posix, upd.new_fp.len)
-                });
-                state.content_bytes = state.content_bytes.saturating_sub(old_bytes);
-                if loaded.decode_kind == IndexedDecodeKind::Unreadable {
-                    // Never commit `new_fp` on a transient read/lock failure so the next
-                    // sync retries reading the file once the lock clears.
-                    state.files[upd.idx].fingerprint = FileFingerprint::INVALID;
-                    state.files[upd.idx].decode_kind = IndexedDecodeKind::Unreadable;
-                    state.files[upd.idx].text = None;
-                    tri_remove_ids.push(upd.file_id);
+            let mut loaded_iter = loaded_by_pos.into_iter();
+            for upd in updates {
+                let Some(file) = state.files.get_mut(upd.idx) else {
+                    let _ = loaded_iter.next();
+                    continue;
+                };
+                if file.id != upd.file_id {
+                    let _ = loaded_iter.next();
                     continue;
                 }
-                state.files[upd.idx].fingerprint = upd.new_fp;
-                state.files[upd.idx].decode_kind = loaded.decode_kind;
-                if let Some(text) = loaded.text {
-                    let file_tri_est = loaded
-                        .trigrams
-                        .as_ref()
-                        .map_or(0, |v| v.len().saturating_mul(12));
-                    if state
-                        .content_bytes
-                        .saturating_add(text.len())
-                        .saturating_add(file_tri_est)
-                        <= self.max_content_bytes
-                    {
-                        state.content_bytes = state.content_bytes.saturating_add(text.len());
-                        state.files[upd.idx].text = Some(text);
-                        tri_upserts.push((upd.file_id, loaded.trigrams));
-                    } else {
-                        budget_exceeded = true;
-                    }
-                } else {
-                    state.files[upd.idx].text = None;
-                    tri_remove_ids.push(upd.file_id);
-                }
-            } else {
-                let _ = loaded_iter.next();
-                state.files[upd.idx].fingerprint = upd.new_fp;
-                state.files[upd.idx].text = None;
-                state.files[upd.idx].decode_kind = IndexedDecodeKind::Unloaded;
-            }
-        }
-
-        if !removals.is_empty() {
-            let mut remove_id_set: HashSet<u32> = HashSet::with_capacity(removals.len());
-            for rem in removals {
-                remove_id_set.insert(rem.file_id);
-                if is_manifest_rel_path(&rem.rel_posix) {
+                let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
+                content_changed = true;
+                if is_manifest_rel_path(&upd.rel_posix) {
                     manifest_changed = true;
                 }
-                tri_remove_ids.push(rem.file_id);
-            }
-            let before_len = state.files.len();
-            let mut freed_bytes = 0usize;
-            state.files.retain(|f| {
-                if remove_id_set.contains(&f.id) {
-                    if let Some(ref t) = f.text {
-                        freed_bytes += t.len();
+
+                if state.content_loaded && !budget_exceeded {
+                    let loaded = loaded_iter.next().flatten().unwrap_or_else(|| {
+                        read_and_decode_for_index(&upd.abs_path, &upd.rel_posix, upd.new_fp.len)
+                    });
+                    state.content_bytes = state.content_bytes.saturating_sub(old_bytes);
+                    if loaded.decode_kind == IndexedDecodeKind::Unreadable {
+                        // Never commit `new_fp` on a transient read/lock failure so the next
+                        // sync retries reading the file once the lock clears.
+                        state.files[upd.idx].fingerprint = FileFingerprint::INVALID;
+                        state.files[upd.idx].decode_kind = IndexedDecodeKind::Unreadable;
+                        state.files[upd.idx].text = None;
+                        tri_remove_ids.push(upd.file_id);
+                        still_unreadable.push(upd.abs_path);
+                        continue;
                     }
-                    false
+                    resolved_paths.push(upd.abs_path);
+                    state.files[upd.idx].fingerprint = upd.new_fp;
+                    state.files[upd.idx].decode_kind = loaded.decode_kind;
+                    if let Some(text) = loaded.text {
+                        let file_tri_est = loaded
+                            .trigrams
+                            .as_ref()
+                            .map_or(0, |v| v.len().saturating_mul(12));
+                        if state
+                            .content_bytes
+                            .saturating_add(text.len())
+                            .saturating_add(file_tri_est)
+                            <= self.max_content_bytes
+                        {
+                            state.content_bytes = state.content_bytes.saturating_add(text.len());
+                            state.files[upd.idx].text = Some(text);
+                            tri_upserts.push((upd.file_id, loaded.trigrams));
+                        } else {
+                            budget_exceeded = true;
+                        }
+                    } else {
+                        state.files[upd.idx].text = None;
+                        tri_remove_ids.push(upd.file_id);
+                    }
                 } else {
-                    true
+                    let _ = loaded_iter.next();
+                    resolved_paths.push(upd.abs_path);
+                    state.files[upd.idx].fingerprint = upd.new_fp;
+                    state.files[upd.idx].text = None;
+                    state.files[upd.idx].decode_kind = IndexedDecodeKind::Unloaded;
                 }
-            });
-            if state.files.len() != before_len {
-                state.content_bytes = state.content_bytes.saturating_sub(freed_bytes);
-                removed_any = true;
-                content_changed = true;
-                // `retain` preserves DFS order; rebuild hash maps once outside the loop.
-                state.rebuild_lookups_sorted();
             }
-        }
 
-        if budget_exceeded {
-            state.clear_content(true);
-        } else if !tri_remove_ids.is_empty() || !tri_upserts.is_empty() {
-            let content_bytes = state.content_bytes;
-            let over_after_tri = if let Some(tri) = state.trigrams.take() {
-                let tri = batch_update_trigrams_on_sync_pool(tri, tri_remove_ids, tri_upserts);
-                let over =
-                    content_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes;
-                if !over {
-                    state.trigrams = Some(tri);
+            if !removals.is_empty() {
+                let mut remove_id_set: HashSet<u32> = HashSet::with_capacity(removals.len());
+                for rem in removals {
+                    remove_id_set.insert(rem.file_id);
+                    if is_manifest_rel_path(&rem.rel_posix) {
+                        manifest_changed = true;
+                    }
+                    tri_remove_ids.push(rem.file_id);
+                    resolved_paths.push(rem.abs_path);
                 }
-                over
-            } else {
-                false
-            };
-            if over_after_tri {
+                let before_len = state.files.len();
+                let mut freed_bytes = 0usize;
+                state.files.retain(|f| {
+                    if remove_id_set.contains(&f.id) {
+                        if let Some(ref t) = f.text {
+                            freed_bytes += t.len();
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if state.files.len() != before_len {
+                    state.content_bytes = state.content_bytes.saturating_sub(freed_bytes);
+                    removed_any = true;
+                    content_changed = true;
+                    // `retain` preserves DFS order; rebuild hash maps once outside the loop.
+                    state.rebuild_lookups_sorted();
+                }
+            }
+
+            if budget_exceeded {
                 state.clear_content(true);
+            } else if !tri_remove_ids.is_empty() || !tri_upserts.is_empty() {
+                let content_bytes = state.content_bytes;
+                let over_after_tri = if let Some(tri) = state.trigrams.take() {
+                    let tri = batch_update_trigrams_on_sync_pool(tri, tri_remove_ids, tri_upserts);
+                    let over =
+                        content_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes;
+                    if !over {
+                        state.trigrams = Some(tri);
+                    }
+                    over
+                } else {
+                    false
+                };
+                if over_after_tri {
+                    state.clear_content(true);
+                }
             }
-        }
 
-        if content_changed && !removed_any {
-            state.refresh_decode_skip_indices();
-        }
-        if removed_any {
-            state.catalog_generation += 1;
-        }
-        if content_changed {
-            state.content_generation += 1;
-        }
-        if manifest_changed {
-            state.manifest_generation += 1;
-        }
-        if content_changed || removed_any {
-            self.incremental_sync_count.fetch_add(1, Ordering::Relaxed);
-        }
+            if content_changed && !removed_any {
+                state.refresh_decode_skip_indices();
+            }
+            if removed_any {
+                state.catalog_generation += 1;
+            }
+            if content_changed {
+                state.content_generation += 1;
+            }
+            if manifest_changed {
+                state.manifest_generation += 1;
+            }
+            if content_changed || removed_any {
+                self.incremental_sync_count.fetch_add(1, Ordering::Relaxed);
+            }
+            state.watcher_active && state.content_loaded
+        };
+
+        self.sync_unreadable_retries(
+            schedule_retries,
+            &resolved_paths,
+            &still_unreadable,
+            due_attempts,
+        );
         false
     }
 }

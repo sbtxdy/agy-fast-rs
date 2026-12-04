@@ -17,7 +17,9 @@ pub use repo::{
 };
 pub use trigram::{TrigramIndex, TrigramQueryResult};
 
-use crate::paths::{canonicalize_best_effort, find_git_root};
+use crate::paths::{
+    canonicalize_best_effort, find_git_root, normalize_lexical, strip_windows_verbatim,
+};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -244,8 +246,12 @@ impl WorkspaceEngine {
             return;
         }
         self.diff_cache.lock().entries.clear();
+        let lex_paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| normalize_lexical(&strip_windows_verbatim(p.to_path_buf())))
+            .collect();
         let canon_paths: Vec<PathBuf> = paths.iter().map(|p| canonicalize_best_effort(p)).collect();
-        for p in &canon_paths {
+        for p in lex_paths.iter().chain(canon_paths.iter()) {
             self.ast_cache.invalidate_canonical_path(p);
         }
 
@@ -254,11 +260,14 @@ impl WorkspaceEngine {
             repos
                 .iter()
                 .filter_map(|(root, handle)| {
-                    let hits: Vec<PathBuf> = canon_paths
-                        .iter()
-                        .filter(|p| repo::path_is_under_dir(p, root))
-                        .cloned()
-                        .collect();
+                    let mut hits: Vec<PathBuf> = Vec::new();
+                    for (lex, canon) in lex_paths.iter().zip(canon_paths.iter()) {
+                        if repo::path_is_under_dir(lex, root) {
+                            hits.push(lex.clone());
+                        } else if repo::path_is_under_dir(canon, root) {
+                            hits.push(canon.clone());
+                        }
+                    }
                     if hits.is_empty() {
                         None
                     } else {
@@ -1407,6 +1416,97 @@ mod tests {
             expected_special.sort_unstable();
             assert_eq!(st.special_skip_indices, expected_special);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_permanent_failures()
+     {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_local_test_dir("unreadable-self-heal");
+        let file_a = root.join("alpha_heal.rs");
+        let file_b = root.join("beta_perm_lock.rs");
+        fs::write(&file_a, "pub fn transient_heal_target() -> u32 { 42 }\n").unwrap();
+        fs::write(&file_b, "pub fn permanent_lock_target() -> u32 { 99 }\n").unwrap();
+
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        assert!(repo.read_state().watcher_active);
+
+        // 1) Transient exclusive lock marks Unreadable under active watcher, then heals on the
+        //    very next `sync_if_needed(true)` once unlocked WITHOUT any new filesystem event.
+        {
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&file_a)
+                .expect("exclusively lock alpha_heal.rs");
+            repo.apply_write_through_pre_normalized(vec![canonicalize_best_effort(&file_a)]);
+            repo.sync_if_needed(true);
+            {
+                let st = repo.read_state();
+                let idx = st.path_to_idx["alpha_heal.rs"];
+                assert_eq!(st.files[idx].decode_kind, IndexedDecodeKind::Unreadable);
+                assert_eq!(st.files[idx].fingerprint, FileFingerprint::INVALID);
+                let tri = st.trigrams.as_ref().expect("trigrams present");
+                assert_eq!(
+                    tri.query_literal("transient_heal_target", true),
+                    TrigramQueryResult::Candidates(vec![])
+                );
+            }
+            assert_eq!(repo.pending_unreadable_count(), 1);
+            drop(locked);
+        }
+
+        // First retry delay is Duration::ZERO so immediate `sync_if_needed(true)` heals cleanly.
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            let idx = st.path_to_idx["alpha_heal.rs"];
+            assert_eq!(st.files[idx].decode_kind, IndexedDecodeKind::Utf8);
+            assert_eq!(
+                st.files[idx].text.as_deref(),
+                Some("pub fn transient_heal_target() -> u32 { 42 }\n")
+            );
+            assert!(st.special_skip_indices.is_empty());
+            let tri = st.trigrams.as_ref().expect("trigrams restored");
+            assert!(matches!(
+                tri.query_literal("transient_heal_target", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+        assert_eq!(repo.pending_unreadable_count(), 0);
+
+        // 2) Permanently locked file stops retrying after MAX_UNREADABLE_RETRY_ATTEMPTS (8).
+        let _perm_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file_b)
+            .expect("exclusively lock beta_perm_lock.rs");
+        repo.apply_write_through_pre_normalized(vec![canonicalize_best_effort(&file_b)]);
+        repo.sync_if_needed(true);
+        assert_eq!(repo.pending_unreadable_count(), 1);
+
+        for _ in 0..10 {
+            repo.expire_pending_unreadable_for_test();
+            repo.sync_if_needed(true);
+        }
+        assert_eq!(
+            repo.pending_unreadable_count(),
+            0,
+            "permanently unreadable file must hit retry cap instead of polling forever"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

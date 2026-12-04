@@ -83,6 +83,25 @@ fn stderr_str(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+fn require_or_skip_symlink(res: std::io::Result<()>, context: &str) -> bool {
+    let err = match res {
+        Ok(()) => return true,
+        Err(err) => err,
+    };
+    let require = std::env::var_os("CI").is_some_and(|v| !v.is_empty())
+        || std::env::var("AGYRS_REQUIRE_SYMLINKS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    let is_win_priv_err = cfg!(windows)
+        && (err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314));
+    assert!(
+        !require && is_win_priv_err,
+        "{context}: symlink creation failed: {err}"
+    );
+    eprintln!("[SKIP] {context}: unprivileged Windows symlink creation unavailable ({err})");
+    false
+}
+
 #[test]
 fn help_version_and_unknown_subcommand_exit_codes() {
     let help = run_bin(&["--help"], None, None);
@@ -1038,7 +1057,10 @@ fn cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries() {
     let alias = std::os::windows::fs::symlink_dir(ws.join("../deny"), ws.join("../lib/link"));
     #[cfg(unix)]
     let alias = std::os::unix::fs::symlink(ws.join("../deny"), ws.join("../lib/link"));
-    if alias.is_ok() {
+    if require_or_skip_symlink(
+        alias,
+        "cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries",
+    ) {
         let escaped =
             apply(json!({"edits":[{"path":"../lib/link/escape.txt","create":"escaped"}]}));
         assert!(
@@ -1781,4 +1803,508 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
             "{subcmd} explicit --max-bytes 9800 must cap output (got {capped_len}B)"
         );
     }
+}
+
+#[test]
+fn local_apply_with_dir_policy_notifies_resident_ipc_cache() {
+    use std::time::{Duration, Instant};
+
+    let parent = TempDirGuard::new("local-apply-ipc");
+    let ws = parent.path().join("ws");
+    let ro = ws.join("sub/ro");
+    let extra = parent.path().join("extra");
+    let ipc_dir = TempDirGuard::new("local-apply-ipc-rt");
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(&ro).expect("mkdir ro");
+    std::fs::create_dir_all(&extra).expect("mkdir extra");
+    std::fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn policy_old_alpha() -> i32 { 1 }\n",
+    )
+    .expect("write lib.rs");
+    std::fs::write(
+        ws.join("src/rename_me.rs"),
+        "pub fn policy_rename_marker() -> i32 { 2 }\n",
+    )
+    .expect("write rename_me.rs");
+    std::fs::write(ro.join("locked.txt"), "untouched_ro_token\n").expect("write ro");
+    std::fs::write(extra.join("outside.txt"), "outside_v1\n").expect("write outside");
+
+    let mut host = Command::new(BIN)
+        .args(["mcp", "--ipc"])
+        .current_dir(&ws)
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ipc host");
+
+    let expected_discovery = ipc_dir.path().join(format!("session-{}.json", host.id()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !expected_discovery.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(expected_discovery.is_file(), "expected discovery file");
+
+    let ipc = ipc_dir.path().to_str().expect("UTF-8 ipc dir");
+    let scoped = |args: &[&str], stdin_bytes: Option<&[u8]>, extra_env: &[(&str, &str)]| {
+        let mut envs = vec![("AGYRS_IPC_DIR", ipc)];
+        envs.extend_from_slice(extra_env);
+        run_bin_with_env(
+            args,
+            Some(&ws),
+            stdin_bytes,
+            &envs,
+            &["AGYRS_ALLOW_OUTSIDE_CWD", "AGYRS_READ_ONLY_DIRS"],
+        )
+    };
+
+    // Warm resident index + AST cache.
+    let warm_search = scoped(&["search", "policy_old_alpha"], None, &[]);
+    assert_eq!(warm_search.status.code(), Some(0));
+    assert!(stdout_str(&warm_search).contains("src/lib.rs"));
+    let warm_outline = scoped(&["outline", "src/lib.rs"], None, &[]);
+    assert_eq!(warm_outline.status.code(), Some(0));
+    assert!(stdout_str(&warm_outline).contains("policy_old_alpha"));
+
+    // 1. Dry-run and failed local apply must not corrupt or invalidate cache.
+    let dry_payload = json!({
+        "edits": [{"path": "src/lib.rs", "hunks": [{"target": "policy_old_alpha", "replacement": "policy_dry_marker"}]}]
+    })
+    .to_string();
+    let dry_out = scoped(
+        &[
+            "apply",
+            "--read-only-dir",
+            "sub/ro",
+            "--dry-run",
+            "--json-stdin",
+        ],
+        Some(dry_payload.as_bytes()),
+        &[],
+    );
+    assert_eq!(dry_out.status.code(), Some(0), "{}", stderr_str(&dry_out));
+    let dry_search = scoped(&["search", "policy_dry_marker"], None, &[]);
+    assert!(!stdout_str(&dry_search).contains("src/lib.rs"));
+
+    let fail_payload = json!({
+        "edits": [{"path": "sub/ro/locked.txt", "hunks": [{"target": "untouched_ro_token", "replacement": "blocked"}]}]
+    })
+    .to_string();
+    let fail_out = scoped(
+        &["apply", "--read-only-dir", "sub/ro", "--json-stdin"],
+        Some(fail_payload.as_bytes()),
+        &[],
+    );
+    assert_eq!(fail_out.status.code(), Some(1));
+
+    // 2. Local apply bypassing IPC via `--read-only-dir` invalidates both `path` and `renameTo`.
+    let ro_payload = json!({
+        "edits": [
+            {"path": "src/lib.rs", "hunks": [{"target": "policy_old_alpha", "replacement": "policy_new_beta"}]},
+            {"path": "src/rename_me.rs", "renameTo": "src/renamed_ok.rs"}
+        ]
+    })
+    .to_string();
+    let ro_apply = scoped(
+        &["apply", "--read-only-dir", "sub/ro", "--json-stdin"],
+        Some(ro_payload.as_bytes()),
+        &[],
+    );
+    assert_eq!(ro_apply.status.code(), Some(0), "{}", stderr_str(&ro_apply));
+
+    let s_new = scoped(&["search", "policy_new_beta"], None, &[]);
+    assert!(
+        stdout_str(&s_new).contains("src/lib.rs"),
+        "{}",
+        stdout_str(&s_new)
+    );
+    let s_old = scoped(&["search", "policy_old_alpha"], None, &[]);
+    assert!(
+        !stdout_str(&s_old).contains("src/lib.rs"),
+        "stale hit: {}",
+        stdout_str(&s_old)
+    );
+    let o_new = scoped(&["outline", "src/lib.rs"], None, &[]);
+    assert!(
+        stdout_str(&o_new).contains("policy_new_beta")
+            && !stdout_str(&o_new).contains("policy_old_alpha"),
+        "{}",
+        stdout_str(&o_new)
+    );
+    let s_ren = scoped(&["search", "policy_rename_marker"], None, &[]);
+    assert!(
+        stdout_str(&s_ren).contains("src/renamed_ok.rs")
+            && !stdout_str(&s_ren).contains("src/rename_me.rs"),
+        "{}",
+        stdout_str(&s_ren)
+    );
+
+    // 3. Local apply bypassing IPC via `--writable-dir` invalidates resident cache.
+    let w_payload = json!({
+        "edits": [
+            {"path": "src/lib.rs", "hunks": [{"target": "policy_new_beta", "replacement": "policy_writable_gamma"}]},
+            {"path": "../extra/outside.txt", "hunks": [{"target": "outside_v1", "replacement": "outside_v2"}]}
+        ]
+    })
+    .to_string();
+    let w_apply = scoped(
+        &["apply", "--writable-dir", "../extra", "--json-stdin"],
+        Some(w_payload.as_bytes()),
+        &[],
+    );
+    assert_eq!(w_apply.status.code(), Some(0), "{}", stderr_str(&w_apply));
+    let s_gamma = scoped(&["search", "policy_writable_gamma"], None, &[]);
+    assert!(
+        stdout_str(&s_gamma).contains("src/lib.rs"),
+        "{}",
+        stdout_str(&s_gamma)
+    );
+    let s_beta = scoped(&["search", "policy_new_beta"], None, &[]);
+    assert!(
+        !stdout_str(&s_beta).contains("src/lib.rs"),
+        "{}",
+        stdout_str(&s_beta)
+    );
+
+    // 4. Local apply bypassing IPC via `AGYRS_READ_ONLY_DIRS` invalidates resident cache.
+    let env_payload = json!({
+        "edits": [
+            {"path": "src/lib.rs", "hunks": [{"target": "policy_writable_gamma", "replacement": "policy_env_ro_delta"}]}
+        ]
+    })
+    .to_string();
+    let env_apply = scoped(
+        &["apply", "--json-stdin"],
+        Some(env_payload.as_bytes()),
+        &[("AGYRS_READ_ONLY_DIRS", "sub/ro")],
+    );
+    assert_eq!(
+        env_apply.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&env_apply)
+    );
+    let s_delta = scoped(&["search", "policy_env_ro_delta"], None, &[]);
+    assert!(
+        stdout_str(&s_delta).contains("src/lib.rs"),
+        "{}",
+        stdout_str(&s_delta)
+    );
+    let s_gamma_old = scoped(&["search", "policy_writable_gamma"], None, &[]);
+    assert!(
+        !stdout_str(&s_gamma_old).contains("src/lib.rs"),
+        "{}",
+        stdout_str(&s_gamma_old)
+    );
+
+    drop(host.stdin.take());
+    let host_out = host.wait_with_output().expect("wait host exit");
+    assert!(host_out.status.success(), "{}", stderr_str(&host_out));
+}
+
+#[test]
+fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
+    use std::io::{BufRead, BufReader};
+    use std::time::{Duration, Instant};
+
+    let base = TempDirGuard::new("hook-post-tool-e2e");
+    let root_a = base.path().join("root-a");
+    let root_b = base.path().join("root-b");
+    let ext = base.path().join("ext-target");
+    let ipc_dir = TempDirGuard::new("hook-post-tool-rt");
+    std::fs::create_dir_all(root_a.join("src")).expect("mkdir root_a/src");
+    std::fs::create_dir_all(root_b.join("src")).expect("mkdir root_b/src");
+    std::fs::create_dir_all(&ext).expect("mkdir ext");
+
+    let junc = root_b.join("junc_sub");
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&ext)
+            .output()
+            .expect("spawn mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {} {}",
+            stdout_str(&out),
+            stderr_str(&out)
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&ext, &junc).expect("create symlink subdir");
+
+    std::fs::write(
+        root_a.join("src/only_a.rs"),
+        "pub fn only_in_a_marker() -> i32 { 1 }\n",
+    )
+    .expect("write only_a.rs");
+    std::fs::write(
+        root_b.join("src/only_b.rs"),
+        "pub fn before_b_hook_v1() -> i32 { 10 }\n",
+    )
+    .expect("write only_b.rs");
+    std::fs::write(
+        ext.join("junc_file.rs"),
+        "pub fn before_junc_hook_v1() -> i32 { 20 }\n",
+    )
+    .expect("write junc_file.rs");
+
+    let mut host = Command::new(BIN)
+        .args(["mcp", "--ipc"])
+        .current_dir(&root_a)
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ipc host");
+
+    let mut host_stdin = host.stdin.take().expect("host stdin");
+    let mut host_stdout = BufReader::new(host.stdout.take().expect("host stdout"));
+
+    let mut rpc = |msg: Value, expect_reply: bool| -> Option<Value> {
+        let line = format!("{msg}\n");
+        host_stdin
+            .write_all(line.as_bytes())
+            .expect("write rpc line");
+        host_stdin.flush().expect("flush rpc line");
+        if !expect_reply {
+            return None;
+        }
+        let mut resp_line = String::new();
+        host_stdout
+            .read_line(&mut resp_line)
+            .expect("read rpc reply");
+        Some(serde_json::from_str(&resp_line).expect("parse rpc reply"))
+    };
+
+    let init = rpc(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "hook-e2e", "version": "1.0"}
+            }
+        }),
+        true,
+    )
+    .expect("init reply");
+    assert!(init.get("result").is_some(), "init failed: {init}");
+    rpc(
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        false,
+    );
+
+    let disc_path = ipc_dir.path().join(format!("session-{}.json", host.id()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !disc_path.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(disc_path.is_file(), "expected discovery file");
+
+    // Warm both root_a and root_b, plus AST cache for `root_b/junc_sub/junc_file.rs`.
+    let _ = rpc(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "batch_search",
+                "arguments": {
+                    "cwd": root_a,
+                    "queries": [{"type": "text", "pattern": "only_in_a_marker"}]
+                }
+            }
+        }),
+        true,
+    );
+    let _ = rpc(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "batch_search",
+                "arguments": {
+                    "cwd": root_b,
+                    "queries": [{"type": "text", "pattern": "before_b_hook_v1"}]
+                }
+            }
+        }),
+        true,
+    );
+    let outline_warm = rpc(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "quick_outline",
+                "arguments": {
+                    "cwd": root_b,
+                    "paths": ["junc_sub/junc_file.rs"]
+                }
+            }
+        }),
+        true,
+    )
+    .expect("outline warm");
+    let warm_text = outline_warm["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(warm_text.contains("before_junc_hook_v1"), "{warm_text}");
+
+    let canon_b = std::fs::canonicalize(&root_b)
+        .unwrap_or_else(|_| root_b.clone())
+        .to_string_lossy()
+        .into_owned();
+    let roots_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < roots_deadline {
+        if let Ok(raw) = std::fs::read_to_string(&disc_path)
+            && raw.contains(&canon_b)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let ipc = ipc_dir.path().to_str().expect("UTF-8 ipc dir");
+    let run_hook = |payload: &[u8]| {
+        let out = run_bin_with_env(
+            &["hook-post-tool"],
+            Some(&root_a),
+            Some(payload),
+            &[("AGYRS_IPC_DIR", ipc)],
+            &["AGYRS_NO_IPC"],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_str(&out));
+        assert_eq!(stdout_str(&out).trim(), "{}");
+        assert!(stderr_str(&out).is_empty(), "{}", stderr_str(&out));
+    };
+
+    // 1. Multi-root relative Path without cwd resolves to root_b by probing disk existence.
+    std::fs::write(
+        root_b.join("src/only_b.rs"),
+        "pub fn after_multi_root_hook_v2() -> i32 { 11 }\n",
+    )
+    .expect("update only_b.rs v2");
+    let multi_payload = json!({
+        "workspacePaths": [root_a, root_b],
+        "toolCall": {"name": "edit_file", "args": {"Path": "src/only_b.rs"}}
+    })
+    .to_string();
+    run_hook(multi_payload.as_bytes());
+    let res_multi = rpc(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "batch_search",
+                "arguments": {
+                    "cwd": root_b,
+                    "queries": [{"type": "text", "pattern": "after_multi_root_hook_v2"}]
+                }
+            }
+        }),
+        true,
+    )
+    .expect("search v2");
+    let multi_text = res_multi["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        multi_text.contains("after_multi_root_hook_v2"),
+        "multi-root relative hook should invalidate root_b: {multi_text}"
+    );
+
+    // 2. Oversized >8 MiB truncated JSON payload triggers scanner fallback and invalidates target.
+    std::fs::write(
+        root_b.join("src/only_b.rs"),
+        "pub fn after_oversized_hook_v3() -> i32 { 12 }\n",
+    )
+    .expect("update only_b.rs v3");
+    let prefix = format!(
+        "{{\"workspacePaths\":[{},{}],\"toolCall\":{{\"name\":\"write_file\",\"args\":{{\"note\":\"\\\"Path\\\": \\\"fake.rs\\\"\",\"TargetFile\":\"src\\\\only_b.rs\",\"CodeContent\":\"",
+        json!(root_a.to_string_lossy().into_owned()),
+        json!(root_b.to_string_lossy().into_owned()),
+    );
+    let mut oversized = String::with_capacity(8 * 1024 * 1024 + 256 * 1024);
+    oversized.push_str(&prefix);
+    oversized.extend(std::iter::repeat_n('x', 8 * 1024 * 1024 + 128 * 1024));
+    run_hook(oversized.as_bytes());
+    let res_over = rpc(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "batch_search",
+                "arguments": {
+                    "cwd": root_b,
+                    "queries": [{"type": "text", "pattern": "after_oversized_hook_v3"}]
+                }
+            }
+        }),
+        true,
+    )
+    .expect("search v3");
+    let over_text = res_over["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        over_text.contains("after_oversized_hook_v3"),
+        "oversized truncated hook should invalidate target: {over_text}"
+    );
+
+    // 3. Junction/symlink subdirectory inside repo invalidates AST cache without OS watcher event.
+    std::fs::write(
+        ext.join("junc_file.rs"),
+        "pub fn after_junc_hook_v4() -> i32 { 21 }\n",
+    )
+    .expect("update junc_file.rs v4");
+    let junc_payload = json!({
+        "workspacePaths": [root_a, root_b],
+        "toolCall": {"name": "write_file", "args": {"file_path": "junc_sub/junc_file.rs"}}
+    })
+    .to_string();
+    run_hook(junc_payload.as_bytes());
+    let res_junc = rpc(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "quick_outline",
+                "arguments": {
+                    "cwd": root_b,
+                    "paths": ["junc_sub/junc_file.rs"]
+                }
+            }
+        }),
+        true,
+    )
+    .expect("outline v4");
+    let junc_text = res_junc["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        junc_text.contains("after_junc_hook_v4") && !junc_text.contains("before_junc_hook_v1"),
+        "junction subdir hook should refresh AST cache: {junc_text}"
+    );
+
+    drop(host_stdin);
+    let host_out = host.wait_with_output().expect("wait host exit");
+    assert!(host_out.status.success(), "{}", stderr_str(&host_out));
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&junc);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&junc);
 }

@@ -138,28 +138,126 @@ fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<Ip
 
 /// Wake the matching resident session after an external editor writes a file.
 pub(crate) async fn notify_external_write(cwd: &Path, path: &Path) {
-    if env_flag_enabled(ENV_NO_IPC) {
+    notify_external_writes_in_dir(cwd, &[path], None).await;
+}
+
+/// Wake matching resident sessions after local file writes bypass IPC forwarding.
+pub(crate) async fn notify_external_writes(cwd: &Path, paths: &[PathBuf]) {
+    notify_external_writes_in_dir(cwd, paths, None).await;
+}
+
+async fn send_invalidate_chunk(
+    endpoint: &str,
+    token: &str,
+    cwd: &Path,
+    paths: &[String],
+    connect_deadline: Instant,
+    ack_deadline: Instant,
+) -> Option<String> {
+    let frame = json!({
+        "v": IPC_PROTOCOL_VERSION,
+        "op": super::INVALIDATE_PATHS_OP,
+        "token": token,
+        "cwd": cwd,
+        "paths": paths,
+    });
+    let mut stream = connect_endpoint(endpoint, connect_deadline).await.ok()?;
+    let rem_write = connect_deadline.saturating_duration_since(Instant::now());
+    if rem_write.is_zero() {
+        return None;
+    }
+    timeout(rem_write, write_ndjson_value(&mut stream, &frame))
+        .await
+        .ok()?
+        .ok()?;
+    let rem_read = ack_deadline.saturating_duration_since(Instant::now());
+    if rem_read.is_zero() {
+        return None;
+    }
+    let mut reader = BufReader::new(stream);
+    timeout(rem_read, read_bounded_ndjson_line_buf(&mut reader, 4096))
+        .await
+        .ok()?
+        .ok()?
+}
+
+pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
+    cwd: &Path,
+    paths: &[P],
+    runtime_dir_override: Option<&Path>,
+) {
+    if paths.is_empty() || env_flag_enabled(ENV_NO_IPC) {
         return;
     }
-    let deadline = Instant::now() + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS);
+    let path_strings: Vec<String> = paths
+        .iter()
+        .map(|p| p.as_ref().to_string_lossy().into_owned())
+        .collect();
+    let connect_deadline = Instant::now() + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS);
+    let ack_deadline = Instant::now() + Duration::from_millis(250);
     let root = cwd.to_path_buf();
-    let candidates = tokio::task::spawn_blocking(move || collect_candidates(&root, None));
-    let Ok(Ok(candidates)) = tokio::time::timeout_at(deadline, candidates).await else {
+    let dir_override = runtime_dir_override.map(Path::to_path_buf);
+    let candidates =
+        tokio::task::spawn_blocking(move || collect_candidates(&root, dir_override.as_deref()));
+    let Ok(Ok(candidates)) = tokio::time::timeout_at(connect_deadline, candidates).await else {
         return;
     };
+    if candidates.is_empty() {
+        return;
+    }
     let mut pending = tokio::task::JoinSet::new();
     for candidate in candidates {
-        let frame = json!({"v":IPC_PROTOCOL_VERSION,"op":super::INVALIDATE_PATHS_OP,
-            "token":candidate.token,"cwd":cwd,"paths":[path]});
+        let cwd_owned = cwd.to_path_buf();
+        let path_strings_owned = path_strings.clone();
         pending.spawn(async move {
-            let mut stream = connect_endpoint(&candidate.endpoint, deadline).await.ok()?;
-            write_ndjson_value(&mut stream, &frame).await.ok()?;
-            read_bounded_ndjson_line_buf(&mut BufReader::new(stream), 4096)
-                .await
-                .ok()
+            const FALLBACK_CHUNK_SIZE: usize = 30;
+            let single_frame = json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "op": super::INVALIDATE_PATHS_OP,
+                "token": candidate.token,
+                "cwd": cwd_owned,
+                "paths": path_strings_owned,
+            });
+            let fits_single = serde_json::to_vec(&single_frame)
+                .is_ok_and(|bytes| bytes.len().saturating_add(1) <= MAX_IPC_FRAME_BYTES);
+            if fits_single {
+                let reply = send_invalidate_chunk(
+                    &candidate.endpoint,
+                    &candidate.token,
+                    &cwd_owned,
+                    &path_strings_owned,
+                    connect_deadline,
+                    ack_deadline,
+                )
+                .await;
+                let needs_legacy_chunking = path_strings_owned.len() > FALLBACK_CHUNK_SIZE
+                    && reply.as_deref().is_some_and(|line| {
+                        serde_json::from_str::<Value>(line).is_ok_and(|v| {
+                            v.get("ok").and_then(Value::as_bool) == Some(false)
+                                && v.get("error")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|e| e.contains("1-30"))
+                        })
+                    });
+                if !needs_legacy_chunking {
+                    return;
+                }
+            }
+            let chunk_deadline = Instant::now() + Duration::from_millis(250);
+            for chunk in path_strings_owned.chunks(FALLBACK_CHUNK_SIZE) {
+                let _ = send_invalidate_chunk(
+                    &candidate.endpoint,
+                    &candidate.token,
+                    &cwd_owned,
+                    chunk,
+                    connect_deadline.max(Instant::now() + Duration::from_millis(10)),
+                    chunk_deadline,
+                )
+                .await;
+            }
         });
     }
-    let _ = tokio::time::timeout_at(deadline, async {
+    let _ = tokio::time::timeout_at(ack_deadline + Duration::from_millis(50), async {
         while pending.join_next().await.is_some() {}
     })
     .await;

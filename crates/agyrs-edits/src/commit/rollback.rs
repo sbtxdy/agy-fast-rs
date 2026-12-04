@@ -116,7 +116,12 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                 Err(err) if err.kind() == io::ErrorKind::NotFound => false,
                 Err(err) => return Err(err),
             };
-            if moved_to_hop && plan.hunk_count == 0 && rename_with_retry(&hop, src).is_ok() {
+            if moved_to_hop
+                && plan.hunk_count == 0
+                && plan.restore_link.is_none()
+                && plan.restore_permissions.is_none()
+                && rename_with_retry(&hop, src).is_ok()
+            {
                 return Ok(());
             }
             if let Some(ref sym) = plan.original_symlink_target {

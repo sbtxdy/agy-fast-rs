@@ -125,7 +125,17 @@ impl RepoHandle {
     /// Phase 1 reads existing metadata/Arc handles under a shared read lock without mutating or
     /// draining the live `RepoState`; Phase 2 atomically commits the finished snapshot in a
     /// single write lock so concurrent readers never observe empty or half-built state.
+    #[cfg(test)]
     pub(super) fn full_catalog_sync(&self, watcher_active: bool, load_content: bool) {
+        self.full_catalog_sync_with_retries(watcher_active, load_content, &HashMap::new());
+    }
+
+    pub(super) fn full_catalog_sync_with_retries(
+        &self,
+        watcher_active: bool,
+        load_content: bool,
+        due_attempts: &HashMap<PathBuf, u8>,
+    ) {
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
         let in_git_repo = find_git_root(&self.root).is_some();
         let walked = walk_workspace_catalog(&self.root, in_git_repo);
@@ -253,6 +263,9 @@ impl RepoHandle {
             }
         }
 
+        let mut resolved_paths: Vec<PathBuf> = Vec::new();
+        let mut still_unreadable: Vec<PathBuf> = Vec::new();
+
         for (rel_posix, removed) in old_by_rel {
             prev_catalog_changed = true;
             prev_content_changed = true;
@@ -261,6 +274,7 @@ impl RepoHandle {
             }
             self.ast_cache.invalidate_canonical_path(&removed.abs_path);
             removed_ids.push(removed.id);
+            resolved_paths.push(removed.abs_path);
         }
 
         // Load only newly added or modified files in parallel when content is requested.
@@ -294,8 +308,10 @@ impl RepoHandle {
                         f.fingerprint = FileFingerprint::INVALID;
                         f.decode_kind = IndexedDecodeKind::Unreadable;
                         f.text = None;
+                        still_unreadable.push(f.abs_path.clone());
                         continue;
                     }
+                    resolved_paths.push(f.abs_path.clone());
                     f.decode_kind = item.decode_kind;
                     if let Some(text) = item.text {
                         if content_partial {
@@ -376,83 +392,91 @@ impl RepoHandle {
         }
 
         // Phase 2: single atomic write lock committing catalog, texts, lookups, and trigrams.
-        let mut state = self.state.write();
-        let final_trigrams = if content_partial {
-            None
-        } else {
-            match trigram_plan {
-                TrigramPlan::None => None,
-                TrigramPlan::Built(tri) => Some(tri),
-                TrigramPlan::Incremental {
-                    remove_ids,
-                    upsert_entries,
-                } => {
-                    let tri = if let Some(existing) = state.trigrams.take() {
-                        batch_update_trigrams_on_sync_pool(existing, remove_ids, upsert_entries)
-                    } else {
-                        let text_inputs: Vec<(u32, Arc<str>)> = new_files
-                            .iter()
-                            .filter_map(|f| Some((f.id, Arc::clone(f.text.as_ref()?))))
-                            .collect();
-                        build_trigrams_from_texts_on_sync_pool(text_inputs)
-                    };
-                    if total_content_bytes.saturating_add(tri.approx_bytes())
-                        > self.max_content_bytes
-                    {
-                        content_partial = true;
-                        None
-                    } else {
-                        Some(tri)
+        {
+            let mut state = self.state.write();
+            let final_trigrams = if content_partial {
+                None
+            } else {
+                match trigram_plan {
+                    TrigramPlan::None => None,
+                    TrigramPlan::Built(tri) => Some(tri),
+                    TrigramPlan::Incremental {
+                        remove_ids,
+                        upsert_entries,
+                    } => {
+                        let tri = if let Some(existing) = state.trigrams.take() {
+                            batch_update_trigrams_on_sync_pool(existing, remove_ids, upsert_entries)
+                        } else {
+                            let text_inputs: Vec<(u32, Arc<str>)> = new_files
+                                .iter()
+                                .filter_map(|f| Some((f.id, Arc::clone(f.text.as_ref()?))))
+                                .collect();
+                            build_trigrams_from_texts_on_sync_pool(text_inputs)
+                        };
+                        if total_content_bytes.saturating_add(tri.approx_bytes())
+                            > self.max_content_bytes
+                        {
+                            content_partial = true;
+                            None
+                        } else {
+                            Some(tri)
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        if content_partial {
-            for f in &mut new_files {
-                f.text = None;
-                f.decode_kind = IndexedDecodeKind::Unloaded;
+            if content_partial {
+                for f in &mut new_files {
+                    f.text = None;
+                    f.decode_kind = IndexedDecodeKind::Unloaded;
+                }
+                total_content_bytes = 0;
             }
-            total_content_bytes = 0;
-        }
 
-        let catalog_changed_by_len = was_initialized && prev_file_count != new_files.len();
-        let can_keep_lookups = was_initialized
-            && !prev_catalog_changed
-            && !catalog_changed_by_len
-            && state.files.len() == new_files.len()
-            && state
-                .files
-                .iter()
-                .zip(new_files.iter())
-                .all(|(old, new)| old.id == new.id && old.rel_posix == new.rel_posix);
-        state.in_git_repo = in_git_repo;
-        state.initialized = true;
-        state.watcher_active = watcher_active;
-        state.has_symlinks = walked.has_symlinks;
-        state.catalog_truncated = walked.truncated;
-        state.next_file_id = next_file_id;
-        state.files = new_files;
-        state.dirs = walked.dirs;
-        if !can_keep_lookups {
-            // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.
-            state.rebuild_lookups_sorted();
-        } else {
-            state.refresh_decode_skip_indices();
+            let catalog_changed_by_len = was_initialized && prev_file_count != new_files.len();
+            let can_keep_lookups = was_initialized
+                && !prev_catalog_changed
+                && !catalog_changed_by_len
+                && state.files.len() == new_files.len()
+                && state
+                    .files
+                    .iter()
+                    .zip(new_files.iter())
+                    .all(|(old, new)| old.id == new.id && old.rel_posix == new.rel_posix);
+            state.in_git_repo = in_git_repo;
+            state.initialized = true;
+            state.watcher_active = watcher_active;
+            state.has_symlinks = walked.has_symlinks;
+            state.catalog_truncated = walked.truncated;
+            state.next_file_id = next_file_id;
+            state.files = new_files;
+            state.dirs = walked.dirs;
+            if !can_keep_lookups {
+                // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.
+                state.rebuild_lookups_sorted();
+            } else {
+                state.refresh_decode_skip_indices();
+            }
+            state.content_loaded = load_content && !content_partial;
+            state.content_partial = content_partial;
+            state.content_bytes = total_content_bytes;
+            state.trigrams = final_trigrams;
+            if prev_catalog_changed || catalog_changed_by_len {
+                state.catalog_generation += 1;
+            }
+            if prev_content_changed || prev_catalog_changed || catalog_changed_by_len {
+                state.content_generation += 1;
+            }
+            if prev_manifest_changed {
+                state.manifest_generation += 1;
+            }
         }
-        state.content_loaded = load_content && !content_partial;
-        state.content_partial = content_partial;
-        state.content_bytes = total_content_bytes;
-        state.trigrams = final_trigrams;
-        if prev_catalog_changed || catalog_changed_by_len {
-            state.catalog_generation += 1;
-        }
-        if prev_content_changed || prev_catalog_changed || catalog_changed_by_len {
-            state.content_generation += 1;
-        }
-        if prev_manifest_changed {
-            state.manifest_generation += 1;
-        }
+        self.sync_unreadable_retries(
+            watcher_active && load_content && !content_partial,
+            &resolved_paths,
+            &still_unreadable,
+            due_attempts,
+        );
     }
 
     /// Populates RAM text and `TrigramIndex` for an already-initialized catalog-only `RepoState`.
@@ -460,7 +484,7 @@ impl RepoHandle {
     /// Performs all disk reads and `TrigramIndex::build_from_files` outside `state.write()`,
     /// then commits texts, `content_bytes`, flags, and `trigrams` atomically in one write lock.
     pub(super) fn populate_content_and_trigrams(&self) {
-        let (targets, ids_by_idx): (Vec<LoadTarget>, Vec<u32>) = {
+        let (targets, ids_by_idx, paths_by_idx): (Vec<LoadTarget>, Vec<u32>, Vec<PathBuf>) = {
             let state = self.state.read();
             if state.content_loaded || state.content_partial {
                 return;
@@ -479,7 +503,8 @@ impl RepoHandle {
                 })
                 .collect();
             let ids = state.files.iter().map(|f| f.id).collect();
-            (targets, ids)
+            let paths = state.files.iter().map(|f| f.abs_path.clone()).collect();
+            (targets, ids, paths)
         };
 
         let loaded = load_targets_on_sync_pool(targets);
@@ -490,15 +515,19 @@ impl RepoHandle {
         let mut loaded_updates: Vec<(usize, u32, IndexedDecodeKind, Option<Arc<str>>)> =
             Vec::with_capacity(loaded.len());
         let mut tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(loaded.len());
+        let mut resolved_paths: Vec<PathBuf> = Vec::new();
+        let mut still_unreadable: Vec<PathBuf> = Vec::new();
 
         for (idx, item) in loaded {
             let id = ids_by_idx[idx];
             if item.decode_kind == IndexedDecodeKind::Unreadable {
                 if !partial {
                     loaded_updates.push((idx, id, IndexedDecodeKind::Unreadable, None));
+                    still_unreadable.push(paths_by_idx[idx].clone());
                 }
                 continue;
             }
+            resolved_paths.push(paths_by_idx[idx].clone());
             if let Some(text) = item.text {
                 if partial {
                     continue;
@@ -534,32 +563,41 @@ impl RepoHandle {
             }
         };
 
-        let mut state = self.state.write();
-        if partial {
-            state.clear_content(true);
-            return;
-        }
-        let mut applied_bytes = 0usize;
-        for (idx, id, decode_kind, text) in loaded_updates {
-            let Some(file) = state.files.get_mut(idx) else {
-                continue;
-            };
-            if file.id != id {
-                continue;
+        let watcher_active = {
+            let mut state = self.state.write();
+            if partial {
+                state.clear_content(true);
+                return;
             }
-            if decode_kind == IndexedDecodeKind::Unreadable {
-                file.fingerprint = FileFingerprint::INVALID;
+            let mut applied_bytes = 0usize;
+            for (idx, id, decode_kind, text) in loaded_updates {
+                let Some(file) = state.files.get_mut(idx) else {
+                    continue;
+                };
+                if file.id != id {
+                    continue;
+                }
+                if decode_kind == IndexedDecodeKind::Unreadable {
+                    file.fingerprint = FileFingerprint::INVALID;
+                }
+                file.decode_kind = decode_kind;
+                if let Some(ref t) = text {
+                    applied_bytes += t.len();
+                }
+                file.text = text;
             }
-            file.decode_kind = decode_kind;
-            if let Some(ref t) = text {
-                applied_bytes += t.len();
-            }
-            file.text = text;
-        }
-        state.refresh_decode_skip_indices();
-        state.content_bytes = applied_bytes;
-        state.content_partial = false;
-        state.content_loaded = true;
-        state.trigrams = built_trigrams;
+            state.refresh_decode_skip_indices();
+            state.content_bytes = applied_bytes;
+            state.content_partial = false;
+            state.content_loaded = true;
+            state.trigrams = built_trigrams;
+            state.watcher_active
+        };
+        self.sync_unreadable_retries(
+            watcher_active,
+            &resolved_paths,
+            &still_unreadable,
+            &HashMap::new(),
+        );
     }
 }

@@ -559,3 +559,74 @@ async fn antigravityignore_filters_search_and_glob_with_include_ignored_override
         "includeIgnored should penetrate:\n{q3}"
     );
 }
+
+#[tokio::test]
+async fn shared_walk_key_skips_caching_when_exclude_filters_present() {
+    use crate::scan::fused::shared_walk_key_for_glob;
+    use crate::scan::glob_filter::parse_glob_filter_for_kind;
+
+    let ws = TempWorkspace::new("shared-walk-exclude-filters");
+    ws.write_file("excluded_dir/skip_a.rs", "pub fn skip_a() {}\n");
+    ws.write_file("excluded_dir/nested/skip_b.rs", "pub fn skip_b() {}\n");
+    ws.write_file("z_keep/keep.rs", "pub fn keep() {}\n");
+
+    let q_plain = SearchQuery::new(SearchQueryType::Glob, "**/*");
+    let pf_plain = parse_glob_filter_for_kind(Some("**/*"), true, GlobKind::File)
+        .unwrap()
+        .unwrap();
+    assert!(
+        shared_walk_key_for_glob(&q_plain, &ws.root, &ws.root, &[Some(&pf_plain), None]).is_some(),
+        "unfiltered glob query may use shared walk cache"
+    );
+
+    let mut q_excl = SearchQuery::new(SearchQueryType::Glob, "**/*");
+    q_excl.glob = Some("!excluded_dir/".to_string());
+    let ef_excl = parse_glob_filter_for_kind(Some("!excluded_dir/"), true, GlobKind::File)
+        .unwrap()
+        .unwrap();
+    assert!(
+        shared_walk_key_for_glob(
+            &q_excl,
+            &ws.root,
+            &ws.root,
+            &[Some(&pf_plain), Some(&ef_excl)],
+        )
+        .is_none(),
+        "glob query with !dir/ exclude_filters must not share unfiltered walk key"
+    );
+
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "pattern": "**/*" },
+                { "type": "glob", "pattern": "**/*", "glob": "!excluded_dir/" },
+                { "type": "glob", "pattern": "**,!excluded_dir/" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..];
+    let q2_body = q2.split_once('\n').map_or("", |(_, body)| body);
+    let q3_body = q3.split_once('\n').map_or("", |(_, body)| body);
+    assert!(q1.contains("excluded_dir/skip_a.rs"), "q1:\n{q1}");
+    assert!(q1.contains("z_keep/keep.rs"), "q1:\n{q1}");
+    assert!(
+        !q2_body.contains("excluded_dir"),
+        "q2 leaked excluded_dir:\n{q2}"
+    );
+    assert!(q2_body.contains("z_keep/keep.rs"), "q2:\n{q2}");
+    assert!(
+        !q3_body.contains("excluded_dir"),
+        "q3 leaked excluded_dir:\n{q3}"
+    );
+    assert!(q3_body.contains("z_keep/keep.rs"), "q3:\n{q3}");
+}

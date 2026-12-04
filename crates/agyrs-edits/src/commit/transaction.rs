@@ -378,6 +378,20 @@ fn swap_staged_temp_into_target(
     Ok(None)
 }
 
+fn build_staged_meta(plan: &PlannedWrite) -> Option<CasMetadata> {
+    let mut staged_meta = plan.original_meta.clone();
+    if let Some(permissions) = &plan.restore_permissions {
+        staged_meta
+            .get_or_insert_with(|| CasMetadata {
+                len: 0,
+                modified: None,
+                captured_at: std::time::SystemTime::now(),
+                permissions: None,
+            })
+            .permissions = Some(permissions.clone());
+    }
+    staged_meta
+}
 fn write_atomic_with_backup(
     dst: &AtomicSwapTarget<'_>,
     bytes: &[u8],
@@ -577,20 +591,8 @@ where
             let hop = make_sibling_temp_path(src, "agy-bak");
             rename_with_retry(src, &hop)?;
             failed_path = Some(dest);
-            if plan.hunk_count > 0 {
-                let dst = AtomicSwapTarget {
-                    target: dest,
-                    restore_target: dest,
-                    label: &plan.rel_path,
-                    existed_on_disk: false,
-                    is_symlink: false,
-                };
-                if let Err(err) = write_atomic_with_backup(
-                    &dst,
-                    &plan.new_bytes,
-                    plan.original_meta.as_ref(),
-                    &mut tx,
-                ) {
+            if let Some(ref link) = plan.restore_link {
+                if let Err(err) = create_file_symlink(link, dest) {
                     let _ = remove_file_ignore_not_found(dest);
                     undo_rename_or_record(
                         &hop,
@@ -605,6 +607,36 @@ where
                     plan_idx: idx,
                     backup_path: Some(hop),
                 });
+            } else if plan.hunk_count > 0 || plan.restore_permissions.is_some() {
+                let dst = AtomicSwapTarget {
+                    target: dest,
+                    restore_target: dest,
+                    label: &plan.rel_path,
+                    existed_on_disk: false,
+                    is_symlink: false,
+                };
+                let staged_meta = build_staged_meta(plan);
+                if let Err(err) =
+                    write_atomic_with_backup(&dst, &plan.new_bytes, staged_meta.as_ref(), &mut tx)
+                {
+                    let _ = remove_file_ignore_not_found(dest);
+                    undo_rename_or_record(
+                        &hop,
+                        src,
+                        &plan.rel_path,
+                        &mut tx.inline_rollback_failures,
+                    );
+                    return Err(err);
+                }
+                backups_to_clean.push(hop.clone());
+                tx.committed.push(CommittedStep::CaseRenamed {
+                    plan_idx: idx,
+                    backup_path: Some(hop),
+                });
+                #[cfg(windows)]
+                if let Some(ref perms) = plan.restore_permissions {
+                    fs::set_permissions(dest, perms.clone())?;
+                }
             } else {
                 if let Err(err) = rename_with_retry(&hop, dest) {
                     undo_rename_or_record(
@@ -733,17 +765,7 @@ where
                         err
                     })?
                 } else {
-                    let mut staged_meta = plan.original_meta.clone();
-                    if let Some(permissions) = &plan.restore_permissions {
-                        staged_meta
-                            .get_or_insert_with(|| CasMetadata {
-                                len: 0,
-                                modified: None,
-                                captured_at: std::time::SystemTime::now(),
-                                permissions: None,
-                            })
-                            .permissions = Some(permissions.clone());
-                    }
+                    let staged_meta = build_staged_meta(plan);
                     write_atomic_with_backup(&dst, &plan.new_bytes, staged_meta.as_ref(), &mut tx)?
                 };
                 if let Some(ref b) = bak {
@@ -753,6 +775,12 @@ where
                     plan_idx: idx,
                     backup_path: bak,
                 });
+                #[cfg(windows)]
+                if plan.restore_link.is_none()
+                    && let Some(ref perms) = plan.restore_permissions
+                {
+                    fs::set_permissions(&plan.write_target_path, perms.clone())?;
+                }
             }
         }
 

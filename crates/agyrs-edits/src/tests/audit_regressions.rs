@@ -309,7 +309,7 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
         "visible = true\n"
     );
 
-    // 6. Symlink checks (run whenever OS allows symlink creation in this environment).
+    // 6. Symlink & directory-alias checks.
     #[cfg(unix)]
     let mk_file_link =
         |orig: &std::path::Path, link: &std::path::Path| std::os::unix::fs::symlink(orig, link);
@@ -317,72 +317,81 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
     let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
         std::os::windows::fs::symlink_file(orig, link)
     };
-    #[cfg(unix)]
-    let mk_dir_link =
-        |orig: &std::path::Path, link: &std::path::Path| std::os::unix::fs::symlink(orig, link);
-    #[cfg(windows)]
-    let mk_dir_link = |orig: &std::path::Path, link: &std::path::Path| {
-        std::os::windows::fs::symlink_dir(orig, link)
-    };
 
     let in_link = workspace.join("in_link.txt");
-    if mk_file_link(&in_file, &in_link).is_ok() {
-        let in_sym_ok = run_apply_edits_with_outside_cwd(
-            json!({
-                "edits": [{ "path": "in_link.txt", "hunks": [{ "target": "in = 1", "replacement": "in = 2" }] }]
-            }),
-            &workspace,
-            default_cfg(),
-            false,
-        )
-        .await;
-        assert!(
-            !in_sym_ok.is_error,
-            "in-workspace symlink must be allowed: {}",
-            in_sym_ok.text
-        );
+    match mk_file_link(&in_file, &in_link) {
+        Ok(()) => {
+            let in_sym_ok = run_apply_edits_with_outside_cwd(
+                json!({
+                    "edits": [{ "path": "in_link.txt", "hunks": [{ "target": "in = 1", "replacement": "in = 2" }] }]
+                }),
+                &workspace,
+                default_cfg(),
+                false,
+            )
+            .await;
+            assert!(
+                !in_sym_ok.is_error,
+                "in-workspace symlink must be allowed: {}",
+                in_sym_ok.text
+            );
+        }
+        Err(err) => {
+            let _ = super::require_symlink_or_skip(
+                "workspace_cwd_write_boundary_rejects_escapes_by_default/in_link",
+                &err,
+            );
+        }
     }
 
     let out_link = workspace.join("out_link.txt");
-    if mk_file_link(&out_file, &out_link).is_ok() {
-        let sym_escape = run_apply_edits_with_outside_cwd(
-            json!({
-                "edits": [{ "path": "out_link.txt", "hunks": [{ "target": "secret = 1", "replacement": "secret = 2" }] }]
-            }),
-            &workspace,
-            default_cfg(),
-            false,
-        )
-        .await;
-        assert!(
-            sym_escape.is_error && sym_escape.text.contains("via symlink"),
-            "file symlink escape must be rejected: {}",
-            sym_escape.text
-        );
-        assert_eq!(
-            fs::read_to_string(&out_file).expect("unchanged out"),
-            "secret = 1\n"
-        );
+    match mk_file_link(&out_file, &out_link) {
+        Ok(()) => {
+            let sym_escape = run_apply_edits_with_outside_cwd(
+                json!({
+                    "edits": [{ "path": "out_link.txt", "hunks": [{ "target": "secret = 1", "replacement": "secret = 2" }] }]
+                }),
+                &workspace,
+                default_cfg(),
+                false,
+            )
+            .await;
+            assert!(
+                sym_escape.is_error && sym_escape.text.contains("via symlink"),
+                "file symlink escape must be rejected: {}",
+                sym_escape.text
+            );
+            assert_eq!(
+                fs::read_to_string(&out_file).expect("unchanged out"),
+                "secret = 1\n"
+            );
+        }
+        Err(err) => {
+            let _ = super::require_symlink_or_skip(
+                "workspace_cwd_write_boundary_rejects_escapes_by_default/out_link",
+                &err,
+            );
+        }
     }
 
     let dir_link = workspace.join("out_dir_link");
-    if mk_dir_link(&outside, &dir_link).is_ok() {
-        let dir_escape = run_apply_edits_with_outside_cwd(
-            json!({
-                "edits": [{ "path": "out_dir_link/created.txt", "create": "bad\n" }]
-            }),
-            &workspace,
-            default_cfg(),
-            false,
-        )
-        .await;
-        assert!(
-            dir_escape.is_error && dir_escape.text.contains("via symlink"),
-            "dir symlink escape must be rejected: {}",
-            dir_escape.text
-        );
-        assert!(!outside.join("created.txt").exists());
-    }
+    crate::commit::fs_ops::create_dir_alias(&outside, &dir_link);
+    let dir_escape = run_apply_edits_with_outside_cwd(
+        json!({
+            "edits": [{ "path": "out_dir_link/created.txt", "create": "bad\n" }]
+        }),
+        &workspace,
+        default_cfg(),
+        false,
+    )
+    .await;
+    crate::commit::fs_ops::remove_dir_alias(&dir_link);
+    assert!(
+        dir_escape.is_error && dir_escape.text.contains("via symlink"),
+        "dir symlink escape must be rejected: {}",
+        dir_escape.text
+    );
+    assert!(!outside.join("created.txt").exists());
 
     // 7. Relative `base_cwd` (".") fails closed instead of matching `strip_prefix("")`.
     let dot_escape = run_apply_edits_with_outside_cwd(
@@ -1378,110 +1387,292 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
     };
 
     let replace_link = workspace.join("replace_link.txt");
-    if mk_file_link(&out_file, &replace_link).is_ok() {
-        let mut create_plan = crate::types::PlannedWrite::new(
-            crate::types::PlanKind::Write,
-            replace_link.clone(),
-            "replace_link.txt".to_string(),
-        );
-        create_plan.hunk_count = 1;
-        create_plan.replace_symlink_entry = true;
-        let (norm_ws, canon_ws) = anchor_workspace_boundary(&workspace);
-        assert_eq!(
-            verify_plans_boundaries_under_lock(
-                vec![create_plan],
-                &LockBoundaryPolicy {
-                    writable_roots: Some(&[(norm_ws.clone(), canon_ws.clone())]),
-                    read_only_dirs: &[],
-                },
+    match mk_file_link(&out_file, &replace_link) {
+        Ok(()) => {
+            let mut create_plan = crate::types::PlannedWrite::new(
+                crate::types::PlanKind::Write,
+                replace_link.clone(),
+                "replace_link.txt".to_string(),
+            );
+            create_plan.hunk_count = 1;
+            create_plan.replace_symlink_entry = true;
+            let (norm_ws, canon_ws) = anchor_workspace_boundary(&workspace);
+            assert_eq!(
+                verify_plans_boundaries_under_lock(
+                    vec![create_plan],
+                    &LockBoundaryPolicy {
+                        writable_roots: Some(&[(norm_ws.clone(), canon_ws.clone())]),
+                        read_only_dirs: &[],
+                    },
+                )
+                .stale_count,
+                0
+            );
+            let dry = run_apply_edits_with_outside_cwd(
+                json!({
+                    "dryRun": true,
+                    "edits": [{
+                        "path": "replace_link.txt",
+                        "create": "replaced = true\n",
+                        "overwrite": true
+                    }]
+                }),
+                &workspace,
+                default_cfg(),
+                false,
             )
-            .stale_count,
-            0
-        );
-        let dry = run_apply_edits_with_outside_cwd(
-            json!({
-                "dryRun": true,
-                "edits": [{
-                    "path": "replace_link.txt",
-                    "create": "replaced = true\n",
-                    "overwrite": true
-                }]
-            }),
-            &workspace,
-            default_cfg(),
-            false,
-        )
-        .await;
-        assert!(
-            !dry.is_error,
-            "dryRun create+overwrite over symlink must succeed: {}",
-            dry.text
-        );
+            .await;
+            assert!(
+                !dry.is_error,
+                "dryRun create+overwrite over symlink must succeed: {}",
+                dry.text
+            );
 
-        let real = run_apply_edits_with_outside_cwd(
-            json!({
-                "edits": [{
-                    "path": "replace_link.txt",
-                    "create": "replaced = true\n",
-                    "overwrite": true
-                }]
-            }),
-            &workspace,
-            default_cfg(),
-            false,
-        )
-        .await;
-        assert!(
-            !real.is_error,
-            "real commit create+overwrite over symlink must match dryRun: {}",
-            real.text
-        );
-        let meta = fs::symlink_metadata(&replace_link).expect("meta after replace");
-        assert!(
-            !meta.file_type().is_symlink(),
-            "symlink entry must be replaced with a regular file"
-        );
-        assert_eq!(
-            fs::read_to_string(&replace_link).expect("read replaced"),
-            "replaced = true\n"
-        );
-        assert_eq!(
-            fs::read_to_string(&out_file).expect("outside target untouched"),
-            "secret = 1\n"
-        );
+            let real = run_apply_edits_with_outside_cwd(
+                json!({
+                    "edits": [{
+                        "path": "replace_link.txt",
+                        "create": "replaced = true\n",
+                        "overwrite": true
+                    }]
+                }),
+                &workspace,
+                default_cfg(),
+                false,
+            )
+            .await;
+            assert!(
+                !real.is_error,
+                "real commit create+overwrite over symlink must match dryRun: {}",
+                real.text
+            );
+            let meta = fs::symlink_metadata(&replace_link).expect("meta after replace");
+            assert!(
+                !meta.file_type().is_symlink(),
+                "symlink entry must be replaced with a regular file"
+            );
+            assert_eq!(
+                fs::read_to_string(&replace_link).expect("read replaced"),
+                "replaced = true\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&out_file).expect("outside target untouched"),
+                "secret = 1\n"
+            );
+        }
+        Err(err) => {
+            if !super::require_symlink_or_skip(
+                "create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_commit/replace_link",
+                &err,
+            ) {
+                return;
+            }
+        }
     }
 
     let edit_link = workspace.join("edit_link.txt");
-    if mk_file_link(&out_file, &edit_link).is_ok() {
-        let dry_edit = run_apply_edits_with_outside_cwd(
-            json!({
-                "dryRun": true,
-                "edits": [{
-                    "path": "edit_link.txt",
-                    "hunks": [{ "target": "secret = 1", "replacement": "pwn = 1" }]
-                }]
-            }),
-            &workspace,
-            default_cfg(),
-            false,
-        )
-        .await;
-        let real_edit = run_apply_edits_with_outside_cwd(
-            json!({
-                "edits": [{
-                    "path": "edit_link.txt",
-                    "hunks": [{ "target": "secret = 1", "replacement": "pwn = 1" }]
-                }]
-            }),
-            &workspace,
-            default_cfg(),
-            false,
-        )
-        .await;
-        assert!(dry_edit.is_error && real_edit.is_error);
-        assert_eq!(
-            fs::read_to_string(&out_file).expect("outside target untouched"),
-            "secret = 1\n"
-        );
+    match mk_file_link(&out_file, &edit_link) {
+        Ok(()) => {
+            let dry_edit = run_apply_edits_with_outside_cwd(
+                json!({
+                    "dryRun": true,
+                    "edits": [{
+                        "path": "edit_link.txt",
+                        "hunks": [{ "target": "secret = 1", "replacement": "pwn = 1" }]
+                    }]
+                }),
+                &workspace,
+                default_cfg(),
+                false,
+            )
+            .await;
+            let real_edit = run_apply_edits_with_outside_cwd(
+                json!({
+                    "edits": [{
+                        "path": "edit_link.txt",
+                        "hunks": [{ "target": "secret = 1", "replacement": "pwn = 1" }]
+                    }]
+                }),
+                &workspace,
+                default_cfg(),
+                false,
+            )
+            .await;
+            assert!(dry_edit.is_error && real_edit.is_error);
+            assert_eq!(
+                fs::read_to_string(&out_file).expect("outside target untouched"),
+                "secret = 1\n"
+            );
+        }
+        Err(err) => {
+            let _ = super::require_symlink_or_skip(
+                "create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_commit/edit_link",
+                &err,
+            );
+        }
     }
+}
+
+#[test]
+fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
+    use crate::commit::fs_ops::create_file_symlink;
+    #[cfg(windows)]
+    use crate::commit::fs_ops::resolve_actual_disk_path;
+    use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
+    use crate::plan::planner::cas_meta_from_fs;
+    use crate::types::{PlanKind, PlannedWrite};
+    use std::path::Path;
+
+    fn set_readonly(path: &Path, readonly: bool) {
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        let mut perms = meta.permissions();
+        perms.set_readonly(readonly);
+        #[cfg(unix)]
+        if !readonly {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o644);
+        }
+        let _ = fs::set_permissions(path, perms);
+    }
+
+    struct ClearReadonly(Vec<std::path::PathBuf>);
+    impl Drop for ClearReadonly {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                set_readonly(p, false);
+            }
+        }
+    }
+
+    let dir = TestDir::new("case-rename-restore-perms-symlink");
+    let src_path = dir.path().join("renamed.txt");
+    let dest_path = dir.path().join("Original.txt");
+    let _cleanup = ClearReadonly(vec![src_path.clone(), dest_path.clone()]);
+
+    // 1. Permission restoration (unconditional on all platforms, including Windows readonly).
+    fs::write(&src_path, "new-content\n").expect("seed src");
+    let mut readonly_perms = fs::metadata(&src_path).expect("meta").permissions();
+    readonly_perms.set_readonly(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        readonly_perms.set_mode(0o444);
+    }
+
+    let mut perm_plan = PlannedWrite::new(
+        PlanKind::Rename,
+        src_path.clone(),
+        "renamed.txt".to_string(),
+    );
+    perm_plan.rename_target_path = Some(dest_path.clone());
+    perm_plan.rename_rel_path = Some("Original.txt".to_string());
+    perm_plan.is_case_only_rename = true;
+    perm_plan.existed = true;
+    perm_plan.original_bytes = Some(b"new-content\n".to_vec());
+    perm_plan.original_meta = Some(cas_meta_from_fs(
+        &fs::metadata(&src_path).expect("orig meta"),
+    ));
+    perm_plan.new_bytes = b"restored-content\n".to_vec();
+    perm_plan.restore_permissions = Some(readonly_perms);
+
+    let receipt = commit_planned_writes(std::slice::from_ref(&perm_plan), &Default::default())
+        .expect("case-only rename with restore_permissions must succeed");
+    let dest_meta = fs::metadata(&dest_path).expect("dest meta");
+    assert!(
+        dest_meta.permissions().readonly(),
+        "case-only rename rollback must restore readonly permission"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(dest_meta.permissions().mode() & 0o777, 0o444);
+    }
+    assert_eq!(
+        fs::read(&dest_path).expect("read dest"),
+        b"restored-content\n"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        resolve_actual_disk_path(&dest_path),
+        Some(dest_path.clone())
+    );
+
+    let rb_failures = rollback_committed_receipt(&receipt, &[perm_plan], &Default::default());
+    assert!(rb_failures.is_empty(), "rollback failed: {rb_failures:?}");
+    assert_eq!(
+        fs::read(&src_path).expect("read src after receipt rollback"),
+        b"new-content\n"
+    );
+    assert!(
+        !fs::metadata(&src_path)
+            .expect("src meta after receipt rollback")
+            .permissions()
+            .readonly(),
+        "receipt rollback must restore writable pre-edit permissions"
+    );
+    #[cfg(windows)]
+    assert_eq!(resolve_actual_disk_path(&src_path), Some(src_path.clone()));
+
+    // 2. Symlink restoration on case-only rename rollback + receipt rollback.
+    let target_file = dir.path().join("target.txt");
+    fs::write(&target_file, "link-target\n").expect("seed target");
+    let probe_link = dir.path().join("probe_link.txt");
+    if let Err(err) = create_file_symlink(&target_file, &probe_link) {
+        let _ = super::require_symlink_or_skip(
+            "case_only_rename_restores_permissions_and_symlink_on_rollback",
+            &err,
+        );
+        return;
+    }
+    let _ = fs::remove_file(&probe_link);
+
+    let sym_src = dir.path().join("casedlink.txt");
+    let sym_dest = dir.path().join("CasedLink.txt");
+    fs::write(&sym_src, "replaced-regular\n").expect("seed sym_src");
+
+    let mut sym_plan = PlannedWrite::new(
+        PlanKind::Rename,
+        sym_src.clone(),
+        "casedlink.txt".to_string(),
+    );
+    sym_plan.rename_target_path = Some(sym_dest.clone());
+    sym_plan.rename_rel_path = Some("CasedLink.txt".to_string());
+    sym_plan.is_case_only_rename = true;
+    sym_plan.existed = true;
+    sym_plan.original_bytes = Some(b"replaced-regular\n".to_vec());
+    sym_plan.original_meta = Some(cas_meta_from_fs(
+        &fs::metadata(&sym_src).expect("sym_src meta"),
+    ));
+    sym_plan.restore_link = Some(target_file.clone());
+
+    let sym_receipt = commit_planned_writes(std::slice::from_ref(&sym_plan), &Default::default())
+        .expect("case-only rename with restore_link must succeed");
+    let sym_meta = fs::symlink_metadata(&sym_dest).expect("sym_dest meta");
+    assert!(
+        sym_meta.file_type().is_symlink(),
+        "case-only rename must restore symlink entry"
+    );
+    assert_eq!(fs::read_link(&sym_dest).expect("read_link"), target_file);
+    #[cfg(windows)]
+    assert_eq!(resolve_actual_disk_path(&sym_dest), Some(sym_dest.clone()));
+
+    let sym_rb_failures =
+        rollback_committed_receipt(&sym_receipt, &[sym_plan], &Default::default());
+    assert!(
+        sym_rb_failures.is_empty(),
+        "symlink receipt rollback failed: {sym_rb_failures:?}"
+    );
+    let restored_meta = fs::symlink_metadata(&sym_src).expect("restored meta");
+    assert!(
+        !restored_meta.file_type().is_symlink(),
+        "receipt rollback must restore regular file instead of keeping symlink"
+    );
+    assert_eq!(
+        fs::read(&sym_src).expect("read restored regular"),
+        b"replaced-regular\n"
+    );
+    #[cfg(windows)]
+    assert_eq!(resolve_actual_disk_path(&sym_src), Some(sym_src.clone()));
 }

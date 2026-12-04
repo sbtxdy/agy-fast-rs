@@ -16,7 +16,8 @@ pub use client::try_forward_tool;
 pub use server::start_ipc_server;
 
 use agyrs_core::paths::{
-    canonicalize_best_effort, normalize_lexical, rel_posix_under, strip_windows_verbatim,
+    canonicalize_best_effort, is_windows_unc_path, normalize_lexical, normalize_msys_path,
+    rel_posix_under, resolve_checked_path, strip_windows_verbatim,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -429,6 +430,84 @@ pub async fn write_ndjson_value<W: AsyncWrite + Unpin>(
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
     writer.flush().await
+}
+
+fn resolve_parent_traversal_canonical(norm_cwd: &Path, raw: &Path) -> Option<PathBuf> {
+    let mut cur = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        norm_cwd.to_path_buf()
+    };
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => cur.push(seg),
+            std::path::Component::ParentDir => {
+                cur = canonicalize_best_effort(&cur);
+                if !cur.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(canonicalize_best_effort(&cur))
+}
+
+/// Validates `InvalidatePaths` targets against both lexical and canonical `cwd` boundaries.
+pub(crate) fn extract_validated_invalidate_paths(
+    cwd: &Path,
+    raw: &[Value],
+) -> Result<Vec<PathBuf>, &'static str> {
+    let norm_cwd = normalize_lexical(&strip_windows_verbatim(cwd.to_path_buf()));
+    let canon_cwd = canonicalize_best_effort(&norm_cwd);
+    let mut paths = Vec::with_capacity(raw.len());
+    for value in raw {
+        let Some(raw_str) = value.as_str().filter(|s| !s.trim().is_empty()) else {
+            return Err("Invalid path");
+        };
+        let stripped = strip_windows_verbatim(PathBuf::from(raw_str));
+        let Ok(lex_path) = resolve_checked_path(&stripped.to_string_lossy(), &norm_cwd) else {
+            return Err("Invalid path");
+        };
+        let has_parent = raw_str.split(['/', '\\']).any(|seg| seg == "..");
+        let lex_rel = (!has_parent)
+            .then(|| rel_posix_under(&norm_cwd, &lex_path))
+            .flatten();
+        if let Some(ref rel) = lex_rel {
+            paths.push(lex_path.clone());
+            if canon_cwd != norm_cwd {
+                if !rel.is_empty() {
+                    paths.push(normalize_lexical(&canon_cwd.join(rel)));
+                }
+                let canon_path = canonicalize_best_effort(&lex_path);
+                if rel_posix_under(&canon_cwd, &canon_path).is_some() {
+                    paths.push(canon_path);
+                }
+            }
+            continue;
+        }
+        let canon_path = if has_parent {
+            let stripped_str = stripped.to_string_lossy();
+            let raw_norm = PathBuf::from(normalize_msys_path(&stripped_str).as_ref());
+            if is_windows_unc_path(&raw_norm.to_string_lossy())
+                && rel_posix_under(&norm_cwd, &raw_norm).is_none()
+                && rel_posix_under(&canon_cwd, &raw_norm).is_none()
+            {
+                return Err("Path outside cwd");
+            }
+            resolve_parent_traversal_canonical(&norm_cwd, &raw_norm).ok_or("Path outside cwd")?
+        } else {
+            canonicalize_best_effort(&lex_path)
+        };
+        if rel_posix_under(&canon_cwd, &canon_path).is_none() {
+            return Err("Path outside cwd");
+        }
+        paths.push(canon_path);
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -1316,6 +1395,162 @@ mod tests {
         assert!(hit.text.contains("ipc_sync_needle_marker"));
 
         handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn invalidate_paths_frame_validates_junction_subdir_rejects_outside_and_handles_over_30_paths()
+     {
+        use crate::ipc::server::{
+            IpcServerOptions, handle_ipc_connection, start_ipc_server_with_options,
+        };
+        use crate::protocol::McpServer;
+        use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+        use std::sync::Arc;
+
+        let base = short_ipc_test_base("inv-frames");
+        let ipc_dir = base.join("rt");
+        let ws = base.join("ws");
+        let ext = base.join("external_junc_target");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ext).expect("mkdir ext");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let junc_dir = ws.join("junc_sub");
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&junc_dir)
+                .arg(&ext)
+                .output()
+                .expect("spawn mklink /J");
+            assert!(out.status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ext, &junc_dir).expect("symlink dir");
+
+        let junc_file = junc_dir.join("mod.rs");
+        fs::write(&junc_file, "pub fn junc_v1() {}\n").expect("write junc mod.rs");
+        fs::write(outside.join("secret.txt"), "secret\n").expect("write outside");
+
+        let mut many_files = Vec::new();
+        for i in 0..45 {
+            let p = ws.join(format!("batch_{i:02}.rs"));
+            fs::write(&p, format!("pub fn b_{i:02}() {{}}\n")).expect("write batch file");
+            many_files.push(p);
+        }
+
+        let server = Arc::new(McpServer::new(vec![]));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir),
+                initial_roots: Some(vec![ws.clone()]),
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc");
+
+        let send_frame = |frame: Value| {
+            let srv = Arc::clone(&server);
+            let tok: Arc<str> = Arc::from(handle.token());
+            async move {
+                let (mut client, host) = tokio::io::duplex(64 * 1024);
+                let task = tokio::spawn(handle_ipc_connection(host, srv.code_tools(), tok));
+                write_ndjson_value(&mut client, &frame)
+                    .await
+                    .expect("write frame");
+                let mut reader = BufReader::new(client);
+                let line = read_bounded_ndjson_line_buf(&mut reader, 16 * 1024)
+                    .await
+                    .expect("read reply")
+                    .expect("reply line");
+                task.await.expect("handler finished");
+                serde_json::from_str::<Value>(&line).expect("json reply")
+            }
+        };
+
+        // 1. Junction subdir inside repo is accepted and invalidates AST cache.
+        let canon_junc_file = canonicalize_best_effort(&junc_file);
+        let fp_junc = FileFingerprint::from_path(&junc_file).expect("stat junc");
+        let ast_cache = WorkspaceEngine::global().ast_cache();
+        ast_cache.put_outline_canonical(
+            &canon_junc_file,
+            fp_junc,
+            Arc::from("pub fn junc_v1() {}\n"),
+            Arc::new(vec![]),
+        );
+        assert!(
+            ast_cache
+                .get_outline_canonical(&canon_junc_file, fp_junc)
+                .is_some()
+        );
+
+        let r_junc = send_frame(json!({
+            "v": IPC_PROTOCOL_VERSION,
+            "op": INVALIDATE_PATHS_OP,
+            "token": handle.token(),
+            "cwd": ws,
+            "paths": ["junc_sub/mod.rs"],
+        }))
+        .await;
+        assert_eq!(r_junc["ok"], json!(true), "junction reply: {r_junc}");
+        assert!(
+            ast_cache
+                .get_outline_canonical(&canon_junc_file, fp_junc)
+                .is_none(),
+            "AST cache for file under junction subdir must be invalidated"
+        );
+
+        // 2. Outside-cwd and junction-parent escape paths remain strictly rejected.
+        for bad in ["../outside/secret.txt", "junc_sub/../outside/secret.txt"] {
+            let r_bad = send_frame(json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "op": INVALIDATE_PATHS_OP,
+                "token": handle.token(),
+                "cwd": ws,
+                "paths": [bad],
+            }))
+            .await;
+            assert_eq!(r_bad["ok"], json!(false), "expected reject for {bad}");
+            assert_eq!(r_bad["error"], json!("Path outside cwd"), "{r_bad}");
+        }
+
+        // 3. >30 paths in a single frame must invalidate the tail instead of rejecting/dropping.
+        let tail_path = canonicalize_best_effort(&many_files[44]);
+        let fp_tail = FileFingerprint::from_path(&tail_path).expect("stat tail");
+        ast_cache.put_outline_canonical(
+            &tail_path,
+            fp_tail,
+            Arc::from("pub fn b_44() {}\n"),
+            Arc::new(vec![]),
+        );
+        let rels: Vec<String> = (0..45).map(|i| format!("batch_{i:02}.rs")).collect();
+        let r_many = send_frame(json!({
+            "v": IPC_PROTOCOL_VERSION,
+            "op": INVALIDATE_PATHS_OP,
+            "token": handle.token(),
+            "cwd": ws,
+            "paths": rels,
+        }))
+        .await;
+        assert_eq!(r_many["ok"], json!(true), "45-path reply: {r_many}");
+        assert!(
+            ast_cache
+                .get_outline_canonical(&tail_path, fp_tail)
+                .is_none(),
+            "tail path #44 (>30) must be invalidated"
+        );
+
+        handle.shutdown().await;
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&junc_dir);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&junc_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }

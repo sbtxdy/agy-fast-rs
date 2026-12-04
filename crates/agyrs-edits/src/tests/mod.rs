@@ -51,6 +51,18 @@ impl Drop for TestDir {
 pub(super) fn default_cfg() -> EditsRuntimeConfig {
     EditsRuntimeConfig::default()
 }
+pub(crate) fn require_symlink_or_skip(name: &str, err: &std::io::Error) -> bool {
+    let require = std::env::var_os("CI").is_some()
+        || std::env::var_os("AGYRS_REQUIRE_SYMLINKS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let is_win_priv_err = cfg!(windows)
+        && (err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314));
+    assert!(
+        !require && is_win_priv_err,
+        "{name}: symlink creation failed: {err}"
+    );
+    eprintln!("[SKIP] {name}: {err}");
+    false
+}
 
 pub(super) struct MockSyntaxAstAnalyzer;
 

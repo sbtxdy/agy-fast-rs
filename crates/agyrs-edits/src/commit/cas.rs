@@ -383,7 +383,7 @@ fn check_target_boundary_under_lock(
         // /var -> /private/var or Windows 8.3 short paths). Both the entry and its resolved
         // parent/leaf must still stay inside the same root captured at authorization time.
         let allowed = roots.iter().any(|(norm, canon)| {
-            (is_path_within_dir(target, norm) || is_path_within_dir(target, canon))
+            crate::commit::fs_ops::is_within_boundary_root(target, norm, canon, true)
                 && is_path_within_dir(&link_path, canon)
                 && parent_real
                     .as_deref()

@@ -691,7 +691,7 @@ pub(crate) fn shared_walk_key_for_glob(
         query.kind,
         &dummy_budget,
     );
-    if !opts.unignored_dirs.is_empty() {
+    if !opts.unignored_dirs.is_empty() || !opts.exclude_filters.is_empty() {
         return None;
     }
     Some(SharedWalkKey {
