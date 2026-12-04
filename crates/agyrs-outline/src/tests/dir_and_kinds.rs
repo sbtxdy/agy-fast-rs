@@ -955,3 +955,54 @@ fn kinds_filter_keeps_method_independent_and_lists_available_kinds_on_zero_match
         );
     }
 }
+
+#[test]
+fn directory_implicit_exported_only_always_emits_footer_hint_when_private_omitted() {
+    let ws = TempWorkspace::new("dir_implicit_exported_hint");
+    ws.write("src/a.rs", "pub fn public_a() {}\nfn secret_a() {}\n");
+    ws.write("src/b.rs", "pub struct PublicB;\n");
+    let cfg = OutlineRuntimeConfig::default();
+
+    // Even when every file in the directory has exported symbols (0 whole files omitted),
+    // omitted private symbols must still emit a clear footer hint about `exportedOnly: false`.
+    let out = block_on(run_quick_outline(json!({ "paths": ["src"] }), &ws.dir, cfg));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("public_a") && out.text.contains("PublicB"));
+    assert!(!out.text.contains("secret_a"), "{}", out.text);
+    assert!(
+        out.text.contains("exportedOnly: false") && out.text.contains("private"),
+        "expected footer hint about exportedOnly: false and private symbols:\n{}",
+        out.text
+    );
+
+    // Passing exportedOnly: false shows private symbols and removes the omission hint.
+    let all_out = block_on(run_quick_outline(
+        json!({ "paths": ["src"], "exportedOnly": false }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!all_out.is_error, "{}", all_out.text);
+    assert!(all_out.text.contains("secret_a"), "{}", all_out.text);
+    assert!(
+        !all_out.text.contains("exportedOnly: false"),
+        "unexpected omission hint when exportedOnly: false:\n{}",
+        all_out.text
+    );
+
+    // Filtered directory query where another file's private symbol matches the filter.
+    ws.write("filtered/pub_match.rs", "pub fn run_task() {}\n");
+    ws.write("filtered/priv_match.rs", "fn run_internal() {}\n");
+    let filt_out = block_on(run_quick_outline(
+        json!({ "paths": ["filtered"], "filter": "run" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!filt_out.is_error, "{}", filt_out.text);
+    assert!(filt_out.text.contains("run_task"), "{}", filt_out.text);
+    assert!(!filt_out.text.contains("run_internal"), "{}", filt_out.text);
+    assert!(
+        filt_out.text.contains("exportedOnly: false") && filt_out.text.contains("private"),
+        "expected footer hint on filtered implicit exportedOnly omission:\n{}",
+        filt_out.text
+    );
+}

@@ -16,6 +16,7 @@ use crate::jobs::{
     ReadJobRequest, ResourceLogHandle, ResourceLogReadResult, StopJobRequest, StopJobsRequest,
     StreamSelection, list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs,
 };
+use crate::output::BuildOutputCompactor;
 use crate::output::RawByteTap;
 use crate::session::admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceProvider,
@@ -26,7 +27,6 @@ use crate::session::foreground::{ForegroundRunOpts, TrackedHandles};
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoSemaphore;
-use crate::session::verify_compact::BuildOutputCompactor;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
     EXIT_DRAIN_MS, INLINE_VERIFY_CONCURRENCY, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES,
@@ -282,6 +282,7 @@ impl ExecutionService {
             cancel,
             heartbeat,
             compact_screen_budget,
+            self.output_compactor.as_deref(),
         )
         .await
     }

@@ -114,7 +114,7 @@ async fn probe_companion_dirs(
     cancel: &CancellationToken,
 ) -> Result<(Vec<PathBuf>, bool, bool), DetectError> {
     let Some(root) = msys_root_from_bash(bash_path) else {
-        // Non-MSYS2 layouts (e.g. explicit Niubash/rubash or Cygwin `bin/bash.exe`):
+        // Non-MSYS2 layouts (e.g. flat `bin/bash.exe` or Cygwin layouts):
         // include the executable's own directory (and sibling `usr/bin` when under `bin`).
         let Some(parent) = bash_path.parent() else {
             return Ok((Vec::new(), false, false));

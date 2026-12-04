@@ -19,9 +19,10 @@ use crate::scan::git::run_git_query;
 use crate::scan::glob::run_glob_query;
 use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
-    IndexedTextSearchParams, eligible_repo_sub_prefix_fast, try_run_indexed_glob,
-    try_run_indexed_text_or_regex,
+    IndexedTextSearchParams, effective_repo_seed, eligible_repo_sub_prefix_fast,
+    try_run_indexed_glob, try_run_indexed_text_or_regex,
 };
+use crate::scan::walk::explicit_path_penetrates_ignored;
 use agyrs_core::args::{
     HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
     parse_clamped_usize, parse_strict_optional_usize, with_validation_example,
@@ -164,15 +165,19 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
     } = p;
     match query.query_type {
         SearchQueryType::Git => {
-            let git_cwd = if target_meta.is_file() {
-                search_root
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| base_cwd.clone())
-            } else {
-                search_root
-            };
-            match run_git_query(&query, &git_cwd, &budget).await {
+            if !target_meta.is_dir() {
+                let target_display = query
+                    .path
+                    .as_deref()
+                    .unwrap_or_else(|| search_root.to_str().unwrap_or("<file>"));
+                return ExecutedQuerySection::err(
+                    header,
+                    &format!(
+                        "type: \"git\" requires 'path' to be a directory (got file '{target_display}'); pass a directory or omit 'path', and put '-- <file>' inside 'pattern' (e.g. \"log -n 5 -- {target_display}\")"
+                    ),
+                );
+            }
+            match run_git_query(&query, &search_root, &budget).await {
                 Ok(out) => ExecutedQuerySection::ok(header, &out),
                 Err(msg) => ExecutedQuerySection::err(header, &msg),
             }
@@ -263,9 +268,14 @@ fn execute_indexed_batch(
             }
             continue;
         }
-        let root_key = engine.resolve_tracked_root(search_root);
+        if search_root != base_cwd && explicit_path_penetrates_ignored(search_root, base_cwd) {
+            search_root_map.insert(search_root.clone(), None);
+            continue;
+        }
+        let repo_seed = effective_repo_seed(search_root, base_cwd);
+        let root_key = engine.resolve_tracked_root(repo_seed);
         let existing_no_symlinks = engine
-            .get_tracked_repo(search_root)
+            .get_tracked_repo(repo_seed)
             .is_some_and(|r| !r.read_state().has_symlinks);
         let Some(sub_prefix) =
             eligible_repo_sub_prefix_fast(&root_key, search_root, existing_no_symlinks)
@@ -275,7 +285,7 @@ fn execute_indexed_batch(
         };
         let entry = repo_plan
             .entry(root_key)
-            .or_insert_with(|| (engine.get_or_create_repo(search_root), false));
+            .or_insert_with(|| (engine.get_or_create_repo(repo_seed), false));
         entry.1 |= needs_content;
         search_root_map.insert(
             search_root.clone(),

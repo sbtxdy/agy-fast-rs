@@ -52,7 +52,7 @@ pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
 pub const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
 pub const JSONRPC_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
-/// Hard upper bound for a single incoming NDJSON JSON-RPC frame (16 MiB, aligned with CLI stdin).
+/// Hard upper bound for a single incoming JSON-RPC frame (NDJSON line or `Content-Length` payload; 16 MiB, aligned with CLI stdin).
 const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Hashable key for JSON-RPC 2.0 request IDs distinguishing strings from integers.
@@ -290,7 +290,7 @@ impl PeerHandle {
         self.shutdown.clone()
     }
 
-    /// Enqueue a raw JSON-RPC message object for single-line NDJSON transmission.
+    /// Enqueue a raw JSON-RPC message object using dual framing (`Content-Length` or NDJSON).
     pub(super) fn enqueue_value(&self, val: &Value) -> bool {
         match serde_json::to_string(val) {
             Ok(line) => self.enqueue_raw_frame(line),
@@ -298,7 +298,7 @@ impl PeerHandle {
         }
     }
 
-    /// Enqueue an already-serialized single-line JSON-RPC frame (appending `'\n'` if absent).
+    /// Enqueue an already-serialized JSON-RPC payload using the peer's active framing (`Content-Length` or NDJSON).
     pub(super) fn enqueue_raw_frame(&self, line: String) -> bool {
         let format = self.format.unwrap_or_else(|| {
             if self.session_header_framing.load(Ordering::Relaxed) {
@@ -446,7 +446,7 @@ pub fn create_peer() -> (PeerHandle, PeerDriver) {
 }
 
 impl PeerDriver {
-    /// Run the bidirectional NDJSON JSON-RPC 2.0 loop until EOF, transport error, or shutdown.
+    /// Run the bidirectional dual-framing (`Content-Length` + NDJSON) JSON-RPC 2.0 loop until EOF, transport error, or shutdown.
     pub async fn run<R, W, H>(self, mut reader: R, writer: W, handler: Arc<H>) -> io::Result<()>
     where
         R: AsyncBufRead + Unpin + Send + 'static,

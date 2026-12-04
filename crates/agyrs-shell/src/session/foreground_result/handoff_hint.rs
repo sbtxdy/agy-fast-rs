@@ -17,6 +17,7 @@ pub(super) struct HandoffHintArgs<'a> {
     pub kill_failed: bool,
     pub reachable_exits: ReachableExits,
     pub silence_diag: Option<SilenceDiagnosis>,
+    pub verify_compact: bool,
 }
 
 pub(super) fn build_handoff_hint(args: HandoffHintArgs<'_>) -> String {
@@ -72,12 +73,22 @@ pub(super) fn build_handoff_hint(args: HandoffHintArgs<'_>) -> String {
                 (false, true) => " Stop with job_kill.".to_string(),
                 (false, false) => format!(" Track via job_id {}.", args.job_id),
             };
+            let verify_clause = if args.verify_compact {
+                " Final output will use verify_compact."
+            } else {
+                ""
+            };
             format!(
-                "{trigger}; the command is still running in the background.{wait_clause}{lifetime}{tail_clause}"
+                "{trigger}; the command is still running in the background.{wait_clause}{lifetime}{tail_clause}{verify_clause}"
             )
         } else if exits.log_read {
+            let verify_clause = if args.verify_compact {
+                " (verify_compact applies)"
+            } else {
+                ""
+            };
             format!(
-                "{trigger}, and the command has since finished. Read the final result with {read_call}."
+                "{trigger}, and the command has since finished. Read the final result with {read_call}{verify_clause}."
             )
         } else {
             format!(

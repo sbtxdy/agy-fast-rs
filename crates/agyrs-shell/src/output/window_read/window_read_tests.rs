@@ -370,3 +370,64 @@ fn preview_and_window_collapse_progress_bars_and_guard_binary_streams_while_pres
     );
     assert!(sel.selection_truncated);
 }
+
+#[test]
+fn auto_window_preserves_gb18030_0xb0_to_0xbf_lead_bytes_and_skips_utf8_cont() {
+    // 1. >64 KiB single GB18030 line whose lead bytes (0xB0..=0xB2) satisfy `(b & 0xC0) == 0x80`:
+    //    lookback stops unanchored (`!anchored && probe_start > 0`), and Auto must NOT skip `0xB0..=0xBF`.
+    let ch_gb = OutputChannel::new(StreamEncoding::Auto, true);
+    let unit = "啊不部步本";
+    let text_gb = unit.repeat(7_000);
+    let (encoded_gb, _, _) = GB18030.encode(&text_gb);
+    assert!(encoded_gb.len() > OUTPUT_CAP_BYTES);
+    ch_gb.push(&encoded_gb);
+    ch_gb.finish();
+
+    let page_gb = read_window_with_fallback(&ch_gb, Some(69_000), 10, false, true, GB18030);
+    assert_eq!(page_gb.offset, 69_000);
+    assert_eq!(page_gb.text, unit);
+    assert!(!page_gb.text.contains('\u{FFFD}'));
+
+    let mid_gb = read_window_with_fallback(&ch_gb, Some(69_001), 10, false, true, GB18030);
+    assert_eq!(mid_gb.offset, 69_000);
+    assert_eq!(mid_gb.text, unit);
+
+    // 1b. >128 KiB unanchored GB18030 line (`probe_start > 0 && !anchored` starting on `0xB0`)
+    //     must still preserve `0xB0..=0xBF` lead bytes instead of skipping them as UTF-8 continuations.
+    let ch_gb_far = OutputChannel::new(StreamEncoding::Auto, true);
+    let text_gb_far = unit.repeat(14_000);
+    let (encoded_gb_far, _, _) = GB18030.encode(&text_gb_far);
+    ch_gb_far.push(&encoded_gb_far);
+    ch_gb_far.finish();
+
+    let far_gb = read_window_with_fallback(&ch_gb_far, Some(135_000), 10, false, true, GB18030);
+    assert_eq!(far_gb.offset, 135_000);
+    assert_eq!(far_gb.text, unit);
+    assert!(!far_gb.text.contains('\u{FFFD}'));
+
+    // 2. GB18030 0xB0..=0xBF bytes immediately followed by ASCII must not be eaten either.
+    let ch_gb_ascii = OutputChannel::new(StreamEncoding::Auto, true);
+    let mixed_gb = format!("{}啊123", "啊不".repeat(16_400));
+    let (encoded_mixed, _, _) = GB18030.encode(&mixed_gb);
+    let suffix_off = (encoded_mixed.len() - 5) as u64;
+    ch_gb_ascii.push(&encoded_mixed);
+    ch_gb_ascii.finish();
+
+    let page_mixed =
+        read_window_with_fallback(&ch_gb_ascii, Some(suffix_off), 16, false, true, GB18030);
+    assert_eq!(page_mixed.offset, suffix_off);
+    assert_eq!(page_mixed.text, "啊123");
+
+    // 3. Genuine unanchored (>64 KiB) mid-codepoint UTF-8 offset still aligns cleanly.
+    let ch_u8 = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_u8.push("中".repeat(25_000).as_bytes());
+    ch_u8.finish();
+
+    let mid_u8 = read_window_with_fallback(&ch_u8, Some(74_995), 6, false, true, GB18030);
+    assert_eq!(mid_u8.offset, 74_994);
+    assert_eq!(mid_u8.text, "中中");
+
+    let tail_u8 = read_window_with_fallback(&ch_u8, Some(74_995), 6, true, true, GB18030);
+    assert_eq!(tail_u8.offset, 74_997);
+    assert_eq!(tail_u8.text, "中");
+}

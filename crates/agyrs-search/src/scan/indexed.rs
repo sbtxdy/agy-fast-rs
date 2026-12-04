@@ -3,7 +3,7 @@
 //! Strictly conservative: any query using options outside the default workspace snapshot
 //! (`includeIgnored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
 //! repos, or repos exceeding the 256 MiB engine cap) returns `None` and transparently falls
-//! back to the Phase 2 parallel disk scanner with zero behavioral change.
+//! back to the parallel disk scanner with zero behavioral change.
 
 use super::discover::{TargetFile, map_walked_display_path, matches_text_file};
 use super::engine::{
@@ -20,15 +20,14 @@ use super::matcher::{FileTypeMatcher, compile_matcher};
 use super::walk::{WalkResult, explicit_path_penetrates_ignored};
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches, AstPostprocessStats};
 use crate::parse::types::{
-    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, EnclosingRole, GlobKind, OutputMode, QueryBudget,
-    SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult, abs_posix_display,
-    relative_prefix,
+    GlobKind, QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
+    abs_posix_display, relative_prefix,
 };
 use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, normalize_lexical, rel_posix_under,
-    strip_windows_verbatim,
+    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
+    rel_posix_under, strip_windows_verbatim,
 };
 use agyrs_core::workspace::{
     FileFingerprint, IndexedDecodeKind, RepoHandle, RepoState, TrigramQueryResult, WorkspaceEngine,
@@ -131,6 +130,24 @@ fn can_use_pre_resolved_index(
     true
 }
 
+/// For non-Git workspaces when `search_root` is a strict subdirectory inside `base_cwd`,
+/// roots `WorkspaceEngine` at `base_cwd` so root-level ignore files (`.ignore`, `.gitignore`,
+/// `.antigravityignore`) are loaded consistently with `walk.rs`.
+pub(crate) fn effective_repo_seed<'a>(search_root: &'a Path, base_cwd: &'a Path) -> &'a Path {
+    if search_root != base_cwd
+        && find_git_root(search_root).is_none()
+        && let Some(rel) = rel_posix_under(
+            &canonicalize_best_effort(base_cwd),
+            &canonicalize_best_effort(search_root),
+        )
+        && !rel.is_empty()
+    {
+        base_cwd
+    } else {
+        search_root
+    }
+}
+
 fn resolve_indexed_repo(
     query: &SearchQuery,
     search_root: &Path,
@@ -150,15 +167,16 @@ fn resolve_indexed_repo(
         }
         return Some((Arc::clone(repo), sub.to_string()));
     }
+    let repo_seed = effective_repo_seed(search_root, base_cwd);
     let tracked_root = match pre_synced_repo {
         Some(r) => r.root().to_path_buf(),
-        None => engine.resolve_tracked_root(search_root),
+        None => engine.resolve_tracked_root(repo_seed),
     };
     let sub_prefix = can_use_repo_index(query, search_root, base_cwd, &tracked_root, filters)?;
     let repo = match pre_synced_repo {
         Some(r) => Arc::clone(r),
         None => {
-            let r = engine.get_or_create_repo(search_root);
+            let r = engine.get_or_create_repo(repo_seed);
             r.sync_if_needed(want_content);
             r
         }
@@ -593,41 +611,19 @@ pub(crate) fn try_run_indexed_text_or_regex(
     drop(state);
 
     let has_ast_filters = query.has_ast_filters();
-    let summary_like = query.output_mode.is_summary_like();
-    let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
-    let collect_lines = !summary_like || has_ast_filters || needs_count_enclosing;
-    let post_per_file_cap = if summary_like {
-        usize::MAX
-    } else {
-        DIR_PER_FILE_CAP
-    };
-    let scan_per_file_cap = if has_ast_filters {
-        usize::MAX
-    } else {
-        post_per_file_cap
-    };
-    let raw_multiline_limit = if summary_like || has_ast_filters {
-        usize::MAX
-    } else {
-        query.max_results.saturating_add(1)
-    };
-    let run_enclosing = query.enclosing || query.enclosing_role != EnclosingRole::All;
     let ast_filter = has_ast_filters.then(|| AstBatchFilter::new(query, ast_analyzer, ast_caches));
-
-    let ctx = ScanContext {
+    let (ctx, post_per_file_cap) = ScanContext::for_query(
         query,
-        compiled: &compiled,
-        max_file_bytes: DIR_SEARCH_MAX_FILE_BYTES,
-        per_file_cap: scan_per_file_cap,
-        raw_multiline_limit,
-        collect_lines,
-        keep_summary_lines: needs_count_enclosing,
-        probe_files_only: false,
+        &compiled,
+        false,
         ast_analyzer,
         ast_caches,
-        ast_filter: ast_filter.as_ref(),
+        ast_filter.as_ref(),
         budget,
-    };
+    );
+    let run_enclosing = ast_filter
+        .as_ref()
+        .is_some_and(AstBatchFilter::run_enclosing);
 
     let rel_prefix_ref = rel_prefix.as_deref();
     let scan_one = |cand: &CandidateTarget, scan_ctx: &ScanContext<'_>| -> FileScanOutcome {
@@ -701,10 +697,6 @@ pub(crate) fn try_run_indexed_text_or_regex(
     );
     acc.next_unscanned_offset = total_targets;
 
-    // When AST filters are active, align chunk boundaries with the full-repo `SCAN_BATCH_SIZE`
-    // bucket (`repo_idx / 64`) so `maxResults` truncation & omitted-file counts match `engine.rs`
-    // byte-for-byte without parsing hundreds of extra files past the match cap.
-    let bucketed_ast = has_ast_filters && query.sort_by != SortBy::Mtime;
     let mut cursor = 0usize;
     let mut lazy_batch_buf: Vec<CandidateTarget> = Vec::new();
     while cursor < total_targets {
@@ -718,14 +710,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
             acc.truncated = true;
             break;
         }
-        let end = if bucketed_ast {
-            let bucket = filtered_indices[cursor] / SCAN_BATCH_SIZE;
-            let mut e = cursor + 1;
-            while e < total_targets && filtered_indices[e] / SCAN_BATCH_SIZE == bucket {
-                e += 1;
-            }
-            e
-        } else if total_targets >= 16 {
+        let end = if total_targets >= 16 || has_ast_filters {
             (cursor + SCAN_BATCH_SIZE).min(total_targets)
         } else {
             total_targets
@@ -753,7 +738,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
             drop(state_guard);
             &lazy_batch_buf
         };
-        let use_par = if bucketed_ast {
+        let use_par = if has_ast_filters {
             chunk.len() >= 4
         } else {
             total_targets >= 16

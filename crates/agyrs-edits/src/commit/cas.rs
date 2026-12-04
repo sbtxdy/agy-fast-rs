@@ -414,6 +414,13 @@ fn check_target_boundary_under_lock(
     None
 }
 
+fn plan_boundary_check_flags(plan: &PlannedWrite) -> (bool, bool) {
+    let operates_on_link = plan.kind != PlanKind::Write || plan.replace_symlink_entry;
+    let check_real =
+        !plan.replace_symlink_entry && (plan.kind == PlanKind::Write || plan.hunk_count > 0);
+    (operates_on_link, check_real)
+}
+
 fn check_single_plan_boundary_under_lock(
     plan: &PlannedWrite,
     policy: &LockBoundaryPolicy<'_>,
@@ -422,9 +429,7 @@ fn check_single_plan_boundary_under_lock(
     if plan.is_no_op {
         return None;
     }
-    let operates_on_link = plan.kind != PlanKind::Write || plan.replace_symlink_entry;
-    let check_real =
-        (plan.kind == PlanKind::Write && !plan.replace_symlink_entry) || plan.hunk_count > 0;
+    let (operates_on_link, check_real) = plan_boundary_check_flags(plan);
     if let Some(err) = check_target_boundary_under_lock(
         &plan.write_target_path,
         &plan.rel_path,
@@ -538,4 +543,53 @@ pub(crate) fn verify_plans_boundaries_under_lock(
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_boundary_check_flags;
+    use crate::types::{PlanKind, PlannedWrite};
+    use std::path::PathBuf;
+
+    #[test]
+    fn boundary_check_flags_do_not_check_real_target_when_replacing_symlink_entry() {
+        let mut create_overwrite = PlannedWrite::new(
+            PlanKind::Write,
+            PathBuf::from("link.txt"),
+            "link.txt".to_string(),
+        );
+        create_overwrite.hunk_count = 1;
+        create_overwrite.replace_symlink_entry = true;
+        assert_eq!(plan_boundary_check_flags(&create_overwrite), (true, false));
+
+        let mut hunk_edit = PlannedWrite::new(
+            PlanKind::Write,
+            PathBuf::from("link.txt"),
+            "link.txt".to_string(),
+        );
+        hunk_edit.hunk_count = 1;
+        assert_eq!(plan_boundary_check_flags(&hunk_edit), (false, true));
+
+        let delete_link = PlannedWrite::new(
+            PlanKind::Delete,
+            PathBuf::from("link.txt"),
+            "link.txt".to_string(),
+        );
+        assert_eq!(plan_boundary_check_flags(&delete_link), (true, false));
+
+        let rename_only = PlannedWrite::new(
+            PlanKind::Rename,
+            PathBuf::from("link.txt"),
+            "link.txt".to_string(),
+        );
+        assert_eq!(plan_boundary_check_flags(&rename_only), (true, false));
+
+        let mut rename_with_hunks = PlannedWrite::new(
+            PlanKind::Rename,
+            PathBuf::from("link.txt"),
+            "link.txt".to_string(),
+        );
+        rename_with_hunks.hunk_count = 1;
+        assert_eq!(plan_boundary_check_flags(&rename_with_hunks), (true, true));
+    }
 }

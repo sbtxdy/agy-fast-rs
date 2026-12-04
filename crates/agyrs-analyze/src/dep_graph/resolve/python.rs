@@ -1,7 +1,26 @@
 //! Python relative and top-level package import resolution.
 
 use super::{ImportResolver, ResolvedImport, clean_specifier};
+use crate::workspace_io::is_posix_path_in_dir;
 use agyrs_core::paths::{join_posix, parent_posix};
+use std::collections::HashSet;
+
+pub(super) fn discover_python_roots(known_files: &HashSet<String>) -> Vec<String> {
+    let mut roots: Vec<String> = known_files
+        .iter()
+        .filter_map(|rel| {
+            let file_name = rel.rsplit('/').next().unwrap_or(rel);
+            if matches!(file_name, "pyproject.toml" | "setup.py" | "setup.cfg") {
+                Some(parent_posix(rel).to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    roots.dedup();
+    roots
+}
 
 fn local_excluding_self(hit: String, source_rel: &str) -> ResolvedImport {
     if hit == source_rel {
@@ -71,13 +90,44 @@ impl ImportResolver {
         if segs.is_empty() {
             return ResolvedImport::External(cleaned);
         }
+
+        let probe_pkg_root = |pkg_root: &str| -> Option<String> {
+            let src_dir = join_posix(pkg_root, "src");
+            self.probe_python_module(&src_dir, &segs)
+                .or_else(|| self.probe_python_module(pkg_root, &segs))
+        };
+
+        // 1. Enclosing discovered Python subpackage roots (longest matching prefix first).
+        for pkg_root in self
+            .python_roots
+            .iter()
+            .filter(|r| !r.is_empty() && is_posix_path_in_dir(source_rel, r))
+        {
+            if let Some(hit) = probe_pkg_root(pkg_root) {
+                return local_excluding_self(hit, source_rel);
+            }
+        }
+
+        // 2. Repository root (`""` and `"src"`).
         if let Some(hit) = self
             .probe_python_module("", &segs)
             .or_else(|| self.probe_python_module("src", &segs))
         {
             return local_excluding_self(hit, source_rel);
         }
-        // Normalize non-relative external Python imports (`typing.Optional`, `collections.defaultdict`)
+
+        // 3. Remaining discovered subpackage roots for cross-subpackage monorepo imports.
+        for pkg_root in self
+            .python_roots
+            .iter()
+            .filter(|r| !r.is_empty() && !is_posix_path_in_dir(source_rel, r))
+        {
+            if let Some(hit) = probe_pkg_root(pkg_root) {
+                return local_excluding_self(hit, source_rel);
+            }
+        }
+
+        // 4. Normalize non-relative external Python imports (`typing.Optional`, `collections.defaultdict`)
         // to their top-level external package name so symbol-qualified specifiers stay clean.
         ResolvedImport::External(segs[0].to_string())
     }

@@ -105,10 +105,36 @@ impl ProcessHandle {
         self.kill_fail_rx.clone()
     }
 
-    fn record_kill_failure(&self) {
+    /// Synchronously prepare a stop attempt before spawning [`Self::stop`], clearing any prior
+    /// `kill_failed` flag so callers waiting on this attempt cannot observe a stale failure.
+    pub fn prepare_stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.lifecycle != LifecycleState::Settled {
+            st.kill_queued += 1;
+            st.kill_pending = true;
+            st.kill_failed = false;
+            st.lifecycle = LifecycleState::Killing;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn simulate_kill_failure_for_test(&self) {
         let attempt = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.lifecycle == LifecycleState::Settled {
+                return;
+            }
+            st.kill_attempt += 1;
+            st.kill_queued = st.kill_queued.max(st.kill_attempt);
+            st.kill_attempt
+        };
+        self.record_kill_failure(attempt);
+    }
+
+    fn record_kill_failure(&self, my_attempt: u64) {
+        let attempt = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.lifecycle == LifecycleState::Settled || st.kill_queued > my_attempt {
                 return;
             }
             st.kill_pending = false;
@@ -129,19 +155,22 @@ impl ProcessHandle {
         let _serial = self.stop_mutex.lock().await;
 
         let clamped_grace = grace_ms.min(MAX_GRACEFUL_MS);
-        let (was_direct_exited, was_settled, prior_killed_by, prior_method) = {
+        let (was_direct_exited, was_settled, prior_killed_by, prior_method, my_attempt) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let exited = st.direct_exited;
             let settled = st.lifecycle == LifecycleState::Settled;
             let prior_killed = st.killed_by;
             let prior_method = st.stop_method;
+            let mut attempt = st.kill_attempt;
             if !settled {
                 st.kill_attempt += 1;
+                st.kill_queued = st.kill_queued.max(st.kill_attempt);
                 st.kill_pending = true;
                 st.kill_failed = false;
                 st.lifecycle = LifecycleState::Killing;
+                attempt = st.kill_attempt;
             }
-            (exited, settled, prior_killed, prior_method)
+            (exited, settled, prior_killed, prior_method, attempt)
         };
 
         // If already stopped cleanly and no unmanaged/residual tree check is needed, return quickly.
@@ -201,6 +230,7 @@ impl ProcessHandle {
                                 in_flight_guard,
                                 "Could not verify that the WSL systemd user scope stopped completely."
                                     .to_string(),
+                                my_attempt,
                             );
                         }
                     }
@@ -278,13 +308,15 @@ impl ProcessHandle {
             RawTreeStop::AlreadyEmpty => {
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.kill_pending = false;
-                    if st.lifecycle == LifecycleState::Killing {
-                        st.lifecycle = if st.direct_exited {
-                            LifecycleState::Draining
-                        } else {
-                            LifecycleState::Running
-                        };
+                    if st.kill_queued <= my_attempt {
+                        st.kill_pending = false;
+                        if st.lifecycle == LifecycleState::Killing {
+                            st.lifecycle = if st.direct_exited {
+                                LifecycleState::Draining
+                            } else {
+                                LifecycleState::Running
+                            };
+                        }
                     }
                 }
                 drop(in_flight_guard);
@@ -307,7 +339,7 @@ impl ProcessHandle {
                         hint: None,
                     }
                 } else {
-                    self.record_kill_failure();
+                    self.record_kill_failure(my_attempt);
                     StopResult {
                         stopped: false,
                         already_exited: false,
@@ -322,7 +354,7 @@ impl ProcessHandle {
             }
             RawTreeStop::Failed(reason_msg) => {
                 drop(in_flight_guard);
-                self.record_kill_failure();
+                self.record_kill_failure(my_attempt);
                 StopResult {
                     stopped: false,
                     already_exited: self.is_exited(),
@@ -338,9 +370,10 @@ impl ProcessHandle {
         &self,
         in_flight_guard: StopInFlightGuard<'_>,
         reason_msg: String,
+        my_attempt: u64,
     ) -> StopResult {
         drop(in_flight_guard);
-        self.record_kill_failure();
+        self.record_kill_failure(my_attempt);
         StopResult {
             stopped: false,
             already_exited: self.is_exited(),

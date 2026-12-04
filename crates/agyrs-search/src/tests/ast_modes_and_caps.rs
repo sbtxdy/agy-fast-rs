@@ -437,3 +437,95 @@ async fn count_mode_with_enclosing_renders_per_symbol_breakdown() {
         "q4 without enclosing should omit symbols:\n{q4}"
     );
 }
+
+#[tokio::test]
+async fn multiline_ast_enclosing_and_role_count_summary_preserve_true_match_count() {
+    let ws = TempWorkspace::new("multiline-ast-count");
+    ws.write_file(
+        "lib.rs",
+        concat!(
+            "fn target() {\n",
+            "    target(); target();\n",
+            "    fn_start(\n",
+            "        arg_val\n",
+            "    );\n",
+            "    let a = \"target\"; let b = target();\n",
+            "    let c = target(); let d = \"target\";\n",
+            "}\n",
+        ),
+    );
+
+    let analyzer = Arc::new(MockAstAnalyzer::new());
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count" },
+                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count", "enclosing": true },
+                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count", "enclosingRole": "ref" },
+                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "summary", "enclosingRole": "ref" },
+                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count", "excludeStrings": true },
+                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "outputMode": "count", "enclosing": true },
+                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "outputMode": "summary", "enclosingRole": "ref" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    let mut sections = Vec::with_capacity(7);
+    for idx in 1..=7 {
+        let start = out
+            .text
+            .find(&format!("## Query {idx} "))
+            .unwrap_or_else(|| panic!("missing Query {idx}:\n{}", out.text));
+        let end = out
+            .text
+            .find(&format!("## Query {} ", idx + 1))
+            .unwrap_or(out.text.len());
+        sections.push(&out.text[start..end]);
+    }
+
+    assert!(
+        sections[0].contains("lib.rs: 7 matches"),
+        "q1:\n{}",
+        sections[0]
+    );
+    assert!(
+        sections[1].contains("(1 def, 6 ref)")
+            && sections[1].contains("lib.rs: 7 matches [fn target (7, def)]"),
+        "q2:\n{}",
+        sections[1]
+    );
+    assert!(
+        sections[2].contains("(0 def, 6 ref; filtered 1 def)")
+            && sections[2].contains("lib.rs: 6 matches"),
+        "q3:\n{}",
+        sections[2]
+    );
+    assert!(
+        sections[3].contains("(0 def, 6 ref; filtered 1 def)")
+            && sections[3].contains("Total: 6 matches across 1 files"),
+        "q4:\n{}",
+        sections[3]
+    );
+    assert!(
+        sections[4].contains("(filtered 2 noise)") && sections[4].contains("lib.rs: 5 matches"),
+        "q5:\n{}",
+        sections[4]
+    );
+    assert!(
+        sections[5].contains("(0 def, 1 ref)")
+            && sections[5].contains("lib.rs: 1 matches [fn target (1)]"),
+        "q6:\n{}",
+        sections[5]
+    );
+    assert!(
+        sections[6].contains("(0 def, 1 ref)")
+            && sections[6].contains("Total: 1 matches across 1 files"),
+        "q7:\n{}",
+        sections[6]
+    );
+}

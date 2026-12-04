@@ -1,8 +1,9 @@
 //! `agyrs-shell doctor`, `wsl-doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
 
 use crate::diag::{
-    DoctorQuery, WhichShell, check_file_lock_path, check_program_name, compact_doctor_value,
-    diagnose_file_locks, diagnose_host, diagnose_port_listeners, diagnose_wsl,
+    DoctorQuery, DoctorReport, PortListenersDiagnosis, WhichShell, check_file_lock_path,
+    check_program_name, compact_doctor_value, diagnose_file_locks, diagnose_host,
+    diagnose_port_listeners, diagnose_wsl,
 };
 use crate::shared::limits::MAX_PORT;
 use crate::shared::settings::is_compact_default_enabled;
@@ -268,31 +269,7 @@ pub(crate) async fn run_doctor_core(
 
     let overall_ok = host.ok && port_diag.as_ref().is_none_or(|d| d.ok);
     let out = if args.json {
-        let mut val = serde_json::to_value(&host).unwrap_or_else(|_| json!({ "ok": false }));
-        if is_compact_default_enabled() {
-            val = compact_doctor_value(val);
-        }
-        if let Some(pd) = port_diag
-            && let Some(obj) = val.as_object_mut()
-        {
-            obj.insert("ok".to_string(), Value::Bool(overall_ok));
-            obj.insert(
-                "port_listeners".to_string(),
-                serde_json::to_value(&pd.port_listeners).unwrap_or(Value::Null),
-            );
-            if let Some(ex) = pd.excluded {
-                obj.insert(
-                    "excluded".to_string(),
-                    serde_json::to_value(ex).unwrap_or(Value::Null),
-                );
-            }
-            if let Some(ranges) = pd.excluded_ranges {
-                obj.insert(
-                    "excluded_ranges".to_string(),
-                    serde_json::to_value(ranges).unwrap_or(Value::Null),
-                );
-            }
-        }
+        let val = build_doctor_json(&host, port_diag, overall_ok, is_compact_default_enabled());
         serde_json::to_string(&val).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
     } else if let Some(pd) = port_diag {
         format!("{}\n{}", host.report, pd.report)
@@ -300,6 +277,53 @@ pub(crate) async fn run_doctor_core(
         host.report
     };
     Ok((out, if overall_ok { 0 } else { 1 }))
+}
+
+fn build_doctor_json(
+    host: &DoctorReport,
+    port_diag: Option<PortListenersDiagnosis>,
+    overall_ok: bool,
+    compact: bool,
+) -> Value {
+    let mut val = serde_json::to_value(host).unwrap_or_else(|_| json!({ "ok": false }));
+    if let Some(pd) = port_diag
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("ok".to_string(), Value::Bool(overall_ok));
+        if !obj.contains_key("error_code")
+            && let Some(code) = pd.error_code
+            && let Ok(code_val) = serde_json::to_value(code)
+        {
+            obj.insert("error_code".to_string(), code_val);
+        }
+        if let Some(pd_hint) = pd.hint {
+            let merged = match obj.get("hint").and_then(Value::as_str) {
+                Some(existing) if !existing.is_empty() => format!("{existing}; {pd_hint}"),
+                _ => pd_hint,
+            };
+            obj.insert("hint".to_string(), Value::String(merged));
+        }
+        obj.insert(
+            "port_listeners".to_string(),
+            serde_json::to_value(&pd.port_listeners).unwrap_or(Value::Null),
+        );
+        if let Some(ex) = pd.excluded {
+            obj.insert(
+                "excluded".to_string(),
+                serde_json::to_value(ex).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(ranges) = pd.excluded_ranges {
+            obj.insert(
+                "excluded_ranges".to_string(),
+                serde_json::to_value(ranges).unwrap_or(Value::Null),
+            );
+        }
+    }
+    if overall_ok && compact {
+        val = compact_doctor_value(val);
+    }
+    val
 }
 
 #[cfg(test)]
@@ -511,5 +535,93 @@ mod tests {
         );
 
         drop(listener);
+    }
+
+    #[test]
+    fn failing_port_doctor_json_preserves_error_code_hint_and_uncompacted_fields() {
+        use crate::diag::{PortListenersTable, ServerIdentity};
+        use crate::shared::error_code::ErrorCode;
+        use std::collections::BTreeMap;
+
+        let mut native_tools = BTreeMap::new();
+        native_tools.insert("git".to_string(), "git.exe".to_string());
+        let healthy_host = DoctorReport {
+            ok: true,
+            available_tools: Some(vec!["git".to_string()]),
+            native_tools: Some(native_tools),
+            ..DoctorReport::default()
+        };
+        let failing_port = PortListenersDiagnosis {
+            ok: false,
+            error_code: Some(ErrorCode::Cancelled),
+            hint: Some("ipv4 exclusion check failed: access denied".to_string()),
+            port: 8080,
+            excluded: Some(None),
+            excluded_ranges: None,
+            port_listeners: PortListenersTable {
+                port: 8080,
+                available: false,
+                listeners: Vec::new(),
+            },
+            server: ServerIdentity::default(),
+            report: "port failed".to_string(),
+        };
+
+        let failed_val = build_doctor_json(&healthy_host, Some(failing_port), false, true);
+        assert_eq!(failed_val["ok"], json!(false));
+        assert_eq!(failed_val["error_code"], json!("CANCELLED"));
+        assert_eq!(
+            failed_val["hint"],
+            json!("ipv4 exclusion check failed: access denied")
+        );
+        assert!(
+            failed_val.get("native_tools").is_some(),
+            "failing doctor --port JSON must not be compacted: {failed_val}"
+        );
+
+        let host_also_failed = DoctorReport {
+            ok: false,
+            error_code: Some(ErrorCode::InvalidCwd),
+            hint: Some("bad cwd".to_string()),
+            ..healthy_host.clone()
+        };
+        let port_hint_only = PortListenersDiagnosis {
+            ok: false,
+            error_code: Some(ErrorCode::Cancelled),
+            hint: Some("port failed".to_string()),
+            port: 8080,
+            excluded: None,
+            excluded_ranges: None,
+            port_listeners: PortListenersTable {
+                port: 8080,
+                available: false,
+                listeners: Vec::new(),
+            },
+            server: ServerIdentity::default(),
+            report: "port failed".to_string(),
+        };
+        let both_val = build_doctor_json(&host_also_failed, Some(port_hint_only), false, true);
+        assert_eq!(both_val["error_code"], json!("INVALID_CWD"));
+        assert_eq!(both_val["hint"], json!("bad cwd; port failed"));
+
+        let healthy_port = PortListenersDiagnosis {
+            ok: true,
+            error_code: None,
+            hint: None,
+            port: 8080,
+            excluded: Some(Some(false)),
+            excluded_ranges: None,
+            port_listeners: PortListenersTable {
+                port: 8080,
+                available: true,
+                listeners: Vec::new(),
+            },
+            server: ServerIdentity::default(),
+            report: "ok".to_string(),
+        };
+        let ok_val = build_doctor_json(&healthy_host, Some(healthy_port), true, true);
+        assert_eq!(ok_val["ok"], json!(true));
+        assert!(ok_val.get("native_tools").is_none());
+        assert_eq!(ok_val["port_listeners"]["port"], json!(8080));
     }
 }

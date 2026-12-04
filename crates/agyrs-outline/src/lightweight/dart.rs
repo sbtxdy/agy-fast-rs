@@ -5,10 +5,12 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 use super::code::{
-    BraceLexState, find_brace_end, get_symbol_mut, indent_width, scan_brace_line_ex,
-    skip_quoted_bytes, strip_at_annotations,
+    BraceLexState, find_brace_end_ex, get_symbol_mut, indent_width, is_raw_quote_prefix,
+    scan_brace_line_ex, skip_quoted_bytes, skip_raw_quoted_bytes, strip_at_annotations,
 };
 use crate::ts::extract::{MAX_CONTAINER_DEPTH, leaf_symbol};
+
+const DART_GENERIC: &str = r"<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>";
 
 fn dart_type_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -23,8 +25,10 @@ fn dart_type_re() -> &'static Regex {
 fn dart_anon_ext_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^extension(?:\s*<[^>\n]+>)?\s+on\s+([A-Za-z_$][A-Za-z0-9_$.<>?,\s]*?)\s*\{")
-            .expect("valid dart anon extension regex")
+        Regex::new(&format!(
+            r"^extension(?:\s*{DART_GENERIC})?\s+on\s+([A-Za-z_$][A-Za-z0-9_$.<>?,\s]*?)\s*\{{"
+        ))
+        .expect("valid dart anon extension regex")
     })
 }
 
@@ -38,9 +42,9 @@ fn dart_typedef_re() -> &'static Regex {
 fn dart_getter_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"^(?:(?:external|static)\s+)*(?:(?:[A-Za-z_$][A-Za-z0-9_$.]*(?:<[^>\n]+>)?\??|\([^()\n]+\)\??)\s+)?get\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:(?:async|sync)\*?\s*)?(?:\{|=>|;|$)",
-        )
+        Regex::new(&format!(
+            r"^(?:(?:external|static)\s+)*(?:(?:[A-Za-z_$][A-Za-z0-9_$.]*(?:{DART_GENERIC})?\??|\([^()\n]+\)\??)\s+)?get\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:(?:async|sync)\*?\s*)?(?:\{{|=>|;|$)"
+        ))
         .expect("valid dart getter regex")
     })
 }
@@ -56,9 +60,9 @@ fn dart_setter_re() -> &'static Regex {
 fn dart_fn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"^(?:(?:external|static|factory|const|covariant)\s+)*(?:(?:[A-Za-z_$][A-Za-z0-9_$.]*(?:<[^>\n]+>)?\??|\([^()\n]+\)\??)\s+)?([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)?)\s*(?:<[^>\n]+>)?\s*\(",
-        )
+        Regex::new(&format!(
+            r"^(?:(?:external|static|factory|const|covariant)\s+)*(?:(?:[A-Za-z_$][A-Za-z0-9_$.]*(?:{DART_GENERIC})?\??|\([^()\n]+\)\??)\s+)?([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)?)\s*(?:{DART_GENERIC})?\s*\("
+        ))
         .expect("valid dart fn regex")
     })
 }
@@ -132,11 +136,12 @@ fn find_semicolon_end(lines: &[&str], start_idx: usize) -> usize {
                 } else {
                     b"\"\"\""
                 };
-                if b == b'\\' {
+                if !state.raw_triple_quote && b == b'\\' {
                     i = (i + 2).min(bytes.len());
                 } else if bytes[i..].starts_with(delim) {
                     state.in_triple_quote = false;
                     state.triple_quote_delim = 0;
+                    state.raw_triple_quote = false;
                     i += 3;
                 } else {
                     i += 1;
@@ -154,11 +159,16 @@ fn find_semicolon_end(lines: &[&str], start_idx: usize) -> usize {
             if bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''") {
                 state.in_triple_quote = true;
                 state.triple_quote_delim = b;
+                state.raw_triple_quote = is_raw_quote_prefix(bytes, i);
                 i += 3;
                 continue;
             }
             if b == b'"' || b == b'\'' {
-                i = skip_quoted_bytes(bytes, i);
+                i = if is_raw_quote_prefix(bytes, i) {
+                    skip_raw_quoted_bytes(bytes, i)
+                } else {
+                    skip_quoted_bytes(bytes, i)
+                };
                 continue;
             }
             if b == b';' {
@@ -201,11 +211,15 @@ fn find_dart_getter_end(lines: &[&str], start_idx: usize) -> Option<usize> {
                 continue;
             }
             if b == b'"' || b == b'\'' {
-                i = skip_quoted_bytes(bytes, i);
+                i = if is_raw_quote_prefix(bytes, i) {
+                    skip_raw_quoted_bytes(bytes, i)
+                } else {
+                    skip_quoted_bytes(bytes, i)
+                };
                 continue;
             }
             if b == b'{' {
-                return Some(find_brace_end(lines, start_idx));
+                return Some(find_brace_end_ex(lines, start_idx, true));
             }
             if b == b'=' && next == Some(b'>') {
                 return Some(find_semicolon_end(lines, idx));
@@ -273,11 +287,12 @@ fn find_dart_callable_end(
                 } else {
                     b"\"\"\""
                 };
-                if b == b'\\' {
+                if !state.raw_triple_quote && b == b'\\' {
                     i = (i + 2).min(bytes.len());
                 } else if bytes[i..].starts_with(delim) {
                     state.in_triple_quote = false;
                     state.triple_quote_delim = 0;
+                    state.raw_triple_quote = false;
                     i += 3;
                 } else {
                     i += 1;
@@ -295,11 +310,16 @@ fn find_dart_callable_end(
             if bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''") {
                 state.in_triple_quote = true;
                 state.triple_quote_delim = b;
+                state.raw_triple_quote = is_raw_quote_prefix(bytes, i);
                 i += 3;
                 continue;
             }
             if b == b'"' || b == b'\'' {
-                i = skip_quoted_bytes(bytes, i);
+                i = if is_raw_quote_prefix(bytes, i) {
+                    skip_raw_quoted_bytes(bytes, i)
+                } else {
+                    skip_quoted_bytes(bytes, i)
+                };
                 continue;
             }
             if !seen_open && b == b'=' {
@@ -352,11 +372,15 @@ fn find_dart_callable_end(
                 continue;
             }
             if b == b'"' || b == b'\'' {
-                i = skip_quoted_bytes(bytes, i);
+                i = if is_raw_quote_prefix(bytes, i) {
+                    skip_raw_quoted_bytes(bytes, i)
+                } else {
+                    skip_quoted_bytes(bytes, i)
+                };
                 continue;
             }
             if b == b'{' {
-                return Some(find_brace_end(lines, start_idx));
+                return Some(find_brace_end_ex(lines, start_idx, true));
             }
             if b == b'=' && next == Some(b'>') {
                 return Some(find_semicolon_end(lines, idx));
@@ -423,7 +447,7 @@ pub(crate) fn extract_dart_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
 
         if let Some((kind, name, has_body)) = type_match {
             let end_line = if has_body {
-                find_brace_end(lines, i)
+                find_brace_end_ex(lines, i, true)
             } else {
                 find_semicolon_end(lines, i)
             };

@@ -450,9 +450,13 @@ fn swift_type_re() -> &'static Regex {
 fn kt_swift_fn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"^(?:(?:public|private|protected|internal|fileprivate|open|static|class|final|abstract|override|inline|suspend|mutating|nonmutating|operator|infix|tailrec|external|expect|actual|async|nonisolated)\s+)*(?:fun|func)\s+(?:<[^>]*>\s+)?([A-Za-z_][\w.]*)",
-        )
+        Regex::new(concat!(
+            r"^(?:(?:public|private|protected|internal|fileprivate|open|static|class|final|abstract|override|inline|suspend|mutating|nonmutating|operator|infix|tailrec|external|expect|actual|async|nonisolated)\s+)*",
+            r"(?:fun|func)\s+",
+            r"(?:<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>\s+)?",
+            r"(?:(?:(?:[A-Za-z_]\w*(?:<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>)?\??|\((?:[^()\n]|\([^()\n]*\))+\)\??)\s*\.\s*)+)?",
+            r"([A-Za-z_]\w*)",
+        ))
         .expect("valid kt/swift fn regex")
     })
 }
@@ -484,6 +488,24 @@ pub(super) struct BraceLexState {
     pub(super) block_comment_depth: usize,
     pub(super) in_triple_quote: bool,
     pub(super) triple_quote_delim: u8,
+    pub(super) raw_triple_quote: bool,
+}
+
+pub(super) fn is_raw_quote_prefix(bytes: &[u8], quote_idx: usize) -> bool {
+    quote_idx > 0
+        && bytes[quote_idx - 1] == b'r'
+        && (quote_idx == 1
+            || !(bytes[quote_idx - 2].is_ascii_alphanumeric()
+                || matches!(bytes[quote_idx - 2], b'_' | b'$')))
+}
+
+pub(super) fn skip_raw_quoted_bytes(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut idx = start + 1;
+    while idx < bytes.len() && bytes[idx] != quote {
+        idx += 1;
+    }
+    (idx + 1).min(bytes.len())
 }
 
 pub(super) fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
@@ -521,11 +543,12 @@ pub(super) fn scan_brace_line_ex(
             } else {
                 b"\"\"\""
             };
-            if b == b'\\' {
+            if !state.raw_triple_quote && b == b'\\' {
                 i = (i + 2).min(bytes.len());
             } else if bytes[i..].starts_with(delim) {
                 state.in_triple_quote = false;
                 state.triple_quote_delim = 0;
+                state.raw_triple_quote = false;
                 i += 3;
             } else {
                 i += 1;
@@ -543,17 +566,23 @@ pub(super) fn scan_brace_line_ex(
         if bytes[i..].starts_with(b"\"\"\"") {
             state.in_triple_quote = true;
             state.triple_quote_delim = b'"';
+            state.raw_triple_quote = allow_triple_single && is_raw_quote_prefix(bytes, i);
             i += 3;
             continue;
         }
         if allow_triple_single && bytes[i..].starts_with(b"'''") {
             state.in_triple_quote = true;
             state.triple_quote_delim = b'\'';
+            state.raw_triple_quote = is_raw_quote_prefix(bytes, i);
             i += 3;
             continue;
         }
         if b == b'"' || b == b'\'' {
-            i = skip_quoted_bytes(bytes, i);
+            i = if allow_triple_single && is_raw_quote_prefix(bytes, i) {
+                skip_raw_quoted_bytes(bytes, i)
+            } else {
+                skip_quoted_bytes(bytes, i)
+            };
             continue;
         }
         if b == b'{' {
@@ -567,6 +596,14 @@ pub(super) fn scan_brace_line_ex(
 }
 
 pub(super) fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
+    find_brace_end_ex(lines, start_idx, false)
+}
+
+pub(super) fn find_brace_end_ex(
+    lines: &[&str],
+    start_idx: usize,
+    allow_triple_single: bool,
+) -> usize {
     let mut state = BraceLexState::default();
     let mut depth = 0isize;
     let mut seen_open = false;
@@ -585,7 +622,7 @@ pub(super) fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
                 return last_code_line;
             }
         }
-        let (open, close) = scan_brace_line(line, &mut state);
+        let (open, close) = scan_brace_line_ex(line, &mut state, allow_triple_single);
         if open > 0 {
             seen_open = true;
         }

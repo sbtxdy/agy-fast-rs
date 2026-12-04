@@ -1057,3 +1057,461 @@ async fn default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint
         "9 KiB read_hint tail_bytes should scale beyond 4 KiB, got {suggested}"
     );
 }
+
+#[test]
+fn verify_compact_rejects_conflicting_read_options() {
+    let reg = test_registry();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-vc-conflict".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: OutputChannel::new(StreamEncoding::Auto, true),
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    for bad in [
+        ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                filter_regex: Some("ERR".to_string()),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            offset_bytes: Some(0),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            include_output: Some(false),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+    ] {
+        let err = prepare_read(&bad, &reg).unwrap_err();
+        assert!(err.contains("verify_compact"), "unexpected error: {err}");
+    }
+}
+
+#[tokio::test]
+async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warning() {
+    use crate::output::{BuildOutputCompactor, CompactCommandInput};
+
+    struct ReadTestCompactor;
+    impl BuildOutputCompactor for ReadTestCompactor {
+        fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
+            let line = input
+                .stderr
+                .lines()
+                .find(|l| l.contains("ERROR_ROOT"))
+                .unwrap_or("OK");
+            Some(format!("COMPACT(code={:?}): {line}", input.exit_code))
+        }
+    }
+
+    let reg = test_registry();
+    let out = OutputChannel::new(StreamEncoding::Auto, true);
+    out.push("NOISE_STDOUT\n".repeat(120).as_bytes());
+    out.finish();
+    let err = OutputChannel::new(StreamEncoding::Auto, true);
+    err.push(b"ERROR_ROOT: bad symbol in log_read\n");
+    err.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-vc-log".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: out,
+        stderr: err,
+        exit_code: 2,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    // 1. Explicit verify_compact on log_read produces verify_summary and drops raw previews.
+    let compacted = read_job_with_compactor(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            compact: Some(true),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+        Some(&ReadTestCompactor),
+    )
+    .await
+    .unwrap();
+    assert!(compact_wire_len(&compacted, false) <= COMPACT_SCREEN_BYTES);
+    assert_eq!(
+        compacted["verify_summary"].as_str(),
+        Some("COMPACT(code=Some(2)): ERROR_ROOT: bad symbol in log_read")
+    );
+    assert!(compacted.get("stdout").is_none());
+    assert!(compacted.get("stderr").is_none());
+    let hint = compacted["read_hint"].as_str().expect("raw read_hint kept");
+    assert!(hint.contains("\"offset_bytes\":0"), "hint={hint}");
+
+    // 2. Missing compactor with explicit verify_compact warns and falls back to standard preview.
+    let no_compactor = read_job_with_compactor(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            compact: Some(true),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(no_compactor.get("verify_summary").is_none());
+    assert!(no_compactor["warnings"].as_array().is_some_and(|w| {
+        w.iter()
+            .any(|v| v.as_str().unwrap_or("").contains("verify_compact"))
+    }));
+
+    // 3. Explicit verify_compact on job_wait applies once the job exits.
+    #[cfg(windows)]
+    {
+        use crate::exec::{ProcessHandle, ProcessHandleArgs};
+        use crate::jobs::registry::{JobMode, JobRegistration};
+        use crate::jobs::service::test_support::system_exe;
+        use crate::win32::{SpawnSpec, spawn_process};
+
+        let cmd_exe = system_exe("cmd.exe");
+        if cmd_exe.is_file() {
+            let spawned = spawn_process(&SpawnSpec {
+                executable: cmd_exe,
+                args: vec![
+                    "/d".to_string(),
+                    "/c".to_string(),
+                    "echo NOISE_JOB&echo ERROR_ROOT: job_wait>&2&exit 2".to_string(),
+                ],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                has_stdin: false,
+                merge_stderr: false,
+                use_job: true,
+            })
+            .expect("spawn job_wait verify_compact test");
+            let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+                spawned,
+                runtime: Runtime::Pwsh,
+                cwd: std::env::temp_dir(),
+                merge_stderr: false,
+                stdout_encoding: StreamEncoding::Auto,
+                stderr_encoding: StreamEncoding::Auto,
+                strip_ansi: true,
+                spill_dir: None,
+                stdout_tap: None,
+                stderr_tap: None,
+                stdin_bytes: None,
+                temp_script: None,
+                wsl: None,
+            })
+            .unwrap();
+            let job = reg
+                .register_job(JobRegistration {
+                    mode: JobMode::Background,
+                    audit_id: Some("a-vc-job".to_string()),
+                    runtime: Runtime::Pwsh,
+                    distro: None,
+                    command: "verify_compact job_wait".to_string(),
+                    cwd: std::env::temp_dir().display().to_string(),
+                    handle,
+                    requested_timeout_ms: 10_000,
+                    queued_ms: 0,
+                    warnings: Vec::new(),
+                    spawn_error: None,
+                })
+                .unwrap();
+
+            let waited = read_job_with_compactor(
+                &ReadJobRequest {
+                    job_id: Some(job.job_id.clone()),
+                    wait_ms: Some(5_000),
+                    compact: Some(true),
+                    options: ReadOptions {
+                        verify_compact: Some(true),
+                        ..ReadOptions::default()
+                    },
+                    ..ReadJobRequest::default()
+                },
+                &reg,
+                CancellationToken::new(),
+                None,
+                Some(COMPACT_SCREEN_BYTES),
+                Some(&ReadTestCompactor),
+            )
+            .await
+            .unwrap();
+            assert_eq!(waited["still_running"], false);
+            assert_eq!(waited["exit_code"], 2);
+            assert_eq!(
+                waited["verify_summary"].as_str(),
+                Some("COMPACT(code=Some(2)): ERROR_ROOT: job_wait")
+            );
+            assert!(waited.get("stdout").is_none());
+            assert!(waited.get("stderr").is_none());
+            assert!(waited["read_hint"].as_str().is_some());
+            reg.kill_all_jobs().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn filter_regex_without_offsets_overflowing_screen_budget_preserves_earliest_matches() {
+    let reg = test_registry();
+    let mut text = String::from("ERR_TAG_0000: earliest root cause first match\n");
+    for i in 1..200 {
+        text.push_str(&format!(
+            "ERR_TAG_{i:04}: cascading error 0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    text.push_str("ERR_TAG_LATEST_TAIL_MARKER\n");
+
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(text.as_bytes());
+    ch.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-filter-earliest".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let out = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            compact: Some(true),
+            options: ReadOptions {
+                filter_regex: Some("ERR_TAG".to_string()),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+
+    assert!(compact_wire_len(&out, false) <= COMPACT_SCREEN_BYTES);
+    let shown = out["stdout"].as_str().unwrap();
+    assert!(
+        shown.contains("ERR_TAG_0000: earliest root cause first match"),
+        "filter_regex overflow must keep earliest matches, got: {shown}"
+    );
+    assert!(
+        !shown.contains("ERR_TAG_LATEST_TAIL_MARKER"),
+        "filter_regex overflow must not flip to latest tail matches: {shown}"
+    );
+    assert!(out["match_count"]["stdout"].as_u64().unwrap() < 200);
+    let hint = parse_read_hint_json(out["read_hint"].as_str().unwrap());
+    assert_eq!(hint["offset_bytes"].as_u64(), Some(0));
+    assert_eq!(hint["options"]["filter_regex"].as_str(), Some("ERR_TAG"));
+}
+
+#[tokio::test]
+async fn read_hint_excludes_exhausted_finished_stderr_during_stdout_paging() {
+    let reg = test_registry();
+    let out_ch = OutputChannel::new(StreamEncoding::Auto, true);
+    out_ch.push(
+        "stdout-paging-line-0123456789abcdef\n"
+            .repeat(250)
+            .as_bytes(),
+    );
+    out_ch.finish();
+    let err_ch = OutputChannel::new(StreamEncoding::Auto, true);
+    err_ch.push(b"tiny err\n");
+    err_ch.finish();
+
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-eof-exclude".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: out_ch,
+        stderr: err_ch,
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let page = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            offset_bytes: Some(0),
+            stderr_offset_bytes: Some(9),
+            compact: Some(true),
+            options: ReadOptions {
+                tail_bytes: Some(6_000),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+
+    let hint = parse_read_hint_json(
+        page["read_hint"]
+            .as_str()
+            .expect("oversized stdout page must emit read_hint"),
+    );
+    assert_eq!(hint["stream"].as_str(), Some("stdout"));
+    assert!(hint.get("stderr_offset_bytes").is_none());
+    assert_eq!(hint["offset_bytes"].as_u64(), Some(0));
+    assert!(hint["options"]["tail_bytes"].as_u64().unwrap() < 6_000);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_output() {
+    use crate::exec::{ProcessHandle, ProcessHandleArgs};
+    use crate::jobs::registry::{JobMode, JobRegistration};
+    use crate::jobs::service::test_support::system_exe;
+    use crate::output::{BuildOutputCompactor, CompactCommandInput};
+    use crate::win32::{SpawnSpec, spawn_process};
+
+    struct RunningTestCompactor;
+    impl BuildOutputCompactor for RunningTestCompactor {
+        fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
+            Some(format!("COMPACT(code={:?})", input.exit_code))
+        }
+    }
+
+    let reg = test_registry();
+    let ping_exe = system_exe("ping.exe");
+    let cmd_exe = system_exe("cmd.exe");
+    if cmd_exe.is_file() && ping_exe.is_file() {
+        let spawned = spawn_process(&SpawnSpec {
+            executable: cmd_exe,
+            args: vec![
+                "/d".to_string(),
+                "/c".to_string(),
+                "(for /L %i in (1,1,100) do @echo LIVE_LINE_%i_0123456789abcdef0123456789abcdef)&ping -n 6 127.0.0.1 >NUL".to_string(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        })
+        .expect("spawn running verify_compact test");
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Pwsh,
+            cwd: std::env::temp_dir(),
+            merge_stderr: false,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .unwrap();
+        let job = reg
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: Some("a-vc-running".to_string()),
+                runtime: Runtime::Pwsh,
+                distro: None,
+                command: "running verify_compact".to_string(),
+                cwd: std::env::temp_dir().display().to_string(),
+                handle,
+                requested_timeout_ms: 10_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while job.handle.stdout().total_bytes() <= COMPACT_SCREEN_BYTES as u64
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let resp = read_job_with_compactor(
+            &ReadJobRequest {
+                job_id: Some(job.job_id.clone()),
+                wait_ms: Some(100),
+                compact: Some(true),
+                options: ReadOptions {
+                    verify_compact: Some(true),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+            Some(&RunningTestCompactor),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp["still_running"], true);
+        assert!(
+            resp.get("verify_summary").is_none(),
+            "running job must not emit verify_summary: {resp}"
+        );
+        assert!(
+            resp["stdout"].as_str().unwrap_or("").contains("LIVE_LINE_"),
+            "running job must retain live stdout: {resp}"
+        );
+        assert!(
+            resp["read_hint"].as_str().is_some(),
+            "expected read_hint: {resp}"
+        );
+        reg.kill_all_jobs().await;
+    }
+}

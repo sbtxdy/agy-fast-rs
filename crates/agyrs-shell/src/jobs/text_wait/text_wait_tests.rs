@@ -584,6 +584,62 @@ async fn ready_and_abort_arbitration_same_stream_and_cross_stream() {
 }
 
 #[tokio::test]
+async fn ready_and_abort_on_error_same_line_aborts_instead_of_matching() {
+    let spec = ReadyTextSpec {
+        pattern: "3000".to_string(),
+        is_regex: false,
+        case_insensitive: false,
+        line_end: None,
+        stream: StreamSelection::Stdout,
+        abort_on_text: Vec::new(),
+        abort_on_error: true,
+    };
+
+    // 1. Exact same-line LF case while process is still running (`ready.text: "3000"`, `abort_on_error: true`).
+    let (out, err) = make_channels();
+    out.push(b"Error: listen EADDRINUSE: address already in use :::3000\n");
+    let res = run_on_channels(&out, &err, &spec, &WaitOptions::default()).await;
+    assert_eq!(res.wait_reason, "aborted_on_error", "res={res:?}");
+    let matched = res.matched.expect("aborted_on_error match");
+    assert!(matched.line.contains("EADDRINUSE"));
+    assert!(matched.line.contains("3000"));
+
+    // 2. CRLF ending and multi-line chunks still abort on the error line.
+    let (out_crlf, err_crlf) = make_channels();
+    out_crlf.push(b"booting server\r\nError: listen EADDRINUSE: address already in use :::3000\r\nlistening 3000\r\n");
+    let res_crlf = run_on_channels(&out_crlf, &err_crlf, &spec, &WaitOptions::default()).await;
+    assert_eq!(res_crlf.wait_reason, "aborted_on_error", "res={res_crlf:?}");
+
+    // 3. Partial line without trailing '\n' while process is still running (`line_end: false`).
+    let (out_partial, err_partial) = make_channels();
+    out_partial.push(b"Error: listen EADDRINUSE: address already in use :::3000");
+    let partial_spec = ReadyTextSpec {
+        line_end: Some(false),
+        ..spec.clone()
+    };
+    let res_partial = run_on_channels(
+        &out_partial,
+        &err_partial,
+        &partial_spec,
+        &WaitOptions::default(),
+    )
+    .await;
+    assert_eq!(
+        res_partial.wait_reason, "aborted_on_error",
+        "res={res_partial:?}"
+    );
+
+    // 4. An error on a SUBSEQUENT line must NOT invalidate an earlier clean ready line.
+    let (out_next, err_next) = make_channels();
+    out_next.push(b"listening on 3000\nError: follow-up failure\n");
+    out_next.finish();
+    err_next.finish();
+    let res_next = run_on_channels(&out_next, &err_next, &spec, &WaitOptions::default()).await;
+    assert_eq!(res_next.wait_reason, "matched", "res={res_next:?}");
+    assert_eq!(res_next.matched.unwrap().text, "3000");
+}
+
+#[tokio::test]
 async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() {
     let spill_dir =
         std::env::temp_dir().join(format!("gitbash-tw-overlong-lit-{}", uuid::Uuid::new_v4()));

@@ -97,6 +97,77 @@ async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn short_wait_ms_completes_first_probe_for_foreign_owner_diagnostics() {
+    let foreign_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind foreign listener");
+    let port = foreign_listener.local_addr().unwrap().port();
+
+    let reg = JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    });
+    let job = register_spawned(
+        &reg,
+        SpawnSpec {
+            executable: system_exe("ping.exe"),
+            args: vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: true,
+            use_job: true,
+        },
+        Runtime::Bash,
+    );
+
+    let outcome = wait_for_port(
+        &job,
+        &ReadyPortSpec {
+            port,
+            abort_on_text: Vec::new(),
+            abort_on_error: false,
+            abort_stream: StreamSelection::Both,
+            case_insensitive: false,
+        },
+        &WaitOptions {
+            wait_ms: 1,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(outcome.wait_reason, "timeout", "outcome={outcome:?}");
+    assert_eq!(outcome.port, port);
+    assert_eq!(outcome.owner_pid, Some(std::process::id()));
+    assert_eq!(outcome.owned_by_job, Some(false));
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let cancel_out = wait_for_port(
+        &job,
+        &ReadyPortSpec {
+            port,
+            abort_on_text: Vec::new(),
+            abort_on_error: false,
+            abort_stream: StreamSelection::Both,
+            case_insensitive: false,
+        },
+        &WaitOptions {
+            wait_ms: 1,
+            ..WaitOptions::default()
+        },
+        cancelled,
+    )
+    .await;
+    assert_eq!(cancel_out.wait_reason, "cancelled");
+
+    reg.kill_all_jobs().await;
+    drop(foreign_listener);
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn detects_owned_tcp_listener_inside_command_job() {
     // Reserve a free ephemeral port, release it immediately, then let a child PowerShell
     // process inside the CommandJob bind that exact port.

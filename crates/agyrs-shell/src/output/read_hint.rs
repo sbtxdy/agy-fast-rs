@@ -45,6 +45,14 @@ pub struct ReadHintArgs {
     pub strip_ansi: bool,
     /// Explicit caller `compact` preference (`Some(true)` / `Some(false)` preserved verbatim).
     pub compact: Option<bool>,
+    /// Optional `filter_regex` pattern preserved when paging/fitting filtered reads.
+    pub filter_regex: Option<String>,
+    /// Optional `case_insensitive` flag preserved alongside `filter_regex`.
+    pub case_insensitive: Option<bool>,
+    /// Optional `context_lines` count preserved alongside `filter_regex`.
+    pub context_lines: Option<usize>,
+    /// Optional `max_matches` cap preserved alongside `filter_regex`.
+    pub max_matches: Option<usize>,
 }
 
 impl ReadHintArgs {
@@ -69,7 +77,28 @@ impl ReadHintArgs {
             page_bytes,
             strip_ansi,
             compact,
+            filter_regex: None,
+            case_insensitive: None,
+            context_lines: None,
+            max_matches: None,
         }
+    }
+
+    /// Attach active regex-filter options so follow-up `log_read` hints preserve them.
+    pub(crate) fn with_filter(
+        mut self,
+        filter_regex: Option<&str>,
+        case_insensitive: Option<bool>,
+        context_lines: Option<usize>,
+        max_matches: Option<usize>,
+    ) -> Self {
+        if let Some(pat) = filter_regex {
+            self.filter_regex = Some(pat.to_string());
+            self.case_insensitive = case_insensitive;
+            self.context_lines = context_lines;
+            self.max_matches = max_matches;
+        }
+        self
     }
 }
 
@@ -224,6 +253,18 @@ pub fn build_read_hint_with_compact_default(args: &ReadHintArgs, compact_default
         "tail_bytes".to_string(),
         json!(args.page_bytes.unwrap_or(COMPACT_SCREEN_BYTES)),
     );
+    if let Some(ref pat) = args.filter_regex {
+        options.insert("filter_regex".to_string(), json!(pat));
+        if let Some(ci) = args.case_insensitive {
+            options.insert("case_insensitive".to_string(), json!(ci));
+        }
+        if let Some(ctx) = args.context_lines {
+            options.insert("context_lines".to_string(), json!(ctx));
+        }
+        if let Some(mm) = args.max_matches {
+            options.insert("max_matches".to_string(), json!(mm));
+        }
+    }
     if !args.strip_ansi {
         options.insert("strip_ansi".to_string(), json!(false));
     }
@@ -363,6 +404,10 @@ mod tests {
                 page_bytes: Some(1536),
                 strip_ansi: false,
                 compact: Some(true),
+                filter_regex: None,
+                case_insensitive: None,
+                context_lines: None,
+                max_matches: None,
             },
             true,
         );
@@ -383,6 +428,10 @@ mod tests {
                 page_bytes: None,
                 strip_ansi: true,
                 compact: None,
+                filter_regex: None,
+                case_insensitive: None,
+                context_lines: None,
+                max_matches: None,
             },
             false,
         );
@@ -404,12 +453,34 @@ mod tests {
                 page_bytes: Some(512),
                 strip_ansi: true,
                 compact: None,
+                filter_regex: None,
+                case_insensitive: None,
+                context_lines: None,
+                max_matches: None,
             },
             false,
         );
         assert_eq!(
             handoff,
             r#"log_read {"job_id":"job-9","compact":true,"options":{"tail_bytes":512}}"#
+        );
+    }
+    #[test]
+    fn builds_read_hint_preserving_filter_regex_options() {
+        let args = ReadHintArgs::for_streams(
+            ReadHintHandle::JobId("job-11".to_string()),
+            (true, false),
+            (Some(256), None),
+            (None, None),
+            Some(1024),
+            true,
+            Some(true),
+        )
+        .with_filter(Some("ERROR|FATAL"), Some(true), Some(2), Some(50));
+        let hint = build_read_hint_with_compact_default(&args, true);
+        assert_eq!(
+            hint,
+            r#"log_read {"job_id":"job-11","stream":"stdout","offset_bytes":256,"compact":true,"options":{"tail_bytes":1024,"filter_regex":"ERROR|FATAL","case_insensitive":true,"context_lines":2,"max_matches":50}}"#
         );
     }
 

@@ -494,3 +494,304 @@ async fn diff_impact_ranks_confirmed_importer_usage_above_unrelated_files_and_pu
         "expected actual usage line ranked above pure import line:\n{callers}"
     );
 }
+
+#[test]
+fn build_diff_pathspec_args_uses_literal_magic_and_normalizes_separators() {
+    let bracket_args = build_diff_pathspec_args(&[
+        "src/app/[id]/page.tsx".to_string(),
+        r"src\routes\[...slug]\+page.svelte\".to_string(),
+    ]);
+    assert_eq!(bracket_args[0], "--");
+    assert_eq!(bracket_args[1], ":(literal)src/app/[id]/page.tsx");
+    assert_eq!(
+        bracket_args[2],
+        ":(literal)src/routes/[...slug]/+page.svelte"
+    );
+
+    let win_bracket = build_diff_pathspec_args(&["./src\\app\\[id]/".to_string()]);
+    assert_eq!(win_bracket[1], ":(literal)src/app/[id]");
+
+    let dot_args = build_diff_pathspec_args(&[".".to_string()]);
+    assert_eq!(dot_args[1], ".");
+
+    let lock_win = build_diff_pathspec_args(&["sub\\Cargo.lock".to_string()]);
+    assert_eq!(lock_win[1], ":(literal)sub/Cargo.lock");
+    assert!(!lock_win.contains(&":(glob,exclude)**/Cargo.lock".to_string()));
+    assert!(lock_win.contains(&":(glob,exclude)**/package-lock.json".to_string()));
+}
+
+#[tokio::test]
+async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
+    let dir = TempDirGuard::new("diff-impact-literal-brackets");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write(
+        "src/app/[id]/page.tsx",
+        "export function loadItem(id: string): string {\n  return id;\n}\n",
+    );
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "init"]);
+
+    dir.write(
+        "src/app/[id]/page.tsx",
+        "export function loadItem(id: number): string {\n  return String(id);\n}\n",
+    );
+    dir.write(
+        "src/routes/[...slug]/page.ts",
+        "export function resolveSlug(slug: string): string {\n  return slug;\n}\n",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let file_out = run_diff_impact(
+        json!({
+            "paths": ["src/app/[id]/page.tsx"],
+            "withCallers": false
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!file_out.is_error, "unexpected error: {}", file_out.text);
+    assert!(
+        file_out.text.contains("src/app/[id]/page.tsx") && file_out.text.contains("[SIG CHANGED]"),
+        "expected literal match for bracket route file:\n{}",
+        file_out.text
+    );
+
+    let dir_out = run_diff_impact(
+        json!({
+            "paths": ["src/app/[id]"],
+            "withCallers": false
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!dir_out.is_error, "unexpected error: {}", dir_out.text);
+    assert!(
+        dir_out.text.contains("src/app/[id]/page.tsx") && dir_out.text.contains("[SIG CHANGED]"),
+        "expected literal match for bracket route directory:\n{}",
+        dir_out.text
+    );
+
+    let untracked_out = run_diff_impact(
+        json!({
+            "paths": ["src/routes/[...slug]/page.ts"],
+            "withCallers": false
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        !untracked_out.is_error,
+        "unexpected error: {}",
+        untracked_out.text
+    );
+    assert!(
+        untracked_out.text.contains("src/routes/[...slug]/page.ts")
+            && untracked_out.text.contains("resolveSlug"),
+        "expected untracked literal match for catch-all bracket route:\n{}",
+        untracked_out.text
+    );
+}
+
+#[test]
+fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_budget() {
+    use crate::diff_impact::symbols::{SymbolChange, SymbolChangeKind};
+
+    let changes: Vec<SymbolChange> = (0..20)
+        .map(|i| SymbolChange {
+            qualified_name: format!("sym_{i}"),
+            bare_name: format!("sym_{i}"),
+            kind: "fn".to_string(),
+            start_line: i * 5 + 1,
+            end_line: i * 5 + 4,
+            sig_end_line: i * 5 + 1,
+            exported: true,
+            change: SymbolChangeKind::SignatureChanged {
+                before: format!("pub fn sym_{i}(x: i32) -> i32"),
+                after: format!("pub fn sym_{i}(x: i64, flag: bool) -> i64"),
+            },
+        })
+        .collect();
+
+    let single = vec![FileImpactSummary {
+        display_path: "src/big.rs".to_string(),
+        old_path: "src/big.rs".to_string(),
+        new_path: "src/big.rs".to_string(),
+        status: FileDiffStatus::Modified,
+        added_lines: 40,
+        removed_lines: 20,
+        ast_supported: true,
+        caller_eligible: true,
+        is_binary: false,
+        is_untracked: false,
+        skipped_reason: None,
+        changes: changes.clone(),
+    }];
+    let rendered = format_diff_impact_output(&DiffImpactRenderInput {
+        scope_label: "HEAD..WORKTREE",
+        summaries: &single,
+        caller_reports: &[],
+        with_callers: false,
+        caller_scan_truncated: false,
+        skipped_caller_symbols: &[],
+        noise_skipped_symbols: &[],
+        diff_truncated: false,
+        untracked_files: &[],
+        max_chars: 480,
+        max_bytes: 480,
+    });
+    assert!(
+        rendered.chars().count() <= 480 && rendered.len() <= 480,
+        "output exceeded budget:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("### src/big.rs")
+            && rendered.contains("- ~ fn sym_0 [SIG CHANGED]")
+            && rendered.contains("- ~ fn sym_1 [SIG CHANGED]")
+            && rendered.contains("more symbols omitted)"),
+        "expected incremental symbol packing instead of dropping file to 0 symbols:\n{rendered}"
+    );
+
+    let two_files = vec![
+        single[0].clone(),
+        FileImpactSummary {
+            display_path: "src/other.rs".to_string(),
+            old_path: "src/other.rs".to_string(),
+            new_path: "src/other.rs".to_string(),
+            status: FileDiffStatus::Modified,
+            added_lines: 2,
+            removed_lines: 1,
+            ast_supported: true,
+            caller_eligible: true,
+            is_binary: false,
+            is_untracked: false,
+            skipped_reason: None,
+            changes: vec![SymbolChange {
+                qualified_name: "helper".to_string(),
+                bare_name: "helper".to_string(),
+                kind: "fn".to_string(),
+                start_line: 1,
+                end_line: 3,
+                sig_end_line: 1,
+                exported: false,
+                change: SymbolChangeKind::BodyChanged,
+            }],
+        },
+    ];
+    let rendered_two = format_diff_impact_output(&DiffImpactRenderInput {
+        scope_label: "HEAD..WORKTREE",
+        summaries: &two_files,
+        caller_reports: &[],
+        with_callers: false,
+        caller_scan_truncated: false,
+        skipped_caller_symbols: &[],
+        noise_skipped_symbols: &[],
+        diff_truncated: false,
+        untracked_files: &[],
+        max_chars: 520,
+        max_bytes: 520,
+    });
+    assert!(
+        rendered_two.chars().count() <= 520 && rendered_two.len() <= 520,
+        "two-file output exceeded budget:\n{rendered_two}"
+    );
+    assert!(
+        rendered_two.contains("- ~ fn sym_0 [SIG CHANGED]")
+            && rendered_two.contains("more symbols omitted)")
+            && rendered_two.contains("more changed files omitted"),
+        "expected partial symbols + file omission footer:\n{rendered_two}"
+    );
+}
+
+#[tokio::test]
+async fn diff_impact_caller_scan_discovers_monorepo_subpackage_manifests() {
+    use agyrs_core::workspace::WorkspaceEngine;
+
+    let dir = TempDirGuard::new("diff-impact-monorepo-manifests");
+    run_git_sync(dir.path(), &["init"]);
+    // Subpackage tsconfig.json + Python pyproject.toml, plus alphabetically-earlier noise callers.
+    dir.write(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+    );
+    dir.write(
+        "apps/web/src/lib/calc.ts",
+        "export function computeMonoFee(x: number): number {\n  return x;\n}\n",
+    );
+    dir.write(
+        "apps/web/src/app/page.ts",
+        "import { computeMonoFee } from '@/lib/calc';\nexport const total = computeMonoFee(10);\n",
+    );
+    dir.write(
+        "apps/aaa_noise/page.ts",
+        "import { computeMonoFee } from './other';\nexport const total = computeMonoFee(1);\n",
+    );
+
+    dir.write(
+        "services/billing/pyproject.toml",
+        "[project]\nname = \"billing\"\n",
+    );
+    dir.write("services/billing/src/billing/__init__.py", "");
+    dir.write(
+        "services/billing/src/billing/tax.py",
+        "def compute_mono_tax(amount: int) -> int:\n    return amount\n",
+    );
+    dir.write(
+        "services/billing/src/billing/api.py",
+        "from billing.tax import compute_mono_tax\n\ndef handle() -> int:\n    return compute_mono_tax(42)\n",
+    );
+    dir.write(
+        "apps/aaa_noise/helper.py",
+        "from other import compute_mono_tax\n\ndef handle() -> int:\n    return compute_mono_tax(1)\n",
+    );
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "init"]);
+
+    dir.write(
+        "apps/web/src/lib/calc.ts",
+        "export function computeMonoFee(x: number, y: number): number {\n  return x + y;\n}\n",
+    );
+    dir.write(
+        "services/billing/src/billing/tax.py",
+        "def compute_mono_tax(amount: int, rate: float) -> float:\n    return amount * rate\n",
+    );
+
+    static ENGINE: std::sync::OnceLock<WorkspaceEngine> = std::sync::OnceLock::new();
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    for (label, cfg) in [
+        ("uncached", AnalyzeRuntimeConfig::default()),
+        (
+            "cached-workspace",
+            AnalyzeRuntimeConfig {
+                workspace_engine: Some(engine),
+                ..AnalyzeRuntimeConfig::default()
+            },
+        ),
+    ] {
+        let out = run_diff_impact(
+            json!({ "withCallers": true, "maxCallersPerSymbol": 1 }),
+            dir.path(),
+            cfg,
+            analyzer.clone(),
+        )
+        .await;
+        assert!(!out.is_error, "{label} unexpected error: {}", out.text);
+        assert!(
+            out.text.contains("apps/web/src/app/page.ts:2:"),
+            "{label}: expected subpackage tsconfig importer to rank #1 ahead of apps/aaa_noise/page.ts:\n{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("services/billing/src/billing/api.py:4:"),
+            "{label}: expected subpackage pyproject importer to rank #1 ahead of apps/aaa_noise/helper.py:\n{}",
+            out.text
+        );
+    }
+}

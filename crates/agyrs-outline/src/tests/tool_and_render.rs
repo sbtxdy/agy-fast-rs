@@ -917,3 +917,125 @@ fn quick_outline_symbols_array_fetches_exact_multi_symbol_bodies_and_rejects_fil
         typo_err.text
     );
 }
+
+#[test]
+fn symbols_exact_matches_copied_go_receiver_and_generic_names() {
+    let ws = TempWorkspace::new("symbols_go_generic_exact");
+    ws.write(
+        "server.go",
+        "\
+package srv
+
+type Server struct{}
+type Other struct{}
+
+func (s *Server) Handle() {}
+func (s Server) Stop() {}
+func (t *Other) Handle() {}
+
+type Cache[K comparable, V any] struct{}
+
+func (c *Cache[K, V]) Get(key K) (V, bool) {
+    var zero V
+    return zero, false
+}
+",
+    );
+    ws.write(
+        "lib.rs",
+        "\
+pub struct Foo<T>(pub T);
+impl<T> Foo<T> {
+    pub fn bar(&self) {}
+    pub fn baz(&self) {}
+}
+pub struct Other;
+impl Other {
+    pub fn bar(&self) {}
+}
+",
+    );
+    ws.write(
+        "foo.hpp",
+        "\
+template <typename T>
+void Foo<T>::bar() {}
+
+template <typename T>
+void Foo<T>::other() {}
+",
+    );
+    let cfg = OutlineRuntimeConfig::default();
+
+    let go_recv = block_on(run_quick_outline(
+        json!({
+            "paths": ["server.go"],
+            "symbols": ["(s *Server) Handle"]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!go_recv.is_error, "{}", go_recv.text);
+    assert!(
+        go_recv.text.contains("(s *Server) Handle"),
+        "expected copied Go receiver name to match:\n{}",
+        go_recv.text
+    );
+    assert!(
+        !go_recv.text.contains("Stop") && !go_recv.text.contains("(t *Other) Handle"),
+        "unexpected sibling matched:\n{}",
+        go_recv.text
+    );
+
+    let go_gen = block_on(run_quick_outline(
+        json!({
+            "paths": ["server.go"],
+            "symbols": ["(c *Cache[K, V]) Get"]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!go_gen.is_error, "{}", go_gen.text);
+    assert!(
+        go_gen.text.contains("(c *Cache[K, V]) Get"),
+        "expected copied generic Go receiver to match:\n{}",
+        go_gen.text
+    );
+    assert!(!go_gen.text.contains("Handle"), "{}", go_gen.text);
+
+    let rust_gen = block_on(run_quick_outline(
+        json!({
+            "paths": ["lib.rs"],
+            "symbols": ["Foo<T>::bar"]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!rust_gen.is_error, "{}", rust_gen.text);
+    assert!(
+        rust_gen.text.contains("Foo<T>") && rust_gen.text.contains("bar"),
+        "expected Rust Foo<T>::bar match:\n{}",
+        rust_gen.text
+    );
+    assert!(
+        !rust_gen.text.contains("baz") && !rust_gen.text.contains("Other"),
+        "unexpected sibling matched:\n{}",
+        rust_gen.text
+    );
+
+    let cpp_gen = block_on(run_quick_outline(
+        json!({
+            "paths": ["foo.hpp"],
+            "symbols": ["Foo<T>::bar"]
+        }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!cpp_gen.is_error, "{}", cpp_gen.text);
+    assert!(
+        cpp_gen.text.contains("Foo<T>::bar"),
+        "expected C++ Foo<T>::bar match:\n{}",
+        cpp_gen.text
+    );
+    assert!(!cpp_gen.text.contains("other"), "{}", cpp_gen.text);
+}

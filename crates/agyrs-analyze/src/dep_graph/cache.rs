@@ -13,7 +13,7 @@ use super::{
     DepDirection, DepGraphOpts, FocusResolveOutcome, MAX_SCAN_FILES, is_dep_graph_source_path,
     resolve_focus_paths,
 };
-use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
+use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text, walk_repo_files};
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{FileFingerprint, RepoHandle, WorkspaceEngine};
@@ -151,6 +151,17 @@ impl DepGraphCacheState {
             || self.rendered_generation > content_gen
     }
 
+    fn prepare_render_generation(&mut self, content_gen: u64) -> bool {
+        if self.rendered_generation > content_gen || self.synced_content_generation > content_gen {
+            return false;
+        }
+        if self.rendered_generation < content_gen {
+            self.rendered_cache.clear();
+            self.rendered_generation = content_gen;
+        }
+        true
+    }
+
     fn store_rendered(
         &mut self,
         render_key: String,
@@ -160,6 +171,7 @@ impl DepGraphCacheState {
         manifest_gen: u64,
     ) {
         if self.rendered_generation == content_gen
+            && self.synced_content_generation <= content_gen
             && self.catalog_generation == catalog_gen
             && self.manifest_generation == manifest_gen
         {
@@ -300,8 +312,8 @@ fn extract_dirty_tasks(
 
 /// Attempts to serve `dep_graph` via `WorkspaceEngine`'s incremental graph cache.
 /// Returns `None` if any edge condition requires falling back to a direct disk walk
-/// (e.g. symlinked repo, truncated catalog, explicit focus file outside default catalog,
-/// or `opts.root` differing from the tracked repo root).
+/// (e.g. symlinked repo, truncated catalog, explicit focus path outside default catalog,
+/// stale concurrent generation, or `opts.root` differing from the tracked repo root).
 pub(super) fn try_execute_dep_graph_cached(
     opts: &DepGraphOpts,
     ast_analyzer: &dyn AstAnalyzer,
@@ -318,14 +330,16 @@ pub(super) fn try_execute_dep_graph_cached(
         return None;
     }
 
-    // Step 1: Resolve & validate focus paths strictly against disk + live catalog.
+    // Step 1: Resolve & validate focus paths strictly against disk + live catalog, falling
+    // back to a direct disk walk when an explicit hidden/ignored directory has source files.
+    let mut found_outside_catalog = false;
     let (focus_files, focus_truncated) = match resolve_focus_paths(
         opts,
         ast_analyzer,
-        &mut (),
+        &mut found_outside_catalog,
         |_, rel, _| state.path_to_idx.contains_key(rel),
-        |_, dir_rel, _| {
-            let matches = state
+        |outside_catalog, dir_rel, canon| {
+            let matches: Vec<String> = state
                 .files
                 .iter()
                 .filter(|f| {
@@ -334,10 +348,27 @@ pub(super) fn try_execute_dep_graph_cached(
                 })
                 .map(|f| f.rel_posix.clone())
                 .collect();
+            if matches.is_empty() && !dir_rel.is_empty() {
+                let dir_walk = walk_repo_files(canon, &opts.root, 1, opts.deadline, |p, _| {
+                    is_dep_graph_source_path(p, ast_analyzer)
+                });
+                if !dir_walk.files.is_empty() || dir_walk.truncated {
+                    *outside_catalog = true;
+                    return (
+                        dir_walk.files.into_iter().map(|wf| wf.rel_path).collect(),
+                        dir_walk.truncated,
+                    );
+                }
+            }
             (matches, false)
         },
     ) {
-        FocusResolveOutcome::Ready { files, truncated } => (files, truncated),
+        FocusResolveOutcome::Ready { files, truncated } => {
+            if found_outside_catalog {
+                return None;
+            }
+            (files, truncated)
+        }
         FocusResolveOutcome::Done(out) => return Some(out),
         FocusResolveOutcome::Fallback => return None,
     };
@@ -353,6 +384,14 @@ pub(super) fn try_execute_dep_graph_cached(
     let focus_set: HashSet<String> = focus_files.iter().cloned().collect();
     let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
     let mut cache = cache_ext.inner.lock();
+
+    if cache.catalog_generation > snap_catalog_gen
+        || cache.manifest_generation > snap_manifest_gen
+        || cache.synced_content_generation > snap_content_gen
+        || cache.rendered_generation > snap_content_gen
+    {
+        return None;
+    }
 
     // Fast path: if nothing in the repository changed since the last identical query, return
     // the verified rendered output directly (skipping Tarjan SCC and string formatting).
@@ -374,9 +413,8 @@ pub(super) fn try_execute_dep_graph_cached(
     {
         return Some(ToolOutput::ok(cached_out.clone()));
     }
-    if cache.rendered_generation != snap_content_gen {
-        cache.rendered_cache.clear();
-        cache.rendered_generation = snap_content_gen;
+    if !cache.prepare_render_generation(snap_content_gen) {
+        return None;
     }
 
     // Step 2: Incrementally refresh ImportResolver & existing file edges when catalog/manifests change.
@@ -523,6 +561,9 @@ pub(super) fn try_execute_dep_graph_cached(
     } else {
         cache
     };
+    if cache.is_stale_writeback(snap_catalog_gen, snap_manifest_gen, snap_content_gen) {
+        return None;
+    }
 
     // Step 3: Incrementally update ONLY dirty or unextracted files required by `opts.direction`.
     // Strict invariant: NEVER hold `state` or `cache` across `rayon::par_iter()`, preventing
@@ -779,7 +820,7 @@ pub(super) fn try_execute_dep_graph_cached(
     };
     scan_truncated |= cache.supported_truncated;
 
-    // Zero-clone borrow straight out of `CachedDepGraphState` (pure single-threaded graph ops).
+    // Zero-clone borrow straight out of `DepGraphCacheState` (pure single-threaded graph ops).
     let view = DepGraphView {
         forward_edges: &cache.forward_edges,
         cycle_forward_edges: &cache.cycle_forward_edges,
@@ -1111,5 +1152,161 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&root_rdeps);
+    }
+
+    #[test]
+    fn rendered_generation_never_regresses_or_overwrites_newer_cache_on_out_of_order_deps() {
+        let mut st = DepGraphCacheState {
+            catalog_generation: 1,
+            manifest_generation: 1,
+            ..DepGraphCacheState::default()
+        };
+        assert!(st.prepare_render_generation(2));
+        st.store_rendered("k".to_string(), "gen-2-output".to_string(), 2, 1, 1);
+
+        assert!(!st.prepare_render_generation(1));
+        assert_eq!(st.rendered_generation, 2);
+        st.store_rendered("k".to_string(), "stale-gen-1-output".to_string(), 1, 1, 1);
+        assert_eq!(
+            st.rendered_cache.get("k").map(String::as_str),
+            Some("gen-2-output")
+        );
+
+        // Concurrent staged `Deps` race: stale gen-1 pauses while gen-2 finishes and caches `c.ts`.
+        let (root, canon) = make_staged_fixture("stale-deps-rendered-gen");
+        let engine = Arc::new(WorkspaceEngine::new_default());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let analyzer = Arc::new(StagedImportAnalyzer::new("./b", entered_tx, resume_rx));
+
+        let stale_deps = {
+            let (root, engine, analyzer) =
+                (canon.clone(), Arc::clone(&engine), Arc::clone(&analyzer));
+            std::thread::spawn(move || {
+                try_execute_dep_graph_cached(
+                    &make_dep_opts(&root, "a.ts", DepDirection::Deps),
+                    analyzer.as_ref(),
+                    engine.as_ref(),
+                )
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale Deps should pause during extraction");
+
+        fs::write(root.join("a.ts"), "import './c';\n// gen-2\n").unwrap();
+        let fresh_deps = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon, "a.ts", DepDirection::Deps),
+            analyzer.as_ref(),
+            engine.as_ref(),
+        )
+        .expect("fresh Deps should populate gen-2 cache");
+        assert!(
+            !fresh_deps.is_error
+                && fresh_deps.text.contains("c.ts")
+                && !fresh_deps.text.contains("b.ts"),
+            "{}",
+            fresh_deps.text
+        );
+
+        let repo = engine.get_or_create_repo(&canon);
+        let expected_rendered = repo.read_state().content_generation;
+        let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+        assert_eq!(
+            cache_ext.inner.lock().rendered_generation,
+            expected_rendered
+        );
+
+        resume_tx.send(()).expect("resume stale Deps");
+        assert!(
+            stale_deps.join().expect("join stale Deps").is_none(),
+            "stale Deps must abort without regressing rendered_generation or overwriting cache"
+        );
+        {
+            let guard = cache_ext.inner.lock();
+            assert_eq!(guard.rendered_generation, expected_rendered);
+            assert!(
+                guard
+                    .rendered_cache
+                    .values()
+                    .any(|out| out.contains("c.ts") && !out.contains("b.ts"))
+            );
+        }
+
+        let hit = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon, "a.ts", DepDirection::Deps),
+            analyzer.as_ref(),
+            engine.as_ref(),
+        )
+        .expect("subsequent Deps call should hit gen-2 rendered_cache");
+        assert!(
+            hit.text.contains("c.ts") && !hit.text.contains("b.ts"),
+            "{}",
+            hit.text
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_dep_graph_handles_explicit_hidden_and_empty_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "agy-depgraph-hidden-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::create_dir_all(root.join("empty_sub")).unwrap();
+        fs::write(root.join("src/index.ts"), "export const ok = true;\n").unwrap();
+        fs::write(root.join(".hidden/mod_a.ts"), "import './mod_b';\n").unwrap();
+        fs::write(root.join(".hidden/mod_b.ts"), "export const b = 1;\n").unwrap();
+        fs::write(root.join("empty_sub/notes.txt"), "not a source file\n").unwrap();
+
+        let canon = canonicalize_best_effort(&root);
+        let engine = WorkspaceEngine::new_default();
+        let analyzer = DummyImportAnalyzer;
+
+        let warm = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon, "src/index.ts", DepDirection::Both),
+            &analyzer,
+            &engine,
+        )
+        .expect("cataloged file should be served from cache");
+        assert!(!warm.is_error);
+
+        // Explicit hidden directory must not falsely report "No supported source files found";
+        // returning None triggers `execute_dep_graph_sync` fallback matching uncached behavior.
+        let hidden_opts = make_dep_opts(&canon, ".hidden", DepDirection::Both);
+        assert!(
+            try_execute_dep_graph_cached(&hidden_opts, &analyzer, &engine).is_none(),
+            "explicit hidden directory containing source files must fall back to sync disk walk"
+        );
+        let fallback_out = super::super::execute_dep_graph_sync(hidden_opts, Arc::new(analyzer));
+        assert!(
+            !fallback_out.is_error
+                && fallback_out.text.contains(".hidden/mod_a.ts")
+                && fallback_out.text.contains(".hidden/mod_b.ts"),
+            "expected hidden directory dependency graph, got:\n{}",
+            fallback_out.text
+        );
+
+        let empty_out = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon, "empty_sub", DepDirection::Both),
+            &DummyImportAnalyzer,
+            &engine,
+        )
+        .expect("empty/non-AST directory should return fast ok message");
+        assert!(
+            empty_out
+                .text
+                .contains("No supported source files found under the provided path(s)."),
+            "{}",
+            empty_out.text
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -281,8 +281,8 @@ fn pack_outline_to_budget(
     let nested_total_count = symbols.len().saturating_sub(top_indices.len());
 
     // Progressive degradation ladder:
-    // 1) full signatures + F4 field previews
-    // 2) full signatures without F4 field previews (fold fields first)
+    // 1) full signatures + compact field previews
+    // 2) full signatures without field previews (fold fields first)
     // 3) compact single-line signatures
     // 4) hybrid (exported compact, private bare)
     // 5) bare outline + explicit `[signatures omitted due to budget]` notice

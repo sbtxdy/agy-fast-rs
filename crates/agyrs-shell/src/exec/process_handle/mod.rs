@@ -101,6 +101,7 @@ struct HandleState {
     killed_by: Option<KillReason>,
     kill_failed: bool,
     kill_pending: bool,
+    kill_queued: u64,
     kill_attempt: u64,
     stop_method: Option<&'static str>,
     requested_timeout_ms: u64,
@@ -246,6 +247,7 @@ impl ProcessHandle {
                 killed_by: None,
                 kill_failed: false,
                 kill_pending: false,
+                kill_queued: 0,
                 kill_attempt: 0,
                 stop_method: None,
                 requested_timeout_ms: 0,
@@ -474,6 +476,7 @@ impl ProcessHandle {
                     && st.lifecycle != LifecycleState::Settled
                     && !st.direct_exited;
                 if eligible {
+                    st.kill_queued += 1;
                     st.kill_pending = true;
                     st.kill_failed = false;
                 }

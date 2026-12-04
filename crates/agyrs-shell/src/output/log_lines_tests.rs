@@ -607,3 +607,33 @@ fn tail_selection_snapshot_matches_fresh_select_log_lines_across_budgets() {
         );
     }
 }
+
+#[test]
+fn tail_selection_snapshot_forward_handles_multibyte_line_over_1_byte_budget() {
+    let ch = channel_with("中\n中\n".as_bytes());
+    let re = compile_log_pattern("中", false).expect("compile");
+    let params = LineSelectParams {
+        filter_regex: Some(re),
+        tail_bytes: None,
+        context_lines: 0,
+        max_matches: 10,
+        offset: Some(0),
+        strip_ansi: true,
+        tail_lines: None,
+    };
+    let (base, snap) = select_log_lines_with_snapshot(&ch, &params);
+    assert_eq!(base.text, "中\n中\n");
+    let snap = snap.expect("forward filtered selection must yield TailSelectionSnapshot");
+
+    let fresh_one = select_log_lines(
+        &ch,
+        &LineSelectParams {
+            tail_bytes: Some(1),
+            ..params
+        },
+    );
+    let cached_one = snap.render_for_tail_bytes(1);
+    assert_eq!(cached_one, fresh_one);
+    assert!(cached_one.selection_truncated);
+    assert_eq!(cached_one.text, "中");
+}

@@ -1,9 +1,10 @@
 //! Built-in `ready.abort_on_error` RE2 matcher and unified abort scanner
 //! combining caller-supplied `abort_on_text` literals with built-in error-line detection.
 
-use super::scanner::{LiteralStreamState, PageCfg, RegexLineState};
+use super::scanner::{LiteralStreamState, PageCfg, RegexLineState, offset_starts_line};
 use super::{LiteralFinder, TextMatch};
-use crate::output::OutputChannel;
+use crate::output::{OutputChannel, RawReader, StreamEncoding, newline_forward};
+use crate::shared::limits::{MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -173,6 +174,58 @@ impl<'a> AbortEngine<'a> {
         (None, lit_more || err_more)
     }
 
+    pub(crate) fn drain_before_ready(
+        &mut self,
+        query: &AbortQuery<'_>,
+        cfg: PageCfg,
+        ready_match: &TextMatch,
+    ) -> Option<AbortHit> {
+        let lit_cfg = cfg.with_limit(ready_match.next_offset);
+        let lit_hit = match (&mut self.literal, query.literals) {
+            (Some(lit_state), Some(af)) => lit_state
+                .drain_buffered(af, lit_cfg)
+                .filter(|lm| lm.next_offset <= ready_match.next_offset),
+            _ => None,
+        };
+        let err_hit = match (&mut self.error, query.error_regex) {
+            (Some(err_state), Some(re)) => {
+                let upper_bound = lit_hit
+                    .as_ref()
+                    .map_or(ready_match.next_offset, |lm| lm.next_offset);
+                let (err_limit, sealed) = if ready_match.text.ends_with('\n')
+                    || offset_starts_line(err_state.channel, upper_bound)
+                {
+                    (upper_bound, true)
+                } else {
+                    find_containing_line_end(err_state.channel, upper_bound, cfg.limit)
+                };
+                let err_cfg = cfg.with_limit(err_limit);
+                drain_regex_until(err_state, re, err_cfg).or_else(|| {
+                    (!sealed)
+                        .then(|| check_partial_line(err_state, re, err_cfg))
+                        .flatten()
+                })
+            }
+            _ => None,
+        };
+
+        match (lit_hit, err_hit) {
+            (Some(lm), Some(em)) if em.next_offset < lm.next_offset => Some(AbortHit {
+                reason: REASON_ABORTED_ON_ERROR,
+                matched: em,
+            }),
+            (Some(lm), _) => Some(AbortHit {
+                reason: REASON_ABORTED_ON_TEXT,
+                matched: lm,
+            }),
+            (None, Some(em)) => Some(AbortHit {
+                reason: REASON_ABORTED_ON_ERROR,
+                matched: em,
+            }),
+            (None, None) => None,
+        }
+    }
+
     pub(crate) fn drain_buffered(
         &mut self,
         query: &AbortQuery<'_>,
@@ -206,6 +259,60 @@ impl<'a> AbortEngine<'a> {
             (None, None) => None,
         }
     }
+}
+
+fn find_containing_line_end(
+    channel: &OutputChannel,
+    offset: u64,
+    limit: Option<u64>,
+) -> (u64, bool) {
+    let wide = channel.encoding() == StreamEncoding::Utf16Le;
+    let unit = if wide { 2u64 } else { 1u64 };
+    let mut reader = RawReader::new(channel);
+    let readable = limit.map_or(reader.readable(), |cap| cap.min(reader.readable()));
+    if offset >= readable {
+        return (readable, false);
+    }
+    let max_scan = 4 * MAX_REGEX_LINE as u64 + 8;
+    let scan_end = readable.min(offset.saturating_add(max_scan));
+    let mut cur = if wide { offset - (offset % 2) } else { offset };
+    let mut buf = Vec::new();
+    while cur < scan_end {
+        let mut want = (scan_end - cur).min(OUTPUT_CAP_BYTES as u64) as usize;
+        if wide {
+            want -= want % 2;
+            if want < 2 {
+                break;
+            }
+        }
+        reader.read_into(cur, want, &mut buf);
+        let read_len = if wide {
+            buf.len() - (buf.len() % 2)
+        } else {
+            buf.len()
+        };
+        if read_len == 0 {
+            break;
+        }
+        if let Some(idx) = newline_forward(&buf[..read_len], 0, wide) {
+            return ((cur + idx as u64 + unit).min(scan_end), true);
+        }
+        cur += read_len as u64;
+    }
+    (scan_end, false)
+}
+
+fn check_partial_line(
+    state: &mut RegexLineState<'_>,
+    re: &Regex,
+    cfg: PageCfg,
+) -> Option<TextMatch> {
+    if state.skipping || state.line_raw_len == 0 {
+        return None;
+    }
+    let raw = state.line_buf.clone();
+    let trunc = state.cursor < state.channel.total_bytes();
+    state.eval_line(&raw, (state.line_start, state.cursor, trunc), re, cfg)
 }
 
 fn drain_regex_until(

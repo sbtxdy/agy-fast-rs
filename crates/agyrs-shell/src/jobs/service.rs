@@ -95,6 +95,8 @@ pub struct ReadOptions {
     pub case_insensitive: Option<bool>,
     #[serde(default)]
     pub strip_ansi: Option<bool>,
+    #[serde(default)]
+    pub verify_compact: Option<bool>,
 }
 
 impl ReadOptions {

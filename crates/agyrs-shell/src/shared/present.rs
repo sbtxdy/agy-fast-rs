@@ -1,6 +1,7 @@
 //! Unified JSON presentation pipeline (Tier 0 SSOT): compact field trimming, healthy `doctor`
 //! projection, `previewOverlap` deduplication, unselected-stream cursor pruning, canonical
-//! outcome/batch/diagnostic key ordering, and exact serialized 4 KiB screen-budget sizing.
+//! outcome/batch/diagnostic key ordering, and exact serialized compact screen-budget sizing
+//! (1024..=9800 B, plugin default 9216 B).
 
 use crate::shared::limits::DEFAULT_TIMEOUT_MS;
 use serde_json::{Map, Value};
@@ -363,7 +364,7 @@ pub fn apply_preview_overlap(map: &mut Map<String, Value>, compact: bool) {
     }
 }
 
-/// Order outcome keys ahead of long text bodies (`stderr` ahead of `stdout`) so 4 KiB
+/// Order outcome keys ahead of long text bodies (`stderr` ahead of `stdout`) so compact
 /// screen clipping never hides exit status, errors, hints or recovery handles.
 pub fn order_outcome_object(map: Map<String, Value>) -> Map<String, Value> {
     if !has_any_key(&map, &["exit_code", "job_id", "log_id"]) {

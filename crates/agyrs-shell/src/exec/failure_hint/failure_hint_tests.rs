@@ -364,3 +364,67 @@ fn routes_failure_hints_to_cli_exits_when_mcp_diag_tools_are_hidden() {
     let crash_hint = diagnose_failure_hint(&crash_ctx).unwrap();
     assert!(crash_hint.contains("agyrs doctor --json"));
 }
+
+#[test]
+fn handles_pwsh_store_python_timestamps_in_ports_and_ssh_publickey_exclusions() {
+    // 1. Microsoft Store python3 alias hint works in PowerShell (`Runtime::Pwsh`) too.
+    let mut pwsh_py = base_ctx(
+        "python3 --version",
+        "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings.\n",
+    );
+    pwsh_py.runtime = Runtime::Pwsh;
+    pwsh_py.exit_code = 9009;
+    let py_dir = Path::new(r"C:\Python312");
+    pwsh_py.known_python_dir = Some(py_dir);
+    let py_hint = diagnose_failure_hint(&pwsh_py).expect("pwsh python3 alias should emit hint");
+    assert!(py_hint.contains("WindowsApps alias"));
+    assert!(py_hint.contains("C:\\Python312"));
+
+    // 2. HH:MM:SS timestamps on EADDRINUSE lines must not be misidentified as port numbers.
+    let ts_only = base_ctx(
+        "node server.js",
+        "[12:34:56] Error: listen EADDRINUSE: address already in use\n",
+    );
+    let ts_only_hint = diagnose_failure_hint(&ts_only).expect("EADDRINUSE hint");
+    assert!(!ts_only_hint.contains("(port"));
+    assert!(ts_only_hint.contains("port_listeners"));
+
+    let ts_single_digit = base_ctx("node server.js", "01:02:00 Error: EADDRINUSE\n");
+    let ts_single_hint = diagnose_failure_hint(&ts_single_digit).expect("EADDRINUSE hint");
+    assert!(!ts_single_hint.contains("(port"), "hint={ts_single_hint}");
+
+    let ts_with_port = base_ctx(
+        "node server.js",
+        "2026-12-04T12:34:56.789-05:30: Error: listen EADDRINUSE :::3000\n",
+    );
+    let ts_port_hint = diagnose_failure_hint(&ts_with_port).expect("EADDRINUSE hint with port");
+    assert!(ts_port_hint.contains("(port 3000)"), "hint={ts_port_hint}");
+    assert!(!ts_port_hint.contains("34"), "hint={ts_port_hint}");
+    assert!(!ts_port_hint.contains("56"), "hint={ts_port_hint}");
+
+    // IPv6 bracketed endpoints containing similar hex pairs still extract the real port.
+    let ipv6_ctx = base_ctx(
+        "node server.js",
+        "Error: listen EADDRINUSE [2001:db8:12:34:56::1]:8080\n",
+    );
+    let ipv6_hint = diagnose_failure_hint(&ipv6_ctx).expect("IPv6 EADDRINUSE hint");
+    assert!(ipv6_hint.contains("8080"), "hint={ipv6_hint}");
+
+    // 3. SSH publickey auth failure must NOT trigger Windows icacls / antivirus guidance.
+    let ssh_ctx = base_ctx(
+        "git fetch origin",
+        "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n",
+    );
+    assert_eq!(diagnose_failure_hint(&ssh_ctx), None);
+
+    let ssh_multi_ctx = base_ctx(
+        "ssh host",
+        "Permission denied (gssapi-keyex,publickey,keyboard-interactive).\n",
+    );
+    assert_eq!(diagnose_failure_hint(&ssh_multi_ctx), None);
+
+    // Real filesystem `Permission denied` still gets Windows access-denied guidance.
+    let fs_ctx = base_ctx("bash ./run.sh", "bash: ./run.sh: Permission denied\n");
+    let fs_hint = diagnose_failure_hint(&fs_ctx).expect("filesystem permission denied hint");
+    assert!(fs_hint.contains("icacls"));
+}

@@ -150,7 +150,7 @@ fn is_transient_windows_sharing_error(err: &io::Error) -> bool {
 }
 
 /// Retries a synchronous filesystem operation on transient Windows sharing/AV locks with
-/// bounded exponential backoff (`5ms -> 10ms -> 20ms`, max 35ms total).
+/// bounded exponential backoff (`5ms -> 10ms -> 20ms -> 40ms` across 5 attempts / 4 sleeps, max 75ms total).
 pub(crate) fn retry_windows_sharing<T, F>(mut op: F) -> io::Result<T>
 where
     F: FnMut() -> io::Result<T>,

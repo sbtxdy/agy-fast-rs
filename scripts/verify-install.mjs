@@ -6,7 +6,7 @@
  *   1. `.install-manifest.json` integrity (UTF-8 no BOM, schema v1, plugin identity/version).
  *   2. On-disk managed file fingerprints (CRLF->LF normalized SHA-256 + aggregate `bundle_sha256`).
  *   3. Installed binary raw byte SHA-256, byte length, live `--version` and `--build-info` execution.
- *   4. Cross-engine provenance lockstep (`agyrs` vs `agyrs-shell` in unified mode).
+ *   4. Cross-engine provenance lockstep (`agyrs --build-info` and `--version` identity).
  *   5. `mcp_config.json` / `hooks.json` validity & referenced binary existence, plus leftover `.old.*` warnings.
  *   6. Optional `--check-source`: reconciles installed plugin against repo `Cargo.toml`, `plugin/`, `skills/`,
  *      `target/release/*` (if built), and current git `HEAD`.

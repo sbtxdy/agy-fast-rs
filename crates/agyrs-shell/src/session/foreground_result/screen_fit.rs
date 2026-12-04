@@ -1,4 +1,5 @@
-//! 4 KiB compact-screen log retention, deferred screen retention, and head/tail screen fitting.
+//! Compact-screen log retention (1024..=9800 B, plugin default 9216 B), deferred screen
+//! retention, and head/tail/non-head screen fitting.
 
 use super::{
     CompletedResultContext, active_streams, effective_preview_budget, set_stream_tail,
@@ -18,12 +19,13 @@ use crate::session::validate::ExecuteRequest;
 use crate::shared::present::{
     binary_search_budget, compact_wire_len, estimate_fit_probe, exceeds_screen_budget,
 };
+use crate::shared::preview::{clip_json_utf8_bytes, clip_json_utf8_bytes_tail, json_content_len};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(in crate::session) const MIN_FIT_BUDGET: usize = 64;
 
-/// Parameters describing stream offsets and unread status for [`DeferredScreenLog::from_completed`].
+/// Parameters for [`DeferredScreenLog::from_completed`].
 pub(super) struct DeferredScreenSpec {
     pub(super) use_head_offsets: bool,
     pub(super) fitted_within_screen: bool,
@@ -603,4 +605,85 @@ pub(super) fn tighten_handoff_to_compact_screen(
         / (wire_len.max(screen_budget + 1) as u128)) as usize;
     let probe = est.clamp(1, hi);
     *outcome = binary_search_budget(&mut lo, &mut hi, best_zero, Some(probe), try_budget);
+}
+
+fn clip_str_field(s: &mut String, cap: usize, keep_tail: bool, truncated: &mut bool) {
+    if s.is_empty() {
+        return;
+    }
+    if cap <= 8 {
+        s.clear();
+        *truncated = true;
+    } else {
+        let (next, did) = if keep_tail {
+            clip_json_utf8_bytes_tail(s, cap)
+        } else {
+            clip_json_utf8_bytes(s, cap)
+        };
+        if did {
+            *s = next;
+            *truncated = true;
+        }
+    }
+}
+
+fn clip_opt_field(s: &mut Option<String>, cap: usize, keep_tail: bool, truncated: &mut bool) {
+    if let Some(val) = s.as_mut() {
+        clip_str_field(val, cap, keep_tail, truncated);
+        if val.is_empty() {
+            *s = None;
+        }
+    }
+}
+
+/// Fallback screen-budget trim for non-head `exec` modes (`tail_lines`, `tail_bytes`,
+/// `filter_regex`), preserving the tail end for tail modes and the head for `filter_regex`.
+pub(super) fn shrink_non_head_outcome_to_budget(
+    outcome: &mut ExecOutcome,
+    ctx: &CompletedResultContext<'_>,
+    budget: usize,
+) {
+    let empty_ov = PreviewOverlap::default();
+    if compact_screen_outcome_len(outcome, &empty_ov, ctx) <= budget {
+        return;
+    }
+    let keep_tail = ctx.req.options.tail_lines.is_some() || ctx.req.options.tail_bytes.is_some();
+    let max_len = [&outcome.stderr, &outcome.stdout]
+        .into_iter()
+        .chain(outcome.stderr_tail.iter())
+        .chain(outcome.stdout_tail.iter())
+        .map(|s| json_content_len(s))
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
+        return;
+    }
+
+    let try_cap = |cap: usize| -> Option<ExecOutcome> {
+        let mut cand = outcome.clone();
+        let mut trunc = cand.truncated;
+        clip_opt_field(&mut cand.stderr_tail, cap, true, &mut trunc);
+        clip_str_field(&mut cand.stderr, cap, keep_tail, &mut trunc);
+        clip_opt_field(&mut cand.stdout_tail, cap, true, &mut trunc);
+        clip_str_field(&mut cand.stdout, cap, keep_tail, &mut trunc);
+        cand.truncated = trunc;
+        (compact_screen_outcome_len(&cand, &empty_ov, ctx) <= budget).then_some(cand)
+    };
+
+    let Some(best_zero) = try_cap(0) else {
+        outcome.stdout.clear();
+        outcome.stderr.clear();
+        outcome.stdout_tail = None;
+        outcome.stderr_tail = None;
+        outcome.truncated = true;
+        return;
+    };
+    let mut lo = 0usize;
+    let mut hi = max_len.saturating_sub(1);
+    if hi == 0 {
+        *outcome = best_zero;
+        return;
+    }
+    let est = (budget / 2).clamp(1, hi);
+    *outcome = binary_search_budget(&mut lo, &mut hi, best_zero, Some(est), try_cap);
 }

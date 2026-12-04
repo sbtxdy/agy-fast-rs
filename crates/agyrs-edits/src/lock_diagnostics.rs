@@ -13,10 +13,7 @@ const WINDOWS_FILE_LOCK_HINT: &str = " (Windows file lock suspected; inspect hol
 
 pub(crate) fn format_io_error(err: &io::Error) -> String {
     let base = err.to_string();
-    let is_windows_lock = cfg!(windows)
-        && (err.kind() == io::ErrorKind::PermissionDenied
-            || matches!(err.raw_os_error(), Some(5 | 32 | 33)));
-    if is_windows_lock && !base.contains(WINDOWS_FILE_LOCK_HINT) {
+    if is_lock_conflict(err) && !base.contains(WINDOWS_FILE_LOCK_HINT) {
         format!("{base}{WINDOWS_FILE_LOCK_HINT}")
     } else {
         base

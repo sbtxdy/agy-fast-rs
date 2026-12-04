@@ -4,6 +4,7 @@
 
 mod ansi;
 mod channel;
+mod compact;
 mod encoding;
 mod line_scan;
 mod log_lines;
@@ -17,6 +18,10 @@ mod window_read;
 
 pub use ansi::{AnsiMode, AnsiState, VisibleText, strip_ansi, visible_line_with_byte_map};
 pub use channel::{ChannelConfig, OutputChannel, RawByteTap};
+pub use compact::{
+    BuildOutputCompactor, CompactChannelsArgs, CompactCommandInput, capture_channel_for_compact,
+    compact_channels_to_budget, shrink_verify_summary_with,
+};
 pub use encoding::{
     StreamEncoding, bytes_through_text, bytes_through_text_with_fallback, decode_bytes,
     decode_bytes_with_fallback, legacy_fallback_encoding, legacy_fallback_encoding_name,

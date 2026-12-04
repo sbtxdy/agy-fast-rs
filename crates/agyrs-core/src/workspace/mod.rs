@@ -1164,4 +1164,236 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn concurrent_multi_file_trigram_updates_and_readers_inside_rayon_never_deadlock() {
+        use rayon::prelude::*;
+        use std::collections::HashSet;
+
+        let root = make_local_test_dir("rayon-trigram-batch");
+        let files: Vec<PathBuf> = (0..24)
+            .map(|i| {
+                let p = root.join(format!("mod_{i:02}.rs"));
+                fs::write(&p, format!("pub fn initial_sym_{i}() -> usize {{ {i} }}\n")).unwrap();
+                p
+            })
+            .collect();
+
+        let repo = Arc::new(RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        ));
+        repo.sync_if_needed(true);
+        assert_eq!(repo.read_state().files.len(), 24);
+
+        // 1) Multi-file (>= 8) update via `sync_if_needed(true)` (`full_catalog_sync` incremental
+        //    trigram plan) interleaved with concurrent readers inside the global Rayon pool.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        for (i, p) in files.iter().enumerate().take(10) {
+            fs::write(
+                p,
+                format!("pub fn updated_v1_sym_{i}() -> usize {{ {} }}\n", 100 + i),
+            )
+            .unwrap();
+        }
+        repo.mark_full_rescan_for_test();
+        (0..16).into_par_iter().for_each(|k| {
+            if k % 2 == 0 {
+                repo.sync_if_needed(true);
+            } else {
+                let st = repo.read_state();
+                if let Some(ref tri) = st.trigrams {
+                    let _ = tri.query_literal("updated_v1_sym_0", true);
+                }
+            }
+        });
+        {
+            let st = repo.read_state();
+            let tri = st.trigrams.as_ref().expect("trigrams present after v1");
+            assert_eq!(
+                tri.query_literal("initial_sym_0", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("updated_v1_sym_9", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+            assert!(matches!(
+                tri.query_literal("initial_sym_15", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // 2) Multi-file (>= 8) incremental dirty update (`dirty.rs` `batch_update_files`) inside
+        //    a narrow 2-thread Rayon pool alongside concurrent `sync_if_needed` and readers.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut dirty_v2: HashSet<PathBuf> = HashSet::new();
+        for (i, p) in files.iter().enumerate().take(10) {
+            fs::write(
+                p,
+                format!("pub fn updated_v2_dirty_{i}() -> usize {{ {} }}\n", 200 + i),
+            )
+            .unwrap();
+            dirty_v2.insert(canonicalize_best_effort(p));
+        }
+        let narrow_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("build narrow test rayon pool");
+        narrow_pool.install(|| {
+            (0..16).into_par_iter().for_each(|k| match k % 3 {
+                0 => {
+                    assert!(!repo.apply_incremental_dirty_under_sync_lock_for_test(&dirty_v2));
+                }
+                1 => {
+                    repo.sync_if_needed(true);
+                }
+                _ => {
+                    let st = repo.read_state();
+                    if let Some(ref tri) = st.trigrams {
+                        let _ = tri.query_literal("updated_v2_dirty_0", true);
+                    }
+                }
+            });
+        });
+        {
+            let st = repo.read_state();
+            let tri = st.trigrams.as_ref().expect("trigrams present after v2");
+            assert_eq!(
+                tri.query_literal("updated_v1_sym_0", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("updated_v2_dirty_9", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+            assert!(matches!(
+                tri.query_literal("initial_sym_20", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // 3) Same multi-file dirty update + readers directly on the global Rayon pool.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut dirty_v3: HashSet<PathBuf> = HashSet::new();
+        for (i, p) in files.iter().enumerate().skip(10).take(10) {
+            fs::write(
+                p,
+                format!(
+                    "pub fn updated_v3_global_{i}() -> usize {{ {} }}\n",
+                    300 + i
+                ),
+            )
+            .unwrap();
+            dirty_v3.insert(canonicalize_best_effort(p));
+        }
+        (0..16).into_par_iter().for_each(|k| match k % 3 {
+            0 => {
+                assert!(!repo.apply_incremental_dirty_under_sync_lock_for_test(&dirty_v3));
+            }
+            1 => {
+                repo.sync_if_needed(true);
+            }
+            _ => {
+                let st = repo.read_state();
+                if let Some(ref tri) = st.trigrams {
+                    let _ = tri.query_literal("updated_v3_global_10", true);
+                }
+            }
+        });
+        {
+            let st = repo.read_state();
+            let tri = st.trigrams.as_ref().expect("trigrams present after v3");
+            assert_eq!(
+                tri.query_literal("initial_sym_10", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("updated_v3_global_19", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        repo.stop_watcher();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populate_content_and_trigrams_refreshes_decode_skip_indices() {
+        use crate::encoding::{DetectedEncoding, encode_text_buffer};
+
+        let root = make_local_test_dir("lazy-decode-skip");
+        let utf8_path = root.join("a_utf8.rs");
+        let gb_path = root.join("b_gb18030.c");
+        let huge_path = root.join("c_huge.txt");
+        let grew_path = root.join("d_grew_after_walk.txt");
+        let unreadable_path = root.join("e_unreadable.txt");
+
+        let oversized_len = (repo::MAX_INDEXED_FILE_BYTES as usize) + 16;
+        fs::write(&utf8_path, "pub fn utf8_ok() {}\n").unwrap();
+        let gb_bytes = encode_text_buffer(
+            "/* 中文注释 */\nint gb_fn(void) { return 1; }\n",
+            DetectedEncoding::Gb18030,
+            false,
+        );
+        fs::write(&gb_path, gb_bytes).unwrap();
+        fs::write(&huge_path, vec![b'x'; oversized_len]).unwrap();
+        fs::write(&grew_path, "small initially\n").unwrap();
+        fs::write(&unreadable_path, "removed before lazy content load\n").unwrap();
+
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+
+        // Catalog-only initial load leaves `non_utf8_auto_indices` empty and misses files that
+        // later fail to read or grow past `MAX_INDEXED_FILE_BYTES` before lazy population.
+        repo.full_catalog_sync(true, false);
+        let (idx_utf8, idx_gb, idx_huge, idx_grew, idx_unreadable) = {
+            let st = repo.read_state();
+            assert!(!st.content_loaded);
+            let idx_utf8 = st.path_to_idx["a_utf8.rs"];
+            let idx_gb = st.path_to_idx["b_gb18030.c"];
+            let idx_huge = st.path_to_idx["c_huge.txt"];
+            let idx_grew = st.path_to_idx["d_grew_after_walk.txt"];
+            let idx_unreadable = st.path_to_idx["e_unreadable.txt"];
+            assert!(st.non_utf8_auto_indices.is_empty());
+            assert_eq!(st.special_skip_indices, vec![idx_huge]);
+            (idx_utf8, idx_gb, idx_huge, idx_grew, idx_unreadable)
+        };
+
+        fs::write(&grew_path, vec![b'y'; oversized_len]).unwrap();
+        fs::remove_file(&unreadable_path).unwrap();
+
+        repo.populate_content_under_sync_lock_for_test();
+        {
+            let st = repo.read_state();
+            assert!(st.content_loaded);
+            assert!(!st.content_partial);
+            assert_eq!(st.files[idx_utf8].decode_kind, IndexedDecodeKind::Utf8);
+            assert_eq!(st.files[idx_gb].decode_kind, IndexedDecodeKind::NonUtf8Auto);
+            assert_eq!(st.files[idx_huge].decode_kind, IndexedDecodeKind::TooLarge);
+            assert_eq!(st.files[idx_grew].decode_kind, IndexedDecodeKind::TooLarge);
+            assert_eq!(
+                st.files[idx_unreadable].decode_kind,
+                IndexedDecodeKind::Unreadable
+            );
+            assert_eq!(
+                st.files[idx_unreadable].fingerprint,
+                FileFingerprint::INVALID
+            );
+            assert_eq!(st.non_utf8_auto_indices, vec![idx_gb]);
+            let mut expected_special = vec![idx_huge, idx_grew, idx_unreadable];
+            expected_special.sort_unstable();
+            assert_eq!(st.special_skip_indices, expected_special);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -35,13 +35,13 @@ impl PageCfg {
 
 pub(super) struct RegexLineState<'a> {
     stream: &'static str,
-    channel: &'a OutputChannel,
+    pub(super) channel: &'a OutputChannel,
     start: u64,
-    line_start: u64,
+    pub(super) line_start: u64,
     pub(super) cursor: u64,
-    skipping: bool,
-    line_buf: Vec<u8>,
-    line_raw_len: usize,
+    pub(super) skipping: bool,
+    pub(super) line_buf: Vec<u8>,
+    pub(super) line_raw_len: usize,
     pub(super) skipped: usize,
     initialized: bool,
     ansi: AnsiState,
@@ -175,7 +175,7 @@ impl<'a> RegexLineState<'a> {
         self.eval_line(&raw_taken, (l_start, l_end, truncated_tail), re, cfg)
     }
 
-    fn eval_line(
+    pub(super) fn eval_line(
         &mut self,
         raw: &[u8],
         span: (u64, u64, bool),
@@ -656,7 +656,7 @@ fn read_raw_exact(channel: &OutputChannel, offset: u64, len: usize) -> Option<Ve
     }
 }
 
-fn offset_starts_line(channel: &OutputChannel, offset: u64) -> bool {
+pub(super) fn offset_starts_line(channel: &OutputChannel, offset: u64) -> bool {
     if offset == 0 {
         return true;
     }
