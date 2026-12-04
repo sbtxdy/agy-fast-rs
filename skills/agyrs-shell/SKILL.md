@@ -45,7 +45,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 
 ## Diagnostics & One-Shot CLI
 
-In the default unified plugin configuration (`mcpServers.agyrs`), only the 7 stateful execution/job shell tools are registered on MCP alongside the 5 code tools (`exec` eager; `exec_batch`, `log_read`, `job_*` lazy), while the 4 stateless diagnostics run via the native CLI for zero MCP schema overhead (pass `-ShellTools` during plugin sync if a shell-less agent needs them as MCP tools).
+In the default unified plugin configuration (`mcpServers.agyrs`), only the 7 stateful execution/job shell tools are registered on MCP alongside the 7 code tools (`exec` eager; `exec_batch`, `log_read`, `job_*` lazy), while the 4 stateless diagnostics run via the native CLI for zero MCP schema overhead (pass `-ShellTools` during plugin sync if a shell-less agent needs them as MCP tools).
 
 - **Diagnostics via CLI** (run `agyrs` from `PATH`, or `~/.gemini/config/plugins/agyrs/bin/agyrs.exe`):
   ```bash

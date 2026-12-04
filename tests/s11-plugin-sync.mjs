@@ -375,6 +375,13 @@ export async function s11PluginPackagingAndSync({
       "Spaced binary path must be quoted inside hooks.json command",
     );
 
+    const post = hooksJson["agyrs-snapshot"].PostToolUse[0];
+    assert.equal(post.command, `"${targetBin}" hook-post-tool`);
+    assert.equal(post.timeout, 2);
+    assert.ok(new RegExp(post.matcher).test("write_file"));
+    assert.ok(new RegExp(post.matcher).test("edit_file"));
+    assert.equal(new RegExp(post.matcher).test("read_file"), false);
+
     // 3. Upgrade preserves custom user configs & customized rules, removes stale skills/rules,
     //    and on Windows hot-swaps the binary even while an old MCP process locks it.
     const customMcp = JSON.stringify({ ...mcpJson, customUserConfig: true, marker: "keep-mcp" }, null, 2);
@@ -698,7 +705,7 @@ export async function s11PluginPackagingAndSync({
         assert.deepEqual(Object.keys(unifiedMcp.mcpServers), ["agyrs"]);
         const server = unifiedMcp.mcpServers.agyrs;
         const enabled = server.args[server.args.indexOf("--tools") + 1].split(",");
-        assert.equal(new Set(enabled).size, 13);
+        assert.equal(new Set(enabled).size, 14);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
         assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "9800");
@@ -887,7 +894,7 @@ export async function s11PluginPackagingAndSync({
                     "--profile",
                     "all",
                     "--tools",
-                    "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+                    "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
                     "--eager-tools",
                     "batch_search,apply_edits,exec",
                   ],

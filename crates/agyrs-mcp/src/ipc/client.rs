@@ -137,6 +137,36 @@ fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<Ip
     candidates
 }
 
+/// Wake the matching resident session after an external editor writes a file.
+pub(crate) async fn notify_external_write(cwd: &Path, path: &Path) {
+    if env_flag_enabled(ENV_NO_IPC) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS);
+    let root = cwd.to_path_buf();
+    let candidates = tokio::task::spawn_blocking(move || collect_candidates(&root, None));
+    let Ok(Ok(candidates)) = tokio::time::timeout_at(deadline, candidates).await else {
+        return;
+    };
+    for candidate in candidates {
+        let Ok(mut stream) = connect_endpoint(&candidate.endpoint, deadline).await else {
+            continue;
+        };
+        let frame = json!({"v":IPC_PROTOCOL_VERSION,"op":super::INVALIDATE_PATHS_OP,
+            "token":candidate.token,"cwd":cwd,"paths":[path]});
+        let send = async {
+            write_ndjson_value(&mut stream, &frame).await.ok()?;
+            let line = read_bounded_ndjson_line_buf(&mut BufReader::new(stream), 4096)
+                .await
+                .ok()??;
+            (serde_json::from_str::<Value>(&line).ok()?["ok"] == true).then_some(())
+        };
+        if matches!(tokio::time::timeout_at(deadline, send).await, Ok(Some(()))) {
+            break;
+        }
+    }
+}
+
 fn maybe_reclaim_stale_discovery(candidate: &IpcCandidate) {
     let Some(path) = &candidate.discovery_path else {
         return;
@@ -206,7 +236,11 @@ async fn connect_endpoint(
 }
 
 fn is_non_idempotent_write(tool_name: &str, args: &Map<String, Value>) -> bool {
-    tool_name == "apply_edits" && args.get("dryRun") != Some(&Value::Bool(true))
+    (tool_name == "apply_edits"
+        || tool_name == "checkpoint"
+            && args.get("action").and_then(Value::as_str) == Some("rollback"))
+        && args.get("dryRun") != Some(&Value::Bool(true))
+        || tool_name == "checkpoint" && args.get("action").and_then(Value::as_str) == Some("mark")
 }
 
 fn non_idempotent_or_fallback(req: IpcCallRequest<'_>, msg: &str) -> CandidateAttempt {
@@ -316,7 +350,7 @@ where
     if !matches!(write_call, Ok(Ok(()))) {
         return non_idempotent_or_fallback(
             req,
-            "Error: host IPC write failed while dispatching apply_edits; inspect workspace state before retrying (re-run with --no-ipc if needed).",
+            "Error: host IPC write failed while dispatching a write; inspect workspace state before retrying (re-run with --no-ipc if needed).",
         );
     }
 
@@ -336,7 +370,7 @@ where
         _ => {
             return non_idempotent_or_fallback(
                 req,
-                "Error: host IPC connection dropped after dispatching apply_edits; check workspace state before retrying (re-run with --no-ipc if needed).",
+                "Error: host IPC connection dropped after dispatching a write; check workspace state before retrying (re-run with --no-ipc if needed).",
             );
         }
     };
@@ -344,7 +378,7 @@ where
     let Ok(resp_val) = serde_json::from_str::<Value>(&resp_line) else {
         return non_idempotent_or_fallback(
             req,
-            "Error: malformed host IPC response after apply_edits; inspect workspace before retrying.",
+            "Error: malformed host IPC response after a write; inspect workspace before retrying.",
         );
     };
 
@@ -376,7 +410,7 @@ where
 
     non_idempotent_or_fallback(
         req,
-        "Error: ambiguous host IPC response after dispatching apply_edits; inspect workspace before retrying.",
+        "Error: ambiguous host IPC response after dispatching a write; inspect workspace before retrying.",
     )
 }
 

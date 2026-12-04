@@ -6,7 +6,9 @@
 //! while adapting `cwd`, stdout/stderr separation, exit codes, and optional JSON stdin/file input
 //! for terminal, script, and Skills+CLI usage.
 
+mod affected_tests;
 mod apply;
+mod checkpoint;
 mod dep_graph;
 mod diff_impact;
 mod help;
@@ -24,7 +26,8 @@ pub use schema::run_schema_cli;
 
 use crate::tools::TOOL_SPECS;
 
-pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &["snapshot", "verify", "schema", "help"];
+pub const EXTRA_CLI_SUBCOMMANDS: &[&str] =
+    &["snapshot", "verify", "schema", "help", "affected-tests"];
 
 pub fn is_cli_subcommand(arg: &str) -> bool {
     EXTRA_CLI_SUBCOMMANDS.contains(&arg) || TOOL_SPECS.iter().any(|spec| spec.cli_subcommand == arg)
@@ -95,6 +98,10 @@ pub async fn run_cli_subcommand(
         }
         "snapshot" => unwrap_outcome(snapshot::run_snapshot_cli(args).await),
         "schema" => run_schema_cli(args),
+        "affected-tests" => {
+            unwrap_outcome(affected_tests::run_affected_tests_cli(args, stdin_override).await)
+        }
+        "checkpoint" => unwrap_outcome(checkpoint::run_checkpoint_cli(args, stdin_override).await),
         "read" => unwrap_outcome(read::run_read_cli(args, stdin_override).await),
         "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
         "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),

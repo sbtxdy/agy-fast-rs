@@ -143,11 +143,14 @@ node scripts/verify-install.mjs --check-source
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | 文本、正则、Glob 与只读 Git 并行检索 | 进程内 ripgrep、MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref` 与注释/字符串去噪）、目录 Glob、自动 UTF-8/GB18030 回退 |
+| `read_slices` / `agyrs read` | 跨文件读取行范围、命中上下文或符号体 | 返回行号与内容版本；编辑时可传 `expectedRev` 或单文件统一补丁 `patch` |
+| `checkpoint` / `agyrs checkpoint` | 标记、查看或撤回当前会话的编辑 | `mark/list/diff/rollback`，支持按路径预演，手改文件默认报冲突 |
+| `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | `diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
 | `quick_outline` / `agyrs outline` | 符号大纲、API 签名骨架与代码体提取 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures`、`--body`、行号切片续翻 |
 | `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `endTarget` 与 `insert`、正则 `$1`/`\1`、`syntaxCheck`、`verify` + `rollbackOnVerifyFail`、改后 `[api-impact]` 轻预警 |
 | `diff_impact` / `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
 | `dep_graph` / `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
-| `agyrs verify` | 压缩噪声的构建/测试校验器 | 受控 `CI=1 NO_COLOR=1` 捕获、短通过原样保留、Cargo 多目标汇总、失败根因与首错源码上下文摘录 |
+| `agyrs verify` | 压缩噪声的构建/测试校验器 | 受控 `CI=1 NO_COLOR=1` 捕获、短通过原样保留、Cargo 多目标汇总、按根因折叠重复诊断，附多处源码上下文 |
 | `session-start` / `agyrs snapshot` | 毫秒级工作区速览（`SessionStart` 钩子） | `gix-odb` 最近提交 + 并发 `git status`（拆分 `Modified`/`Untracked`）+ 项目清单与顶层目录树 + 规则超限预警 |
 
 ### Windows 终端与诊断引擎（`mcpServers.agyrs`）
@@ -190,9 +193,9 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 </details>
 
 <details>
-<summary><b>12 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
+<summary><b>14 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
-不会。默认仅将最高频的 3 个工具（`batch_search`、`apply_edits`、`exec`）设为常驻（`eager`，`9.6 KB`），其余 9 个工具按需懒加载，加上精简路由规则（`3.6 KB`）合计常驻仅 **`13.2 KB`**，且全部工具返回均受 `≤9.8 KB` 内联上限约束。
+不会。默认仅将最高频的 3 个工具（`batch_search`、`apply_edits`、`exec`）设为常驻（`eager`，`9.6 KB`），其余 11 个工具按需懒加载，加上精简路由规则（`3.6 KB`）合计常驻仅 **`13.2 KB`**，且全部工具返回均受 `≤9.8 KB` 内联上限约束。
 
 </details>
 

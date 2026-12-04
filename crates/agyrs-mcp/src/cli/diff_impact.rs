@@ -19,6 +19,7 @@ pub(crate) async fn run_diff_impact_cli(
 ) -> Result<CliOutcome, CliOutcome> {
     let mut base: Option<String> = None;
     let mut staged = false;
+    let mut with_tests = false;
     let mut with_callers: Option<bool> = None;
     let mut max_callers: Option<usize> = None;
     let mut paths: Vec<String> = Vec::new();
@@ -47,6 +48,7 @@ pub(crate) async fn run_diff_impact_cli(
             }
             "--base" => base = Some(take_value(args, &mut i, inline_val, "--base")?),
             "--staged" | "--cached" => staged = true,
+            "--with-tests" if inline_val.is_none() => with_tests = true,
             "--with-callers" => with_callers = Some(true),
             "--no-callers" => with_callers = Some(false),
             "--max-callers" => {
@@ -100,6 +102,7 @@ pub(crate) async fn run_diff_impact_cli(
     if staged {
         request.staged = true;
     }
+    request.with_tests |= with_tests;
     if let Some(wc) = with_callers {
         request.with_callers = wc;
     }
@@ -123,6 +126,7 @@ pub(crate) async fn run_diff_impact_cli(
                 json!(request.max_callers_per_symbol),
             ),
         ]);
+        insert_if_true(&mut ipc_args, "withTests", request.with_tests);
         insert_opt(&mut ipc_args, "base", request.base.as_deref());
         insert_if_true(&mut ipc_args, "staged", request.staged);
         if !request.paths.is_empty() {

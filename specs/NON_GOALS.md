@@ -7,7 +7,7 @@
 - **进程与缓存边界**：CLI 一次性执行保持 `workspace_engine = None`，严禁悄悄拉起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 按需短连宿主）；所有目录表、Trigram 与 AST 缓存仅驻留内存，绝不往用户仓库写入 `.agyrs` 等隐藏缓存；`agyrs-core` 零 Tree-sitter 依赖，禁放工具名、Schema 或示例。
 - **`batch_search`**：`-w`（`wordBoundary`）保持 ASCII 词字符集 `[A-Za-z0-9_$]`，不发明跨符号边界；`type: "git"` 严格只读；目录扫盘跳过 `>2 MiB` 文件（`DIR_SEARCH_MAX_FILE_BYTES`）且单文件命中封顶 `50` 条（`DIR_PER_FILE_CAP`）；未命中内存索引激活条件（非目录、`includeIgnored`、穿透隐藏目录或非常规编码）时透明降级为并行/融合扫盘并保持输出契约一致；AST 能力仅经 `Arc<dyn agyrs_core::AstAnalyzer>`。
 - **`quick_outline`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 列表参数（由 `dep_graph` 负责）；不做整文件全文倾倒；不把 `method` 并入 `fn|func|function|def` 同义词（0 匹配时列出 `available kinds: ...`）；`OutlineRenderMode` 五种模式严格互斥；仅 `agyrs-mcp`（及 `dev-dependencies`）可直接依赖 `agyrs-outline`。
-- **`apply_edits`**：不支持 `sequential` 链式 hunk 或纯行号盲替换（必须锚定文本）；`dryRun: true` 跳过 `verify`；默认拦截逃逸 `cwd`；提交成功且 `rollbackOnVerifyFail == false` 时，即使 `verify` 失败仍须返回 `is_error == false` 与 `[effects: applied — ...]`；参数增删须同步 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与白名单契约测试。
+- **`apply_edits`**：会话撤回快照仅存于用户私有临时区，绝不写入工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换（必须锚定文本）；`dryRun: true` 跳过 `verify`；默认拦截逃逸 `cwd`；提交成功且 `rollbackOnVerifyFail == false` 时，即使 `verify` 失败仍须返回 `is_error == false` 与 `[effects: applied — ...]`；参数增删须同步 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与白名单契约测试。
 - **`diff_impact` / `dep_graph`**：不做 LSP/编译器级类型推导调用图；不隐藏焦点与深度内的真实双向模块循环；`gix_odb::Store` 读完即弃，严禁跨请求持有长生命周期 packfile 内存映射。
 - **`verify` 与双壳入口**：校验失败时 `stderr` 附于 `stdout` 之后，不做按时间戳交错合并；MCP CLI 退出前必须刷新 `stdio` 并显式调用 `std::process::exit(...)`。
 
@@ -21,4 +21,4 @@
 ## 3. 插件同步与分发（`plugin` / `scripts`）
 
 - **锁安全热替换**：Windows 同步通过同目录改名旧 `.exe` 实现安全替换，绝不暴力强杀正在服务的宿主或其他会话进程。
-- **配置隔离与可移植渲染**：不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`（未修改默认规则自动升级）；模板一律使用 `__AGYRS_BIN__` / `__AGYRS_BIN_CMD__` 占位符，渲染 JSON 必须 UTF-8 无 BOM，Unix 打包须保留二进制与 `scripts/install-plugin.sh` 可执行权限。
+- **配置隔离与可移植渲染**：允许在 SessionStart 之外使用轻量、失败放行的 PostToolUse 缓存失效钩子；不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`（未修改默认规则自动升级）；模板一律使用 `__AGYRS_BIN__` / `__AGYRS_BIN_CMD__` 占位符，渲染 JSON 必须 UTF-8 无 BOM，Unix 打包须保留二进制与 `scripts/install-plugin.sh` 可执行权限。

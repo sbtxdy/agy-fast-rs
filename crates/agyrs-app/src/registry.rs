@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn unified_catalog_preserves_full_schemas_and_filters_aliases() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        assert_eq!(defaults.enabled.len(), 13);
+        assert_eq!(defaults.enabled.len(), 14);
         assert_eq!(defaults.eager.len(), 3);
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
@@ -358,7 +358,7 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            17
+            18
         );
         let subset = Registry::select(
             Profile::All,

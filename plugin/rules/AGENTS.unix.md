@@ -1,11 +1,11 @@
 # agyrs Tool Routing Rules
 
-Use the code MCP tools (eager: `batch_search`, `apply_edits`; lazy: `quick_outline`, `diff_impact`, `dep_graph`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and CLI `agyrs verify` (via host shell) for noisy multi-step builds and tests.
+Use the code MCP tools (eager: `batch_search`, `apply_edits`; lazy: `read_slices`, `checkpoint`, `quick_outline`, `diff_impact`, `dep_graph`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and CLI `agyrs verify` (via host shell) for noisy multi-step builds and tests.
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
 | Read `<=800` lines or known ranges | Built-in `read_file` | Read in parallel in full; avoid 200-line slicing |
-| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_file` | Map symbols/dirs first, then read symbol-bounded ranges |
+| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_slices` | Use slice revs as `expectedRev` |
 | Run `>=2` text/regex/glob/read-only `git` queries | `batch_search` | Pack into 1 call; start wide scans with `summary`/`count` |
 | Edit 1 contiguous block or create 1 file | Built-in `edit_file` / `write_file` | Fast path when no rename/delete, syntax gate, or verify is needed |
 | Edit `>=2` blocks/files, rename/delete, or `<15s` verify | `apply_edits` | Atomic CAS + rollback (`bestEffort: false` default); `verify` only for 1 fast check |

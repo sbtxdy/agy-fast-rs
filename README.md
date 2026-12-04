@@ -143,11 +143,14 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | Parallel text, regex, glob & read-only Git search | In-process ripgrep, RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref` + comment/string exclusion), directory globs, auto UTF-8/GB18030 fallback |
+| `read_slices` / `agyrs read` | Read ranges, search hits and symbol bodies across files | Returns line numbers and a content revision for guarded edits with `expectedRev` or a single-file unified `patch` |
+| `checkpoint` / `agyrs checkpoint` | Mark, inspect and restore resident session edits | Path-selective rollback, dry runs and conflict detection for manual changes |
+| `agyrs affected-tests` | Suggest tests for paths or a Git diff | Also available via `diff-impact --with-tests`; names the evidence for each suggestion |
 | `quick_outline` / `agyrs outline` | Symbol outlines, API skeletons & body extraction | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures`, `--body`, line-range paging |
 | `apply_edits` / `agyrs apply` | Atomic multi-file edits, renames, creates & deletes | Flat single-hunk shorthand or `hunks[]`, whole-line `endTarget` & `insert`, regex `$1`/`\1`, `syntaxCheck`, `verify` + `rollbackOnVerifyFail`, post-edit `[api-impact]` hint |
 | `diff_impact` / `agyrs diff-impact` | AST Git diff summary & caller blast radius | Pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
 | `dep_graph` / `agyrs dep-graph` | Static module dependency graph & cycle detection | Incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
-| `agyrs verify` | Noise-compacted build/test runner | Controlled `CI=1 NO_COLOR=1` capture, verbatim short passes, Cargo multi-target aggregation, root-cause & first-error source context extraction |
+| `agyrs verify` | Noise-compacted build/test runner | Controlled `CI=1 NO_COLOR=1` capture, verbatim short passes, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts |
 | `session-start` / `agyrs snapshot` | Fast workspace briefing (`SessionStart` hook) | `gix-odb` recent commits + concurrent `git status` (`Modified`/`Untracked`) + manifests & top-level tree + rule-cap warning |
 
 ### Windows Shell & Diagnostics Engine (`mcpServers.agyrs`)
@@ -190,9 +193,9 @@ Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhea
 </details>
 
 <details>
-<summary><b>Do 12 MCP tools bloat the model's context window?</b></summary>
+<summary><b>Do 14 MCP tools bloat the model's context window?</b></summary>
 
-No. Only the 3 highest-frequency tools (`batch_search`, `apply_edits`, `exec`) load eagerly (`9.6 KB`), while the other 9 stay lazy-loaded. Combined with the concise routing rules (`3.6 KB`), the fixed prompt footprint is **`13.2 KB`**, and every tool enforces a strict `≤9.8 KB` inline output cap.
+No. Only the 3 highest-frequency tools (`batch_search`, `apply_edits`, `exec`) load eagerly (`9.6 KB`), while the other 11 stay lazy-loaded. Combined with the concise routing rules (`3.6 KB`), the fixed prompt footprint is **`13.2 KB`**, and every tool enforces a strict `≤9.8 KB` inline output cap.
 
 </details>
 

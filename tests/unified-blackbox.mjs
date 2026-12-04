@@ -18,13 +18,13 @@ const edited = 'edited\n'
 
 async function connect(testContext, extraArgs = []) {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-test-'))
-  const state = join(dir, 'state')
-  mkdirSync(state)
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-unified-state-'))
   writeFileSync(join(dir, 'subject.txt'), original)
   const client = new NativeStdioMcpClient({ name: 'unified-cross-engine', version: '1' })
   testContext.after(async () => {
     try { await client.close() } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
     }
   })
   await client.connect({
@@ -40,7 +40,7 @@ async function connect(testContext, extraArgs = []) {
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
     },
   })
-  return { client, dir, audit: join(state, 'agyrs-shell', 'audit.jsonl') }
+  return { client, dir, state, audit: join(state, 'agyrs-shell', 'audit.jsonl') }
 }
 
 function editRequest(dir, extra = {}) {
@@ -98,6 +98,66 @@ function createTreeFixture(dir) {
     "setInterval(() => {}, 60000)",
   ].join('\n'))
 }
+
+test('a checkpoint restores selected bytes and refuses a later manual edit', options, async t => {
+  const { client, dir, state } = await connect(t, ['--ipc'])
+  const checked = async (name, args) => {
+    const out = await call(client, name, { cwd: dir, ...args })
+    assert.equal(Boolean(out.isError), false, text(out))
+    return text(out)
+  }
+  const file = join(dir, 'subject.txt')
+  await checked('checkpoint', { action: 'mark', label: 'before', toolSummary:'Mark test fixture' })
+  const snippet = await checked('read_slices', { slices: [{ path: 'subject.txt', line: 1 }] })
+  const rev = snippet.match(/rev:([0-9a-f]{12})/)?.[1]
+  assert.equal(rev, createHash('sha256').update(original).digest('hex').slice(0,12))
+  const result = await checked('apply_edits', { edits: [
+    { path: 'subject.txt', expectedRev: rev, patch: '@@ -1 +1 @@\n-original\n+edited\n' },
+    { path: 'other.txt', create: 'keep\n' }
+  ] })
+  assert.match(result.split('\n')[0], /\[tx: t\d+\]/)
+  assert.match(await checked('checkpoint', { action: 'diff', target: 'before' }), /subject\.txt/)
+  const cli = spawnSync(executable, ['checkpoint', 'list', '--cwd', dir], {
+    encoding:'utf8', env:{ ...process.env, LOCALAPPDATA:state }, timeout:5000
+  })
+  assert.equal(cli.status, 0, cli.stderr)
+  assert.match(cli.stdout, /before/)
+  const rollback = { action: 'rollback', target: 'before', paths:['subject.txt'] }
+  await checked('checkpoint', { ...rollback, dryRun:true })
+  assert.equal(readFileSync(file,'utf8'), edited)
+  writeFileSync(file, 'manual\r\n')
+  const conflict = await call(client, 'checkpoint', { cwd:dir,...rollback })
+  assert.equal(conflict.isError,true,text(conflict))
+  assert.match(text(conflict), /subject\.txt/)
+  assert.equal(readFileSync(file,'utf8'), 'manual\r\n')
+  await checked('checkpoint', { ...rollback, force:true })
+  assert.equal(readFileSync(file,'utf8'), original)
+  assert.equal(readFileSync(join(dir,'other.txt'),'utf8'), 'keep\n')
+})
+
+test('inline rollback guards manual edits when apply runs outside the journal', options, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-inline-conflict-'))
+  t.after(() => rmSync(dir, { recursive:true, force:true }))
+  writeFileSync(join(dir, 'subject.txt'), original)
+  writeFileSync(join(dir, 'manual.cjs'), "require('node:fs').writeFileSync('subject.txt','manual\\n'); process.exitCode=1;\n")
+  const result = spawnSync(executable, ['apply','--no-ipc','--json-stdin'], {
+    cwd:dir, input:JSON.stringify(editRequest(dir,{verify:'node manual.cjs',rollbackOnVerifyFail:true})),encoding:'utf8',timeout:8000
+  })
+  assert.equal(result.status,1,result.stdout)
+  assert.match(result.stderr,/modified after commit/)
+  assert.equal(readFileSync(join(dir,'subject.txt'),'utf8'),'manual\n')
+})
+
+test('the post-write hook is fail-open without IPC or a usable path', options, () => {
+  for (const input of ['{bad','{}',JSON.stringify({cwd:root,toolCall:{args:{Path:'README.md'}}})]) {
+    const out = spawnSync(executable,['hook-post-tool'],{
+      input,encoding:'utf8',env:{...process.env,AGYRS_NO_IPC:'1'},timeout:2000
+    })
+    assert.equal(out.status,0,out.stderr)
+    assert.equal(out.stderr,'')
+    assert.deepEqual(JSON.parse(out.stdout),{})
+  }
+})
 
 test('a failed edit verification exposes all original bytes, one launch and the committed effects', options, async t => {
   const { client, dir, audit } = await connect(t)
@@ -228,8 +288,7 @@ test('EOF reaps the live job subtree within two seconds and a fresh session has 
 
 test('CLI exec --verify-compact compacts noisy build logs with the injected compactor', options, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-cli-compact-'))
-  const state = join(dir, 'state')
-  mkdirSync(state)
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-unified-state-'))
   mkdirSync(join(dir, 'src'))
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
   writeFileSync(

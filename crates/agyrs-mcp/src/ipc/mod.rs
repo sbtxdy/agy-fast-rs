@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+pub(crate) const INVALIDATE_PATHS_OP: &str = "InvalidatePaths";
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_IPC_CONNS: usize = 16;
@@ -51,6 +52,7 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "diff_impact",
     "dep_graph",
     "read_slices",
+    "checkpoint",
 ];
 
 pub fn is_forwardable_tool(name: &str) -> bool {

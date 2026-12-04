@@ -6,6 +6,14 @@
         "command": "__AGYRS_BIN_CMD__ session-start",
         "timeout": 5
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(edit_file|write_file)$",
+        "type": "command",
+        "command": "__AGYRS_BIN_CMD__ hook-post-tool",
+        "timeout": 2
+      }
     ]
   }
 }

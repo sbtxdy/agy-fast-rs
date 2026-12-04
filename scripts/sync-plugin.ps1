@@ -466,7 +466,7 @@ function Get-ConfigField {
     }
 }
 
-$ReadOnlyDeniedTools = @("apply_edits", "exec", "exec_batch", "job_start", "job_kill")
+$ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "exec", "exec_batch", "job_start", "job_kill")
 
 function Read-ToolSelection {
     param($Server, [string[]]$DefaultTools, [string[]]$DefaultEager)
@@ -546,7 +546,21 @@ function Render-McpConfigJson {
     $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $SkipShell
     $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
     if ($Existing -and $unified -and -not $legacy -and -not $ReplaceTemplates -and -not $override) {
-        if ($correctCommand) { return $null }
+        # Upgrade only an exact former default allowlist. Preserve custom filters and all other fields.
+        $argv = @(Get-ConfigField $unified args)
+        $index = [Array]::IndexOf($argv, "--tools")
+        $updatedSelection = $false
+        if ($index -ge 0 -and $index + 1 -lt $argv.Count) {
+            $oldCode = "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"
+            $oldShell = ",exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"
+            $value = $argv[$index + 1]
+            if ($value -ceq $oldCode -or $value -ceq ($oldCode + $oldShell)) {
+                $argv[$index + 1] = $value.Replace($oldCode, "$oldCode,read_slices,checkpoint")
+                $unified.args = $argv
+                $updatedSelection = $true
+            }
+        }
+        if ($correctCommand -and -not $updatedSelection) { return $null }
         $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
         return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
     }
@@ -752,6 +766,23 @@ try {
         $SourceUnixRulePath
     }
 
+    $hookCmdBin = if ($TargetExe -match '\s') { "`"$TargetExe`"" } else { $TargetExe }
+    $jsonHookBin = ConvertTo-JsonStringContent -Value $hookCmdBin
+
+    $upgradeDefaultHook = $false
+    if (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
+        $previousDefault = [ordered]@{
+            "agyrs-snapshot" = [ordered]@{ SessionStart = @([ordered]@{
+                type = "command"; command = "$hookCmdBin session-start"; timeout = 5
+            }) }
+        } | ConvertTo-Json -Depth 8 -Compress
+        try {
+            $existingHook = Get-Content -LiteralPath $TargetHooksConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+            $upgradeDefaultHook = ($existingHook | ConvertTo-Json -Depth 64 -Compress) -ceq $previousDefault
+        } catch { $upgradeDefaultHook = $false }
+    }
+    $renderHooks = ((Test-Path -LiteralPath $SourceHooksTemplate) -and ($ForceTemplates -or $upgradeDefaultHook -or -not (Test-Path -LiteralPath $TargetHooksConfig)))
+
     if ($DryRun) {
         if ($AutoDetectedSiblingBinary) {
             Write-Host "[DryRun] Auto-detected prebuilt sibling binary: $ReleaseExe" -ForegroundColor Yellow
@@ -779,7 +810,7 @@ try {
                 Write-Host "[DryRun] NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Pass -ForceTemplates or update mcp_config.json manually to enable." -ForegroundColor Yellow
             }
         }
-        if ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)) {
+        if ($renderHooks) {
             Write-Host "[DryRun] Would render $SourceHooksTemplate -> $TargetHooksConfig" -ForegroundColor Yellow
         }
         if (-not $SkipSkills) {
@@ -910,10 +941,7 @@ try {
         Sync-DirectoryInPlace -SourceDir $SourceAssetsDir -DestDir $TargetAssetsDir
     }
 
-    $hookCmdBin = if ($TargetExe -match '\s') { "`"$TargetExe`"" } else { $TargetExe }
-    $jsonHookBin = ConvertTo-JsonStringContent -Value $hookCmdBin
-
-    if ((Test-Path -LiteralPath $SourceHooksTemplate) -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig))) {
+    if ($renderHooks) {
         Write-Host "==> Rendering hooks.json -> $TargetHooksConfig" -ForegroundColor Cyan
         $rendered = (Get-Content -LiteralPath $SourceHooksTemplate -Raw -Encoding UTF8).Replace("__AGYRS_BIN_CMD__", $jsonHookBin)
         Write-Utf8NoBom -Path $TargetHooksConfig -Content $rendered

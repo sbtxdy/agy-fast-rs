@@ -1,11 +1,11 @@
 # agyrs Tool Routing Rules (Windows Code-Only Profile)
 
-Use the single `agyrs` MCP service (`mcpServers.agyrs`; Antigravity namespaces plugin servers as `<plugin>_<server>`, i.e., `agyrs_agyrs`) with the 5 code tools (eager: `batch_search`, `apply_edits`; lazy: `quick_outline`, `diff_impact`, `dep_graph`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and the host shell for builds, tests, and git writes.
+Use the single `agyrs` MCP service (`mcpServers.agyrs`; Antigravity namespaces plugin servers as `<plugin>_<server>`, i.e., `agyrs_agyrs`) with 7 code tools (eager: `batch_search`, `apply_edits`; lazy: `read_slices`, `checkpoint`, `quick_outline`, `diff_impact`, `dep_graph`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and the host shell for builds, tests, and git writes.
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
 | Read `<=800` lines or known ranges | Built-in `read_file` | Read in parallel in full; avoid 200-line slicing |
-| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_file` | Map symbols/dirs first, then read symbol-bounded ranges |
+| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_slices` | Use slice revs as `expectedRev` |
 | Run `>=2` text/regex/glob/read-only `git` queries | `batch_search` | Pack into 1 call; start wide scans with `summary`/`count` |
 | Edit 1 contiguous block or create 1 file | Built-in `edit_file` / `write_file` | Fast path when no rename/delete or syntax gate is needed |
 | Edit `>=2` blocks/files, rename/delete, or syntax-gated edits | `apply_edits` | Atomic CAS + rollback (`bestEffort: false` default); omit `verify`/`verifyCwd` in code-only mode |

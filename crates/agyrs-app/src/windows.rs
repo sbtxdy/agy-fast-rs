@@ -21,7 +21,7 @@ fn usage(message: impl Into<String>) -> ! {
 fn help(registry: &Registry) -> String {
     let names = registry.tool_names().join(", ");
     format!(
-        "agyrs {} — Windows MCP, code tools and terminal\n\nUsage: {HOST_USAGE}\n\nDefault tool selection: {names}\n\nCommands: search, read, outline, apply, diff-impact, dep-graph, snapshot, verify, session-start, schema, exec, doctor, wsl-doctor, port-listeners, file-locks, audit.\nUse agyrs help COMMAND for command options.",
+        "agyrs {} — Windows MCP, code tools and terminal\n\nUsage: {HOST_USAGE}\n\nDefault tool selection: {names}\n\nCommands: search, read, outline, apply, checkpoint, affected-tests, diff-impact, dep-graph, snapshot, verify, session-start, schema, exec, doctor, wsl-doctor, port-listeners, file-locks, audit.\nUse agyrs help COMMAND for command options.",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -40,7 +40,7 @@ pub fn run(args: Vec<String>) -> ! {
         }
         run_code_entry(args);
     }
-    if first == Some("session-start") {
+    if matches!(first, Some("session-start" | "hook-post-tool")) {
         run_code_entry(args);
     }
 

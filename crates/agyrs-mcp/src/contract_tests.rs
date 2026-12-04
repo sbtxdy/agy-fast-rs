@@ -220,6 +220,20 @@ fn assert_schema_props_documented_in_help(
 
 #[test]
 fn mcp_schema_fields_are_covered_by_cli_help() {
+    assert_schema_props_documented_in_help(
+        "checkpoint",
+        "checkpoint",
+        &registered_schema_by_name("checkpoint"),
+        &[
+            ("action", "mark"),
+            ("cwd", "--cwd"),
+            ("target", "TARGET"),
+            ("paths", "--path"),
+            ("dryRun", "--dry-run"),
+            ("force", "--force"),
+            ("label", "LABEL"),
+        ],
+    );
     let slices = registered_schema_by_name("read_slices");
     assert_schema_props_documented_in_help(
         "read_slices",
@@ -326,6 +340,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("base", "--base"),
             ("staged", "--staged"),
             ("paths", "[PATHS...]"),
+            ("withTests", "--with-tests"),
             ("withCallers", "--with-callers"),
             ("maxCallersPerSymbol", "--max-callers"),
             ("maxChars", "--max-chars"),
@@ -446,6 +461,7 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         ("diff_impact", 1_600),
         ("dep_graph", 1_600),
         ("read_slices", 1_500),
+        ("checkpoint", 1_300),
     ];
 
     let mut eager_total = 0usize;
@@ -474,8 +490,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         "Eager tools total schema bytes bloated to {eager_total}B (ceiling 8000B)"
     );
     assert!(
-        lazy_total <= 7_100,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 7100B)"
+        lazy_total <= 8_400,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 8400B)"
     );
 }
 

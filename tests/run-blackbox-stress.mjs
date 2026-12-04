@@ -205,6 +205,7 @@ async function s1McpFramingAndConcurrency() {
       "diff_impact",
       "dep_graph",
       "read_slices",
+      "checkpoint",
       ...(process.platform === "win32" ? ["exec", "exec_batch", "job_start", "log_read", "job_wait", "job_list", "job_kill"] : []),
     ]);
 
@@ -778,7 +779,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     const schemaAll = runBin(["schema"], { cwd: wsDir });
     assert.equal(schemaAll.status, 0, schemaAll.stderr);
     const parsedAll = JSON.parse(schemaAll.stdout);
-    const expectedSubcmds = ["search", "apply", "outline", "diff-impact", "dep-graph", "read"];
+    const expectedSubcmds = ["search", "apply", "outline", "diff-impact", "dep-graph", "read", "checkpoint"];
     assert.deepEqual(
       parsedAll.tools.slice(0, expectedSubcmds.length).map((t) => t.cli_subcommand),
       expectedSubcmds,
@@ -908,7 +909,18 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(searchAfter.status, 0, searchAfter.stderr);
     assert.ok(searchAfter.stdout.includes("updated_symbol"));
 
-    const badTokenFallback = runBin(["search", "updated_symbol"], {
+    writeFile(wsDir, "src/app.rs", "pub fn external_write() -> i32 { 2 }\n");
+    const hook = runBin(["hook-post-tool"], {
+      cwd: wsDir, env: { AGYRS_IPC_DIR: ipcDir },
+      input: JSON.stringify({ cwd: wsDir, toolCall: { args: { Path: "src/app.rs" } } }),
+    });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.deepEqual(JSON.parse(hook.stdout), {});
+    const externalRead = runBin(["read", "src/app.rs:1-1"], {cwd:wsDir, env:{AGYRS_IPC_DIR:ipcDir}});
+    assert.equal(externalRead.status,0,externalRead.stderr);
+    assert.match(externalRead.stdout,/external_write/);
+
+    const badTokenFallback = runBin(["search", "external_write"], {
       cwd: wsDir,
       env: {
         AGYRS_IPC_DIR: ipcDir,
@@ -917,9 +929,9 @@ async function s12SchemaResourcesAndIpcBridge(client) {
       },
     });
     assert.equal(badTokenFallback.status, 0, badTokenFallback.stderr);
-    assert.ok(badTokenFallback.stdout.includes("updated_symbol"));
+    assert.ok(badTokenFallback.stdout.includes("external_write"));
 
-    const noIpcRes = runBin(["search", "--no-ipc", "updated_symbol"], {
+    const noIpcRes = runBin(["search", "--no-ipc", "external_write"], {
       cwd: wsDir,
       env: { AGYRS_IPC_DIR: ipcDir },
     });

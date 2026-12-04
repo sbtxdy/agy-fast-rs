@@ -124,7 +124,7 @@ impl McpHandler for UnifiedSession {
     fn report_cancelled_tool(&self, name: &str) -> bool {
         self.registry
             .find(name)
-            .is_some_and(|entry| entry.name == "apply_edits")
+            .is_some_and(|entry| matches!(entry.name, "apply_edits" | "checkpoint"))
     }
     fn server_name(&self) -> &'static str {
         "agyrs"
@@ -339,6 +339,7 @@ pub async fn serve(registry: Registry, workspace: Option<PathBuf>, ipc: bool) ->
     {
         eprintln!("Warning: timed out waiting for agyrs session cleanup after 15s.");
     }
+    agyrs_edits::close_checkpoint_session();
     signal_task.abort();
     result
 }

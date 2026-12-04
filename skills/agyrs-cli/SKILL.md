@@ -64,6 +64,16 @@ agyrs apply --dry-run --show-diff --json-stdin <<'EOF'
 }
 EOF
 
+# Read exact symbols or hit windows; attach the returned rev to your next edit.
+agyrs read src/config.rs::Config::new src/lib.rs:42~8
+# Inspect or restore only this resident IPC session's changes after a named checkpoint.
+agyrs checkpoint mark before-refactor
+agyrs checkpoint diff before-refactor
+agyrs checkpoint rollback before-refactor --path src/config.rs --dry-run
+# Request test commands for a diff, or ask about a path before editing.
+agyrs diff-impact --with-tests
+agyrs affected-tests crates/agyrs-core/src/lib.rs
+
 # 6. AST-level git diff impact & static module dependency graph
 agyrs diff-impact --base main...WORKTREE                              # fork-point merge-base to current worktree (also: ref, a..b, a...b)
 agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both --depth 2 # use -d deps to parse only forward-reachable subgraph

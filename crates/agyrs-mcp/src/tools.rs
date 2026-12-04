@@ -101,6 +101,7 @@ async fn dispatch_tool(
                 .apply(args, &cwd, cfg, ctx.analyzer, ctx.call)
                 .await
         }
+        "checkpoint" => agyrs_edits::run_checkpoint(args, &cwd, cfg).await,
         "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
         "quick_outline" => run_quick_outline(args, &cwd, cfg).await,
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
@@ -152,7 +153,31 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         build_definition: build_read_slices_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("read_slices", a),
     },
+    ToolSpec {
+        name: "checkpoint",
+        cli_subcommand: "checkpoint",
+        read_only: false,
+        build_definition: build_checkpoint_definition,
+        extract_absolute_targets: |_| None,
+    },
 ];
+
+fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
+    json!({
+        "name":"checkpoint",
+        "description":format!("Mark, inspect or undo this resident session's edits since a checkpoint. {inline_max_bytes}B max."),
+        "annotations":tool_annotations(false),
+        "inputSchema":{"type":"object","required":["action"],"properties":{
+            "cwd":s_str("Workspace used for the edits."),
+            "action":s_enum(&["mark","list","diff","rollback"],"Checkpoint operation."),
+            "label":s_str("Name for mark."),
+            "target":s_str("Transaction ID or label for diff/rollback (exclusive baseline)."),
+            "paths":s_str_array(Some(1),500,"Optional path selection for rollback."),
+            "dryRun":s_bool("Preview rollback; default false."),
+            "force":s_bool("Overwrite manual changes on rollback; default false.")
+        }}
+    })
+}
 
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     json!({
@@ -383,6 +408,7 @@ pub fn build_diff_impact_definition(inline_max_bytes: usize) -> Value {
                 "base": s_str("Diff range: ref, a..b, a...b, or main...WORKTREE (default HEAD..WORKTREE)."),
                 "staged": s_bool("Analyze staged index diff only (incompatible with base range)."),
                 "paths": s_str_array(None, MAX_DIFF_IMPACT_PATHS, format!("Up to {MAX_DIFF_IMPACT_PATHS} path filters to scope analysis.")),
+                "withTests": s_bool("Append suggested test commands (default false)."),
                 "withCallers": s_bool("Scan cross-file callers for breaking changes (default true)."),
                 "maxCallersPerSymbol": s_int(MIN_CALLERS_PER_SYMBOL, Some(MAX_CALLERS_PER_SYMBOL), "Max caller sites per symbol (1-30, default 8)."),
                 "maxChars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_max_chars})."))

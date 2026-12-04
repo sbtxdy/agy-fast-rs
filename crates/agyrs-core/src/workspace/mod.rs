@@ -231,9 +231,19 @@ impl WorkspaceEngine {
     /// Synchronously notifies all matching tracked repositories and the AST cache that `paths`
     /// were committed by `apply_edits`.
     pub fn notify_paths_mutated(&self, paths: &[PathBuf]) {
+        self.update_mutated_paths(paths, false);
+    }
+
+    /// Flush changed paths into already-warm indexes before acknowledging an external write.
+    pub fn invalidate_paths(&self, paths: &[PathBuf]) {
+        self.update_mutated_paths(paths, true);
+    }
+
+    fn update_mutated_paths(&self, paths: &[PathBuf], refresh: bool) {
         if paths.is_empty() {
             return;
         }
+        self.diff_cache.lock().entries.clear();
         let canon_paths: Vec<PathBuf> = paths.iter().map(|p| canonicalize_best_effort(p)).collect();
         for p in &canon_paths {
             self.ast_cache.invalidate_canonical_path(p);
@@ -260,6 +270,9 @@ impl WorkspaceEngine {
 
         for (handle, hits) in matching_repos {
             handle.apply_write_through_pre_normalized(hits);
+            if refresh {
+                handle.sync_if_needed(false);
+            }
         }
     }
 

@@ -1280,7 +1280,7 @@ fn schema_subcommand_end_to_end() {
     );
     let parsed_all: Value = serde_json::from_str(trimmed_all).expect("valid schema json");
     let tools = parsed_all["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     assert_eq!(tools[0]["name"], "batch_search");
     assert_eq!(tools[0]["cli_subcommand"], "search");
 

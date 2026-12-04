@@ -5,11 +5,13 @@ pub fn root_help_text() -> String {
         "agyrs (Rust dual-shell core) {}\n\
          \n\
          Usage:\n\
-           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server\n\
+           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server\n\
            agyrs mcp [--tools ...] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
+           agyrs checkpoint [OPTIONS] <ACTION>                    Inspect or undo session edits\n\
+           agyrs affected-tests [--base REF] [PATHS...]            Suggest narrowly scoped tests\n\
            agyrs read [OPTIONS] <SLICES...>                        Read lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
@@ -31,7 +33,7 @@ pub fn root_help_text() -> String {
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     match subcmd {
         "mcp" => Some(
-            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices] [--read-only] [--workspace DIR] [--ipc]\n\
+            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--read-only] [--workspace DIR] [--ipc]\n\
              \n\
              Runs the resident MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
              Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
@@ -88,6 +90,12 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
+        ),
+        "checkpoint" => Some(
+            "Usage: agyrs checkpoint [--cwd DIR] mark LABEL | list | diff TARGET | rollback TARGET [--path FILE]... [--dry-run] [--force]\nAccepts --json-stdin / --json-file. Connect to the same resident agyrs mcp --ipc session as the edits; rollback restores changes after TARGET.",
+        ),
+        "affected-tests" => Some(
+            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [PATHS...]\nExplicit paths work without Git. With --base, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
         ),
         "read" => Some(
             "Usage: agyrs read [--cwd DIR] [--encoding ENC] [--max-chars N] [--max-bytes N] [--no-ipc] <SLICES...>\n\
@@ -192,6 +200,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                                         (e.g. HEAD~1, main..HEAD, main...WORKTREE; default: HEAD..WORKTREE)\n\
                --staged, --cached       Inspect staged index changes instead of worktree\n\
                --with-callers           Include cross-file caller blast radius (default)\n\
+               --with-tests             Suggest commands for affected tests (default off)\n\
                --no-callers             Skip cross-file caller scan\n\
                --max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)\n\
                --cwd <DIR>              Repository root (default: current dir)\n\

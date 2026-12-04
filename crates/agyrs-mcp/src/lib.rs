@@ -48,11 +48,11 @@ fn parse_tool_filter(raw: &str) -> Result<HashSet<String>, String> {
     Ok(set)
 }
 
-async fn read_session_start_stdin() -> String {
+async fn read_hook_stdin(read_budget: Duration) -> String {
     let mut stdin = tokio::io::stdin();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let _ = timeout(Duration::from_millis(1500), async {
+    let _ = timeout(read_budget, async {
         loop {
             match stdin.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
@@ -167,6 +167,31 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             "schema" => {
                 emit_cli_outcome_sync(run_schema_cli(&args[1..]));
             }
+            "hook-post-tool" => {
+                let rt = build_cli_runtime();
+                rt.block_on(async {
+                    let input = read_hook_stdin(Duration::from_millis(100)).await;
+                    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(
+                        input.trim_start_matches('\u{feff}'),
+                    ) && let Some(raw) = payload
+                        .pointer("/toolCall/args/Path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let path = std::path::Path::new(raw);
+                        if let Some(cwd) = payload
+                            .get("cwd")
+                            .and_then(|v| v.as_str())
+                            .map(std::path::Path::new)
+                            .filter(|p| p.is_absolute())
+                            .or_else(|| path.parent().filter(|p| p.is_absolute()))
+                        {
+                            ipc::client::notify_external_write(cwd, path).await;
+                        }
+                    }
+                });
+                emit_cli_outcome_sync(CliOutcome::ok("{}"));
+            }
             "session-start" => {
                 if args.get(1).is_some_and(|a| a == "-h" || a == "--help") {
                     emit_cli_outcome_sync(CliOutcome::ok(
@@ -175,7 +200,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                 }
                 let rt = build_cli_runtime();
                 rt.block_on(async {
-                    let raw_stdin = read_session_start_stdin().await;
+                    let raw_stdin = read_hook_stdin(Duration::from_millis(1500)).await;
                     let out = agyrs_snapshot::run_session_start_from_stdin(&raw_stdin).await;
                     let mut stdout = tokio::io::stdout();
                     let _ = stdout.write_all(out.as_bytes()).await;
@@ -363,6 +388,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
         if let Some(handle) = ipc_handle {
             handle.shutdown().await;
         }
+        agyrs_edits::close_checkpoint_session();
     });
     // All in-flight requests and stdout frames are already flushed; exit immediately so an
     // orphaned grandchild process from a prior `verify` call cannot stall Tokio Runtime::drop.
@@ -427,7 +453,8 @@ mod contract_snapshot_tests {
                 "quick_outline",
                 "diff_impact",
                 "dep_graph",
-                "read_slices"
+                "read_slices",
+                "checkpoint"
             ]
         );
 

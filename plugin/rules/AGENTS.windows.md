@@ -1,11 +1,11 @@
 # agyrs Tool Routing Rules (Windows Unified Bundle)
 
-Use the single `agyrs` MCP service (`mcpServers.agyrs`; Antigravity namespaces plugin servers as `<plugin>_<server>`, i.e., `agyrs_agyrs`). Eager tools are `batch_search`, `apply_edits` and `exec`. Lazy tools are `quick_outline`, `diff_impact`, `dep_graph`, `exec_batch`, `log_read`, `job_start`, `job_wait`, `job_list` and `job_kill`.
+The single `agyrs` MCP service (`mcpServers.agyrs`) uses prefix `agyrs_agyrs`. Eager tools are `batch_search`, `apply_edits` and `exec`. Lazy tools are `read_slices`, `checkpoint`, `quick_outline`, `diff_impact`, `dep_graph`, `exec_batch`, `log_read`, `job_start`, `job_wait`, `job_list` and `job_kill`.
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
 | Read `<=800` lines or known ranges | Built-in `read_file` | Read in parallel in full; avoid 200-line slicing |
-| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_file` | Map symbols/dirs first, then read symbol-bounded ranges |
+| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_slices` | Use slice revs as `expectedRev` |
 | Run `>=2` text/regex/glob/read-only `git` queries | `batch_search` | Pack into 1 call; start wide scans with `summary`/`count` |
 | Edit 1 contiguous block or create 1 file | Built-in `edit_file` / `write_file` | Fast path when no rename/delete, syntax gate, or verify is needed |
 | Edit `>=2` blocks/files, rename/delete, or `<15s` verify | `apply_edits` | Atomic CAS + rollback (`bestEffort: false` default); `verify` only for 1 fast check |

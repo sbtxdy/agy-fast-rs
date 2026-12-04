@@ -795,6 +795,44 @@ async fn dispatch_call_frame(
     }
 }
 
+async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
+    let Some(cwd) = frame
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+    else {
+        return protocol_error("Expected absolute cwd");
+    };
+    let Some(raw) = frame
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|p| !p.is_empty() && p.len() <= 30)
+    else {
+        return protocol_error("Expected 1-30 paths");
+    };
+    let cwd = canonicalize_best_effort(cwd);
+    let mut paths = Vec::with_capacity(raw.len());
+    for value in raw {
+        let Some(path) = value.as_str().filter(|s| !s.trim().is_empty()) else {
+            return protocol_error("Invalid path");
+        };
+        let path = canonicalize_best_effort(&cwd.join(path));
+        if agyrs_core::paths::rel_posix_under(&cwd, &path).is_none() {
+            return protocol_error("Path outside cwd");
+        }
+        paths.push(path);
+    }
+    match tokio::task::spawn_blocking(move || {
+        agyrs_core::workspace::WorkspaceEngine::global().invalidate_paths(&paths);
+    })
+    .await
+    {
+        Ok(()) => json!({"v":IPC_PROTOCOL_VERSION,"ok":true}),
+        Err(_) => protocol_error("Cache refresh failed"),
+    }
+}
+
 /// Handles a single IPC client connection.
 /// Supports both:
 /// 1. Two-phase handshake (`{"v":1,"op":"hello","token":...,"tool":...}` -> ack -> `{"v":1,"op":"call",...}`),
@@ -825,6 +863,14 @@ where
     };
 
     let op = first_obj.get("op").and_then(Value::as_str);
+    if op == Some(super::INVALIDATE_PATHS_OP) {
+        let response = match validate_version_and_token(first_obj, &token) {
+            Err(err) => err,
+            Ok(()) => invalidate_paths_frame(first_obj).await,
+        };
+        let _ = write_ndjson_value(&mut write_half, &response).await;
+        return;
+    }
     if op == Some("hello") {
         if let Err(err_val) = validate_version_and_token(first_obj, &token) {
             let _ = write_ndjson_value(&mut write_half, &err_val).await;
