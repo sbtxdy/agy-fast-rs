@@ -12,7 +12,7 @@ pub fn root_help_text() -> String {
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                    Inspect or undo session edits\n\
            agyrs affected-tests [--base REF] [PATHS...]            Suggest narrowly scoped tests\n\
-           agyrs read [OPTIONS] <SLICES...>                        Read lines or symbols with edit revs\n\
+           agyrs read [OPTIONS] <SLICES...>                        Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
@@ -97,7 +97,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         ),
         "read" => Some(
             "Usage: agyrs read [--cwd DIR] [--encoding ENC] [--max-chars N] [--max-bytes N] [--no-ipc] <SLICES...>\n\
-             Use path:10-40, path:42~8 or path::Parent::member. For structured slices, pass --json-stdin or --json-file FILE.",
+             Use path to read from line 1, path:10- to resume, path:10-40, path:42~8 or path::Parent::member. For structured slices, pass --json-stdin or --json-file FILE.",
         ),
         "search" => Some(
             "Usage: agyrs search [OPTIONS] <PATTERN>\n\

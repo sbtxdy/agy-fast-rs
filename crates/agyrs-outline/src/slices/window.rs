@@ -1,6 +1,7 @@
 use super::request::Selector;
-use crate::render::filter::{SymbolFilter, filter_and_flatten_symbols};
+use crate::render::filter::{FlatSymbol, SymbolFilter, filter_and_flatten_symbols};
 use agyrs_core::OutlineSymbol;
+use std::fmt::Write;
 
 #[derive(Clone)]
 pub(super) struct Window {
@@ -50,14 +51,36 @@ impl Window {
     }
 }
 
+fn ambiguous_symbol(name: &str, flat: &[FlatSymbol], byte_cap: usize) -> String {
+    let matches = flat.iter().filter(|s| s.is_match);
+    let count = matches.clone().count();
+    let mut message =
+        format!("ambiguous symbol '{name}' ({count} matches); choose startLine/endLine:");
+    for s in matches {
+        if message.len() >= byte_cap {
+            break;
+        }
+        let _ = write!(message, "\n  L{}-L{}  ", s.start_line, s.end_line);
+        if let Some(parent) = &s.parent_name {
+            let _ = write!(message, "{parent}::");
+        }
+        message.push_str(&s.name);
+        if let Some(detail) = &s.detail {
+            let _ = write!(message, "  {detail}");
+        }
+    }
+    message
+}
 pub(super) fn merge_selectors(
     items: &[(usize, Selector)],
     symbols: &[OutlineSymbol],
+    rust_source: Option<&str>,
     byte_cap: usize,
 ) -> Result<Vec<Window>, String> {
     let mut ranges = Vec::new();
     for (index, selector) in items {
         let (start, end, anchor, hit, label) = match selector {
+            Selector::From(start) => (*start, usize::MAX, *start, None, format!("from L{start}")),
             Selector::Range(start, end) => (*start, *end, *start, None, format!("L{start}-L{end}")),
             Selector::Around { line, radius } => (
                 line.saturating_sub(*radius).max(1),
@@ -75,9 +98,13 @@ pub(super) fn merge_selectors(
                     .next()
                     .ok_or_else(|| format!("symbol '{name}' was not found"))?;
                 if hits.next().is_some() {
-                    return Err(format!(
-                        "ambiguous symbol '{name}'; qualify its parent or use a line range"
-                    ));
+                    let candidates = if let Some(source) = rust_source {
+                        let rich = crate::ts::extract::rust_symbols_with_conditions(source);
+                        filter_and_flatten_symbols(&rich, false, filter.as_ref(), None)
+                    } else {
+                        flat
+                    };
+                    return Err(ambiguous_symbol(name, &candidates, byte_cap));
                 }
                 (
                     sym.start_line.saturating_sub(*context).max(1),

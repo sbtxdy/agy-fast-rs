@@ -70,6 +70,107 @@ fn revision_is_identical_for_bom_crlf_utf16_and_gb18030() {
 }
 
 #[test]
+fn path_only_read_and_start_line_resume_preserve_every_numbered_line() {
+    let ws = TempWorkspace::new("read-pages");
+    let rows: Vec<_> = (1..=75)
+        .map(|n| {
+            if n % 5 == 0 {
+                String::new()
+            } else {
+                format!("  你好: {n}")
+            }
+        })
+        .collect();
+    ws.write("source.txt", &rows.join("\r\n"));
+    let mut start = 1;
+    loop {
+        let mut slice = json!({"path":"source.txt"});
+        if start != 1 {
+            slice["startLine"] = json!(start);
+        }
+        let out = read(&ws, json!({"slices":[slice], "maxChars":230}));
+        assert!(
+            !out.is_error && out.text.chars().count() <= 230,
+            "{}",
+            out.text
+        );
+        let mut lines = out.text.lines();
+        let header = lines.next().expect("file header");
+        assert!(header.contains("source.txt") && header.contains(&content_rev(&rows.join("\n"))));
+        let mut next = start;
+        for row in lines {
+            if row.starts_with('[') {
+                assert!(row.ends_with(&format!("startLine={next}]")), "{row}");
+                break;
+            }
+            assert_eq!(row, format!("{next}:{}", rows[next - 1]));
+            next += 1;
+        }
+        assert!(next > start, "{}", out.text);
+        if !out.text.contains("startLine=") {
+            // A final newline terminates the preceding line, without creating another.
+            assert_eq!(next - 1, rows.len() - 1);
+            break;
+        }
+        start = next;
+    }
+    ws.write("empty", "");
+    let empty = read(&ws, json!({"slices":[{"path":"empty"}]}));
+    assert_eq!(empty.text, format!("empty [rev:{}, 0L]", content_rev("")));
+}
+
+#[test]
+fn rust_candidates_include_attached_conditions_and_selectable_ranges() {
+    let ws = TempWorkspace::new("read-ambiguous-cfg");
+    ws.write("x.rs", "#[inline]\n#[allow(unused)]\n#[cfg(any(\n    windows, target_os = \"linux\"\n))]\nfn main() { }\n\n#[cfg(not(windows))]\nfn main() {}\n");
+    let out = read(&ws, json!({"slices":[{"path":"x.rs","symbol":"main"}]}));
+    assert!(
+        out.is_error
+            && out
+                .text
+                .contains("L1-L6  main  #[cfg(any(windows, target_os = \"linux\"))]")
+            && out.text.contains("L8-L9  main  #[cfg(not(windows))]"),
+        "{}",
+        out.text
+    );
+    let selected = read(
+        &ws,
+        json!({"slices":[{"path":"x.rs","startLine":8,"endLine":9}]}),
+    );
+    assert!(
+        selected
+            .text
+            .ends_with("8:#[cfg(not(windows))]\n9:fn main() {}"),
+        "{}",
+        selected.text
+    );
+}
+
+#[test]
+fn all_matching_methods_include_their_enclosing_impl_conditions() {
+    let ws = TempWorkspace::new("read-impl-conditions");
+    let source: String = (1..=13)
+        .map(|n| format!("#[cfg(feature = \"v{n}\")]\nimpl Client {{\n    fn new() {{}}\n}}\n"))
+        .collect();
+    ws.write("client.rs", &source);
+    let out = read(
+        &ws,
+        json!({"slices":[{"path":"client.rs","symbol":"Client::new"}]}),
+    );
+    assert!(out.is_error && out.text.contains("13 matches"));
+    for n in 1..=13 {
+        let line = n * 4 - 1;
+        assert!(
+            out.text.contains(&format!(
+                "L{line}-L{line}  Client::new  #[cfg(feature = \"v{n}\")]"
+            )),
+            "{}",
+            out.text
+        );
+    }
+}
+
+#[test]
 fn qualified_symbol_selects_body_and_context() {
     let ws = TempWorkspace::new("read-symbol");
     ws.write("x.ts","class A {\n  foo() {\n    return 1;\n  }\n}\nclass B {\n  foo() {\n    return 2;\n  }\n}\n");
@@ -88,7 +189,11 @@ fn qualified_symbol_selects_body_and_context() {
         );
     }
     let out = read(&ws, json!({"slices":[{"path":"x.ts","symbol":"foo"}]}));
-    assert!(out.is_error && out.text.contains("ambiguous"));
+    assert!(
+        out.is_error && out.text.contains("L2-L4  A::foo") && out.text.contains("L7-L9  B::foo"),
+        "{}",
+        out.text
+    );
 }
 
 #[test]
@@ -141,8 +246,8 @@ fn truncation_is_line_aligned_and_matches_resume_position() {
         .parse::<usize>()
         .expect("line");
     assert!(next > 1 && next < 60);
-    assert!(out.text.contains(&format!(" | abc-你好-{}\n", next - 1)));
-    assert!(!out.text.contains(&format!(" | abc-你好-{next}\n")));
+    assert!(out.text.contains(&format!(":abc-你好-{}\n", next - 1)));
+    assert!(!out.text.contains(&format!(":abc-你好-{next}\n")));
 }
 
 #[test]
@@ -158,7 +263,7 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
         ));
         assert!(!out.is_error && out.text.len() <= bytes && out.text.chars().count() <= chars);
         assert!(
-            out.text.contains("1 | 字") && out.text.contains(&content_rev(&source)),
+            out.text.contains("1:字") && out.text.contains(&content_rev(&source)),
             "{}",
             out.text
         );
@@ -183,7 +288,7 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
         &ws,
         json!({"slices":[{"path":"min.js","startLine":2,"endLine":2}]}),
     );
-    assert!(next.text.contains("2 | end"), "{}", next.text);
+    assert!(next.text.contains("2:end"), "{}", next.text);
 }
 
 #[test]
@@ -245,7 +350,10 @@ fn invalid_selector_combinations_and_bounds_fail_clearly() {
     for item in [
         json!({"line":1,"symbol":"f"}),
         json!({"line":1,"radius":101}),
-        json!({"startLine":1}),
+        json!({"startLine":0}),
+        json!({"endLine":2}),
+        json!({"radius":1}),
+        json!({"startLine":2,"symbol":"f"}),
         json!({"line":0}),
         json!({"line":2,"contextLines":3}),
         json!({"symbol":"f","contextLines":101}),

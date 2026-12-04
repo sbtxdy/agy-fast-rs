@@ -143,7 +143,7 @@ node scripts/verify-install.mjs --check-source
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | 文本、正则、Glob 与只读 Git 并行检索 | 进程内 ripgrep、MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref` 与注释/字符串去噪）、目录 Glob、自动 UTF-8/GB18030 回退 |
-| `read_slices` / `agyrs read` | 跨文件读取行范围、命中上下文或符号体 | 返回行号与内容版本；编辑时可传 `expectedRev` 或单文件统一补丁 `patch` |
+| `read_slices` / `agyrs read` | 按路径分页读文件，也可指定行范围、命中行或符号名；同名候选附行范围 | 返回行号与内容版本；编辑时可传 `expectedRev` 或单文件统一补丁 `patch` |
 | `checkpoint` / `agyrs checkpoint` | 标记、查看或撤回当前会话的编辑 | `mark/list/diff/rollback`，支持按路径预演，手改文件默认报冲突 |
 | `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | `diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
 | `quick_outline` / `agyrs outline` | 符号大纲与 API 签名骨架 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures` |

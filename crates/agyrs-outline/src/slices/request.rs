@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 
 #[derive(Debug, Clone)]
 pub(super) enum Selector {
+    From(usize),
     Range(usize, usize),
     Around { line: usize, radius: usize },
     Symbol { name: String, context: usize },
@@ -66,6 +67,9 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
     let radius = number(obj, "radius")?;
     let context = number(obj, "contextLines")?;
     let selector = match (start, end, line, radius, obj.get("symbol"), context) {
+        (start, None, None, None, None, None) if start != Some(0) => {
+            Selector::From(start.unwrap_or(1))
+        }
         (Some(start), Some(end), None, None, None, None) if start > 0 && end >= start => {
             Selector::Range(start, end)
         }
@@ -75,7 +79,7 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
         (None, None, None, None, Some(Value::String(name)), context) if !name.trim().is_empty() && context.is_none_or(|n| n <= 100) => {
             Selector::Symbol { name: name.trim().to_owned(), context: context.unwrap_or(0) }
         }
-        _ => return Err("use exactly one selector: 1 <= startLine <= endLine, line >= 1 with radius <= 100, or symbol with contextLines <= 100".into()),
+        _ => return Err("use path alone, startLine >= 1 with optional endLine >= startLine, line >= 1 with radius <= 100, or symbol with contextLines <= 100".into()),
     };
     Ok(ReadSlice {
         path: path.to_owned(),

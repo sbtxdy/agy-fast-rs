@@ -122,6 +122,11 @@ fn read_group(
     let windows = merge_selectors(
         &group.items,
         symbols.as_deref().map(Vec::as_slice).unwrap_or_default(),
+        text.as_deref().filter(|_| {
+            wants_symbols
+                && agyrs_core::lang::detect_file_lang(path)
+                    == Some(agyrs_core::lang::FileLang::Rust)
+        }),
         cfg.inline_max_bytes,
     )?;
     let scan = if let Some(source) = text {
@@ -156,6 +161,7 @@ fn execute(
     request: ReadSlicesRequest,
     cwd: &Path,
     cfg: ToolRuntimeConfig,
+    max_chars: usize,
 ) -> Result<String, String> {
     validate_existing_dir(cwd, "cwd")?;
     let cwd = canonicalize_best_effort(cwd);
@@ -179,12 +185,7 @@ fn execute(
                 .map_err(|e| format!("{}: {e}", group.display))?,
         );
     }
-    let (_, default_chars) = agyrs_core::limits::compute_default_max_chars(cfg.inline_max_bytes, 1);
-    Ok(render::render(
-        &files,
-        request.max_chars.unwrap_or(default_chars),
-        cfg.inline_max_bytes,
-    ))
+    Ok(render::render(&files, max_chars, cfg.inline_max_bytes))
 }
 
 pub async fn run_read_slices_request(
@@ -193,9 +194,15 @@ pub async fn run_read_slices_request(
     cfg: ToolRuntimeConfig,
 ) -> ToolOutput {
     let cwd = cwd.to_owned();
-    match spawn_rayon(move || execute(request, &cwd, cfg)).await {
+    let (_, default_chars) = agyrs_core::limits::compute_default_max_chars(cfg.inline_max_bytes, 1);
+    let max_chars = request.max_chars.unwrap_or(default_chars);
+    match spawn_rayon(move || execute(request, &cwd, cfg, max_chars)).await {
         Some(Ok(text)) => ToolOutput::ok(text),
-        Some(Err(error)) => ToolOutput::err(format!("Error: {error}")),
+        Some(Err(error)) => ToolOutput::err(agyrs_core::budget::enforce_char_and_byte_budget(
+            &format!("Error: {error}"),
+            max_chars,
+            cfg.inline_max_bytes,
+        )),
         None => ToolOutput::err("Internal error: read_slices worker panicked"),
     }
 }

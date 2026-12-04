@@ -15,9 +15,14 @@ fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
         && !path.is_empty()
     {
         if let Some((start, end)) = range.split_once('-')
-            && let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>())
+            && let Ok(start) = start.parse::<usize>()
         {
-            return Ok(json!({"path":path, "startLine":start, "endLine":end}));
+            if end.is_empty() {
+                return Ok(json!({"path":path, "startLine":start}));
+            }
+            if let Ok(end) = end.parse::<usize>() {
+                return Ok(json!({"path":path, "startLine":start, "endLine":end}));
+            }
         }
         if let Some((line, radius)) = range.split_once('~')
             && let Ok(line) = line.parse::<usize>()
@@ -30,8 +35,20 @@ fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
             }
         }
     }
+    // A drive colon is valid in both absolute and drive-relative Windows paths.
+    let drive = raw.as_bytes().get(1) == Some(&b':') && raw.as_bytes()[0].is_ascii_alphabetic();
+    let path = if drive { &raw[2..] } else { raw };
+    if !raw.trim().is_empty()
+        && !path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .contains(':')
+    {
+        return Ok(json!({"path":raw}));
+    }
     Err(CliOutcome::usage_err(format!(
-        "Invalid slice '{raw}'. Use path:10-40, path:42~8 or path::Symbol."
+        "Invalid slice '{raw}'. Use path, path:10-, path:10-40, path:42~8 or path::Symbol."
     )))
 }
 
@@ -112,6 +129,25 @@ mod tests {
             "Point::new"
         );
         assert_eq!(parse_locator("a.rs:42~8").expect("hit")["radius"], 8);
+        for path in [
+            "ordinary.rs",
+            r"C:\src\file.rs",
+            r"C:relative.rs",
+            r"\\?\C:\src\file.rs",
+        ] {
+            assert_eq!(
+                parse_locator(path).expect("bare file"),
+                json!({"path":path})
+            );
+        }
+        assert_eq!(
+            parse_locator("a:3-5").expect("one-letter filename"),
+            json!({"path":"a","startLine":3,"endLine":5})
+        );
+        assert_eq!(
+            parse_locator("a.rs:12-").expect("resume"),
+            json!({"path":"a.rs","startLine":12})
+        );
         assert!(parse_locator("a.rs:bad~").is_err());
     }
 }

@@ -86,17 +86,45 @@ pub(super) fn render(files: &[FileResult], chars: usize, bytes: usize) -> String
         .unwrap_or_else(|| render_first_prefix(&entries, chars, bytes))
 }
 
+fn row_prefix(window: &Window, line: usize) -> String {
+    if window.hits.is_empty() {
+        format!("{line}:")
+    } else {
+        let marker = if window.hits.contains(&line) {
+            '>'
+        } else {
+            ' '
+        };
+        format!("{marker}{line} | ")
+    }
+}
+
+fn single_header(file: &FileResult, w: &Window) -> String {
+    if file.lines == 0 {
+        return format!("{} [rev:{}, 0L]", file.display, file.rev);
+    }
+    let range = format!("L{}-L{}", w.start, w.end);
+    let mut header = format!(
+        "{} {range} [rev:{}, {}L]",
+        file.display, file.rev, file.lines
+    );
+    if !(w.labels.len() == 1
+        && (w.labels[0] == range || w.labels[0] == format!("from L{}", w.start)))
+    {
+        header.push_str(&format!(" ({})", w.labels.join(", ")));
+    }
+    header
+}
+
 fn render_first_prefix(entries: &[(&FileResult, &Window)], chars: usize, bytes: usize) -> String {
     let (file, window) = entries[0];
     let line = window.start;
-    let marker = if window.hits.contains(&line) {
-        '>'
-    } else {
-        ' '
-    };
     let prefix = format!(
-        "== {} [rev:{}, {}L] ==\n{marker}{line} | ",
-        file.display, file.rev, file.lines
+        "{} [rev:{}, {}L]\n{}",
+        file.display,
+        file.rev,
+        file.lines,
+        row_prefix(window, line)
     );
     let mut note = format!("\n[L{line} clipped to output budget ({bytes} bytes, {chars} chars)");
     if line < window.end {
@@ -146,33 +174,33 @@ fn render_whole_lines(
             order: w.order,
             line: w.start,
         };
-        if previous != Some(file.display.as_str()) {
-            let separator = if previous.is_some() { "\n\n" } else { "" };
-            let header = format!(
-                "{separator}== {} [rev:{}, {}L] ==",
-                file.display, file.rev, file.lines
-            );
-            if !writer.append(&header, location) {
-                return writer.truncate(location);
+        let mut header = String::new();
+        if entries.len() == 1 {
+            header = single_header(file, w);
+        } else {
+            if previous != Some(file.display.as_str()) {
+                let separator = if previous.is_some() { "\n\n" } else { "" };
+                header = format!(
+                    "{separator}== {} [rev:{}, {}L] ==",
+                    file.display, file.rev, file.lines
+                );
+                previous = Some(file.display.as_str());
             }
-            previous = Some(file.display.as_str());
+            if file.lines > 0 {
+                header.push_str(&format!(
+                    "\n--- L{}-L{} ({}) ---",
+                    w.start,
+                    w.end,
+                    w.labels.join(", ")
+                ));
+            }
         }
-        if file.lines == 0 {
-            continue;
-        }
-        let header = format!(
-            "\n--- L{}-L{} ({}) ---",
-            w.start,
-            w.end,
-            w.labels.join(", ")
-        );
         if !writer.append(&header, location) {
             return writer.truncate(location);
         }
         for (index, row) in w.rows.iter().enumerate() {
             let number = w.start + index;
-            let marker = if w.hits.contains(&number) { '>' } else { ' ' };
-            let line = format!("\n{marker}{number} | {row}");
+            let line = format!("\n{}{row}", row_prefix(w, number));
             let loc = Location {
                 line: number,
                 ..location

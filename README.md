@@ -143,7 +143,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | Parallel text, regex, glob & read-only Git search | In-process ripgrep, RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref` + comment/string exclusion), directory globs, auto UTF-8/GB18030 fallback |
-| `read_slices` / `agyrs read` | Read ranges, search hits and symbol bodies across files | Returns line numbers and a content revision for guarded edits with `expectedRev` or a single-file unified `patch` |
+| `read_slices` / `agyrs read` | Page through a file by path, or read ranges, search hits and symbol bodies. Ambiguous names list candidate ranges | Returns line numbers and a content revision for guarded edits with `expectedRev` or a single-file unified `patch` |
 | `checkpoint` / `agyrs checkpoint` | Mark, inspect and restore resident session edits | Path-selective rollback, dry runs and conflict detection for manual changes |
 | `agyrs affected-tests` | Suggest tests for paths or a Git diff | Also available via `diff-impact --with-tests`; names the evidence for each suggestion |
 | `quick_outline` / `agyrs outline` | Symbol outlines and API skeletons | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures` |

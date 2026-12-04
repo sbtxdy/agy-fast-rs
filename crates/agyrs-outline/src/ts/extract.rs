@@ -288,7 +288,7 @@ pub(crate) fn extract_ts_js_from_str(
 
 fn extract_rust_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
     let mut out = Vec::new();
-    collect_rust_items(root, ctx, 0, None, &mut out);
+    collect_rust_items(root, ctx, 0, None, None, &mut out);
     out
 }
 
@@ -305,9 +305,21 @@ fn rust_attr_head(raw: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Ordinary outlines summarize attributes. On an ambiguous read, collect cfg
+/// predicates instead, including conditions inherited from enclosing items.
+pub(crate) fn rust_symbols_with_conditions(source: &str) -> Vec<OutlineSymbol> {
+    let mut symbols = Vec::new();
+    if let Some(tree) = parse_tree_for_lang(FileLang::Rust, source) {
+        let ctx = TsCtx::new(source, source.lines().count());
+        collect_rust_items(tree.root_node(), &ctx, 0, None, Some(""), &mut symbols);
+    }
+    symbols
+}
+
 fn rust_item_meta(
     node: Node<'_>,
     ctx: &TsCtx<'_>,
+    inherited_conditions: Option<&str>,
 ) -> ((usize, usize), usize, Option<String>, bool) {
     let (decl_line, end_line) = ctx.span(node);
     let mut start_line = decl_line;
@@ -335,8 +347,12 @@ fn rust_item_meta(
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 .count();
-            if &head[..ident_end] == "macro_export" {
+            let ident = &head[..ident_end];
+            if ident == "macro_export" {
                 has_macro_export = true;
+            }
+            if inherited_conditions.is_some() && !matches!(ident, "cfg" | "cfg_attr") {
+                continue;
             }
             if head
                 .strip_prefix("doc")
@@ -345,17 +361,29 @@ fn rust_item_meta(
                 continue;
             }
         }
-        let tag = format_compact_tag(raw, 36);
+        let tag = format_compact_tag(
+            raw,
+            if inherited_conditions.is_some() {
+                320
+            } else {
+                36
+            },
+        );
         if !tag.is_empty() {
             tags.push(tag);
         }
     }
-    (
-        (start_line, end_line),
-        decl_line,
-        summarize_tag_list(&tags),
-        has_macro_export,
-    )
+    let detail = match inherited_conditions {
+        None => summarize_tag_list(&tags),
+        Some(parent) => {
+            if !parent.is_empty() {
+                tags.insert(0, parent.to_owned());
+            }
+            // Bound inherited text before copying it into each child.
+            (!tags.is_empty()).then(|| format_compact_tag(&tags.join(" "), 320))
+        }
+    };
+    ((start_line, end_line), decl_line, detail, has_macro_export)
 }
 
 fn format_rust_use_argument(raw: &str, max_chars: usize) -> String {
@@ -416,6 +444,7 @@ fn collect_rust_items(
     ctx: &TsCtx<'_>,
     depth: usize,
     inherit_exported: Option<bool>,
+    inherited_conditions: Option<&str>,
     out: &mut Vec<OutlineSymbol>,
 ) {
     let mut cursor = container.walk();
@@ -435,7 +464,9 @@ fn collect_rust_items(
             "use_declaration" if rust_is_pub(node) => "reexport",
             _ => continue,
         };
-        let (span, decl_line, detail, has_macro_export) = rust_item_meta(node, ctx);
+        let (span, decl_line, detail, has_macro_export) =
+            rust_item_meta(node, ctx, inherited_conditions);
+        let child_conditions = inherited_conditions.map(|_| detail.as_deref().unwrap_or_default());
 
         let mut sym = match node.kind() {
             "use_declaration" => {
@@ -469,6 +500,7 @@ fn collect_rust_items(
                         ctx,
                         depth + 1,
                         is_trait_impl.then_some(true),
+                        child_conditions,
                         &mut children,
                     );
                 }
@@ -484,7 +516,14 @@ fn collect_rust_items(
                     && let Some(body) = node.child_by_field_name("body")
                 {
                     let child_inherit = (node.kind() == "trait_item").then_some(is_pub);
-                    collect_rust_items(body, ctx, depth + 1, child_inherit, &mut children);
+                    collect_rust_items(
+                        body,
+                        ctx,
+                        depth + 1,
+                        child_inherit,
+                        child_conditions,
+                        &mut children,
+                    );
                 }
                 make_symbol(kind_str, name, span, is_pub, detail, children)
             }

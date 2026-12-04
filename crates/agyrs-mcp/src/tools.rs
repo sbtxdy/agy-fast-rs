@@ -182,7 +182,7 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "read_slices",
-        "description": format!("Read line ranges, search hits or exact symbols across files with edit revs. {inline_max_bytes}B max."),
+        "description": format!("Read files, ranges, hits or exact symbols with edit revs. {inline_max_bytes}B max."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object", "required": ["slices"],
@@ -194,7 +194,7 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                     "type":"array", "minItems":1, "maxItems":30,
                     "items": {
                         "type":"object", "required":["path"],
-                        "description":"Choose startLine+endLine, line with optional radius, or symbol with optional contextLines.",
+                        "description":"Path alone reads from line 1. Resume with startLine. Optional endLine, or use line/radius or symbol/contextLines.",
                         "properties": {
                             "path":{"type":"string"},
                             "startLine":{"type":"integer","minimum":1},
