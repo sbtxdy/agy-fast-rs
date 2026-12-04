@@ -5,7 +5,7 @@ use crate::{OutlineRuntimeConfig, run_quick_outline};
 use serde_json::json;
 
 #[test]
-fn b5_exported_only_e2e_hides_private_impl_keeps_pub_ancestors_and_bounds_include_body() {
+fn b5_exported_only_e2e_hides_private_impl_keeps_pub_ancestors() {
     let ws = TempWorkspace::new("b5_e2e");
     ws.write(
         "lib.rs",
@@ -69,20 +69,6 @@ macro_rules! local_mac {
     assert!(!out.text.contains("hidden_method"));
     assert!(out.text.contains("[macro] exported_mac"));
     assert!(!out.text.contains("local_mac"));
-
-    // includeBody + exportedOnly must NOT pull private_clear into output via the ancestor impl Cache
-    let body = block_on(run_quick_outline(
-        json!({ "paths": ["lib.rs"], "exportedOnly": true, "includeBody": true }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!body.is_error, "unexpected error: {}", body.text);
-    assert!(body.text.contains("marker_open"));
-    assert!(
-        !body.text.contains("marker_private_clear"),
-        "ancestor-only impl Cache must not leak private_clear body:\n{}",
-        body.text
-    );
 }
 
 #[test]
@@ -285,7 +271,7 @@ pub fn thirty_params(
 }
 
 #[test]
-fn b7_trailing_newline_does_not_inflate_symbol_end_line_or_emit_ghost_body_line() {
+fn b7_trailing_newline_does_not_inflate_symbol_end_line() {
     let ws = TempWorkspace::new("b7_trailing");
     ws.write("README.md", "# Title\nIntro line\n## Details\nBody line\n");
     ws.write("items.csv", "id,name\n1,alpha\n2,beta\n");
@@ -315,19 +301,6 @@ fn b7_trailing_newline_does_not_inflate_symbol_end_line_or_emit_ghost_body_line(
         md_out.text
     );
 
-    let md_body = block_on(run_quick_outline(
-        json!({ "paths": ["README.md"], "includeBody": true }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!md_body.is_error, "{}", md_body.text);
-    assert!(md_body.text.contains("L4: Body line"));
-    assert!(
-        !md_body.text.contains("L5:"),
-        "must not emit ghost L5 line:\n{}",
-        md_body.text
-    );
-
     let csv_out = block_on(run_quick_outline(
         json!({ "paths": ["items.csv"] }),
         &ws.dir,
@@ -348,7 +321,7 @@ fn b7_trailing_newline_does_not_inflate_symbol_end_line_or_emit_ghost_body_line(
 }
 
 #[test]
-fn u4_and_f3_preserve_ancestors_match_qualified_paths_and_extract_single_method_body() {
+fn u4_and_f3_preserve_ancestors_match_qualified_paths() {
     let ws = TempWorkspace::new("u4_f3");
     ws.write(
         "auth.ts",
@@ -467,63 +440,7 @@ namespace Outer {
         auth_outline.text
     );
 
-    // F3 + includeBody MUST extract ONLY AuthService.validate body, NOT the whole class
-    let auth_body = block_on(run_quick_outline(
-        json!({ "paths": ["auth.ts"], "filter": "AuthService.validate", "includeBody": true }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!auth_body.is_error, "{}", auth_body.text);
-    assert!(
-        auth_body.text.contains("auth_validate_marker"),
-        "{}",
-        auth_body.text
-    );
-    assert!(
-        !auth_body.text.contains("huge_unrelated_marker"),
-        "leaked enclosing class:\n{}",
-        auth_body.text
-    );
-    assert!(
-        !auth_body.text.contains("auth_validate_token_marker"),
-        "{}",
-        auth_body.text
-    );
-    assert!(
-        !auth_body.text.contains("extended_validate_marker"),
-        "{}",
-        auth_body.text
-    );
-    assert!(
-        !auth_body.text.contains("billing_validate_marker"),
-        "{}",
-        auth_body.text
-    );
-
-    // F3 Rust Parser::parse + includeBody
-    let rust_body = block_on(run_quick_outline(
-        json!({ "paths": ["parser.rs"], "filter": "Parser::parse", "includeBody": true }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!rust_body.is_error, "{}", rust_body.text);
-    assert!(
-        rust_body.text.contains("parser_parse_marker"),
-        "{}",
-        rust_body.text
-    );
-    assert!(
-        !rust_body.text.contains("parser_helper_marker"),
-        "leaked impl block:\n{}",
-        rust_body.text
-    );
-    assert!(
-        !rust_body.text.contains("lexer_parse_marker"),
-        "collided with Lexer::parse:\n{}",
-        rust_body.text
-    );
-
-    // F3 multi-level Outer::Inner::run + includeBody
+    // Multi-level qualified path.
     let cs_outline = block_on(run_quick_outline(
         json!({ "paths": ["nested.cs"], "filter": "Outer::Inner::run" }),
         &ws.dir,
@@ -534,19 +451,6 @@ namespace Outer {
     assert!(cs_outline.text.contains("[class] Inner"));
     assert!(cs_outline.text.contains("[method] Run"));
     assert!(!cs_outline.text.contains("Other"));
-
-    let cs_body = block_on(run_quick_outline(
-        json!({ "paths": ["nested.cs"], "filter": "Outer::Inner::run", "includeBody": true }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!cs_body.is_error, "{}", cs_body.text);
-    assert!(cs_body.text.contains("nested_run_marker"));
-    assert!(
-        !cs_body.text.contains("nested_other_marker"),
-        "leaked enclosing class:\n{}",
-        cs_body.text
-    );
 
     // U4-3 dedup: impl Parser without extra generics/fields must not repeat `impl Parser` line
     let parser_sigs = block_on(run_quick_outline(

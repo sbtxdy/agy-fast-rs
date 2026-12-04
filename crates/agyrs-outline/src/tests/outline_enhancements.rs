@@ -1,5 +1,5 @@
 //! Unit and E2E tests for Rust attributes / TS decorators (B3/NF3), TS/JS exports & CJS (B8),
-//! Go package vars & Python module constants (B9), and includeBody skip-oversized packing (B13).
+//! Go package vars & Python module constants (B9).
 
 use super::{TempWorkspace, block_on, extract};
 use crate::{OutlineRuntimeConfig, run_quick_outline};
@@ -92,7 +92,7 @@ mod tests {
     assert_eq!(it_works.end_line, 26);
     assert_eq!(it_works.detail.as_deref(), Some("#[test]"));
 
-    // E2E: standard outline, signatures (preserving leading /// doc + fields), and includeBody
+    // E2E: standard outline, signatures (preserving leading /// doc + fields)
     let ws = TempWorkspace::new("b3_nf3_rust");
     ws.write("lib.rs", rs_src);
     let cfg = OutlineRuntimeConfig::default();
@@ -142,27 +142,10 @@ mod tests {
         "{}",
         sig_out.text
     );
-
-    let body_out = block_on(run_quick_outline(
-        json!({ "paths": ["lib.rs"], "filter": "tests::it_works", "includeBody": true }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!body_out.is_error, "{}", body_out.text);
-    assert!(
-        body_out.text.contains("L23:     #[test]"),
-        "{}",
-        body_out.text
-    );
-    assert!(
-        body_out.text.contains("L24:     fn it_works() {"),
-        "{}",
-        body_out.text
-    );
 }
 
 #[test]
-fn b3_and_nf3_ts_js_decorators_extend_spans_render_detail_and_include_body() {
+fn b3_and_nf3_ts_js_decorators_extend_spans_render_detail() {
     let ts_src = "\
 @Controller('users')
 export class UsersController {
@@ -253,7 +236,7 @@ class Widget {
     assert_eq!(js_syms[0].children[0].start_line, 3);
     assert_eq!(js_syms[0].children[0].detail.as_deref(), Some("@Memo()"));
 
-    // E2E: outline + includeBody
+    // E2E: outline
     let ws = TempWorkspace::new("b3_nf3_ts");
     ws.write("users.controller.ts", ts_src);
     let cfg = OutlineRuntimeConfig::default();
@@ -277,27 +260,6 @@ class Widget {
             .contains("L10-L13 [method] findOne (@Get(':id'))"),
         "{}",
         std_out.text
-    );
-
-    let body_out = block_on(run_quick_outline(
-        json!({
-            "paths": ["users.controller.ts"],
-            "filter": "UsersController.findOne",
-            "includeBody": true
-        }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!body_out.is_error, "{}", body_out.text);
-    assert!(
-        body_out.text.contains("L10:   @Get(':id')"),
-        "{}",
-        body_out.text
-    );
-    assert!(
-        body_out.text.contains("L11:   findOne(id: string) {"),
-        "{}",
-        body_out.text
     );
 }
 
@@ -610,141 +572,6 @@ def run():
         sig_out.text.contains("config: dict[str, int] = {}"),
         "{}",
         sig_out.text
-    );
-}
-
-#[test]
-fn b13_include_body_skips_oversized_blocks_and_packs_subsequent_small_blocks() {
-    let ws = TempWorkspace::new("b13_body_skip");
-    let big_body: String = (0..45)
-        .map(|i| format!("    let step_{i} = \"padding_line_for_huge_block_{i}\";\n"))
-        .collect();
-
-    // Case 1: small -> huge -> small -> huge -> small
-    let mixed = format!(
-        "\
-pub fn small_first() -> i32 {{
-    1
-}}
-
-pub fn huge_middle() -> i32 {{
-{big_body}    2
-}}
-
-pub fn small_after_one() -> i32 {{
-    3
-}}
-
-pub fn huge_second() -> i32 {{
-{big_body}    4
-}}
-
-pub fn small_after_two() -> i32 {{
-    5
-}}
-"
-    );
-    ws.write("mixed.rs", &mixed);
-
-    let cap = 750usize;
-    let res = block_on(run_quick_outline(
-        json!({ "paths": ["mixed.rs"], "includeBody": true, "maxChars": cap }),
-        &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(cap),
-    ));
-    assert!(!res.is_error, "{}", res.text);
-    assert!(
-        res.text.len() <= cap,
-        "exceeded byte cap: {} > {cap}",
-        res.text.len()
-    );
-    assert!(res.text.chars().count() <= cap, "exceeded char cap");
-    assert!(res.text.contains("pub fn small_first()"), "{}", res.text);
-    assert!(
-        res.text.contains("pub fn small_after_one()"),
-        "should continue past huge_middle:\n{}",
-        res.text
-    );
-    assert!(
-        res.text.contains("pub fn small_after_two()"),
-        "should continue past huge_second:\n{}",
-        res.text
-    );
-    assert!(
-        !res.text.contains("padding_line_for_huge_block_0"),
-        "{}",
-        res.text
-    );
-
-    let footer = res.text.lines().last().unwrap_or("");
-    assert!(
-        footer.contains("huge_middle"),
-        "footer must list huge_middle:\n{}",
-        res.text
-    );
-    assert!(
-        footer.contains("huge_second"),
-        "footer must list huge_second:\n{}",
-        res.text
-    );
-    assert!(
-        !footer.contains("small_first"),
-        "expanded block must not appear in footer:\n{}",
-        res.text
-    );
-    assert!(
-        !footer.contains("small_after_one"),
-        "expanded block must not appear in footer:\n{}",
-        res.text
-    );
-    assert!(
-        !footer.contains("small_after_two"),
-        "expanded block must not appear in footer:\n{}",
-        res.text
-    );
-
-    // Case 2: huge block is first, followed by two small blocks
-    let huge_first = format!(
-        "\
-pub fn huge_lead() -> i32 {{
-{big_body}    0
-}}
-
-pub fn tiny_one() -> i32 {{
-    10
-}}
-
-pub fn tiny_two() -> i32 {{
-    20
-}}
-"
-    );
-    ws.write("huge_first.rs", &huge_first);
-    let cap2 = 650usize;
-    let res2 = block_on(run_quick_outline(
-        json!({ "paths": ["huge_first.rs"], "includeBody": true, "maxChars": cap2 }),
-        &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(cap2),
-    ));
-    assert!(!res2.is_error, "{}", res2.text);
-    assert!(
-        res2.text.len() <= cap2,
-        "exceeded byte cap: {} > {cap2}",
-        res2.text.len()
-    );
-    assert!(res2.text.contains("pub fn tiny_one()"), "{}", res2.text);
-    assert!(res2.text.contains("pub fn tiny_two()"), "{}", res2.text);
-    assert!(
-        !res2.text.contains(")\n\nL"),
-        "first included block after header must use single newline:\n{}",
-        res2.text
-    );
-    let footer2 = res2.text.lines().last().unwrap_or("");
-    assert!(footer2.contains("huge_lead"), "{}", res2.text);
-    assert!(
-        !footer2.contains("tiny_one") && !footer2.contains("tiny_two"),
-        "{}",
-        res2.text
     );
 }
 

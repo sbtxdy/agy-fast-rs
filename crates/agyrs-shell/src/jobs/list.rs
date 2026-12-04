@@ -1,13 +1,11 @@
-//! Paginated `job_list` query service supporting status/audit/cwd filtering,
-//! sequence-cursor paging, 256 UTF-16 field previews, and compact screen-budget fitting
-//! (1024..=9800 B, plugin default 9216 B).
+//! Lists all matching jobs and retained logs from a single registry snapshot.
 
 use crate::exec::Runtime;
 use crate::jobs::registry::{JobRecord, JobRegistry, JobStatus, RetainedLogRecord};
 use crate::jobs::service::{
     PayloadRenderOptions, attach_silence_report, directory_key, job_payload,
 };
-use crate::shared::limits::{MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_RETAINED_JOBS};
+use crate::shared::limits::{MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS};
 use crate::shared::present::exceeds_screen_budget;
 use crate::shared::preview::clip_utf16;
 use serde::{Deserialize, Serialize};
@@ -33,15 +31,9 @@ pub struct JobListRequest {
     #[serde(default)]
     pub status: JobListStatus,
     #[serde(default)]
-    pub audit_id: Option<String>,
-    #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub include_logs: bool,
-    #[serde(default)]
-    pub cursor: u64,
-    #[serde(default)]
-    pub page_size: Option<usize>,
 }
 
 enum ListEntry {
@@ -54,13 +46,6 @@ impl ListEntry {
         match self {
             Self::Job(j) => j.seq,
             Self::Log(l) => l.seq,
-        }
-    }
-
-    fn audit_id(&self) -> Option<&str> {
-        match self {
-            Self::Job(j) => j.audit_id.as_deref(),
-            Self::Log(l) => l.audit_id.as_deref(),
         }
     }
 
@@ -126,37 +111,20 @@ fn log_summary_value(log: &RetainedLogRecord) -> Value {
     })
 }
 
-/// Paginated `job_list` query supporting `status`, `audit_id`, `cwd`, `include_logs`,
-/// sequence-based `cursor` + `page_size` (1–32), 256 UTF-16 field previews, and optional
-/// compact screen budget auto-truncation (1024..=9800 B, plugin default 9216 B).
+/// Return every matching handle. Shorten job details if the full summaries exceed the compact budget.
 pub fn list_job_summaries(
     registry: &JobRegistry,
     req: &JobListRequest,
     compact_screen_budget: Option<usize>,
 ) -> Value {
     let snap = registry.list_snapshot(req.include_logs);
-    let build_page = |next_cursor: Option<u64>, jobs: &[Value], logs: Option<&[Value]>| -> Value {
-        let mut page = Map::new();
-        if let Some(cursor) = next_cursor {
-            page.insert("next_cursor".to_string(), json!(cursor));
-        }
-        page.insert("running_total".to_string(), json!(snap.running_total));
-        page.insert("active_total".to_string(), json!(snap.active_total));
-        page.insert(
-            "running_background".to_string(),
-            json!(snap.running_background),
-        );
-        page.insert("limit".to_string(), json!(MAX_BACKGROUND_JOBS));
-        page.insert(
-            "active_process_limit".to_string(),
-            json!(MAX_ACTIVE_PROCESSES),
-        );
-        page.insert("jobs".to_string(), Value::Array(jobs.to_vec()));
-        if let Some(logs) = logs {
-            page.insert("logs".to_string(), Value::Array(logs.to_vec()));
-        }
-        Value::Object(page)
-    };
+    let mut result = json!({
+        "running_total": snap.running_total,
+        "active_total": snap.active_total,
+        "running_background": snap.running_background,
+        "limit": MAX_BACKGROUND_JOBS,
+        "active_process_limit": MAX_ACTIVE_PROCESSES
+    });
 
     let mut entries: Vec<ListEntry> = snap.jobs.into_iter().map(ListEntry::Job).collect();
     if req.include_logs {
@@ -164,28 +132,13 @@ pub fn list_job_summaries(
         entries.sort_by_key(ListEntry::seq);
     }
 
-    let page_size = req
-        .page_size
-        .unwrap_or(MAX_RETAINED_JOBS)
-        .clamp(1, MAX_RETAINED_JOBS);
-
     let mut job_rows: Vec<Value> = Vec::new();
     let mut log_rows: Option<Vec<Value>> = if req.include_logs {
         Some(Vec::new())
     } else {
         None
     };
-    let mut last_seq = req.cursor;
-
     for entry in entries {
-        if entry.seq() <= req.cursor {
-            continue;
-        }
-        if let Some(ref target_audit) = req.audit_id
-            && entry.audit_id() != Some(target_audit.as_str())
-        {
-            continue;
-        }
         if !entry.matches_status(req.status) {
             continue;
         }
@@ -197,12 +150,7 @@ pub fn list_job_summaries(
             continue;
         }
 
-        let current_count = job_rows.len() + log_rows.as_ref().map_or(0, Vec::len);
-        if current_count == page_size {
-            return build_page(Some(last_seq), &job_rows, log_rows.as_deref());
-        }
-
-        let pushed_job = match &entry {
+        match &entry {
             ListEntry::Job(job) => {
                 let summary_opts = PayloadRenderOptions {
                     summary: true,
@@ -216,52 +164,44 @@ pub fn list_job_summaries(
                 }
                 let clipped = preview_list_fields(summary);
                 job_rows.push(Value::Object(clipped));
-                true
             }
             ListEntry::Log(log) => {
                 if let Some(ref mut logs) = log_rows {
                     logs.push(log_summary_value(log));
                 }
-                false
             }
-        };
-
-        if let Some(budget) = compact_screen_budget {
-            let candidate = build_page(Some(entry.seq()), &job_rows, log_rows.as_deref());
-            if exceeds_screen_budget(&candidate, budget, false) {
-                if pushed_job {
-                    job_rows.pop();
-                } else if let Some(ref mut logs) = log_rows {
-                    logs.pop();
-                }
-                if last_seq != req.cursor {
-                    return build_page(Some(last_seq), &job_rows, log_rows.as_deref());
-                }
-                // Even a single oversized summary on an empty page must remain reachable.
-                match &entry {
-                    ListEntry::Job(job) => {
-                        let job_snap = job.state_snapshot();
-                        job_rows.push(json!({
-                            "job_id": job.job_id,
-                            "audit_id": job.audit_id,
-                            "status": job_snap.status.as_str(),
-                            "exit_code": job_snap.exit_code,
-                            "summary_truncated": true,
-                        }));
-                    }
-                    ListEntry::Log(log) => {
-                        if let Some(ref mut logs) = log_rows {
-                            logs.push(log_summary_value(log));
-                        }
+        }
+    }
+    result["jobs"] = Value::Array(job_rows);
+    if let Some(logs) = log_rows {
+        result["logs"] = Value::Array(logs);
+    }
+    if compact_screen_budget.is_some_and(|budget| exceeds_screen_budget(&result, budget, false))
+        && let Some(rows) = result["jobs"].as_array_mut()
+    {
+        for row in rows {
+            if let Some(fields) = row.as_object_mut() {
+                fields.retain(|key, _| {
+                    matches!(key.as_str(), "job_id" | "status" | "exit_code" | "audit_id")
+                });
+                fields.insert("summary_truncated".to_string(), json!(true));
+            }
+        }
+    }
+    // At small configured budgets retain every handle even if IDs alone exceed the preview size.
+    if compact_screen_budget.is_some_and(|budget| exceeds_screen_budget(&result, budget, false)) {
+        for (collection, id) in [("jobs", "job_id"), ("logs", "log_id")] {
+            if let Some(rows) = result[collection].as_array_mut() {
+                for row in rows {
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.retain(|key, _| key == id);
                     }
                 }
             }
         }
-
-        last_seq = entry.seq();
+        result["summary_truncated"] = json!(true);
     }
-
-    build_page(None, &job_rows, log_rows.as_deref())
+    result
 }
 
 #[cfg(test)]
@@ -303,7 +243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_job_summaries_filters_paginates_clips_and_enforces_screen_budget() {
+    async fn list_job_summaries_filters_and_keeps_handles_under_small_budgets() {
         let reg = test_registry();
 
         let long_cmd = format!("echo {}", "c".repeat(400));
@@ -376,64 +316,21 @@ mod tests {
         assert_eq!(failed["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(failed["jobs"][0]["job_id"], j2.job_id);
 
-        // 3. Cursor + page_size=1 paginates across jobs and logs seamlessly.
-        let p1 = list_job_summaries(
+        let bounded = list_job_summaries(
             &reg,
             &JobListRequest {
                 include_logs: true,
-                page_size: Some(1),
                 ..JobListRequest::default()
             },
-            None,
+            Some(256),
         );
-        assert_eq!(p1["jobs"].as_array().unwrap().len(), 1);
-        let cur1 = p1["next_cursor"]
-            .as_u64()
-            .expect("page 1 must have next_cursor");
-
-        let p2 = list_job_summaries(
-            &reg,
-            &JobListRequest {
-                include_logs: true,
-                cursor: cur1,
-                page_size: Some(1),
-                ..JobListRequest::default()
-            },
-            None,
-        );
-        assert_eq!(p2["jobs"].as_array().unwrap().len(), 1);
-        assert_eq!(p2["jobs"][0]["job_id"], j2.job_id);
-        let cur2 = p2["next_cursor"]
-            .as_u64()
-            .expect("page 2 must have next_cursor");
-
-        let p3 = list_job_summaries(
-            &reg,
-            &JobListRequest {
-                include_logs: true,
-                cursor: cur2,
-                page_size: Some(1),
-                ..JobListRequest::default()
-            },
-            None,
-        );
-        assert!(p3["jobs"].as_array().unwrap().is_empty());
-        assert_eq!(p3["logs"].as_array().unwrap().len(), 1);
-        assert!(p3.get("next_cursor").is_none());
-
-        // 4. Tiny screen budget stops before second item and emits next_cursor (measured after compact).
-        let one_item_page = list_job_summaries(
-            &reg,
-            &JobListRequest {
-                page_size: Some(1),
-                ..JobListRequest::default()
-            },
-            None,
-        );
-        let one_item_len = crate::shared::present::compact_wire_len(&one_item_page, false);
-        let bounded = list_job_summaries(&reg, &JobListRequest::default(), Some(one_item_len + 40));
-        assert_eq!(bounded["jobs"].as_array().unwrap().len(), 1);
-        assert!(bounded.get("next_cursor").is_some());
+        assert_eq!(bounded["jobs"].as_array().unwrap().len(), 2);
+        assert_eq!(bounded["jobs"][0]["job_id"], j1.job_id);
+        assert_eq!(bounded["jobs"][1]["job_id"], j2.job_id);
+        assert_eq!(bounded["summary_truncated"], true);
+        assert_eq!(bounded["logs"][0].as_object().unwrap().len(), 1);
+        assert_eq!(bounded["logs"][0]["log_id"], l1.log_id);
+        assert!(bounded.get("next_cursor").is_none());
 
         // 5. WSL directory_key preserves case and trailing space while trimming only trailing '/'.
         assert_eq!(directory_key("/tmp/Demo /", Runtime::Wsl), "/tmp/Demo ");

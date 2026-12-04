@@ -402,7 +402,7 @@ async fn real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir() {
 }
 
 #[tokio::test]
-async fn real_git_bash_named_flags_tail_bytes_and_per_stream_encodings() {
+async fn real_git_bash_named_flags_tail_bytes_and_output_encoding() {
     if !has_git_bash().await {
         return;
     }
@@ -428,15 +428,13 @@ async fn real_git_bash_named_flags_tail_bytes_and_per_stream_encodings() {
     assert_eq!(v_tail["stdout"], "TAIL_END_MARKER");
     assert_eq!(v_tail["truncated"], true);
 
-    // 2. `--stdout-encoding utf-16le` + `--stderr-encoding gb18030` decode distinct encodings cleanly.
-    //    "中文" in UTF-16LE: 2d 4e 87 65 ; "错误" in GB18030: b4 ed ce f3
+    // UTF-16LE on both captured streams.
     let (out_enc, code_enc) = run_exec_with_args(
         &ExecArgs {
             command: Some(
-                r#"printf '\x2d\x4e\x87\x65'; printf '\xb4\xed\xce\xf3' >&2"#.to_string(),
+                r#"printf '\x2d\x4e\x87\x65'; printf '\x19\x95\xef\x8b' >&2"#.to_string(),
             ),
-            stdout_encoding: Some("utf-16le".to_string()),
-            stderr_encoding: Some("gb18030".to_string()),
+            output_encoding: Some("utf-16le".to_string()),
             ..ExecArgs::default()
         },
         None,
@@ -456,18 +454,10 @@ async fn real_git_bash_named_flags_tail_bytes_and_per_stream_encodings() {
         (
             ExecArgs {
                 command: Some("echo hi".to_string()),
-                stdout_encoding: Some("bogus".to_string()),
+                output_encoding: Some("bogus".to_string()),
                 ..ExecArgs::default()
             },
-            "--stdout-encoding",
-        ),
-        (
-            ExecArgs {
-                command: Some("echo hi".to_string()),
-                stderr_encoding: Some("bogus".to_string()),
-                ..ExecArgs::default()
-            },
-            "--stderr-encoding",
+            "--output-encoding",
         ),
         (
             ExecArgs {

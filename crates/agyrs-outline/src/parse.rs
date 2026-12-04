@@ -1,6 +1,5 @@
 //! JSON argument parsing and strict schema validation for `quick_outline`.
 
-use crate::render::filter::LineRange;
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{
     PathListOptions, collect_unknown_key_errors, describe_value_type, format_unknown_keys_error,
@@ -14,15 +13,11 @@ pub use crate::render::filter::MAX_SYMBOLS_FILTER;
 pub const MAX_OUTLINES: usize = 40;
 pub const EXAMPLE_QUICK_OUTLINE: &str = r#"{"cwd":"C:\\path\\to\\repo","paths":["src/index.ts"]}"#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutlineRenderMode {
-    /// Adapts to input: `Standard` for explicit files, `Names` when any directory is given.
-    #[default]
-    Auto,
     Standard,
     Names,
     Signatures,
-    IncludeBody,
 }
 
 #[derive(Debug, Clone)]
@@ -31,52 +26,12 @@ pub struct QuickOutlineRequest {
     pub filter: Option<String>,
     pub symbols: Option<Vec<String>>,
     pub kinds: Option<Vec<String>>,
-    pub start_line: Option<usize>,
-    pub end_line: Option<usize>,
     pub exported_only: Option<bool>,
-    pub mode: OutlineRenderMode,
+    /// None selects names for directories and standard output for files.
+    pub mode: Option<OutlineRenderMode>,
     pub precedence_note: Option<&'static str>,
     pub encoding: RequestedEncoding,
     pub max_chars: Option<usize>,
-}
-
-impl QuickOutlineRequest {
-    /// Applies CLI mode flags onto a request (including one loaded from JSON) while strictly
-    /// preserving `IncludeBody > Signatures > explicit View > Auto` precedence and notes.
-    pub fn apply_mode_flags(
-        &mut self,
-        cli_include_body: bool,
-        cli_signatures: bool,
-        cli_view: Option<OutlineRenderMode>,
-    ) {
-        let base_body = self.mode == OutlineRenderMode::IncludeBody;
-        let base_sigs = self.mode == OutlineRenderMode::Signatures
-            || self
-                .precedence_note
-                .is_some_and(|n| n.contains("signatures"));
-        let base_explicit_view = matches!(
-            self.mode,
-            OutlineRenderMode::Names | OutlineRenderMode::Standard
-        ) || self.precedence_note.is_some_and(|n| n.contains("view"));
-
-        let has_body = base_body || cli_include_body;
-        let has_sigs = base_sigs || cli_signatures;
-        let cli_explicit_view = matches!(
-            cli_view,
-            Some(OutlineRenderMode::Names | OutlineRenderMode::Standard)
-        );
-        let has_explicit_view = base_explicit_view || cli_explicit_view;
-
-        self.precedence_note = compute_precedence_note(has_body, has_sigs, has_explicit_view);
-
-        if has_body {
-            self.mode = OutlineRenderMode::IncludeBody;
-        } else if has_sigs {
-            self.mode = OutlineRenderMode::Signatures;
-        } else if let Some(v) = cli_view {
-            self.mode = v;
-        }
-    }
 }
 
 const FALLBACK_ADVICE: &str =
@@ -174,7 +129,7 @@ fn parse_view_from_json(raw: Option<&Value>) -> Result<Option<OutlineRenderMode>
     match raw {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Some(OutlineRenderMode::Auto)),
+            "auto" => Ok(None),
             "names" => Ok(Some(OutlineRenderMode::Names)),
             "standard" => Ok(Some(OutlineRenderMode::Standard)),
             _ => {
@@ -191,22 +146,6 @@ fn parse_view_from_json(raw: Option<&Value>) -> Result<Option<OutlineRenderMode>
     }
 }
 
-pub(crate) fn compute_precedence_note(
-    has_body: bool,
-    has_signatures: bool,
-    has_explicit_view: bool,
-) -> Option<&'static str> {
-    match (has_body, has_signatures, has_explicit_view) {
-        (true, true, true) => {
-            Some("[note: includeBody takes precedence over signatures and view]\n")
-        }
-        (true, true, false) => Some("[note: includeBody takes precedence over signatures]\n"),
-        (true, false, true) => Some("[note: includeBody takes precedence over view]\n"),
-        (false, true, true) => Some("[note: signatures takes precedence over view]\n"),
-        _ => None,
-    }
-}
-
 pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest, ToolOutput> {
     let Some(obj) = args.as_object() else {
         return Err(missing_paths_error());
@@ -218,12 +157,9 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         "filter",
         "symbols",
         "kinds",
-        "startLine",
-        "endLine",
         "exportedOnly",
         "view",
         "signatures",
-        "includeBody",
         "encoding",
         "maxChars",
     ];
@@ -235,11 +171,6 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         ("kind", "kinds"),
         ("type", "kinds"),
         ("types", "kinds"),
-        ("start_line", "startLine"),
-        ("end_line", "endLine"),
-        ("fromLine", "startLine"),
-        ("toLine", "endLine"),
-        ("lines", "startLine"),
     ];
     let unknown = collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, EXTRA_ALLOWED, ALIAS_HINTS, "");
     if !unknown.is_empty() {
@@ -276,18 +207,9 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
 
     let max_chars =
         parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
-    let start_line =
-        parse_strict_optional_usize(obj.get("startLine"), "startLine").map_err(ToolOutput::err)?;
-    let end_line =
-        parse_strict_optional_usize(obj.get("endLine"), "endLine").map_err(ToolOutput::err)?;
-    LineRange::from_bounds(start_line, end_line)
-        .map_err(|err| ToolOutput::err(format!("Error: {err}")))?;
     let exported_only = parse_strict_optional_bool(obj.get("exportedOnly"), "exportedOnly")
         .map_err(ToolOutput::err)?;
     let signatures = parse_strict_optional_bool(obj.get("signatures"), "signatures")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(false);
-    let include_body = parse_strict_optional_bool(obj.get("includeBody"), "includeBody")
         .map_err(ToolOutput::err)?
         .unwrap_or(false);
     let view = parse_view_from_json(obj.get("view"))?;
@@ -314,21 +236,22 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         ));
     }
 
-    let mut req = QuickOutlineRequest {
+    Ok(QuickOutlineRequest {
         paths,
         filter,
         symbols,
         kinds,
-        start_line,
-        end_line,
         exported_only,
-        mode: OutlineRenderMode::Auto,
-        precedence_note: None,
+        mode: if signatures {
+            Some(OutlineRenderMode::Signatures)
+        } else {
+            view
+        },
+        precedence_note: (signatures && view.is_some())
+            .then_some("[note: signatures takes precedence over view]\n"),
         encoding,
         max_chars,
-    };
-    req.apply_mode_flags(include_body, signatures, view);
-    Ok(req)
+    })
 }
 
 #[cfg(test)]
@@ -365,6 +288,19 @@ mod strict_arg_tests {
     }
 
     #[test]
+    fn source_selection_belongs_to_read_slices() {
+        for (key, value) in [
+            ("startLine", json!(1)),
+            ("endLine", json!(2)),
+            ("includeBody", json!(true)),
+        ] {
+            let err =
+                parse_quick_outline_from_json(&json!({"paths": ["a.rs"], key: value})).unwrap_err();
+            assert!(err.text.contains(key), "{}", err.text);
+        }
+    }
+
+    #[test]
     fn quick_outline_validates_view_and_kinds_parameters() {
         let csv = parse_quick_outline_from_json(&json!({
             "paths": ["src"],
@@ -372,7 +308,7 @@ mod strict_arg_tests {
             "kinds": "struct, enum, fn"
         }))
         .expect("csv kinds + view names");
-        assert_eq!(csv.mode, OutlineRenderMode::Names);
+        assert_eq!(csv.mode, Some(OutlineRenderMode::Names));
         assert_eq!(
             csv.kinds,
             Some(vec![
@@ -390,7 +326,7 @@ mod strict_arg_tests {
             "exportedOnly": false
         }))
         .expect("array kinds + standard view");
-        assert_eq!(arr.mode, OutlineRenderMode::Standard);
+        assert_eq!(arr.mode, Some(OutlineRenderMode::Standard));
         assert_eq!(arr.exported_only, Some(false));
         assert_eq!(
             arr.kinds,

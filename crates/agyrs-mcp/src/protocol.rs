@@ -449,7 +449,6 @@ struct RootsCache {
 pub struct McpServer {
     code: Arc<CodeTools>,
     tools_json_cache: OnceLock<(String, String)>,
-    plugin_root: Option<PathBuf>,
     modern_protocol: AtomicBool,
     roots_state: std::sync::Mutex<RootsCache>,
     roots_fetch_lock: tokio::sync::Mutex<()>,
@@ -463,7 +462,6 @@ impl McpServer {
         Self {
             code: Arc::new(CodeTools::new(tools, true)),
             tools_json_cache: OnceLock::new(),
-            plugin_root: None,
             modern_protocol: AtomicBool::new(false),
             roots_state: std::sync::Mutex::new(RootsCache::default()),
             roots_fetch_lock: tokio::sync::Mutex::new(()),
@@ -492,11 +490,6 @@ impl McpServer {
             .to_string();
             (legacy, modern)
         })
-    }
-
-    pub fn with_plugin_root(mut self, plugin_root: Option<PathBuf>) -> Self {
-        self.plugin_root = plugin_root;
-        self
     }
 
     pub fn with_default_root(self, default_root: Option<PathBuf>) -> Self {
@@ -637,21 +630,7 @@ impl McpHandler for McpServer {
     }
 
     fn initialize_capabilities(&self) -> Value {
-        json!({
-            "tools": {},
-            "resources": {
-                "subscribe": false,
-                "listChanged": false
-            }
-        })
-    }
-
-    fn list_resources_cache(&self) -> Option<(u64, &'static str)> {
-        Some((DEFAULT_CACHE_TTL_MS, "public"))
-    }
-
-    fn is_public_resource(&self, uri: &str) -> bool {
-        !crate::resources::is_snapshot_uri(uri)
+        json!({"tools": {}})
     }
 
     fn server_name(&self) -> &'static str {
@@ -678,14 +657,6 @@ impl McpHandler for McpServer {
         Some(&self.tools_json_pair().1)
     }
 
-    fn list_resources(&self) -> Value {
-        crate::resources::list_resources_result()
-    }
-
-    fn list_resource_templates(&self) -> Value {
-        crate::resources::list_resource_templates_result()
-    }
-
     fn prepare_arguments(&self, name: &str, arguments: Value) -> Result<Value, RpcError> {
         if !self.code.has_tool(name) {
             return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
@@ -693,35 +664,6 @@ impl McpHandler for McpServer {
         parse_tool_arguments_owned(name, arguments)
             .map(Value::Object)
             .map_err(RpcError::invalid_params)
-    }
-
-    fn read_resource_async<'a>(
-        &'a self,
-        uri: &'a str,
-        ctx: RequestContext,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send + 'a>> {
-        Box::pin(async move {
-            let is_snapshot = crate::resources::is_snapshot_uri(uri);
-            let default_root = if is_snapshot {
-                if !ctx.modern_2026 {
-                    self.ensure_roots_if_needed(&ctx.peer, ctx.cancel).await;
-                }
-                self.default_workspace_root()
-            } else {
-                None
-            };
-            crate::resources::read_resource(
-                uri,
-                default_root.as_deref(),
-                self.plugin_root.as_deref(),
-            )
-            .await
-            .map_err(|(code, message)| RpcError {
-                code,
-                message,
-                data: None,
-            })
-        })
     }
 
     fn report_cancelled_tool(&self, name: &str) -> bool {
@@ -1096,120 +1038,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resources_capability_list_templates_and_read_contracts() {
-        use agyrs_core::limits::MAX_SNAPSHOT_BYTES;
-
-        let ws = std::env::temp_dir().join(format!("agyrs-mcp-res-snap-{}", std::process::id()));
-        std::fs::create_dir_all(&ws).expect("mkdir ws");
-        std::fs::write(ws.join("README.md"), "# Snapshot Test\n").expect("write readme");
-
-        let server = Arc::new(McpServer::new(Vec::new()).with_default_root(Some(ws.clone())));
-        let mut reqs = vec![
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
-            }),
-            json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }),
-            json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/templates/list" }),
-            json!({ "jsonrpc": "2.0", "id": 10, "method": "resources/read", "params": { "uri": "skill://agyrs-recon/SKILL.md" } }),
-            json!({ "jsonrpc": "2.0", "id": 11, "method": "resources/read", "params": { "uri": "skill://agyrs-atomic-refactor/SKILL.md" } }),
-            json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": "skill://agyrs-cli/SKILL.md" } }),
-            json!({ "jsonrpc": "2.0", "id": 20, "method": "resources/read", "params": { "uri": "agyrs://snapshot" } }),
-            json!({ "jsonrpc": "2.0", "id": 30, "method": "resources/read", "params": { "uri": "skill://missing/SKILL.md" } }),
-            json!({ "jsonrpc": "2.0", "id": 31, "method": "resources/read", "params": { "uri": "file:///etc/passwd" } }),
-            json!({ "jsonrpc": "2.0", "id": 32, "method": "resources/read", "params": { "uri": "skill://../AGENTS.md" } }),
-            json!({ "jsonrpc": "2.0", "id": 40, "method": "resources/read" }),
-            json!({ "jsonrpc": "2.0", "id": 41, "method": "resources/read", "params": [] }),
-            json!({ "jsonrpc": "2.0", "id": 42, "method": "resources/read", "params": {} }),
-            json!({ "jsonrpc": "2.0", "id": 43, "method": "resources/read", "params": { "uri": "" } }),
-            json!({ "jsonrpc": "2.0", "id": 44, "method": "resources/read", "params": { "uri": "   " } }),
-            json!({ "jsonrpc": "2.0", "id": 45, "method": "resources/read", "params": { "uri": 123 } }),
-        ];
-        let frames = exchange_ndjson(server, &std::mem::take(&mut reqs)).await;
-
-        assert_eq!(
-            reply_by_id(&frames, 1)["result"]["capabilities"]["resources"],
-            json!({ "subscribe": false, "listChanged": false })
-        );
-        let resources = reply_by_id(&frames, 2)["result"]["resources"]
-            .as_array()
-            .expect("resources array");
-        assert_eq!(resources.len(), 4);
-        let uris: Vec<&str> = resources
-            .iter()
-            .map(|r| r["uri"].as_str().expect("uri"))
-            .collect();
-        assert_eq!(
-            uris,
-            vec![
-                "skill://agyrs-recon/SKILL.md",
-                "skill://agyrs-atomic-refactor/SKILL.md",
-                "skill://agyrs-cli/SKILL.md",
-                "agyrs://snapshot",
-            ]
-        );
-        for skill in &resources[..3] {
-            assert!(skill["size"].as_u64().is_some_and(|n| n > 0));
-            let sha = skill["_meta"]["sha256"].as_str().expect("sha256 metadata");
-            assert_eq!(sha.len(), 64);
-            assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        }
-        assert_eq!(
-            reply_by_id(&frames, 3)["result"]["resourceTemplates"],
-            json!([])
-        );
-
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crates")
-            .parent()
-            .expect("repo root");
-        for (id, uri, rel) in [
-            (
-                10,
-                "skill://agyrs-recon/SKILL.md",
-                "skills/agyrs-recon/SKILL.md",
-            ),
-            (
-                11,
-                "skill://agyrs-atomic-refactor/SKILL.md",
-                "skills/agyrs-atomic-refactor/SKILL.md",
-            ),
-            (
-                12,
-                "skill://agyrs-cli/SKILL.md",
-                "skills/agyrs-cli/SKILL.md",
-            ),
-        ] {
-            let content = &reply_by_id(&frames, id)["result"]["contents"][0];
-            assert_eq!(content["uri"], uri);
-            assert_eq!(content["mimeType"], "text/markdown");
-            let expected = std::fs::read_to_string(repo_root.join(rel)).expect("read skill");
-            assert_eq!(content["text"].as_str(), Some(expected.as_str()));
-        }
-
-        let snap_content = &reply_by_id(&frames, 20)["result"]["contents"][0];
-        assert_eq!(snap_content["uri"], "agyrs://snapshot");
-        assert_eq!(snap_content["mimeType"], "text/plain");
-        let snap_text = snap_content["text"].as_str().expect("snapshot text");
-        assert!(snap_text.len() <= MAX_SNAPSHOT_BYTES);
-        assert!(snap_text.contains("Docs: README.md"), "snap: {snap_text}");
-        let _ = std::fs::remove_dir_all(&ws);
-
-        for id in [30, 31, 32] {
-            assert_eq!(
-                reply_by_id(&frames, id)["error"]["code"],
-                crate::resources::RESOURCE_NOT_FOUND_CODE
-            );
-        }
-        for id in [40, 41, 42, 43, 44, 45] {
-            assert_eq!(reply_by_id(&frames, id)["error"]["code"], -32602);
-        }
-    }
-
-    #[tokio::test]
     async fn supports_mcp_2026_07_28_discover_stateless_meta_caching_and_no_roots() {
         let ws = std::env::temp_dir().join(format!("agyrs-mcp-2026-{}", std::process::id()));
         std::fs::create_dir_all(&ws).expect("mkdir");
@@ -1279,15 +1107,12 @@ mod tests {
         assert_eq!(tools_resp["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
         assert_eq!(tools_resp["result"]["cacheScope"], "public");
 
-        let skill_resp = reply_by_id(&frames, 3);
-        assert_eq!(skill_resp["result"]["resultType"], "complete");
-        assert_eq!(skill_resp["result"]["cacheScope"], "public");
-        assert_eq!(skill_resp["result"]["ttlMs"], json!(DEFAULT_CACHE_TTL_MS));
-
-        let snap_resp = reply_by_id(&frames, 4);
-        assert_eq!(snap_resp["result"]["resultType"], "complete");
-        assert_eq!(snap_resp["result"]["cacheScope"], "private");
-        assert_eq!(snap_resp["result"]["ttlMs"], json!(0));
+        for retired_resource in [3, 4] {
+            assert_eq!(
+                reply_by_id(&frames, retired_resource)["error"]["code"],
+                -32002
+            );
+        }
 
         let call_resp = reply_by_id(&frames, 5);
         assert_eq!(call_resp["result"]["resultType"], "complete");

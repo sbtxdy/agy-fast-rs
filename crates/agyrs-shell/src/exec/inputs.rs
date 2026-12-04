@@ -15,10 +15,6 @@ pub struct ExecOptions {
     #[serde(default)]
     pub output_encoding: Option<StreamEncoding>,
     #[serde(default)]
-    pub stdout_encoding: Option<StreamEncoding>,
-    #[serde(default)]
-    pub stderr_encoding: Option<StreamEncoding>,
-    #[serde(default)]
     pub max_output_bytes: Option<usize>,
     #[serde(default)]
     pub tail_bytes: Option<usize>,
@@ -98,7 +94,7 @@ impl ExecOptions {
     }
 
     /// Validate numeric bounds and encoding compatibility without compiling `filter_regex`.
-    pub fn validate_without_filter(&self) -> Result<EffectiveEncodings, String> {
+    pub fn validate_without_filter(&self) -> Result<(), String> {
         self.validate_bounds_only()?;
         if self.verify_compact == Some(true)
             && (self.filter_regex.is_some()
@@ -110,22 +106,14 @@ impl ExecOptions {
                     .to_string(),
             );
         }
-        resolve_effective_encodings(self)
+        Ok(())
     }
 
     /// Validate numeric bounds, encoding compatibility and filter regex syntax.
-    pub fn validate(&self) -> Result<(EffectiveEncodings, Option<Regex>), String> {
-        let encodings = self.validate_without_filter()?;
-        let filter = compile_exec_filter(self)?;
-        Ok((encodings, filter))
+    pub fn validate(&self) -> Result<Option<Regex>, String> {
+        self.validate_without_filter()?;
+        compile_exec_filter(self)
     }
-}
-
-/// Final resolved stream decoders for stdout and stderr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub struct EffectiveEncodings {
-    pub stdout: StreamEncoding,
-    pub stderr: StreamEncoding,
 }
 
 /// Validate that `command` is non-empty and `stdin` does not exceed `MAX_STDIN_BYTES` (1 MiB UTF-8).
@@ -139,19 +127,6 @@ pub fn validate_command_and_stdin(command: &str, stdin: Option<&str>) -> Result<
         return Err("stdin exceeds 1 MiB of UTF-8.".to_string());
     }
     Ok(())
-}
-
-/// Resolve the effective stdout/stderr encodings, enforcing identical encodings when `merge_stderr` is enabled.
-pub fn resolve_effective_encodings(opts: &ExecOptions) -> Result<EffectiveEncodings, String> {
-    let base = opts.output_encoding.unwrap_or(StreamEncoding::Auto);
-    let stdout = opts.stdout_encoding.unwrap_or(base);
-    let stderr = opts.stderr_encoding.unwrap_or(base);
-    if opts.merge_stderr.unwrap_or(false) && stdout != stderr {
-        return Err(format!(
-            "options.merge_stderr requires matching stdout and stderr encodings (got stdout={stdout}, stderr={stderr})."
-        ));
-    }
-    Ok(EffectiveEncodings { stdout, stderr })
 }
 
 /// Compile `options.filter_regex` (checking `MAX_PATTERN_LENGTH` and honoring `case_insensitive`).
@@ -184,51 +159,6 @@ mod tests {
         assert!(multibyte_over.chars().count() < MAX_STDIN_BYTES);
         assert!(multibyte_over.len() > MAX_STDIN_BYTES);
         assert!(validate_command_and_stdin("cat", Some(&multibyte_over)).is_err());
-    }
-
-    #[test]
-    fn resolves_effective_encodings_and_rejects_mismatched_merge() {
-        let default_enc = resolve_effective_encodings(&ExecOptions::default()).unwrap();
-        assert_eq!(
-            default_enc,
-            EffectiveEncodings {
-                stdout: StreamEncoding::Auto,
-                stderr: StreamEncoding::Auto,
-            }
-        );
-
-        let override_out = ExecOptions {
-            output_encoding: Some(StreamEncoding::Gb18030),
-            stdout_encoding: Some(StreamEncoding::Utf16Le),
-            ..ExecOptions::default()
-        };
-        assert_eq!(
-            resolve_effective_encodings(&override_out).unwrap(),
-            EffectiveEncodings {
-                stdout: StreamEncoding::Utf16Le,
-                stderr: StreamEncoding::Gb18030,
-            }
-        );
-
-        let mismatched_merge = ExecOptions {
-            merge_stderr: Some(true),
-            ..override_out
-        };
-        assert!(resolve_effective_encodings(&mismatched_merge).is_err());
-
-        let matching_merge = ExecOptions {
-            output_encoding: Some(StreamEncoding::Gb18030),
-            stdout_encoding: Some(StreamEncoding::Gb18030),
-            merge_stderr: Some(true),
-            ..ExecOptions::default()
-        };
-        assert_eq!(
-            resolve_effective_encodings(&matching_merge).unwrap(),
-            EffectiveEncodings {
-                stdout: StreamEncoding::Gb18030,
-                stderr: StreamEncoding::Gb18030,
-            }
-        );
     }
 
     #[test]

@@ -42,14 +42,14 @@ fn walk_schema_invariants(tool: &str, path: &str, schema: &Value, violations: &m
 }
 
 #[test]
-fn locks_public_11_tool_mcp_contract() {
+fn locks_public_7_tool_mcp_contract() {
     let defs = tool_definitions();
     let names: Vec<&str> = defs
         .iter()
         .map(|t| t["name"].as_str().expect("tool must have string name"))
         .collect();
     assert_eq!(names, TOOL_NAMES, "exposed MCP tool names must match SSOT");
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 7);
 
     let mut eager = Vec::new();
     let mut violations = Vec::new();
@@ -138,7 +138,7 @@ fn locks_public_11_tool_mcp_contract() {
     );
     assert!(
         all_bytes <= MAX_ALL_TOOLS_SCHEMA_BYTES,
-        "all 11 tool schemas grew to {all_bytes} bytes (budget {MAX_ALL_TOOLS_SCHEMA_BYTES}); trim redundant prose without dropping constraints"
+        "all seven tool schemas grew to {all_bytes} bytes (budget {MAX_ALL_TOOLS_SCHEMA_BYTES}); trim redundant prose without dropping constraints"
     );
 
     // Verify subsetting and eager override via ToolFilter.

@@ -6,7 +6,7 @@
  * (`target/release/agyrs.exe` or `target/release/agyrs-code`) end-to-end across:
  *   S1: MCP stdio framing (NDJSON + Content-Length + malformed recovery + 40-way concurrency)
  *   S2: `batch_search` 20-query parallel mix + AST def/ref & comment/string noise filtering
- *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + `includeBody`
+ *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + symbol source reads
  *   S4: `apply_edits` 50-file 250-hunk atomic CAS + UTF-16LE/CRLF + `syntaxCheck: strict` + `verify` + `rollbackOnVerifyFail`
  *   S5: `diff_impact` AST `[SIG CHANGED]` + cross-file caller blast radius (noise-free)
  *   S6: `dep_graph` static deps/rdeps + cycle detection + non-code/lockfile exclusion
@@ -347,11 +347,9 @@ async function s3QuickOutlineMultiLangAndHugeFile(client) {
     }
 
     const t1 = performance.now();
-    const huge = await client.callTool("quick_outline", {
+    const huge = await client.callTool("read_slices", {
       cwd: dir,
-      paths: ["huge.ts"],
-      filter: "fn_1499",
-      includeBody: true,
+      slices: [{ path: "huge.ts", symbol: "fn_1499" }],
     });
     const hugeBodyMs = +(performance.now() - t1).toFixed(1);
     assert.equal(huge.isError, false, huge.text);
@@ -689,11 +687,9 @@ async function s9RegressionsAndNewFeatures(client) {
     assert.ok(outRes.text.includes("fn run") && outRes.text.includes("Promise<{ ok: boolean }>"), outRes.text);
     assert.ok(outRes.text.includes("id: string"), outRes.text);
 
-    const f3Res = await client.callTool("quick_outline", {
+    const f3Res = await client.callTool("read_slices", {
       cwd: dir,
-      paths: ["api.ts"],
-      filter: "AuthService.validate",
-      includeBody: true,
+      slices: [{ path: "api.ts", symbol: "AuthService.validate" }],
     });
     assert.equal(f3Res.isError, false, f3Res.text);
     assert.ok(f3Res.text.includes("Promise.resolve") && !f3Res.text.includes("other()"), f3Res.text);
@@ -797,72 +793,23 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(schemaUnknown.status, 2);
     assert.ok(schemaUnknown.stderr.includes("batch_search"));
 
-    // 2) Phase B1: MCP `resources/*` protocol for skills + bounded snapshot.
+    // Only the Windows shell contributes MCP resources.
     const resList = await client.request("resources/list", {});
     const resources = resList.result?.resources || [];
     // Completed verifies in this same session can contribute additional log resources.
     const stableResources = resources.filter((r) => !r.uri.startsWith("agyrs-shell://logs/"));
-    assert.equal(stableResources.length, process.platform === "win32" ? 5 : 4, JSON.stringify(resources));
+    assert.equal(stableResources.length, process.platform === "win32" ? 1 : 0, JSON.stringify(resources));
     const resTpls = await client.request("resources/templates/list", {});
     const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
     assert.deepEqual(templates, process.platform === "win32" ? ["agyrs-shell://logs/{id}"] : []);
 
-    const skillMeta = resources.find((r) => r.uri === "skill://agyrs-cli/SKILL.md");
-    assert.ok(skillMeta, JSON.stringify(resources));
-    assert.ok(skillMeta.size > 0, "expected non-zero skill size");
-    assert.match(skillMeta?._meta?.sha256 || "", /^[0-9a-f]{64}$/);
-    const skillRead = await client.request("resources/read", {
-      uri: "skill://agyrs-cli/SKILL.md",
-    });
-    const skillEntry = skillRead.result?.contents?.[0];
-    assert.ok(skillEntry?.text?.includes("agyrs"), "expected agyrs-cli skill text");
+    const retired = await client.request("resources/read", { uri: "skill://agyrs-cli/SKILL.md" });
+    assert.equal(retired.error?.code, -32002);
 
     const badUri = await client.request("resources/read", { uri: "file:///etc/passwd" });
     assert.equal(badUri.error?.code, -32002);
     const emptyUri = await client.request("resources/read", { uri: "" });
     assert.equal(emptyUri.error?.code, -32602);
-
-    // Verify `agyrs://snapshot` on a fresh client whose cwd is wsDir.
-    const snapChild = spawn(RUST_BIN, ["mcp"], {
-      cwd: wsDir,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const snapWire =
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-03-26",
-          capabilities: {},
-          clientInfo: { name: "s12", version: "1.0" },
-        },
-      }) +
-      "\n" +
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "resources/read",
-        params: { uri: "agyrs://snapshot" },
-      }) +
-      "\n";
-    let snapOut = "";
-    snapChild.stdout.setEncoding("utf8");
-    snapChild.stdout.on("data", (d) => (snapOut += d));
-    snapChild.stdin.end(snapWire);
-    await new Promise((resolve) => snapChild.once("close", resolve));
-    const snapReplies = snapOut
-      .trim()
-      .split(/\r?\n/)
-      .map((l) => JSON.parse(l));
-    assert.deepEqual(snapReplies[0].result?.capabilities?.resources, {
-      subscribe: false,
-      listChanged: false,
-    });
-    const snapText = snapReplies[1].result?.contents?.[0]?.text || "";
-    assert.ok(Buffer.byteLength(snapText, "utf8") <= 2800, "snapshot must stay <= 2800 B");
-    assert.ok(snapText.includes("Docs: README.md"), snapText);
 
     // 3) Phase C: Opt-in `--ipc` host bridge, write-through invalidation, fallback, and cleanup.
     const host = spawn(RUST_BIN, ["mcp", "--ipc"], {

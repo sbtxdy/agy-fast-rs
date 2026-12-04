@@ -367,7 +367,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "quick_outline",
         "description": format!(
-            "AST outlines for files (>800L; 32 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter or symbols[] (exact Parent.member/Parent::member), startLine/endLine, exportedOnly, signatures (compact type fields), includeBody, encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
+            "AST outlines for files (>800L; 32 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter or symbols[] (exact Parent.member/Parent::member), exportedOnly, signatures (compact type fields), encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -379,11 +379,8 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
                 "kinds": s_str("Comma-separated kinds (e.g. struct,enum,fn,method; method is separate from fn)."),
                 "filter": s_str("Substring, /regex/, a|b, or Parent::member filter (exclusive with symbols)."),
                 "symbols": s_str_array(Some(1), MAX_SYMBOLS_FILTER, format!("Up to {MAX_SYMBOLS_FILTER} exact names or Parent::member paths (exclusive with filter).")),
-                "startLine": s_int(1, None, "1-based start line filter (files only; rejects directories)."),
-                "endLine": s_int(1, None, "1-based inclusive end line filter (files only)."),
                 "exportedOnly": s_bool("Include only exported/public symbols."),
                 "signatures": s_bool("Include doc summaries, signatures, and compact type fields."),
-                "includeBody": s_bool("Include full source bodies for matched symbols within budget."),
                 "encoding": s_str("Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."),
                 "maxChars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_outline_max_chars})."))
             },

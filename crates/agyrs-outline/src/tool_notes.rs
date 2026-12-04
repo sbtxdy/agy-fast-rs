@@ -5,42 +5,24 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::render::filter::{
-    KindFilter, LineRange, SymbolFilter, collect_available_kinds_into, format_available_kinds,
+    KindFilter, SymbolFilter, collect_available_kinds_into, format_available_kinds,
 };
 
 pub(crate) struct EmptyMatchNoteCtx<'a> {
     pub(crate) symbols: &'a Arc<Vec<OutlineSymbol>>,
     pub(crate) total_detected: usize,
-    pub(crate) line_count: usize,
     pub(crate) exported_only: bool,
     pub(crate) allow_auto_fallback: bool,
     pub(crate) raw_filter: Option<&'a str>,
     pub(crate) raw_kinds: Option<&'a str>,
     pub(crate) filter_matcher: Option<&'a SymbolFilter>,
     pub(crate) kind_filter: Option<&'a KindFilter>,
-    pub(crate) line_range: Option<LineRange>,
 }
 
 pub(crate) fn format_empty_match_note(ctx: &EmptyMatchNoteCtx<'_>) -> String {
     let total_detected = ctx.total_detected;
-    let line_count = ctx.line_count;
-    if let Some(range) = ctx.line_range
-        && total_detected == 0
-    {
-        return if range.start_bound() > line_count {
-            format!(
-                "(no symbols in {}; file has {line_count} lines)",
-                range.format_label()
-            )
-        } else {
-            "(no top-level symbols detected)".to_string()
-        };
-    }
     if total_detected > 0
-        && (ctx.raw_filter.is_some()
-            || ctx.raw_kinds.is_some()
-            || ctx.line_range.is_some()
-            || ctx.exported_only)
+        && (ctx.raw_filter.is_some() || ctx.raw_kinds.is_some() || ctx.exported_only)
     {
         let exp_part = if ctx.exported_only {
             " exportedOnly"
@@ -58,34 +40,16 @@ pub(crate) fn format_empty_match_note(ctx: &EmptyMatchNoteCtx<'_>) -> String {
             }
             None => String::new(),
         };
-        let range_part = match ctx.line_range {
-            Some(range) => {
-                let label = range.format_label();
-                if range.start_bound() > line_count {
-                    format!(" in {label}; file has {line_count} lines")
-                } else {
-                    format!(" in {label}")
-                }
-            }
-            None => String::new(),
-        };
         let avail_part = if ctx.kind_filter.is_some() {
             let mut kinds = BTreeSet::new();
             collect_available_kinds_into(
                 ctx.symbols,
                 ctx.exported_only,
                 ctx.filter_matcher,
-                ctx.line_range,
                 &mut kinds,
             );
             if kinds.is_empty() && ctx.allow_auto_fallback && ctx.exported_only {
-                collect_available_kinds_into(
-                    ctx.symbols,
-                    false,
-                    ctx.filter_matcher,
-                    ctx.line_range,
-                    &mut kinds,
-                );
+                collect_available_kinds_into(ctx.symbols, false, ctx.filter_matcher, &mut kinds);
             }
             format_available_kinds(&kinds)
                 .map(|list| format!("; available kinds: {list}"))
@@ -94,7 +58,7 @@ pub(crate) fn format_empty_match_note(ctx: &EmptyMatchNoteCtx<'_>) -> String {
             String::new()
         };
         format!(
-            "(0 of {total_detected} symbols matched{exp_part}{kinds_part}{filt_part}{range_part}{avail_part})"
+            "(0 of {total_detected} symbols matched{exp_part}{kinds_part}{filt_part}{avail_part})"
         )
     } else {
         "(no top-level symbols detected)".to_string()

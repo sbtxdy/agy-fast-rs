@@ -17,11 +17,11 @@ const binPath = process.env.AGYRS_SHELL_BIN || join(repoRoot, 'target', 'debug',
 assert.ok(existsSync(binPath), `Missing compiled binary at ${binPath}. Run cargo build first.`)
 
 const unified = !/agyrs-shell(?:\.exe)?$/i.test(binPath)
-const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill,doctor,wsl_doctor,port_listeners,file_locks'
-const legacySurface = ['--tools', shellNames, '--eager-tools', 'exec,exec_batch,log_read']
+const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill'
+const shellSurface = ['--tools', shellNames, '--eager-tools', 'exec,exec_batch,log_read']
 function shellProfile(args = []) {
   if (!unified) return args
-  return ['--profile', 'shell', ...(args.length ? args : legacySurface)]
+  return ['--profile', 'shell', ...(args.length ? args : shellSurface)]
 }
 
 const LIST_ROOTS_METHOD = 'roots/list'
@@ -29,6 +29,15 @@ const LIST_ROOTS_METHOD = 'roots/list'
 const tempRoot = mkdtempSync(join(tmpdir(), 'gbm-rs-blackbox-'))
 const auditHome = join(tempRoot, 'localappdata')
 mkdirSync(auditHome, { recursive: true })
+
+function diagnostic(args, extraEnv = {}) {
+  const result = spawnSync(binPath, [...args, '--json'], {
+    encoding: 'utf8', windowsHide: true, cwd: repoRoot, timeout: 30_000,
+    env: { ...process.env, LOCALAPPDATA: auditHome, XDG_STATE_HOME: auditHome, AGYRS_SHELL_COMPACT_DEFAULT: '0', ...extraEnv },
+  })
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+  return JSON.parse(result.stdout)
+}
 
 async function openClient(extraEnv = {}, clientOpts = {}, extraArgs = []) {
   const env = {
@@ -53,7 +62,7 @@ test.after(() => {
   try { rmSync(tempRoot, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
 })
 
-test('1. MCP stdio handshake, 11 tools, eager _meta, inline schemas, and prompt', async () => {
+test('1. MCP stdio handshake, 7 tools, eager _meta, inline schemas, and prompt', async () => {
   const session = await openClient()
   try {
     const info = session.client.getServerVersion()
@@ -67,7 +76,6 @@ test('1. MCP stdio handshake, 11 tools, eager _meta, inline schemas, and prompt'
     assert.deepEqual(names, [
       'exec', 'exec_batch', 'job_start',
       'log_read', 'job_wait', 'job_list', 'job_kill',
-      'doctor', 'wsl_doctor', 'port_listeners', 'file_locks',
     ])
     const eager = tools.filter(t => t._meta?.['anthropic/alwaysLoad'] === true).map(t => t.name)
     assert.deepEqual(eager, ['exec', 'exec_batch', 'log_read'])
@@ -110,18 +118,33 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
     })
     assert.equal(badRegex.raw.isError, true)
 
-    const badWhich = await session.call('doctor', { which: '   ' })
-    assert.equal(badWhich.raw.isError, true)
-    assert.match(badWhich.text, /-32602/)
-    assert.match(badWhich.text, /doctor\.which/)
+    for (const [name, args] of [
+      ['exec', { command: 'true', compact: false }],
+      ['exec', { command: 'true', options: { stdout_encoding: 'utf-16le' } }],
+      ['job_start', { command: 'true', options: { stderr_encoding: 'gb18030' } }],
+      ['exec_batch', { commands: [{ command: 'true', options: { tail_lines: 1 } }] }],
+      ['job_wait', { job_id: 'unused', offset_bytes: 0 }],
+      ['job_list', { page_size: 1 }],
+    ]) {
+      const denied = await session.call(name, args)
+      assert.equal(denied.raw.isError, true, JSON.stringify({ name, args }))
+      assert.match(denied.text, /-32602/)
+    }
 
-    const badWhichShell = await session.call('doctor', { which_shell: 'pwsh' })
-    assert.equal(badWhichShell.raw.isError, true)
+    for (const args of [['doctor', '--which', '   '], ['doctor', '--which-shell', 'pwsh']]) {
+      const result = spawnSync(binPath, args, { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
+      assert.equal(result.status, 1, result.stderr)
+      assert.match(result.stderr, /--which/)
+    }
 
-    for (const retiredTool of ['job_output', 'request_status']) {
-      const retired = await session.call(retiredTool, {})
-      assert.equal(retired.raw.isError, true)
-      assert.match(retired.text, /-32602/)
+    for (const retiredTool of ['job_output', 'request_status', 'doctor', 'wsl_doctor', 'port_listeners', 'file_locks']) {
+      if (unified) {
+        await assert.rejects(() => session.call(retiredTool, {}), { code: -32602 })
+      } else {
+        const retired = await session.call(retiredTool, {})
+        assert.equal(retired.raw.isError, true)
+        assert.match(retired.text, /-32602/)
+      }
     }
   } finally {
     await session.close()
@@ -178,7 +201,7 @@ test('3. Bash, PowerShell 7, and Python runtimes with UTF-8 stdin, cmd switch wa
 })
 
 test('4. Opt-in credential scrubbing filters secrets and preserves public config names', async () => {
-  const session = await openClient({
+  const scrubEnv = {
     AGYRS_SHELL_SCRUB_ENV: '1',
     AGYRS_SHELL_PRESERVE_ENV: '',
     DOCKER_AUTH_CONFIG: 'secret-docker-val',
@@ -187,7 +210,8 @@ test('4. Opt-in credential scrubbing filters secrets and preserves public config
     TOKEN_EXPIRES_IN: '3600',
     TOKEN_TYPE: 'Bearer',
     AWS_DEFAULT_OUTPUT: 'json',
-  })
+  }
+  const session = await openClient(scrubEnv)
   try {
     const check = await session.call('exec', {
       cwd: repoRoot,
@@ -195,10 +219,10 @@ test('4. Opt-in credential scrubbing filters secrets and preserves public config
     })
     assert.equal(check.json.exit_code, 0, JSON.stringify(check.json))
 
-    const doc = await session.call('doctor', { cwd: repoRoot, compact: false })
-    assert.ok(doc.json.scrubbed_credentials.includes('DOCKER_AUTH_CONFIG'))
-    assert.ok(doc.json.scrubbed_credentials.includes('SESSION_COOKIE'))
-    assert.ok(!doc.text.includes('secret-docker-val') && !doc.text.includes('secret-cookie-val'))
+    const doc = diagnostic(['doctor', '--cwd', repoRoot], scrubEnv)
+    assert.ok(doc.scrubbed_credentials.includes('DOCKER_AUTH_CONFIG'))
+    assert.ok(doc.scrubbed_credentials.includes('SESSION_COOKIE'))
+    assert.doesNotMatch(JSON.stringify(doc), /secret-docker-val|secret-cookie-val/)
   } finally {
     await session.close()
   }
@@ -371,8 +395,7 @@ test('7. Background job ready.text, ready.port ownership, merged stream validati
   }
 })
 
-test('8. Native diagnostics: doctor, port_listeners (+excluded), and file_locks', async () => {
-  const session = await openClient()
+test('8. Native diagnostic CLI reports Bash, port listeners, excluded ranges, and file owners', async () => {
   const srv = createServer(s => s.end())
   await new Promise(r => srv.listen(0, '127.0.0.1', r))
   const port = srv.address().port
@@ -380,25 +403,24 @@ test('8. Native diagnostics: doctor, port_listeners (+excluded), and file_locks'
   writeFileSync(lockFile, 'locked-content')
   const fd = openSync(lockFile, 'r+')
   try {
-    const doc = await session.call('doctor', { cwd: repoRoot, which: 'git', compact: false })
-    assert.equal(doc.json.ok, true)
-    assert.ok(doc.json.bash_version)
-    assert.equal(doc.json.windows.job_object.ok, true)
-    assert.ok(doc.json.which.selected_path)
-    assert.ok(doc.json.available_tools.includes('git'))
+    const doc = diagnostic(['doctor', '--cwd', repoRoot, '--which', 'git'])
+    assert.equal(doc.ok, true)
+    assert.ok(doc.bash_version)
+    assert.equal(doc.windows.job_object.ok, true)
+    assert.ok(doc.which.selected_path)
+    assert.ok(doc.available_tools.includes('git'))
 
-    const pl = await session.call('port_listeners', { port, check_excluded: true, compact: false })
-    assert.equal(pl.json.ok, true)
-    assert.ok(pl.json.port_listeners.listeners.some(l => l.pid === process.pid))
-    assert.ok(Array.isArray(pl.json.excluded_ranges))
+    const pl = diagnostic(['port-listeners', String(port), '--check-excluded'])
+    assert.equal(pl.ok, true)
+    assert.ok(pl.port_listeners.listeners.some(l => l.pid === process.pid))
+    assert.ok(Array.isArray(pl.excluded_ranges))
 
-    const fl = await session.call('file_locks', { path: lockFile, compact: false })
-    assert.equal(fl.json.ok, true)
-    assert.ok(fl.json.owners.some(o => o.pid === process.pid), JSON.stringify(fl.json))
+    const fl = diagnostic(['file-locks', lockFile])
+    assert.equal(fl.ok, true)
+    assert.ok(fl.owners.some(o => o.pid === process.pid), JSON.stringify(fl))
   } finally {
     closeSync(fd)
     await new Promise(r => srv.close(r))
-    await session.close()
   }
 })
 
@@ -455,9 +477,9 @@ test('10. Real WSL 2 wsl_doctor, command execution, and graceful_ms descendant o
   }
   const session = await openClient()
   try {
-    const wslDoc = await session.call('wsl_doctor', { cwd: repoRoot, compact: false })
-    assert.equal(wslDoc.json.ok, true, JSON.stringify(wslDoc.json))
-    assert.equal(wslDoc.json.wsl.cgroup_version, 2)
+    const wslDoc = diagnostic(['wsl-doctor', '--cwd', repoRoot])
+    assert.equal(wslDoc.ok, true, JSON.stringify(wslDoc))
+    assert.equal(wslDoc.wsl.cgroup_version, 2)
 
     const wslRun = await session.call('exec', {
       cwd: '/tmp',
@@ -708,7 +730,7 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
     )
     assert.doesNotMatch(lockFail.json.hint || '', /Use file_locks/)
 
-    const hidden = await session.call('doctor', { cwd: repoRoot })
+    const hidden = await session.call('job_list', {})
     assert.equal(hidden.raw.isError, true)
     assert.match(hidden.text, /-32602/)
   } finally {
@@ -716,12 +738,12 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
   }
 
   // 2) Subset + custom non-none --eager-tools override
-  const customEager = await openClient({}, {}, ['--tools', 'exec,doctor', '--eager-tools', 'doctor'])
+  const customEager = await openClient({}, {}, ['--tools', 'exec,log_read', '--eager-tools', 'log_read'])
   try {
     const { tools } = await customEager.client.listTools()
-    assert.deepEqual(tools.map(t => t.name), ['exec', 'doctor'])
+    assert.deepEqual(tools.map(t => t.name), ['exec', 'log_read'])
     const eager = tools.filter(t => t._meta?.['anthropic/alwaysLoad'] === true).map(t => t.name)
-    assert.deepEqual(eager, ['doctor'])
+    assert.deepEqual(eager, ['log_read'])
   } finally {
     await customEager.close()
   }

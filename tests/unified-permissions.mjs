@@ -50,19 +50,19 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
         assert.equal(fs.existsSync(proof), false);
       }
     }
-    for (const toolName of ["agyrs_agyrs_apply_edits", "agyrs_code_apply_edits"]) {
+    for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
       const dry = await client.callTool(toolName, { ...base, dryRun: true, verify: "echo checked" });
       assert.equal(dry.isError, false, dry.text);
       assert.equal(fs.existsSync(proof), false);
     }
-    for (const shellTool of ["agyrs_agyrs_log_read", "agyrs_shell_log_read"]) {
+    for (const shellTool of ["log_read", "agyrs_agyrs_log_read"]) {
       const logRead = await client.callTool(shellTool, { log_id: "log-missing" });
       assert.equal(logRead.isError, false, logRead.text);
       const payload = JSON.parse(logRead.text);
       assert.equal(payload.error_code, "LOG_NOT_FOUND");
       assert.equal(payload.log_id, "log-missing");
     }
-    for (const disabledShell of ["agyrs_agyrs_exec", "agyrs_shell_exec", "agyrs_agyrs_doctor", "agyrs_agyrs_job_output"]) {
+    for (const disabledShell of ["exec", "agyrs_agyrs_exec"]) {
       const denied = await client.callTool(disabledShell, {});
       assert.equal(denied.isError, true, denied.text);
       assert.match(denied.text, /MCP error -32602: Tool .* not found/);

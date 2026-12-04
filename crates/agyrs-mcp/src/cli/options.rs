@@ -313,9 +313,6 @@ fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
             Some("Hint: use '--no-strings' (or '--code-only').")
         }
         "--exportedOnly" if subcmd == "outline" => Some("Hint: use '-e' / '--exported'."),
-        "--includeBody" if subcmd == "outline" => Some("Hint: use '--include-body' (or '--body')."),
-        "--startLine" if subcmd == "outline" => Some("Hint: use '--start-line <N>'."),
-        "--endLine" if subcmd == "outline" => Some("Hint: use '--end-line <N>'."),
         "--dryRun" if subcmd == "apply" => Some("Hint: use '--dry-run'."),
         "--bestEffort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
         "--showDiff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),

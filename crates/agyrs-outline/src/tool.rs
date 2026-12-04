@@ -4,9 +4,7 @@ use agyrs_core::encoding::{
     BoundedTextRead, RequestedEncoding, normalize_crlf_cow, read_text_file_bounded_auto_gb,
 };
 use agyrs_core::lang::detect_file_lang;
-use agyrs_core::paths::{
-    extract_common_base_dir, resolve_checked_path, to_display_rel_path, validate_existing_dir,
-};
+use agyrs_core::paths::{extract_common_base_dir, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
@@ -21,12 +19,11 @@ use crate::TreeSitterAstAnalyzer;
 use crate::dir_scan::{OutlineTarget, expand_outline_paths, expand_outline_paths_with_cap};
 use crate::lang::{count_source_lines, split_normalized_lines};
 use crate::parse::missing_paths_error;
-use crate::render::body::{build_body_blocks, render_full_body_section};
 use crate::render::budget_pack::{
     LazySignatureSource, RenderedSection, assemble_budgeted_sections, format_symbol_line,
 };
 use crate::render::filter::{
-    FlatSymbol, KindFilter, LineRange, SymbolFilter, collect_available_kinds_into, count_symbols,
+    FlatSymbol, KindFilter, SymbolFilter, collect_available_kinds_into, count_symbols,
     filter_and_flatten_symbols,
 };
 use crate::render::names::{assemble_names_sections, format_names_section};
@@ -47,13 +44,12 @@ struct OutlineExecutionOpts {
     paths: Vec<String>,
     encoding: RequestedEncoding,
     exported_only: Option<bool>,
-    mode: OutlineRenderMode,
+    mode: Option<OutlineRenderMode>,
     precedence_note: Option<&'static str>,
     raw_filter: Option<String>,
     filter_matcher: Option<SymbolFilter>,
     raw_kinds: Option<String>,
     kind_filter: Option<KindFilter>,
-    line_range: Option<LineRange>,
     max_chars: usize,
     max_bytes: usize,
     workspace_engine: Option<&'static WorkspaceEngine>,
@@ -294,14 +290,12 @@ fn render_empty_match_note(
     format_empty_match_note(&EmptyMatchNoteCtx {
         symbols: &parsed.symbols,
         total_detected: parsed.total_detected,
-        line_count: parsed.line_count,
         exported_only,
         allow_auto_fallback,
         raw_filter: opts.raw_filter.as_deref(),
         raw_kinds: opts.raw_kinds.as_deref(),
         filter_matcher: opts.filter_matcher.as_ref(),
         kind_filter: opts.kind_filter.as_ref(),
-        line_range: opts.line_range,
     })
 }
 
@@ -314,14 +308,7 @@ fn render_detailed_section(
     allow_auto_fallback: bool,
     opts: &OutlineExecutionOpts,
 ) -> RenderedSection {
-    let header = match opts.line_range {
-        Some(range) => format!(
-            "## Outline: {display_path} ({} lines, {})",
-            parsed.line_count,
-            range.format_label()
-        ),
-        None => format!("## Outline: {display_path} ({} lines)", parsed.line_count),
-    };
+    let header = format!("## Outline: {display_path} ({} lines)", parsed.line_count);
     if flat.is_empty() {
         let empty_note =
             render_empty_match_note(parsed, effective_exported_only, allow_auto_fallback, opts);
@@ -330,17 +317,12 @@ fn render_detailed_section(
         };
     }
 
-    let is_filtered = opts.raw_filter.is_some()
-        || opts.kind_filter.is_some()
-        || opts.line_range.is_some()
-        || effective_exported_only;
-    let has_match_filter =
-        opts.filter_matcher.is_some() || opts.kind_filter.is_some() || opts.line_range.is_some();
-
-    let current_start_line = opts.line_range.and_then(|r| r.start);
+    let is_filtered =
+        opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
+    let has_match_filter = opts.filter_matcher.is_some() || opts.kind_filter.is_some();
 
     match effective_mode {
-        OutlineRenderMode::Standard | OutlineRenderMode::Auto | OutlineRenderMode::Names => {
+        OutlineRenderMode::Standard | OutlineRenderMode::Names => {
             let body = flat
                 .iter()
                 .map(format_symbol_line)
@@ -354,7 +336,6 @@ fn render_detailed_section(
                 lazy_sigs: None,
                 full_text,
                 is_filtered,
-                current_start_line,
             }
         }
         OutlineRenderMode::Signatures => {
@@ -384,43 +365,6 @@ fn render_detailed_section(
                 lazy_sigs,
                 full_text,
                 is_filtered,
-                current_start_line,
-            }
-        }
-        OutlineRenderMode::IncludeBody => {
-            let lines = split_normalized_lines(&parsed.normalized);
-            let body_targets: Vec<FlatSymbol> = flat
-                .iter()
-                .filter(|s| {
-                    s.is_match
-                        && !opts
-                            .line_range
-                            .is_some_and(|r| s.has_children && !r.contains_line(s.decl_line))
-                })
-                .cloned()
-                .collect();
-            if body_targets.is_empty() {
-                let anchors = flat
-                    .iter()
-                    .map(format_symbol_line)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let range_desc = opts
-                    .line_range
-                    .map(|r| format!(" in {}", r.format_label()))
-                    .unwrap_or_default();
-                return RenderedSection::Static {
-                    full_text: format!(
-                        "{header}\n{anchors}\n(no symbol declarations{range_desc}; enclosing container shown as outline anchor — use read_file for raw lines or widen startLine/endLine)"
-                    ),
-                };
-            }
-            let blocks = build_body_blocks(&lines, &body_targets);
-            let full_text = render_full_body_section(&header, &blocks);
-            RenderedSection::Body {
-                header,
-                blocks,
-                full_text,
             }
         }
     }
@@ -444,30 +388,7 @@ fn push_prefix_line(
     }
 }
 
-fn find_directory_path_for_line_range(paths: &[String], base_cwd: &Path) -> Option<String> {
-    for raw_path in paths {
-        if raw_path.contains(['\0', '\r', '\n']) {
-            continue;
-        }
-        let Ok(abs_path) = resolve_checked_path(raw_path, base_cwd) else {
-            continue;
-        };
-        if std::fs::metadata(&abs_path).is_ok_and(|meta| meta.is_dir()) {
-            return Some(to_display_rel_path(base_cwd, &abs_path));
-        }
-    }
-    None
-}
-
 fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
-    if opts.line_range.is_some()
-        && let Some(dir_display) = find_directory_path_for_line_range(&opts.paths, &opts.base_cwd)
-    {
-        return ToolOutput::err(format!(
-            "Error: 'startLine'/'endLine' only supports file paths, not directory '{dir_display}'. Pass specific file paths or omit startLine/endLine."
-        ));
-    }
-
     let analyzer = TreeSitterAstAnalyzer;
     let expanded = match opts.dir_file_cap_override {
         Some(cap) => expand_outline_paths_with_cap(
@@ -485,16 +406,11 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         ),
     };
 
-    let effective_mode = match opts.mode {
-        OutlineRenderMode::Auto => {
-            if expanded.has_dir {
-                OutlineRenderMode::Names
-            } else {
-                OutlineRenderMode::Standard
-            }
-        }
-        other => other,
-    };
+    let effective_mode = opts.mode.unwrap_or(if expanded.has_dir {
+        OutlineRenderMode::Names
+    } else {
+        OutlineRenderMode::Standard
+    });
 
     let (mut effective_exported_only, allow_auto_fallback) = match opts.exported_only {
         Some(explicit) => (explicit, false),
@@ -525,7 +441,6 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     exported_only,
                     opts.filter_matcher.as_ref(),
                     opts.kind_filter.as_ref(),
-                    opts.line_range,
                 )),
                 LoadedTarget::Static { .. } => None,
             })
@@ -609,10 +524,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
 
     let implicit_dir_exported_only = allow_auto_fallback && effective_exported_only;
     let body = if effective_mode == OutlineRenderMode::Names {
-        let include_nested_matches = opts.filter_matcher.is_some()
-            || opts.kind_filter.is_some()
-            || opts.line_range.is_some();
-        let range_label = opts.line_range.map(LineRange::format_label);
+        let include_nested_matches = opts.filter_matcher.is_some() || opts.kind_filter.is_some();
         let mut sections: Vec<String> = Vec::with_capacity(loaded.len());
         let mut matched_dir_files = 0usize;
         let mut omitted_dir_files = 0usize;
@@ -637,7 +549,6 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                             false,
                             opts.filter_matcher.as_ref(),
                             opts.kind_filter.as_ref(),
-                            opts.line_range,
                         )
                         .into_iter()
                         .filter(|s| s.is_match)
@@ -646,13 +557,9 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     } else {
                         0
                     };
-                    if let Some(sec) = format_names_section(
-                        display,
-                        p.line_count,
-                        range_label.as_deref(),
-                        &flat,
-                        include_nested_matches,
-                    ) {
+                    if let Some(sec) =
+                        format_names_section(display, p.line_count, &flat, include_nested_matches)
+                    {
                         if p.from_dir {
                             matched_dir_files += 1;
                             omitted_private_in_shown += omitted_here;
@@ -666,7 +573,6 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                                 &p.symbols,
                                 dir_kinds_hint_exported_only,
                                 opts.filter_matcher.as_ref(),
-                                opts.line_range,
                                 &mut omitted_dir_kinds,
                             );
                         }
@@ -677,10 +583,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                             allow_auto_fallback,
                             &opts,
                         );
-                        let header = match range_label.as_deref() {
-                            Some(label) => format!("## {display} ({}L, {label})", p.line_count),
-                            None => format!("## {display} ({}L)", p.line_count),
-                        };
+                        let header = format!("## {display} ({}L)", p.line_count);
                         sections.push(format!("{header}\n{empty_note}"));
                     }
                 }
@@ -703,22 +606,12 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
 
         assemble_names_sections(&sections, trailing_note.as_deref(), rem_chars, rem_bytes)
     } else {
-        let is_filtered = opts.raw_filter.is_some()
-            || opts.kind_filter.is_some()
-            || opts.line_range.is_some()
-            || effective_exported_only;
+        let is_filtered =
+            opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
         let mut sections: Vec<RenderedSection> = Vec::with_capacity(loaded.len());
         let mut matched_dir_files = 0usize;
         let mut omitted_dir_files = 0usize;
         let mut omitted_dir_kinds: BTreeSet<String> = BTreeSet::new();
-        let fold_empty_explicit = effective_mode == OutlineRenderMode::IncludeBody
-            && opts.raw_filter.is_some()
-            && loaded.len() >= 2
-            && filtered
-                .iter()
-                .any(|f| f.as_ref().is_some_and(|v| !v.is_empty()));
-        let mut folded_explicit: Vec<String> = Vec::new();
-
         for (idx, (item, flat_opt)) in loaded.into_iter().zip(filtered).enumerate() {
             match item {
                 LoadedTarget::Static { text, .. } => {
@@ -738,14 +631,9 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                                 &p.symbols,
                                 dir_kinds_hint_exported_only,
                                 opts.filter_matcher.as_ref(),
-                                opts.line_range,
                                 &mut omitted_dir_kinds,
                             );
                         }
-                        continue;
-                    }
-                    if !p.from_dir && fold_empty_explicit && flat.is_empty() {
-                        folded_explicit.push(display.to_string());
                         continue;
                     }
                     if p.from_dir && !flat.is_empty() {
@@ -763,15 +651,6 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                 }
             }
         }
-        if !folded_explicit.is_empty() {
-            let note = format!(
-                "({} other file(s) had 0 matching symbols: {})",
-                folded_explicit.len(),
-                folded_explicit.join(", ")
-            );
-            sections.push(RenderedSection::Static { full_text: note });
-        }
-
         if let Some(note) = format_dir_omitted_note(&DirOmittedNote {
             omitted_dir_files,
             omitted_private_symbols: 0,
@@ -855,11 +734,6 @@ async fn run_quick_outline_request_inner(
         Ok(kf) => kf,
         Err(err) => return ToolOutput::err(format!("Error: {err}")),
     };
-    let line_range = match LineRange::from_bounds(request.start_line, request.end_line) {
-        Ok(lr) => lr,
-        Err(err) => return ToolOutput::err(format!("Error: {err}")),
-    };
-
     let opts = OutlineExecutionOpts {
         base_cwd: validated_cwd,
         paths: request.paths,
@@ -871,7 +745,6 @@ async fn run_quick_outline_request_inner(
         filter_matcher,
         raw_kinds,
         kind_filter,
-        line_range,
         max_chars,
         max_bytes,
         workspace_engine: config.workspace_engine,

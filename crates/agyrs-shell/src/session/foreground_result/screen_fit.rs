@@ -43,7 +43,6 @@ pub struct DeferredScreenLog {
     handle: Arc<ProcessHandle>,
     reg: RetainedLogRegistration,
     strip_ansi: bool,
-    compact_preference: Option<bool>,
     fit_screen_budget: Option<usize>,
     reachable_log_read: bool,
     can_refit_head_tail: bool,
@@ -64,7 +63,6 @@ impl DeferredScreenLog {
             handle: Arc::clone(handle),
             reg: build_retained_log_reg(handle, ctx, snapshot),
             strip_ansi: ctx.req.options.effective_strip_ansi(),
-            compact_preference: ctx.req.compact,
             fit_screen_budget: ctx.compact_screen_budget(),
             reachable_log_read: ctx.fg_opts.reachable_exits.log_read,
             can_refit_head_tail: spec.use_head_offsets && spec.was_fitted_for_screen,
@@ -94,7 +92,6 @@ impl DeferredScreenLog {
             handle: &self.handle,
             failed: self.reg.failed,
             strip_ansi: self.strip_ansi,
-            compact_preference: self.compact_preference,
             fit_screen_budget: self.fit_screen_budget,
             reachable_log_read: self.reachable_log_read,
             preview_budget: self.preview_budget,
@@ -130,7 +127,6 @@ impl DeferredScreenLog {
             self.clipped_starts,
             self.fit_screen_budget,
             self.strip_ansi,
-            self.compact_preference,
         );
         if !has_existing_id {
             obj.insert("log_id".to_string(), json!(log_rec.log_id));
@@ -144,7 +140,6 @@ pub(in crate::session) struct BatchRefitContext<'a> {
     pub(in crate::session) handle: &'a Arc<ProcessHandle>,
     pub(in crate::session) failed: bool,
     pub(in crate::session) strip_ansi: bool,
-    pub(in crate::session) compact_preference: Option<bool>,
     pub(in crate::session) fit_screen_budget: Option<usize>,
     pub(in crate::session) reachable_log_read: bool,
     pub(in crate::session) preview_budget: usize,
@@ -345,7 +340,6 @@ pub(in crate::session) fn build_hint_for_log(
     clipped_starts: (Option<u64>, Option<u64>),
     fit_screen_budget: Option<usize>,
     strip_ansi_out: bool,
-    compact_preference: Option<bool>,
 ) -> String {
     let page_bytes = fit_screen_budget.map(|screen_budget| {
         suggested_log_page_bytes(
@@ -367,7 +361,6 @@ pub(in crate::session) fn build_hint_for_log(
         clipped_starts,
         page_bytes,
         strip_ansi_out,
-        compact_preference,
     ))
 }
 
@@ -411,7 +404,6 @@ pub(super) fn retain_completed_log(
             clipped_starts,
             ctx.compact_screen_budget(),
             ctx.req.options.effective_strip_ansi(),
-            ctx.req.compact,
         );
         outcome.read_hint = Some(hint);
     } else {
@@ -465,7 +457,6 @@ fn try_fit_candidate(
             (None, None),
             Some(budget),
             strip_ansi_out,
-            ctx.req.compact,
         )
     });
 

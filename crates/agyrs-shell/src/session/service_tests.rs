@@ -439,10 +439,6 @@ async fn exec_batch_omit_passing_omits_redundant_read_hint_for_short_passes() {
                         name: Some("over-budget-pass".to_string()),
                         command: "printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n'"
                             .to_string(),
-                        options: Some(ExecOptions {
-                            max_output_bytes: Some(32),
-                            ..ExecOptions::default()
-                        }),
                         ..BatchCommandItem::default()
                     },
                     BatchCommandItem {
@@ -451,6 +447,10 @@ async fn exec_batch_omit_passing_omits_redundant_read_hint_for_short_passes() {
                         ..BatchCommandItem::default()
                     },
                 ],
+                options: Some(ExecOptions {
+                    max_output_bytes: Some(32),
+                    ..ExecOptions::default()
+                }),
                 concurrency: Some(1),
                 fail_fast: Some(true),
                 omit_passing_output: Some(true),
@@ -1431,7 +1431,6 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
                     verify_compact: Some(true),
                     ..ExecOptions::default()
                 }),
-                compact: Some(true),
                 ..crate::session::BatchRequest::default()
             },
             CancellationToken::new(),
@@ -1588,7 +1587,6 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
                     max_output_bytes: Some(budget),
                     ..ExecOptions::default()
                 }),
-                compact: Some(true),
                 ..crate::session::BatchRequest::default()
             },
             CancellationToken::new(),

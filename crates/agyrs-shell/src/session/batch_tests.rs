@@ -59,25 +59,23 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
     let err = prepare_batch_items(&bad_item).unwrap_err();
     assert!(err.starts_with("commands[1]:"), "unexpected err: {err}");
 
-    // Merged encoding mismatch caught on item index 0.
-    let bad_merge = BatchRequest {
-        commands: vec![BatchCommandItem {
-            command: "echo hi".to_string(),
-            options: Some(ExecOptions {
-                stderr_encoding: Some(StreamEncoding::Gb18030),
-                merge_stderr: Some(true),
-                ..ExecOptions::default()
-            }),
-            ..BatchCommandItem::default()
-        }],
-        options: Some(ExecOptions {
-            stdout_encoding: Some(StreamEncoding::Utf16Le),
-            ..ExecOptions::default()
-        }),
+    let shared = ExecOptions {
+        output_encoding: Some(StreamEncoding::Utf16Le),
+        ..ExecOptions::default()
+    };
+    let request = BatchRequest {
+        commands: vec![
+            BatchCommandItem {
+                command: "echo ok".to_string(),
+                ..BatchCommandItem::default()
+            };
+            2
+        ],
+        options: Some(shared.clone()),
         ..BatchRequest::default()
     };
-    let merr = prepare_batch_items(&bad_merge).unwrap_err();
-    assert!(merr.starts_with("commands[0]:"), "unexpected err: {merr}");
+    let items = prepare_batch_items(&request).unwrap();
+    assert!(items.iter().all(|item| item.request.options == shared));
 }
 
 #[test]

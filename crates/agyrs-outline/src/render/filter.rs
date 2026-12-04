@@ -20,8 +20,6 @@ pub(crate) struct FlatSymbol {
     /// True when this symbol directly matched active filters; false when kept only as
     /// structural ancestor context for a matched descendant.
     pub is_match: bool,
-    /// True when the original AST node had child symbols (e.g. `impl`, `class`, `mod`).
-    pub has_children: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,15 +105,14 @@ pub(crate) fn count_symbols(symbols: &[OutlineSymbol]) -> usize {
 const MAX_AVAILABLE_KINDS_HINT: usize = 12;
 
 /// Collects distinct symbol kinds present before applying `KindFilter`, honoring active
-/// `exported_only`, `filter`, and `line_range` constraints.
+/// export and symbol filter constraints.
 pub(crate) fn collect_available_kinds_into(
     symbols: &[OutlineSymbol],
     exported_only: bool,
     filter: Option<&SymbolFilter>,
-    line_range: Option<LineRange>,
     out: &mut BTreeSet<String>,
 ) {
-    let flat = filter_and_flatten_symbols(symbols, exported_only, filter, None, line_range);
+    let flat = filter_and_flatten_symbols(symbols, exported_only, filter, None);
     for sym in flat {
         if sym.is_match && !sym.kind.is_empty() {
             out.insert(sym.kind);
@@ -290,70 +287,11 @@ impl SymbolFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LineRange {
-    pub start: Option<usize>,
-    pub end: Option<usize>,
-}
-
-impl LineRange {
-    pub(crate) fn from_bounds(
-        start: Option<usize>,
-        end: Option<usize>,
-    ) -> Result<Option<Self>, String> {
-        if let Some(0) = start {
-            return Err("'startLine' must be >= 1.".to_string());
-        }
-        if let Some(0) = end {
-            return Err("'endLine' must be >= 1.".to_string());
-        }
-        if let (Some(s), Some(e)) = (start, end)
-            && s > e
-        {
-            return Err(format!(
-                "'startLine' ({s}) cannot be greater than 'endLine' ({e})."
-            ));
-        }
-        if start.is_none() && end.is_none() {
-            Ok(None)
-        } else {
-            Ok(Some(Self { start, end }))
-        }
-    }
-
-    pub(crate) fn start_bound(self) -> usize {
-        self.start.unwrap_or(1)
-    }
-
-    pub(crate) fn end_bound(self) -> usize {
-        self.end.unwrap_or(usize::MAX)
-    }
-
-    pub(crate) fn overlaps(self, sym_start: usize, sym_end: usize) -> bool {
-        let end = sym_end.max(sym_start);
-        end >= self.start_bound() && sym_start <= self.end_bound()
-    }
-
-    pub(crate) fn contains_line(self, line: usize) -> bool {
-        line >= self.start_bound() && line <= self.end_bound()
-    }
-
-    pub(crate) fn format_label(self) -> String {
-        match (self.start, self.end) {
-            (Some(s), Some(e)) => format!("L{s}-L{e}"),
-            (Some(s), None) => format!("L{s}+"),
-            (None, Some(e)) => format!("L1-L{e}"),
-            (None, None) => String::new(),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct FilterSpec<'a> {
     exported_only: bool,
     filter: Option<&'a SymbolFilter>,
     kind_filter: Option<&'a KindFilter>,
-    line_range: Option<LineRange>,
     min_rank: MatchRank,
 }
 
@@ -362,19 +300,11 @@ pub(crate) fn filter_and_flatten_symbols(
     exported_only: bool,
     filter: Option<&SymbolFilter>,
     kind_filter: Option<&KindFilter>,
-    line_range: Option<LineRange>,
 ) -> Vec<FlatSymbol> {
     let min_rank = match filter {
         Some(f @ SymbolFilter::QualifiedPath { .. }) => {
             let mut ancestors = Vec::new();
-            let best = max_match_rank(
-                symbols,
-                exported_only,
-                f,
-                kind_filter,
-                line_range,
-                &mut ancestors,
-            );
+            let best = max_match_rank(symbols, exported_only, f, kind_filter, &mut ancestors);
             if best == MatchRank::None {
                 return Vec::new();
             }
@@ -388,7 +318,6 @@ pub(crate) fn filter_and_flatten_symbols(
         exported_only,
         filter,
         kind_filter,
-        line_range,
         min_rank,
     };
     let mut out = Vec::with_capacity(symbols.len());
@@ -402,23 +331,13 @@ fn max_match_rank<'a>(
     exported_only: bool,
     filter: &SymbolFilter,
     kind_filter: Option<&KindFilter>,
-    line_range: Option<LineRange>,
     ancestors: &mut Vec<&'a str>,
 ) -> MatchRank {
     let mut best = MatchRank::None;
     for sym in symbols {
-        let sym_end = sym.end_line.max(sym.start_line);
-        let decl_line = sym.decl_line_or_start();
         let child_best = if !sym.children.is_empty() {
             ancestors.push(&sym.name);
-            let res = max_match_rank(
-                &sym.children,
-                exported_only,
-                filter,
-                kind_filter,
-                line_range,
-                ancestors,
-            );
+            let res = max_match_rank(&sym.children, exported_only, filter, kind_filter, ancestors);
             ancestors.pop();
             res
         } else {
@@ -427,15 +346,7 @@ fn max_match_rank<'a>(
         if child_best > best {
             best = child_best;
         }
-        let container_spans_past_decl =
-            !sym.children.is_empty() && line_range.is_some_and(|r| !r.contains_line(decl_line));
-        let passes_kind = kind_filter.is_none_or(|kf| kf.matches(&sym.kind));
-        let overlaps_range = line_range.is_none_or(|r| r.overlaps(sym.start_line, sym_end));
-        if (!exported_only || sym.exported)
-            && passes_kind
-            && overlaps_range
-            && !(container_spans_past_decl && child_best > MatchRank::None)
-        {
+        if (!exported_only || sym.exported) && kind_filter.is_none_or(|kf| kf.matches(&sym.kind)) {
             let r = filter.rank(ancestors, sym);
             if r > best {
                 best = r;
@@ -464,10 +375,7 @@ fn filter_flatten_into<'a>(
             Some(f) => f.rank(ancestors, sym) >= spec.min_rank,
             None => true,
         };
-        let overlaps_range = spec
-            .line_range
-            .is_none_or(|r| r.overlaps(sym.start_line, sym_end));
-        let base_match = passes_export && passes_kind && passes_filter && overlaps_range;
+        let self_match = passes_export && passes_kind && passes_filter;
 
         let insert_idx = out.len();
         out.push(FlatSymbol {
@@ -482,8 +390,7 @@ fn filter_flatten_into<'a>(
             has_exported_descendant: false,
             detail: sym.detail.clone(),
             fields: sym.fields.clone(),
-            is_match: base_match,
-            has_children: !sym.children.is_empty(),
+            is_match: self_match,
         });
 
         let (child_kept, child_exported) = if sym.children.is_empty() {
@@ -495,15 +402,7 @@ fn filter_flatten_into<'a>(
             res
         };
 
-        // Keep wide containers whose declaration lies before startLine (or past endLine)
-        // as structural ancestor context only when descendants match, so Signatures/IncludeBody
-        // focus on the in-range members instead of pulling the entire container body.
-        let container_spans_past_decl = !sym.children.is_empty()
-            && spec.line_range.is_some_and(|r| !r.contains_line(decl_line));
-        let self_match = base_match && !(container_spans_past_decl && child_kept);
-
         if self_match || child_kept {
-            out[insert_idx].is_match = self_match;
             out[insert_idx].has_exported_descendant = child_exported;
             any_kept = true;
             if sym.exported || child_exported {

@@ -12,7 +12,7 @@
 
 - **依赖与分层**：`check-hygiene.mjs` 与 `agyrs-shell/tests/architecture.rs` 强制守卫星型隔离（仅 `agyrs-mcp` 可依 `agyrs-outline`）、跨引擎零反向依赖、`agyrs-win32` 零内部依赖、`agyrs-shell` 7 层无环 DAG 与其它 crate 模块无环。
 - **安全与代码卫生**：全仓工作区 `unsafe_code = "forbid"`（仅 `crates/agyrs-win32/src/win32/mod.rs` 豁免）、`FreeConsole`/`AttachConsole` 仅限 `console_break.rs`、生产代码零 `#[allow]` / `.unwrap()` / 通配符导出、UTF-8 无 BOM + LF。
-- **契约与预算**：`contract_snapshot.rs`、`agyrs-mcp::contract_tests` 与 `prefix-budget.mjs` 锁死 Schema/CLI 键白名单、版本锁步、11 工具手写内联（禁 `$ref`/`anyOf`/`oneOf`/`outputSchema`）、`serde(flatten)` 禁混 `deny_unknown_fields` 及 Turn-0 前缀预算。
+- **契约与预算**：`contract_snapshot.rs`、`agyrs-mcp::contract_tests` 与 `prefix-budget.mjs` 锁死 Schema/CLI 键白名单、版本锁步、14 个统一工具（7 个代码、7 个 Shell）手写内联（禁 `$ref`/`anyOf`/`oneOf`/`outputSchema`）、`serde(flatten)` 禁混 `deny_unknown_fields` 及 Turn-0 前缀预算。
 - **人工边界与取舍**：所有无法由静态规则捕获的故意不变量与 Non-Goals 统一沉淀在 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ## 3. 校验与同步

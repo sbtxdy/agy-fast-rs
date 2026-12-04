@@ -129,7 +129,7 @@ pub(crate) fn validate_execute_request_with_cache(
     }
 
     // Validate option bounds and encoding compatibility; cache regex compilation across batch items.
-    let _ = req.options.validate_without_filter()?;
+    req.options.validate_without_filter()?;
 
     let filter = match req.options.filter_regex.as_ref() {
         Some(pat) => {

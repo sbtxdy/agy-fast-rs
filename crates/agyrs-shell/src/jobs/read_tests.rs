@@ -230,7 +230,7 @@ async fn log_read_supports_filtering_clipped_line_hint_screen_budget_and_wrong_k
         .as_str()
         .expect("oversized 4KiB read must attach read_hint");
     assert!(rh.contains("\"offset_bytes\":0"));
-    assert!(rh.contains("\"compact\":true"));
+    assert!(!rh.contains("\"compact\":"));
 }
 
 fn parse_read_hint_json(hint: &str) -> Value {
@@ -689,13 +689,11 @@ Start-Sleep -Milliseconds 150
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let cur = quiet_job.handle.stdout().readable_bytes();
+    assert!(quiet_job.handle.stdout().readable_bytes() > 0);
     let t0 = Instant::now();
     let timed = read_job(
         &ReadJobRequest {
             job_id: Some(quiet_job.job_id.clone()),
-            stream: Some(StreamSelection::Stdout),
-            offset_bytes: Some(cur),
             wait_for_output: true,
             wait_ms: Some(120),
             ..ReadJobRequest::default()
@@ -715,8 +713,6 @@ Start-Sleep -Milliseconds 150
     let cancelled = read_job(
         &ReadJobRequest {
             job_id: Some(quiet_job.job_id.clone()),
-            stream: Some(StreamSelection::Stdout),
-            offset_bytes: Some(cur),
             wait_for_output: true,
             wait_ms: Some(5_000),
             ..ReadJobRequest::default()

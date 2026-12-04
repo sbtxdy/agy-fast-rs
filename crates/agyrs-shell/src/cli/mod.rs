@@ -385,10 +385,6 @@ mod tests {
             "--no-strip-ansi",
             "--output-encoding",
             "gb18030",
-            "--stdout-encoding",
-            "utf-16le",
-            "--stderr-encoding",
-            "auto",
             "--tail-bytes",
             "2048",
             "--tail-lines",
@@ -416,8 +412,6 @@ mod tests {
                 assert!(a.merge_stderr);
                 assert!(a.no_strip_ansi);
                 assert_eq!(a.output_encoding.as_deref(), Some("gb18030"));
-                assert_eq!(a.stdout_encoding.as_deref(), Some("utf-16le"));
-                assert_eq!(a.stderr_encoding.as_deref(), Some("auto"));
                 assert_eq!(a.tail_bytes, Some(2048));
                 assert_eq!(a.tail_lines, Some(10));
                 assert_eq!(a.filter_regex.as_deref(), Some("hi"));
@@ -566,7 +560,7 @@ mod tests {
         match ro_ws_action {
             CliAction::ServeMcp { filter, workspace } => {
                 assert!(!filter.is_enabled("exec"));
-                assert!(filter.is_enabled("doctor"));
+                assert!(filter.is_enabled("job_wait"));
                 assert_eq!(workspace.as_deref(), Some(expected_ws.as_path()));
             }
             CliAction::Exit(code) => panic!("expected ServeMcp, got Exit({code})"),
@@ -593,7 +587,7 @@ mod tests {
         assert!(matches!(
             run_cli(vec![
                 "schema".to_string(),
-                "wsl-doctor".to_string(),
+                "job-wait".to_string(),
                 "--pretty".to_string(),
             ])
             .await,

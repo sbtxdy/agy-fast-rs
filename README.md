@@ -146,7 +146,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | `read_slices` / `agyrs read` | Read ranges, search hits and symbol bodies across files | Returns line numbers and a content revision for guarded edits with `expectedRev` or a single-file unified `patch` |
 | `checkpoint` / `agyrs checkpoint` | Mark, inspect and restore resident session edits | Path-selective rollback, dry runs and conflict detection for manual changes |
 | `agyrs affected-tests` | Suggest tests for paths or a Git diff | Also available via `diff-impact --with-tests`; names the evidence for each suggestion |
-| `quick_outline` / `agyrs outline` | Symbol outlines, API skeletons & body extraction | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures`, `--body`, line-range paging |
+| `quick_outline` / `agyrs outline` | Symbol outlines and API skeletons | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures` |
 | `apply_edits` / `agyrs apply` | Atomic multi-file edits, renames, creates & deletes | Flat single-hunk shorthand or `hunks[]`, whole-line `endTarget` & `insert`, regex `$1`/`\1`, `syntaxCheck`, `verify` + `rollbackOnVerifyFail`, post-edit `[api-impact]` hint |
 | `diff_impact` / `agyrs diff-impact` | AST Git diff summary & caller blast radius | Pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
 | `dep_graph` / `agyrs dep-graph` | Static module dependency graph & cycle detection | Incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
@@ -161,7 +161,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | `exec_batch` | Parallel or sequential command gates | Concurrent runs or sequential gates (`concurrency: 1`, `fail_fast`, `omit_passing_output`, `options.verify_compact`) |
 | `log_read` | Snapshot, byte paging & RE2 regex filtering | Spill-backed logs, dynamic compact screen fit, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
-| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | Read-only Windows & WSL 2 diagnostics | Native CLI subcommands by default (`doctor`, `wsl-doctor`, `port-listeners`, `file-locks`, `audit`, `schema`), opt-in on MCP via `--tools` |
+| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | Read-only Windows & WSL 2 diagnostics | Use `agyrs doctor`, `wsl-doctor`, `port-listeners` or `file-locks` with `--json` |
 
 ## Dual-Shell CLI Quickstart
 

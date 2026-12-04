@@ -1,4 +1,4 @@
-//! Tier 6 MCP stdio JSON-RPC 2.0 protocol server, 11-tool strict schemas, workspace
+//! Tier 6 MCP stdio JSON-RPC 2.0 protocol server, seven-tool strict schemas, workspace
 //! `roots/list` resolver, rate-limited progress heartbeats, and `agyrs-shell-guide` prompt.
 
 mod progress;

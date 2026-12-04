@@ -792,13 +792,13 @@ export async function s11PluginPackagingAndSync({
         assert.equal(merged.env.AGYRS_SHELL_BASH, undefined);
         assert.equal(merged.env.AGYRS_SHELL_REQUIRE_CWD, "0");
         assert.ok(merged.args.includes("--ipc"));
-        assert.equal(merged.args[merged.args.indexOf("--tools") + 1], "batch_search,apply_edits,log_read,file_locks");
+        assert.equal(merged.args[merged.args.indexOf("--tools") + 1], "batch_search,apply_edits,log_read");
         assert.deepEqual(Object.keys(merged.tools).sort(), ["apply_edits", "batch_search"]);
         const selectedSchema = JSON.parse(execFileSync(unifiedCodeBin, [
           "schema", "--tools", merged.args[merged.args.indexOf("--tools") + 1],
         ], { encoding: "utf8" }));
         assert.deepEqual(selectedSchema.tools.map((tool) => tool.name).sort(),
-          ["apply_edits", "batch_search", "file_locks", "log_read"]);
+          ["apply_edits", "batch_search", "log_read"]);
         await stopChild(shellLockHolder);
         shellLockHolder = null;
 
@@ -816,6 +816,18 @@ export async function s11PluginPackagingAndSync({
           false,
           `Stale agyrs-shell.exe.old.* should be cleaned on subsequent sync, saw: ${unifiedBinAfter.join(", ")}`,
         );
+
+        // A previously unified install can also have CLI-only diagnostics in either CSV form.
+        merged.args = ["--tools=batch_search,apply_edits,log_read,doctor", "--eager-tools", "batch_search,doctor", "--ipc"];
+        merged.tools.doctor = { eager: true };
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(migrated));
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const updatedUnified = readJsonNoBom(unifiedMcpPath).parsed;
+        assert.deepEqual(updatedUnified.mcpServers.agyrs.args, [
+          "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--ipc",
+        ]);
+        assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
+        assert.equal(updatedUnified.mcpServers.unrelated.command, process.execPath);
 
         // Unknown or blank -ShellTools fails fast before mutating disk.
         for (const badTools of ["exec,totally_unknown_tool", " , "]) {

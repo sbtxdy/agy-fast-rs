@@ -69,20 +69,14 @@ impl Runtime {
     pub const fn doctor_command(self, one_shot: bool) -> &'static str {
         match (self, one_shot) {
             (Self::Wsl, true) => "agyrs doctor --check-wsl --json",
-            (Self::Wsl, false) => "wsl_doctor",
-            (_, true) => "agyrs doctor --json",
-            (_, false) => "doctor",
+            (Self::Wsl, false) => "agyrs wsl-doctor --json",
+            (_, _) => "agyrs doctor --json",
         }
     }
 
     /// Diagnostic command routed to the caller's actually reachable MCP tool or CLI subcommand.
-    pub const fn doctor_command_for(self, exits: ReachableExits) -> &'static str {
-        match self {
-            Self::Wsl if exits.wsl_doctor => "wsl_doctor",
-            Self::Wsl => "agyrs wsl-doctor --json",
-            _ if exits.doctor => "doctor",
-            _ => "agyrs doctor --json",
-        }
+    pub const fn doctor_command_for(self, _exits: ReachableExits) -> &'static str {
+        self.doctor_command(false)
     }
 }
 
@@ -121,16 +115,19 @@ mod tests {
         assert!(!Runtime::Pwsh.supports_login());
         assert!(!Runtime::Python.supports_login());
 
-        assert_eq!(Runtime::Bash.doctor_command(false), "doctor");
+        assert_eq!(Runtime::Bash.doctor_command(false), "agyrs doctor --json");
         assert_eq!(Runtime::Bash.doctor_command(true), "agyrs doctor --json");
-        assert_eq!(Runtime::Wsl.doctor_command(false), "wsl_doctor");
+        assert_eq!(
+            Runtime::Wsl.doctor_command(false),
+            "agyrs wsl-doctor --json"
+        );
         assert_eq!(
             Runtime::Wsl.doctor_command(true),
             "agyrs doctor --check-wsl --json"
         );
         assert_eq!(
             Runtime::Bash.doctor_command_for(ReachableExits::all_mcp()),
-            "doctor"
+            "agyrs doctor --json"
         );
         assert_eq!(
             Runtime::Bash.doctor_command_for(ReachableExits::cli_only()),
@@ -138,7 +135,7 @@ mod tests {
         );
         assert_eq!(
             Runtime::Wsl.doctor_command_for(ReachableExits::all_mcp()),
-            "wsl_doctor"
+            "agyrs wsl-doctor --json"
         );
         assert_eq!(
             Runtime::Wsl.doctor_command_for(ReachableExits::cli_only()),

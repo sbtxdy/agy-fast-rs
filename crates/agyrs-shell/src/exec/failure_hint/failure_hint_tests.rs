@@ -44,7 +44,7 @@ fn skips_tap_subtest_and_ok_lines_when_diagnosing() {
     assert!(
         diagnose_failure_hint(&ctx_real)
             .unwrap()
-            .contains("file_locks")
+            .contains("file-locks")
     );
 }
 
@@ -67,7 +67,7 @@ fn requires_same_line_listen_or_bind_for_10013_hint() {
         "Error: listen EACCES: permission denied 0.0.0.0:3000",
     );
     let hint = diagnose_failure_hint(&same_line).unwrap();
-    assert!(hint.contains("check_excluded: true"));
+    assert!(hint.contains("--check-excluded"));
 
     let zh_same_line = base_ctx(
         "go run .",
@@ -115,7 +115,7 @@ fn extracts_tcp_udp_and_named_pipe_10048_conflicts() {
     let bare_port = base_ctx("go run .", "listen tcp :5173: bind: os error 10048");
     let bare_hint = diagnose_failure_hint(&bare_port).unwrap();
     assert!(bare_hint.contains("(port 5173)"));
-    assert!(bare_hint.contains("port_listeners"));
+    assert!(bare_hint.contains("port-listeners"));
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
         known_python_dir: None,
     };
     let out_hint = diagnose_failure_hint(&ctx_out).expect("stdout encoding hint expected");
-    assert!(out_hint.contains("options.stdout_encoding"));
+    assert!(out_hint.contains("options.output_encoding"));
 
     // If stderr has bytes (even plain ASCII), must NOT hint stdout_encoding
     let stderr_nonempty = OutputChannel::new(StreamEncoding::Auto, true);
@@ -202,7 +202,7 @@ fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
     assert!(
         diagnose_failure_hint(&ctx_err_bad)
             .unwrap()
-            .contains("options.stderr_encoding")
+            .contains("options.output_encoding")
     );
 }
 
@@ -262,7 +262,7 @@ fn diagnoses_windows_dll_init_and_msys_shared_section_crashes() {
     assert!(
         diagnose_failure_hint(&access_violation_with_lock)
             .unwrap()
-            .contains("file_locks")
+            .contains("file-locks")
     );
 }
 
@@ -387,7 +387,7 @@ fn handles_pwsh_store_python_timestamps_in_ports_and_ssh_publickey_exclusions() 
     );
     let ts_only_hint = diagnose_failure_hint(&ts_only).expect("EADDRINUSE hint");
     assert!(!ts_only_hint.contains("(port"));
-    assert!(ts_only_hint.contains("port_listeners"));
+    assert!(ts_only_hint.contains("port-listeners"));
 
     let ts_single_digit = base_ctx("node server.js", "01:02:00 Error: EADDRINUSE\n");
     let ts_single_hint = diagnose_failure_hint(&ts_single_digit).expect("EADDRINUSE hint");

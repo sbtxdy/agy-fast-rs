@@ -45,7 +45,6 @@ pub struct BatchCommandItem {
     pub shell: Option<Runtime>,
     pub timeout_ms: Option<u64>,
     pub login: Option<bool>,
-    pub options: Option<ExecOptions>,
 }
 
 /// Request payload for `exec_batch`.
@@ -57,7 +56,6 @@ pub struct BatchRequest {
     pub foreground_wait_ms: Option<u64>,
     pub fail_fast: Option<bool>,
     pub omit_passing_output: Option<bool>,
-    pub compact: Option<bool>,
     pub cwd: Option<String>,
     pub shell: Option<Runtime>,
     pub timeout_ms: Option<u64>,
@@ -72,30 +70,6 @@ pub struct PreparedBatchItem {
     pub name: Option<String>,
     pub request: ExecuteRequest,
     pub filter: Option<Regex>,
-}
-
-fn merge_exec_options(
-    base: Option<&ExecOptions>,
-    override_opts: Option<&ExecOptions>,
-) -> ExecOptions {
-    let b = base.cloned().unwrap_or_default();
-    let Some(o) = override_opts else {
-        return b;
-    };
-    ExecOptions {
-        output_encoding: o.output_encoding.or(b.output_encoding),
-        stdout_encoding: o.stdout_encoding.or(b.stdout_encoding),
-        stderr_encoding: o.stderr_encoding.or(b.stderr_encoding),
-        max_output_bytes: o.max_output_bytes.or(b.max_output_bytes),
-        tail_bytes: o.tail_bytes.or(b.tail_bytes),
-        tail_lines: o.tail_lines.or(b.tail_lines),
-        filter_regex: o.filter_regex.clone().or(b.filter_regex),
-        context_lines: o.context_lines.or(b.context_lines),
-        case_insensitive: o.case_insensitive.or(b.case_insensitive),
-        strip_ansi: o.strip_ansi.or(b.strip_ansi),
-        merge_stderr: o.merge_stderr.or(b.merge_stderr),
-        verify_compact: o.verify_compact.or(b.verify_compact),
-    }
 }
 
 /// Validate batch-level settings and every command item BEFORE dispatching the first item.
@@ -146,7 +120,6 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
                 ));
             }
         }
-        let merged_options = merge_exec_options(req.options.as_ref(), item.options.as_ref());
         let effective = ExecuteRequest {
             command: item.command.clone(),
             shell: item.shell.or(req.shell).unwrap_or(Runtime::Bash),
@@ -155,10 +128,10 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
             login: item.login.or(req.login).unwrap_or(false),
             timeout_ms: item.timeout_ms.or(req.timeout_ms),
             foreground_wait_ms: None,
-            options: merged_options,
+            options: req.options.clone().unwrap_or_default(),
             run_in_background: false,
             ready: None,
-            compact: req.compact,
+            compact: None,
             one_shot: false,
         };
         let validated = validate_execute_request_with_cache(&effective, &mut filter_cache)

@@ -484,7 +484,7 @@ fn new_cli_flags_and_analyze_subcommands_end_to_end() {
     )
     .expect("write b.ts");
 
-    // outline --signatures and --include-body
+    // Outline API signatures and read the named implementation.
     let sigs = run_bin(&["outline", "src/a.ts", "--signatures"], Some(root), None);
     assert_eq!(sigs.status.code(), Some(0), "stderr: {}", stderr_str(&sigs));
     let sigs_out = stdout_str(&sigs);
@@ -492,11 +492,7 @@ fn new_cli_flags_and_analyze_subcommands_end_to_end() {
     assert!(sigs_out.contains("export function alpha"), "{sigs_out}");
     assert!(!sigs_out.contains("return helper(x);"), "{sigs_out}");
 
-    let body = run_bin(
-        &["outline", "src/a.ts", "-f", "alpha", "--include-body"],
-        Some(root),
-        None,
-    );
+    let body = run_bin(&["read", "src/a.ts::alpha"], Some(root), None);
     assert_eq!(body.status.code(), Some(0), "stderr: {}", stderr_str(&body));
     assert!(stdout_str(&body).contains("return helper(x);"));
 
@@ -1173,99 +1169,12 @@ fn non_tty_missing_positionals_return_usage_error_instead_of_reading_stdin() {
 }
 
 #[test]
-fn outline_line_range_subcommand_and_validation() {
-    let ws = TempDirGuard::new("outline-line-range");
-    let root = ws.path();
-    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
-    std::fs::write(
-        root.join("src/big.rs"),
-        "\
-pub fn alpha() {
-    let a = 1;
-}
-
-pub fn beta() {
-    let b = 2;
-}
-
-pub fn gamma() {
-    let g = 3;
-}
-",
-    )
-    .expect("write big.rs");
-
-    let sliced = run_bin(
-        &[
-            "outline",
-            "src/big.rs",
-            "--start-line",
-            "5",
-            "--end-line",
-            "8",
-        ],
-        Some(root),
-        None,
-    );
-    assert_eq!(
-        sliced.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr_str(&sliced)
-    );
-    let sliced_out = stdout_str(&sliced);
-    assert!(sliced_out.contains("L5-L8)"), "{sliced_out}");
-    assert!(sliced_out.contains("beta"), "{sliced_out}");
-    assert!(!sliced_out.contains("alpha"), "{sliced_out}");
-    assert!(!sliced_out.contains("gamma"), "{sliced_out}");
-
-    // Directory + --start-line fails cleanly with business error (exit 1).
-    let dir_err = run_bin(&["outline", "src", "--start-line", "1"], Some(root), None);
-    assert_eq!(dir_err.status.code(), Some(1));
-    assert!(
-        stderr_str(&dir_err).contains("only supports file paths, not directory"),
-        "{}",
-        stderr_str(&dir_err)
-    );
-
-    // Invalid CLI flag bounds and MCP camelCase flags return usage error (exit 2).
-    let zero_err = run_bin(
-        &["outline", "src/big.rs", "--start-line", "0"],
-        Some(root),
-        None,
-    );
-    assert_eq!(zero_err.status.code(), Some(2));
-
-    let inv_err = run_bin(
-        &[
-            "outline",
-            "src/big.rs",
-            "--start-line",
-            "10",
-            "--end-line",
-            "5",
-        ],
-        Some(root),
-        None,
-    );
-    assert_eq!(inv_err.status.code(), Some(2));
-    assert!(
-        stderr_str(&inv_err).contains("cannot be greater than --end-line"),
-        "{}",
-        stderr_str(&inv_err)
-    );
-
-    let camel_err = run_bin(
-        &["outline", "src/big.rs", "--startLine", "5"],
-        Some(root),
-        None,
-    );
-    assert_eq!(camel_err.status.code(), Some(2));
-    assert!(
-        stderr_str(&camel_err).contains("--start-line"),
-        "{}",
-        stderr_str(&camel_err)
-    );
+fn outline_rejects_removed_source_selectors() {
+    for flag in ["--start-line", "--end-line", "--include-body", "--body"] {
+        let out = run_bin(&["outline", "lib.rs", flag], None, None);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_str(&out));
+        assert!(stderr_str(&out).contains(flag));
+    }
 }
 
 #[test]
@@ -1385,28 +1294,15 @@ fn mcp_resources_protocol_end_to_end() {
             .unwrap_or_else(|| panic!("missing reply id {id}"))
     };
 
-    assert_eq!(
-        by_id(1)["result"]["capabilities"]["resources"],
-        json!({ "subscribe": false, "listChanged": false })
-    );
-    assert_eq!(
-        by_id(2)["result"]["resources"]
-            .as_array()
-            .expect("resources")
-            .len(),
-        4
-    );
-    assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
     assert!(
-        by_id(4)["result"]["contents"][0]["text"]
-            .as_str()
-            .is_some_and(|s| s.contains("agyrs-recon"))
+        by_id(1)["result"]["capabilities"]
+            .get("resources")
+            .is_none()
     );
-    let snap_text = by_id(5)["result"]["contents"][0]["text"]
-        .as_str()
-        .expect("snapshot text");
-    assert!(snap_text.len() <= 2_800, "snapshot exceeded 2800 B");
-    assert!(snap_text.contains("Docs: README.md"), "snap: {snap_text}");
+    assert_eq!(by_id(2)["result"]["resources"], json!([]));
+    assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
+    assert_eq!(by_id(4)["error"]["code"], -32002);
+    assert_eq!(by_id(5)["error"]["code"], -32002);
     assert_eq!(by_id(6)["error"]["code"], -32002);
     assert_eq!(by_id(7)["error"]["code"], -32602);
 }

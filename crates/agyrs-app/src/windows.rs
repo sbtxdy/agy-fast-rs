@@ -122,9 +122,7 @@ pub fn run(args: Vec<String>) -> ! {
     let is_help =
         matches!(options.args.as_slice(), [arg] if matches!(arg.as_str(), "-h" | "--help"));
     if let Some(e) = entry {
-        // Diagnostic CLI exits stay available when their MCP tools are lazy or hidden.
-        let diagnostic = matches!(e.engine, Engine::Shell) && e.name != "exec";
-        if !diagnostic && !is_help && registry.find(e.name).is_none() {
+        if !is_help && registry.find(e.name).is_none() {
             emit_cli_outcome_sync(CliOutcome::tool_err(format!(
                 "{} is disabled on this tool surface. [effects: none]",
                 e.name
@@ -137,7 +135,17 @@ pub fn run(args: Vec<String>) -> ! {
             sub = canonical.to_owned();
         }
     }
-    if sub == "audit" {
+    if matches!(
+        sub.as_str(),
+        "audit"
+            | "doctor"
+            | "wsl-doctor"
+            | "wsl_doctor"
+            | "file-locks"
+            | "file_locks"
+            | "port-listeners"
+            | "port_listeners"
+    ) {
         shell_cli(sub, options.args);
     }
     if sub == "verify" && !is_help && !registry.can_execute() {

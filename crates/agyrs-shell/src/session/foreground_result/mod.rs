@@ -603,7 +603,6 @@ pub(crate) fn assemble_handoff_result(
                 stderr_clipped_line_start: None,
                 page_bytes,
                 strip_ansi: strip_ansi_out,
-                compact: req.compact,
                 filter_regex: None,
                 case_insensitive: None,
                 context_lines: None,

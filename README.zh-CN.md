@@ -146,7 +146,7 @@ node scripts/verify-install.mjs --check-source
 | `read_slices` / `agyrs read` | 跨文件读取行范围、命中上下文或符号体 | 返回行号与内容版本；编辑时可传 `expectedRev` 或单文件统一补丁 `patch` |
 | `checkpoint` / `agyrs checkpoint` | 标记、查看或撤回当前会话的编辑 | `mark/list/diff/rollback`，支持按路径预演，手改文件默认报冲突 |
 | `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | `diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
-| `quick_outline` / `agyrs outline` | 符号大纲、API 签名骨架与代码体提取 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures`、`--body`、行号切片续翻 |
+| `quick_outline` / `agyrs outline` | 符号大纲与 API 签名骨架 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures` |
 | `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `endTarget` 与 `insert`、正则 `$1`/`\1`、`syntaxCheck`、`verify` + `rollbackOnVerifyFail`、改后 `[api-impact]` 轻预警 |
 | `diff_impact` / `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
 | `dep_graph` / `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
@@ -161,7 +161,7 @@ node scripts/verify-install.mjs --check-source
 | `exec_batch` | 并行或串行命令门禁 | 并发执行或串行门禁（`concurrency: 1`、`fail_fast`、`omit_passing_output`、`options.verify_compact`） |
 | `log_read` | 日志快照、分页续读与 RE2 正则筛选 | 磁盘转存分页、动态紧凑首屏拟合、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
-| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | 原生只读体检与故障排查 | 默认以 CLI 子命令提供（`doctor`、`wsl-doctor`、`port-listeners`、`file-locks`、`audit`、`schema`），可按需经 `--tools` 暴露到 MCP |
+| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | 原生只读体检与故障排查 | 通过 CLI 子命令 `doctor`、`wsl-doctor`、`port-listeners`、`file-locks` 调用，支持 `--json` |
 
 ## 双壳 CLI 速查
 

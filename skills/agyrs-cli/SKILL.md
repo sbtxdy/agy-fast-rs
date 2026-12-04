@@ -12,7 +12,7 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 | Goal | Command | Notes |
 | :--- | :--- | :--- |
 | Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + docs + 2-level tree, then Git status/commits (`2800 B` cap; `--stable-prefix` omits Git) |
-| Map symbols / dirs / signatures / bodies | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--start-line`/`--end-line` (files only), `--signatures` skeleton (+ compact type fields), `--body` symbol read, `-f` filter or exact `-s/--symbol Parent::member` |
+| Map symbols / dirs / signatures | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--signatures` skeleton (+ compact type fields), `-f` filter or exact `-s/--symbol Parent::member` |
 | Fast search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query via flags (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 parallel queries via JSON |
 | Atomic multi-file edits (1–50 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | Two-phase CAS + reverse rollback + flat single-hunk shorthand or `hunks[]` + whole-line `endTarget`/`insert` + `--syntax-check strict\|warn` + `--rollback-on-verify-fail` + `[api-impact]` hint |
 | AST git diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | Symbol-level `+`/`-`/`[SIG CHANGED]` diff summary + cross-file caller scan (`--base ref\|a..b\|a...b\|main...WORKTREE`) |
@@ -26,12 +26,12 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 # 1. Instant workspace briefing
 agyrs snapshot . --max-bytes 2800
 
-# 2. AST directory maps, symbol outlines, API signatures (+ compact type fields), or targeted body extraction
+# 2. AST directory maps, symbol outlines, API signatures and source excerpts
 agyrs outline crates/agyrs-outline/src --kinds struct,enum,fn         # dir auto-uses compact names view
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
-agyrs outline src/huge.rs --start-line 1500 --end-line 3000           # slice/page dense large files (files only)
-agyrs outline src/a.ts src/b.ts -f "Service.handle" --include-body    # also supports Parent::member & path literals like /api/users
-agyrs outline src/a.ts src/b.ts -s "Service::handle,parseConfig" --include-body  # exact multi-symbol lookup (mutually exclusive with -f)
+agyrs read src/huge.rs:1500-3000           # slice/page dense large files (files only)
+agyrs outline src/a.ts src/b.ts -f "Service.handle"    # also supports Parent::member & path literals like /api/users
+agyrs read src/a.ts::Service::handle src/b.ts::parseConfig           # read exact symbol bodies with revision IDs
 
 # 3. Single search with whole-word, depth caps, glob filters, count+enclosing & read-only git
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates/agyrs-core

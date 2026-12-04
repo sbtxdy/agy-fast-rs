@@ -41,7 +41,6 @@ pub struct Entry {
     pub cli: Option<&'static str>,
     pub engine: Engine,
     read_only: bool,
-    default_enabled: bool,
     default_eager: bool,
 }
 
@@ -81,26 +80,14 @@ fn catalog() -> impl Iterator<Item = Entry> {
         cli: Some(spec.cli_subcommand),
         engine: Engine::Code(spec),
         read_only: spec.read_only,
-        default_enabled: true,
         default_eager: matches!(spec.name, "batch_search" | "apply_edits"),
     });
-    let shell = TOOL_NAMES.into_iter().map(|name| {
-        let cli = match name {
-            "exec" | "doctor" => Some(name),
-            "wsl_doctor" => Some("wsl-doctor"),
-            "port_listeners" => Some("port-listeners"),
-            "file_locks" => Some("file-locks"),
-            _ => None,
-        };
-        let diagnostic = cli.is_some() && name != "exec";
-        Entry {
-            name,
-            cli,
-            engine: Engine::Shell,
-            read_only: READ_ONLY_TOOLS.contains(&name),
-            default_enabled: !diagnostic,
-            default_eager: name == "exec",
-        }
+    let shell = TOOL_NAMES.into_iter().map(|name| Entry {
+        name,
+        cli: (name == "exec").then_some(name),
+        engine: Engine::Shell,
+        read_only: READ_ONLY_TOOLS.contains(&name),
+        default_eager: name == "exec",
     });
     code.chain(shell)
 }
@@ -144,7 +131,7 @@ impl Registry {
                     && (!read_only || entry.read_only)
                     && filter
                         .as_ref()
-                        .map_or(entry.default_enabled, |names| names.contains(entry.name))
+                        .is_none_or(|names| names.contains(entry.name))
             })
             .collect();
         if enabled.is_empty() {
@@ -174,25 +161,15 @@ impl Registry {
     }
 
     pub fn find(&self, raw: &str) -> Option<Entry> {
-        self.enabled.iter().copied().find(|entry| {
-            // Antigravity namespaces the unified server as `agyrs_agyrs_<tool>`,
-            // while pre-merger installs exposed `agyrs_code_` / `agyrs_shell_`.
-            let legacy_prefix = match entry.engine {
-                Engine::Code(_) => "agyrs_code_",
-                Engine::Shell => "agyrs_shell_",
-            };
-            raw == entry.name
-                || raw.strip_prefix("agyrs_agyrs_") == Some(entry.name)
-                || raw.strip_prefix(legacy_prefix) == Some(entry.name)
-        })
+        let name = raw.strip_prefix("agyrs_agyrs_").unwrap_or(raw);
+        self.enabled
+            .iter()
+            .copied()
+            .find(|entry| entry.name == name)
     }
 
     pub fn is_shell_name(raw: &str) -> bool {
-        let name = raw
-            .strip_prefix("agyrs_agyrs_")
-            .or_else(|| raw.strip_prefix("agyrs_shell_"))
-            .unwrap_or(raw);
-        TOOL_NAMES.contains(&name) || matches!(name, "job_output" | "request_status")
+        TOOL_NAMES.contains(&raw.strip_prefix("agyrs_agyrs_").unwrap_or(raw))
     }
 
     pub fn cli_entry(name: &str) -> Option<Entry> {
@@ -285,7 +262,6 @@ impl Registry {
         let value = match target {
             Some(raw) => {
                 let normalized = raw.replace('-', "_");
-                // Keep diagnostics discoverable by name, including CLI-only diagnostics in the default profile.
                 let Some(entry) = catalog().find(|e| e.name == normalized || e.cli == Some(raw))
                 else {
                     return CliOutcome::usage_err(format!(
@@ -358,7 +334,7 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            18
+            14
         );
         let subset = Registry::select(
             Profile::All,
@@ -375,34 +351,19 @@ mod tests {
             subset.find("agyrs_agyrs_apply_edits").map(|e| e.name),
             Some("apply_edits")
         );
-        assert_eq!(
-            subset.find("agyrs_code_apply_edits").map(|e| e.name),
-            Some("apply_edits")
-        );
-        assert!(subset.find("agyrs_shell_apply_edits").is_none());
         assert_eq!(subset.find("log_read").map(|e| e.name), Some("log_read"));
         assert_eq!(
             subset.find("agyrs_agyrs_log_read").map(|e| e.name),
             Some("log_read")
         );
-        assert_eq!(
-            subset.find("agyrs_shell_log_read").map(|e| e.name),
-            Some("log_read")
-        );
-        assert!(subset.find("agyrs_code_log_read").is_none());
         assert!(subset.find("agyrs_agyrs_exec").is_none());
-        assert!(subset.find("agyrs_shell_exec").is_none());
         assert!(subset.find("agyrs_agyrs_batch_search").is_none());
         assert!(subset.find("agyrs_agyrs_doctor").is_none());
         assert!(Registry::is_shell_name("exec"));
         assert!(Registry::is_shell_name("agyrs_agyrs_exec"));
-        assert!(Registry::is_shell_name("agyrs_shell_exec"));
-        assert!(Registry::is_shell_name("agyrs_agyrs_doctor"));
-        assert!(Registry::is_shell_name("agyrs_agyrs_job_output"));
-        assert!(Registry::is_shell_name("agyrs_agyrs_request_status"));
+        assert!(!Registry::is_shell_name("agyrs_agyrs_doctor"));
         assert!(!Registry::is_shell_name("apply_edits"));
         assert!(!Registry::is_shell_name("agyrs_agyrs_apply_edits"));
-        assert!(!Registry::is_shell_name("agyrs_code_exec"));
         assert!(!Registry::is_shell_name("agyrs_agyrs_unknown"));
         assert!(!subset.can_execute());
         assert!(

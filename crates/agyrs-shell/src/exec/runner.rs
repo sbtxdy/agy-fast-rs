@@ -4,7 +4,7 @@
 use crate::env::WslContext;
 use crate::exec::bash_process::prepare_bash_spawn;
 use crate::exec::failure_hint::describe_spawn_failure;
-use crate::exec::inputs::{ExecOptions, resolve_effective_encodings, validate_command_and_stdin};
+use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
 use crate::exec::native_process::{prepare_pwsh_spawn, prepare_python_spawn};
 use crate::exec::process_handle::{ExitSnapshot, KillReason, ProcessHandle, ProcessHandleArgs};
 use crate::exec::runtimes::Runtime;
@@ -114,7 +114,7 @@ pub(crate) async fn launch_with_interpreter(
         hint: Some(msg),
     };
     validate_command_and_stdin(&req.command, req.stdin.as_deref()).map_err(spawn_invalid)?;
-    let encodings = resolve_effective_encodings(&req.options).map_err(spawn_invalid)?;
+    let encoding = req.options.output_encoding.unwrap_or_default();
     let merge_stderr = req.options.effective_merge_stderr();
     let strip_ansi = req.options.effective_strip_ansi();
 
@@ -227,8 +227,8 @@ pub(crate) async fn launch_with_interpreter(
         runtime: req.runtime,
         cwd,
         merge_stderr,
-        stdout_encoding: encodings.stdout,
-        stderr_encoding: encodings.stderr,
+        stdout_encoding: encoding,
+        stderr_encoding: encoding,
         strip_ansi,
         spill_dir: req.spill_dir,
         stdout_tap: req.stdout_tap,

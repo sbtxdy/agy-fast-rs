@@ -3,10 +3,9 @@
 //! All payload compacting, healthy `doctor` projection, `previewOverlap` deduplication,
 //! canonical key ordering, and compact screen checks (1024..=9800 B, plugin default 9216 B) live in [`crate::shared::present`].
 
-use crate::diag::PidSummary;
 use crate::jobs::StreamSelection;
 use crate::shared::limits::MAX_COMPACT_SCREEN_BYTES;
-use crate::shared::present::{PresentOptions, present_to_json_string, present_value};
+use crate::shared::present::{PresentOptions, present_value};
 use crate::shared::settings::{
     configured_preview_bytes, is_structured_content_enabled, use_compact,
 };
@@ -88,33 +87,6 @@ fn wrap_tool_result(presented: Value, is_error: bool, include_structured: bool) 
 /// Format a normal MCP JSON tool result, attaching `structuredContent` when enabled.
 pub fn tool_ok_json(payload: Value, compact: Option<bool>, omit_unselected_cursors: bool) -> Value {
     tool_read_ok_json(payload, compact, omit_unselected_cursors, None)
-}
-
-/// Format a diagnostic JSON tool result, injecting `pid_summary` ahead of long listener/owner
-/// lists when compact text mode overflows.
-pub(crate) fn tool_ok_json_with_pid_summary(
-    mut payload: Value,
-    compact: Option<bool>,
-    build_summary: impl FnOnce() -> Option<PidSummary>,
-) -> Value {
-    if let Some(budget) = compact_text_budget(compact) {
-        let (presented, text) =
-            present_to_json_string(payload.clone(), PresentOptions::compact_screen(false));
-        if text.len() <= budget {
-            return wrap_presented_text(text, presented, false, false);
-        }
-        if let Some(summary) = build_summary()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert(
-                "pid_summary".to_string(),
-                serde_json::to_value(summary).expect("PidSummary serializes to JSON"),
-            );
-            return tool_ok_json(payload, compact, false);
-        }
-        return wrap_presented_text(text, presented, false, false);
-    }
-    tool_ok_json(payload, compact, false)
 }
 
 /// Variant of [`tool_ok_json`] used by `log_read` and `job_wait` so unselected empty streams

@@ -5,7 +5,7 @@ use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
 use agyrs_mcp::protocol::{CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result};
-use agyrs_mcp::{detect_plugin_root_from_exe, resources, tools::register_tools_with_services};
+use agyrs_mcp::{detect_plugin_root_from_exe, tools::register_tools_with_services};
 use agyrs_shell::mcp::{
     McpHandler, McpSession, McpSessionConfig, PeerHandle, RequestContext, RpcError, create_peer,
 };
@@ -158,13 +158,21 @@ impl McpHandler for UnifiedSession {
         }
         if !self.has_shell() {
             return Some(Cow::Borrowed(
-                "Inspect and edit source in the current workspace. Use the listed tools and embedded guides.",
+                "Inspect and edit source in the current workspace. Use the listed tools.",
             ));
         }
         let shell_hint = self.shell.instructions().unwrap_or_default();
         Some(Cow::Owned(format!(
             "Inspect and edit workspace source. {shell_hint}"
         )))
+    }
+
+    fn initialize_capabilities(&self) -> Value {
+        if self.has_shell() {
+            self.shell.initialize_capabilities()
+        } else {
+            json!({"tools": {"listChanged": false}})
+        }
     }
 
     fn list_prompts(&self) -> Value {
@@ -182,18 +190,11 @@ impl McpHandler for UnifiedSession {
     }
 
     fn list_resources(&self) -> Value {
-        let mut items = Vec::new();
-        if self.has_code()
-            && let Some(code_items) = resources::list_resources_result()["resources"].as_array()
-        {
-            items.extend(code_items.iter().cloned());
+        if self.has_shell() {
+            self.shell.list_resources()
+        } else {
+            json!({"resources": []})
         }
-        if self.has_shell()
-            && let Some(shell_items) = self.shell.list_resources()["resources"].as_array()
-        {
-            items.extend(shell_items.iter().cloned());
-        }
-        json!({ "resources": items })
     }
     fn list_resource_templates(&self) -> Value {
         if self.has_shell() {
@@ -202,31 +203,14 @@ impl McpHandler for UnifiedSession {
             json!({ "resourceTemplates": [] })
         }
     }
-    fn read_resource_async<'a>(
-        &'a self,
-        uri: &'a str,
-        ctx: RequestContext,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send + 'a>> {
-        Box::pin(async move {
-            let is_shell_uri =
-                uri.starts_with("agyrs-shell://") || uri == "skill://agyrs-shell/SKILL.md";
-            if (is_shell_uri && !self.has_shell()) || (!is_shell_uri && !self.has_code()) {
-                return Err(RpcError::resource_not_found(format!(
-                    "Resource not found: {uri}"
-                )));
-            }
-            if is_shell_uri {
-                return self.shell.read_resource(uri);
-            }
-            let root = if resources::is_snapshot_uri(uri) {
-                self.workspace_for(&ctx, true).await
-            } else {
-                None
-            };
-            resources::read_resource(uri, root.as_deref(), self.plugin_root.as_deref())
-                .await
-                .map_err(|(_, message)| RpcError::resource_not_found(message))
-        })
+    fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
+        if self.has_shell() {
+            self.shell.read_resource(uri)
+        } else {
+            Err(RpcError::resource_not_found(format!(
+                "Resource not found: {uri}"
+            )))
+        }
     }
 
     fn prepare_arguments(&self, name: &str, args: Value) -> Result<Value, RpcError> {
@@ -252,7 +236,7 @@ impl McpHandler for UnifiedSession {
         Box::pin(async move {
             let Some(entry) = self.registry.find(&name) else {
                 if Registry::is_shell_name(&name) {
-                    // The shell session keeps its established disabled/retired tool error shape.
+                    // The shell session supplies the disabled-tool error for known shell tools.
                     return self.shell.call_tool(name, args, ctx).await;
                 }
                 return json!({"isError": true, "content":[{"type":"text", "text":format!("Unknown tool: {name}")}]});
@@ -400,10 +384,6 @@ mod tests {
         assert!(all.get_prompt("agyrs-shell-guide").is_ok());
         let all_res = all.list_resources();
         let all_uris = resource_uris(&all_res);
-        assert!(all_uris.contains(&"agyrs://snapshot"));
-        assert!(all_uris.contains(&"skill://agyrs-recon/SKILL.md"));
-        assert!(all_uris.contains(&"skill://agyrs-atomic-refactor/SKILL.md"));
-        assert!(all_uris.contains(&"skill://agyrs-cli/SKILL.md"));
         assert!(all_uris.contains(&"skill://agyrs-shell/SKILL.md"));
         assert!(template_uris(&all.list_resource_templates()).contains(&"agyrs-shell://logs/{id}"));
         assert!(
@@ -414,7 +394,7 @@ mod tests {
         assert!(
             all.read_resource_async("skill://agyrs-recon/SKILL.md", all_ctx)
                 .await
-                .is_ok()
+                .is_err()
         );
         all.shell.close().await;
 
@@ -426,11 +406,7 @@ mod tests {
         assert_eq!(prompt_err.code, -32602);
         let code_res = code.list_resources();
         let code_uris = resource_uris(&code_res);
-        assert!(code_uris.contains(&"agyrs://snapshot"));
-        assert!(code_uris.contains(&"skill://agyrs-recon/SKILL.md"));
-        assert!(code_uris.contains(&"skill://agyrs-atomic-refactor/SKILL.md"));
-        assert!(code_uris.contains(&"skill://agyrs-cli/SKILL.md"));
-        assert!(!code_uris.contains(&"skill://agyrs-shell/SKILL.md"));
+        assert!(code_uris.is_empty());
         assert!(template_uris(&code.list_resource_templates()).is_empty());
         let shell_skill_err = code
             .read_resource_async("skill://agyrs-shell/SKILL.md", code_ctx.clone())
@@ -445,7 +421,7 @@ mod tests {
         assert!(
             code.read_resource_async("skill://agyrs-recon/SKILL.md", code_ctx)
                 .await
-                .is_ok()
+                .is_err()
         );
         code.shell.close().await;
 

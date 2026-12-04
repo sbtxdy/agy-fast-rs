@@ -194,7 +194,7 @@ test('a failed edit verification exposes all original bytes, one launch and the 
   let finalPage
   while (offset < total) {
     const page = await shell(client, 'log_read', {
-      log_id: logId, stream: 'stdout', offset_bytes: offset, compact: false,
+      log_id: logId, stream: 'stdout', offset_bytes: offset,
       options: { tail_bytes: 65_536, strip_ansi: false },
     })
     assert.equal(page.exit_code, 23)
@@ -340,9 +340,7 @@ test('mcp --profile code scopes prompts, resources, and resource templates away 
   )
   const resList = await client.request('resources/list', {})
   const uris = resList.resources.map(r => r.uri)
-  assert.ok(uris.includes('agyrs://snapshot'), JSON.stringify(uris))
-  assert.ok(uris.includes('skill://agyrs-recon/SKILL.md'), JSON.stringify(uris))
-  assert.ok(!uris.some(u => u.includes('agyrs-shell')), JSON.stringify(uris))
+  assert.deepEqual(uris, [])
   const templates = await client.request('resources/templates/list', {})
   assert.deepEqual(templates.resourceTemplates, [])
   await assert.rejects(

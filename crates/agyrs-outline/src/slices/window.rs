@@ -69,7 +69,7 @@ pub(super) fn merge_selectors(
             Selector::Symbol { name, context } => {
                 let (_, filter) =
                     SymbolFilter::compile_request(None, Some(std::slice::from_ref(name)))?;
-                let flat = filter_and_flatten_symbols(symbols, false, filter.as_ref(), None, None);
+                let flat = filter_and_flatten_symbols(symbols, false, filter.as_ref(), None);
                 let mut hits = flat.iter().filter(|s| s.is_match);
                 let sym = hits
                     .next()

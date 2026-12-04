@@ -6,9 +6,8 @@
 use crate::shared::limits::{
     DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_ABORT_TEXT_ITEMS,
     MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_CONTEXT_LINES, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS,
-    MAX_MATCHES_CAP, MAX_PATTERN_LENGTH, MAX_PORT, MAX_RETAINED_JOBS, MAX_STDIN_BYTES,
-    MAX_TAIL_LINES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS,
-    RUNTIME_NAMES,
+    MAX_MATCHES_CAP, MAX_PATTERN_LENGTH, MAX_PORT, MAX_STDIN_BYTES, MAX_TAIL_LINES, MAX_TIMEOUT_MS,
+    MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS, RUNTIME_NAMES,
 };
 use crate::shared::tools::{
     MUTATING_ANNOTATIONS, MUTATING_OPEN_WORLD_ANNOTATIONS, READ_ONLY_ANNOTATIONS, ToolAnnotations,
@@ -19,9 +18,7 @@ use std::sync::LazyLock;
 
 const DESC_MERGE_STDERR: &str = "Merge stderr.";
 const DESC_STRIP_ANSI: &str = "Strip ANSI (default true).";
-const DESC_OUTPUT_ENC: &str = "Decoder (auto|utf-16le|gb18030).";
-const DESC_STDOUT_ENC: &str = "Stdout decoder.";
-const DESC_STDERR_ENC: &str = "Stderr decoder.";
+const DESC_OUTPUT_ENC: &str = "Decoder for both streams.";
 const DESC_TAIL_LINES: &str = "Last N lines.";
 const DESC_FILTER_REGEX: &str = "RE2 filter.";
 const DESC_CONTEXT_LINES: &str = "Context lines.";
@@ -103,10 +100,6 @@ impl Obj {
         )
     }
 
-    fn compact(self) -> Self {
-        self.bool("compact", "Compact reply.")
-    }
-
     fn stream(self) -> Self {
         self.enm("stream", &["stdout", "stderr", "both"], "Stream.")
     }
@@ -116,24 +109,8 @@ impl Obj {
             .int_min("stderr_offset_bytes", 0, "Stderr offset.")
     }
 
-    fn offsets_bare(self) -> Self {
-        self.p("offset_bytes", json!({ "type": "integer", "minimum": 0 }))
-            .p(
-                "stderr_offset_bytes",
-                json!({ "type": "integer", "minimum": 0 }),
-            )
-    }
-
     fn timeout(self, desc: &str) -> Self {
         self.int("timeout_ms", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, desc)
-    }
-
-    fn encodings(self, omit_desc: bool) -> Self {
-        let pick = |l: &'static str| if omit_desc { "" } else { l };
-        let enc = &["auto", "utf-16le", "gb18030"];
-        self.enm("output_encoding", enc, pick(DESC_OUTPUT_ENC))
-            .enm("stdout_encoding", enc, pick(DESC_STDOUT_ENC))
-            .enm("stderr_encoding", enc, pick(DESC_STDERR_ENC))
     }
 
     fn exec_target(self, timeout_desc: &str) -> Self {
@@ -185,106 +162,84 @@ fn prop_arr(min: usize, max: usize, items: Value, desc: &str) -> Value {
     })
 }
 
-/// Inline JSON schema for `ExecOptions`.
-///
-/// When `compact_override` is `true` (used inside `exec_batch.commands[].options`), preserves exact
-/// types, enums, bounds, and `additionalProperties: false` while omitting per-property descriptions
-/// already documented on the top-level `options` object.
-fn exec_options_schema(compact_override: bool) -> Value {
-    let pick = |l: &'static str| if compact_override { "" } else { l };
-    let desc = if compact_override {
-        "Per-item options override (same fields as top-level options).".to_string()
-    } else {
-        format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B).")
-    };
+/// Inline JSON schema for shared execution options.
+fn exec_options_schema() -> Value {
     Obj::new()
         .int(
             "tail_bytes",
             1,
             OUTPUT_CAP_BYTES as u64,
-            pick("Tail bytes."),
+            "Tail bytes.",
         )
         .int(
             "tail_lines",
             1,
             MAX_TAIL_LINES as u64,
-            pick(DESC_TAIL_LINES),
+            DESC_TAIL_LINES,
         )
         .str_len(
             "filter_regex",
             1,
             MAX_PATTERN_LENGTH,
-            pick(DESC_FILTER_REGEX),
+            DESC_FILTER_REGEX,
         )
         .int(
             "context_lines",
             0,
             MAX_CONTEXT_LINES as u64,
-            pick(DESC_CONTEXT_LINES),
+            DESC_CONTEXT_LINES,
         )
-        .bool("case_insensitive", pick(DESC_CASE_INSENSITIVE))
-        .bool("strip_ansi", pick(DESC_STRIP_ANSI))
+        .bool("case_insensitive", DESC_CASE_INSENSITIVE)
+        .bool("strip_ansi", DESC_STRIP_ANSI)
         .int(
             "max_output_bytes",
             1,
             OUTPUT_CAP_BYTES as u64,
-            pick("Head bytes."),
+            "Head bytes.",
         )
-        .bool("merge_stderr", pick(DESC_MERGE_STDERR))
+        .bool("merge_stderr", DESC_MERGE_STDERR)
         .bool(
             "verify_compact",
-            pick("Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*)."),
+            "Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).",
         )
-        .encodings(compact_override)
-        .build_desc(&desc)
+        .enm("output_encoding", &["auto", "utf-16le", "gb18030"], DESC_OUTPUT_ENC)
+        .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
 }
 
 fn job_start_options_schema() -> Value {
     Obj::new()
         .bool("merge_stderr", DESC_MERGE_STDERR)
         .bool("strip_ansi", DESC_STRIP_ANSI)
-        .encodings(false)
+        .enm(
+            "output_encoding",
+            &["auto", "utf-16le", "gb18030"],
+            DESC_OUTPUT_ENC,
+        )
         .build_desc("Capture/decoding options.")
 }
 
-fn log_options_schema(compact: bool) -> Value {
-    let pick = |l: &'static str| if compact { "" } else { l };
+fn log_options_schema() -> Value {
     Obj::new()
-        .int(
-            "tail_bytes",
-            1,
-            OUTPUT_CAP_BYTES as u64,
-            pick("Tail/page bytes."),
-        )
-        .int(
-            "tail_lines",
-            1,
-            MAX_TAIL_LINES as u64,
-            pick(DESC_TAIL_LINES),
-        )
-        .str_len(
-            "filter_regex",
-            1,
-            MAX_PATTERN_LENGTH,
-            pick(DESC_FILTER_REGEX),
-        )
+        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, "Tail/page bytes.")
+        .int("tail_lines", 1, MAX_TAIL_LINES as u64, DESC_TAIL_LINES)
+        .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, DESC_FILTER_REGEX)
         .int(
             "context_lines",
             0,
             MAX_CONTEXT_LINES as u64,
-            pick(DESC_CONTEXT_LINES),
+            DESC_CONTEXT_LINES,
         )
-        .bool("case_insensitive", pick(DESC_CASE_INSENSITIVE))
-        .bool("strip_ansi", pick(DESC_STRIP_ANSI))
+        .bool("case_insensitive", DESC_CASE_INSENSITIVE)
+        .bool("strip_ansi", DESC_STRIP_ANSI)
         .int(
             "max_matches",
             1,
             MAX_MATCHES_CAP as u64,
-            pick("Max matches (default 100)."),
+            "Max matches (default 100).",
         )
         .bool(
             "verify_compact",
-            pick("Compact build/test logs + first-error context (excludes filter_regex/tail_*)."),
+            "Compact build/test logs + first-error context (excludes filter_regex/tail_*).",
         )
         .build_desc("Byte page, tail, or RE2 filter.")
 }
@@ -341,7 +296,7 @@ fn tool_entry(
     Value::Object(obj)
 }
 
-/// Build base MCP `tools/list` definitions for all 11 tools (without `_meta`, applied per [`ToolFilter`]).
+/// Build base MCP `tools/list` definitions for all seven tools (without `_meta`, applied per [`ToolFilter`]).
 fn build_base_tool_definitions() -> Vec<Value> {
     let fg_timeout_desc =
         format!("Lifetime ms (default {DEFAULT_TIMEOUT_MS}, cleared on handoff).");
@@ -359,7 +314,6 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .enm("shell", &RUNTIME_NAMES, "Item shell override.")
         .timeout("Item lifetime ms.")
         .bool("login", "Item bash login.")
-        .p("options", exec_options_schema(true))
         .build_req(&["command"]);
     let batch_commands = json!({
         "type": "array",
@@ -373,12 +327,11 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec",
             "Run foreground command",
-            "Run a foreground command (Git Bash, PowerShell 7, Python or WSL 2) in a fresh process. Set options.verify_compact for noisy builds/tests (keeps log_id). On handoff continue with job_wait/log_read.",
+            "Run in a fresh shell. For builds use options.verify_compact (keeps log_id). On handoff use job_wait/log_read.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target(&fg_timeout_desc)
-                .p("options", exec_options_schema(false))
-                .compact()
+                .p("options", exec_options_schema())
                 .int(
                     "foreground_wait_ms",
                     0,
@@ -390,7 +343,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-8 independent commands (default concurrency 4) or sequential gates (concurrency: 1, fail_fast: true) in one budget. Non-passing items set top-level ok=false (failed items populate failure_summary); fail_fast skips unstarted items.",
+            "Run 1-8 commands (default concurrency 4). For sequential gates set concurrency=1 and fail_fast=true. Failures set ok=false and populate failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
@@ -400,7 +353,6 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     MAX_CONCURRENCY as u64,
                     "Max concurrent commands.",
                 )
-                .compact()
                 .bool("omit_passing_output", "Omit passing output (keeps log_id).")
                 .bool("fail_fast", "Skip remaining items after a failure.")
                 .int(
@@ -413,7 +365,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
                 .timeout(&fg_timeout_desc)
                 .bool("login", "Bash login (bash/wsl).")
-                .p("options", exec_options_schema(false))
+                .p("options", exec_options_schema())
                 .build_req(&["commands"]),
         ),
         tool_entry(
@@ -428,23 +380,21 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     "ready",
                     readiness_schema(true, false, "Startup text/port wait."),
                 )
-                .compact()
                 .build_req(&["command"]),
         ),
         tool_entry(
             "log_read",
             "Read log",
-            "Read immediate snapshot, byte page, tail, or RE2-filtered lines by job_id or log_id (non-blocking; use job_wait to wait).",
+            "Read a snapshot, byte page, tail or RE2 matches by job_id or log_id.",
             READ_ONLY_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Job ID.")
                 .nonempty("log_id", "Retained log ID.")
                 .stream()
                 .offsets()
-                .p("options", log_options_schema(false))
+                .p("options", log_options_schema())
                 .bool("include_command", DESC_INCLUDE_CMD)
                 .bool("include_output", "Include output (default true).")
-                .compact()
                 .build(),
         ),
         tool_entry(
@@ -457,21 +407,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
                 .p(
                     "ready",
-                    readiness_schema(false, false, "Text/port readiness; aborts early on exit or abort_on_error/abort_on_text."),
+                    readiness_schema(false, true, "Text/port readiness; aborts early on exit or abort_on_error/abort_on_text."),
                 )
-                .bool("wait_for_output", "Wait for new bytes past cursors.")
-                .p(
-                    "search_resume",
-                    Obj::new()
-                        .offsets_bare()
-                        .build_desc("Resume ready search cursors."),
-                )
-                .stream()
-                .offsets()
-                .p("options", log_options_schema(false))
-                .bool("include_command", DESC_INCLUDE_CMD)
+                .bool("wait_for_output", "Wait for output written after this call begins.")
                 .bool("include_output", "Include output (default !ready).")
-                .compact()
                 .build_req(&["job_id"]),
         ),
         tool_entry(
@@ -485,12 +424,8 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     &["running", "completed", "failed", "all"],
                     "Status filter.",
                 )
-                .nonempty("audit_id", "Audit ID filter.")
                 .str("cwd", "Cwd filter.")
                 .bool("include_logs", "Include retained logs.")
-                .int_min("cursor", 0, "List cursor.")
-                .int("page_size", 1, MAX_RETAINED_JOBS as u64, "Page size.")
-                .compact()
                 .build(),
         ),
         tool_entry(
@@ -511,55 +446,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 )
                 .int("graceful_ms", 0, MAX_GRACEFUL_MS, "Graceful wait ms.")
                 .bool("discard", "Free metadata/spills.")
-                .compact()
                 .build(),
-        ),
-        tool_entry(
-            "doctor",
-            "Diagnose Windows shell",
-            "Inspect Bash, PATH tools, workspace, encoding, Git, and server build; resolve a binary with which.",
-            READ_ONLY_ANNOTATIONS,
-            Obj::new()
-                .str("cwd", "Project path.")
-                .compact()
-                .str_len("which", 1, 255, "Program to resolve.")
-                .enm(
-                    "which_shell",
-                    &["bash", "pwsh"],
-                    "Shell for which (default bash).",
-                )
-                .build(),
-        ),
-        tool_entry(
-            "wsl_doctor",
-            "Diagnose WSL 2",
-            "Inspect WSL distro, Linux cwd, mount, systemd job control, and Linux tools.",
-            READ_ONLY_ANNOTATIONS,
-            Obj::new()
-                .str("cwd", "Linux or Windows path.")
-                .compact()
-                .build(),
-        ),
-        tool_entry(
-            "port_listeners",
-            "Find TCP listeners",
-            "List Windows processes listening on a local TCP port (and optional excluded ranges).",
-            READ_ONLY_ANNOTATIONS,
-            Obj::new()
-                .int("port", 1, u64::from(MAX_PORT), "TCP port.")
-                .bool("check_excluded", "Check excluded ranges.")
-                .compact()
-                .build_req(&["port"]),
-        ),
-        tool_entry(
-            "file_locks",
-            "Find file owners",
-            "List up to 16 Windows processes holding handles to a file via Restart Manager.",
-            READ_ONLY_ANNOTATIONS,
-            Obj::new()
-                .nonempty("path", "Absolute Windows file path.")
-                .compact()
-                .build_req(&["path"]),
         ),
     ]
 }
@@ -589,7 +476,7 @@ pub fn tool_definitions_for(filter: &ToolFilter) -> Vec<Value> {
         .collect()
 }
 
-/// Return the cached JSON definitions for all 11 MCP tools using the default eager set.
+/// Return the cached JSON definitions for all seven MCP tools using the default eager set.
 pub fn tool_definitions() -> Vec<Value> {
     DEFAULT_TOOL_DEFINITIONS.clone()
 }

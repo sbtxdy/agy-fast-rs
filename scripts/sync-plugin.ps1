@@ -27,8 +27,7 @@ $ErrorActionPreference = "Stop"
 
 $ValidShellTools = @(
     "exec", "exec_batch", "log_read",
-    "job_start", "job_wait", "job_list", "job_kill",
-    "doctor", "wsl_doctor", "port_listeners", "file_locks"
+    "job_start", "job_wait", "job_list", "job_kill"
 )
 
 function Resolve-CallerAbsolutePath {
@@ -466,6 +465,7 @@ function Get-ConfigField {
     }
 }
 
+$CliOnlyDiagnostics = @("doctor", "wsl_doctor", "port_listeners", "file_locks")
 $ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "exec", "exec_batch", "job_start", "job_kill")
 
 function Read-ToolSelection {
@@ -507,6 +507,8 @@ function Read-ToolSelection {
             $remaining += $argv[$i]
         }
     }
+    $enabled = @($enabled | Where-Object { $_ -notin $CliOnlyDiagnostics })
+    $eager = @($eager | Where-Object { $_ -notin $CliOnlyDiagnostics })
     if ($profile -eq "code") {
         $enabled = @($enabled | Where-Object { $_ -notin $ValidShellTools })
     } elseif ($profile -eq "shell") {
@@ -557,6 +559,29 @@ function Render-McpConfigJson {
             if ($value -ceq $oldCode -or $value -ceq ($oldCode + $oldShell)) {
                 $argv[$index + 1] = $value.Replace($oldCode, "$oldCode,read_slices,checkpoint")
                 $unified.args = $argv
+                $updatedSelection = $true
+            }
+        }
+        for ($i = 0; $i -lt $argv.Count; $i++) {
+            $flag, $csv = $argv[$i] -split "=", 2
+            if ($flag -notin @("--tools", "--eager-tools")) { continue }
+            $inline = $null -ne $csv
+            if (-not $inline) { $i++; $csv = $argv[$i] }
+            $names = [string[]](Split-UniqueCsv $csv)
+            $kept = @($names | Where-Object { $_ -notin $CliOnlyDiagnostics })
+            if ($kept.Count -eq $names.Count) { continue }
+            if (-not $kept.Count -and $flag -eq "--tools") {
+                throw "The configured MCP tools are now CLI-only diagnostics. Select an MCP tool in mcp_config.json before syncing."
+            }
+            $value = if ($kept.Count) { $kept -join "," } else { "none" }
+            $argv[$i] = if ($inline) { "$flag=$value" } else { $value }
+            $unified.args = $argv
+            $updatedSelection = $true
+        }
+        $settings = Get-ConfigField $unified tools
+        foreach ($name in $CliOnlyDiagnostics) {
+            if ($null -ne (Get-ConfigField $settings $name)) {
+                $settings.PSObject.Properties.Remove($name)
                 $updatedSelection = $true
             }
         }

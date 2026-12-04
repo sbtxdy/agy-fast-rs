@@ -49,7 +49,7 @@ pub struct PortWaitOutcome {
     pub owned_by_job: Option<bool>,
     #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
     pub matched: Option<TextMatch>,
-    #[serde(skip_serializing_if = "SearchResume::is_absent")]
+    #[serde(skip)]
     pub search_resume: Option<SearchResume>,
 }
 

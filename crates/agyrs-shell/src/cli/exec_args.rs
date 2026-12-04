@@ -49,12 +49,6 @@ pub struct ExecArgs {
     /// Output decoder: auto, utf-16le, or gb18030
     #[arg(long, value_name = "ENC")]
     pub output_encoding: Option<String>,
-    /// Stdout decoder override: auto, utf-16le, or gb18030
-    #[arg(long, value_name = "ENC")]
-    pub stdout_encoding: Option<String>,
-    /// Stderr decoder override: auto, utf-16le, or gb18030
-    #[arg(long, value_name = "ENC")]
-    pub stderr_encoding: Option<String>,
     /// Return only the last N bytes per stream (1-65536)
     #[arg(long, value_name = "N")]
     pub tail_bytes: Option<usize>,
@@ -90,8 +84,6 @@ impl ExecArgs {
             || self.merge_stderr
             || self.no_strip_ansi
             || self.output_encoding.is_some()
-            || self.stdout_encoding.is_some()
-            || self.stderr_encoding.is_some()
             || self.tail_bytes.is_some()
             || self.tail_lines.is_some()
             || self.filter_regex.is_some()
@@ -177,16 +169,6 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
         .as_deref()
         .map(|raw| parse_stream_encoding("--output-encoding", raw))
         .transpose()?;
-    let stdout_encoding = args
-        .stdout_encoding
-        .as_deref()
-        .map(|raw| parse_stream_encoding("--stdout-encoding", raw))
-        .transpose()?;
-    let stderr_encoding = args
-        .stderr_encoding
-        .as_deref()
-        .map(|raw| parse_stream_encoding("--stderr-encoding", raw))
-        .transpose()?;
     if let Some(n) = args.tail_bytes
         && (n == 0 || n > OUTPUT_CAP_BYTES)
     {
@@ -197,8 +179,6 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
 
     let options = ExecOptions {
         output_encoding,
-        stdout_encoding,
-        stderr_encoding,
         max_output_bytes: args.max_output_bytes,
         tail_bytes: args.tail_bytes,
         tail_lines: args.tail_lines,
@@ -396,7 +376,7 @@ mod tests {
         .unwrap_err();
         assert!(missing_cmd.contains("--command"));
 
-        // Invalid shell / output-encoding / stdout-encoding / stderr-encoding / tail-bytes -> error with accurate flag name.
+        // Invalid shell / output-encoding / tail-bytes -> error with accurate flag name.
         assert!(
             resolve_exec_input(&ExecArgs {
                 command: Some("echo hi".to_string()),
@@ -413,28 +393,6 @@ mod tests {
         .unwrap_err();
         assert!(bad_out_enc.contains("--output-encoding"), "{bad_out_enc}");
 
-        let bad_stdout_enc = resolve_exec_input(&ExecArgs {
-            command: Some("echo hi".to_string()),
-            stdout_encoding: Some("latin1".to_string()),
-            ..ExecArgs::default()
-        })
-        .unwrap_err();
-        assert!(
-            bad_stdout_enc.contains("--stdout-encoding"),
-            "{bad_stdout_enc}"
-        );
-
-        let bad_stderr_enc = resolve_exec_input(&ExecArgs {
-            command: Some("echo hi".to_string()),
-            stderr_encoding: Some("latin1".to_string()),
-            ..ExecArgs::default()
-        })
-        .unwrap_err();
-        assert!(
-            bad_stderr_enc.contains("--stderr-encoding"),
-            "{bad_stderr_enc}"
-        );
-
         let bad_tail = resolve_exec_input(&ExecArgs {
             command: Some("echo hi".to_string()),
             tail_bytes: Some(0),
@@ -443,57 +401,28 @@ mod tests {
         .unwrap_err();
         assert!(bad_tail.contains("--tail-bytes"), "{bad_tail}");
 
-        // Mutual exclusion & valid wiring for --tail-bytes, --stdout-encoding, --stderr-encoding.
         assert!(
             resolve_exec_input(&ExecArgs {
                 stdin_json: true,
-                tail_bytes: Some(128),
-                ..ExecArgs::default()
-            })
-            .is_err()
-        );
-        assert!(
-            resolve_exec_input(&ExecArgs {
-                stdin_json: true,
-                stdout_encoding: Some("utf-16le".to_string()),
-                ..ExecArgs::default()
-            })
-            .is_err()
-        );
-        assert!(
-            resolve_exec_input(&ExecArgs {
-                stdin_json: true,
-                stderr_encoding: Some("gb18030".to_string()),
+                output_encoding: Some("utf-16le".to_string()),
                 ..ExecArgs::default()
             })
             .is_err()
         );
         match resolve_exec_input(&ExecArgs {
             command: Some("echo hi".to_string()),
-            stdout_encoding: Some("utf-16le".to_string()),
-            stderr_encoding: Some("gb18030".to_string()),
+            output_encoding: Some("utf-16le".to_string()),
             tail_bytes: Some(512),
             ..ExecArgs::default()
         })
         .unwrap()
         {
             ResolvedExecInput::Ready(req) => {
-                assert_eq!(req.options.stdout_encoding, Some(StreamEncoding::Utf16Le));
-                assert_eq!(req.options.stderr_encoding, Some(StreamEncoding::Gb18030));
+                assert_eq!(req.options.output_encoding, Some(StreamEncoding::Utf16Le));
                 assert_eq!(req.options.tail_bytes, Some(512));
             }
             ResolvedExecInput::StdinJson => panic!("expected Ready"),
         }
-        assert!(
-            resolve_exec_input(&ExecArgs {
-                command: Some("echo hi".to_string()),
-                merge_stderr: true,
-                stdout_encoding: Some("utf-16le".to_string()),
-                stderr_encoding: Some("gb18030".to_string()),
-                ..ExecArgs::default()
-            })
-            .is_err()
-        );
 
         // Positional '-' alone resolves to StdinJson.
         assert!(matches!(

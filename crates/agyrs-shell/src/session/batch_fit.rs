@@ -206,7 +206,6 @@ fn refit_item_to_budget(
                 (None, None),
                 ctx.fit_screen_budget,
                 ctx.strip_ansi,
-                ctx.compact_preference,
             );
             obj.insert("read_hint".to_string(), json!(hint));
         }

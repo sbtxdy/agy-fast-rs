@@ -4,7 +4,6 @@ use super::FailureHintContext;
 use crate::exec::runtimes::Runtime;
 use crate::output::{StreamEncoding, decode_bytes, strip_ansi};
 use crate::shared::limits::MAX_PORT;
-use crate::shared::tools::ReachableExits;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -194,20 +193,13 @@ pub(super) fn match_runtime_hint(
     None
 }
 
-pub(super) fn match_permission_lock_path_hint(
-    ctx: &FailureHintContext<'_>,
-    detail: &str,
-) -> Option<String> {
+pub(super) fn match_permission_lock_path_hint(detail: &str) -> Option<String> {
     // File locked / sharing violation (`EBUSY`)
     if detail
         .split(['\r', '\n'])
         .any(|line| FILE_LOCK_RE.is_match(line))
     {
-        let lookup = if ctx.exits.file_locks {
-            "Use file_locks with path set to the absolute file path"
-        } else {
-            "Run agyrs file-locks FILE --json with the absolute file path"
-        };
+        let lookup = "Run agyrs file-locks FILE --json with the absolute file path";
         return Some(format!(
             "{lookup} to check which process holds the file. Retry after it releases the handle."
         ));
@@ -218,13 +210,7 @@ pub(super) fn match_permission_lock_path_hint(
         .split(['\r', '\n'])
         .any(|line| LISTENER_OP_RE.is_match(line) && WINSOCK_10013_RE.is_match(line))
     {
-        return Some(if ctx.exits.port_listeners {
-            "Windows refused the listener. For TCP, use port_listeners with port and check_excluded: true, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
-                .to_string()
-        } else {
-            "Windows refused the listener. For TCP, run agyrs port-listeners PORT --check-excluded --json with the listener port, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port."
-                .to_string()
-        });
+        return Some("Windows refused the listener. For TCP, run agyrs port-listeners PORT --check-excluded --json with the listener port, or check excluded port ranges with netsh interface ipv4 show excludedportrange protocol=tcp (use ipv6 for IPv6), or choose another port.".to_string());
     }
 
     let access_detail = SSH_AUTH_DENIED_RE.replace_all(detail, "");
@@ -263,7 +249,7 @@ fn hms_timestamp_ranges(line: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-pub(super) fn match_port_conflict_hint(detail: &str, exits: ReachableExits) -> Option<String> {
+pub(super) fn match_port_conflict_hint(detail: &str) -> Option<String> {
     let mut ports: BTreeSet<u16> = BTreeSet::new();
     let mut conflict = false;
     for line in detail.split(['\r', '\n']) {
@@ -299,12 +285,8 @@ pub(super) fn match_port_conflict_hint(detail: &str, exits: ReachableExits) -> O
         None
     };
     let port_suffix = single_port.map_or_else(String::new, |p| format!(" (port {p})"));
-    let lookup = if exits.port_listeners {
-        "call port_listeners with the port".to_string()
-    } else {
-        let lookup_port = single_port.map_or_else(|| "PORT".to_string(), |p| p.to_string());
-        format!("run agyrs port-listeners {lookup_port} --json")
-    };
+    let lookup_port = single_port.map_or_else(|| "PORT".to_string(), |p| p.to_string());
+    let lookup = format!("run agyrs port-listeners {lookup_port} --json");
     Some(format!(
         "The address is already in use{port_suffix}. For TCP, {lookup} to inspect the listener."
     ))
@@ -339,16 +321,7 @@ pub(super) fn match_encoding_hint(ctx: &FailureHintContext<'_>, detail: &str) ->
             return None;
         }
     }
-    let field = if ctx.merge_stderr {
-        "output_encoding"
-    } else if stdout_only {
-        "stdout_encoding"
-    } else {
-        "stderr_encoding"
-    };
-    Some(format!(
-        "Check the program’s output encoding. For known GBK or GB18030 diagnostics, set options.{field} to \"gb18030\"."
-    ))
+    Some("Check the program’s output encoding. For known GBK or GB18030 diagnostics, set options.output_encoding to \"gb18030\".".to_string())
 }
 
 /// Returns `true` only for a standalone `sleep >= 20s` or `Start-Sleep >= 20s` command.

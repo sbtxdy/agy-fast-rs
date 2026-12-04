@@ -211,7 +211,7 @@ async fn handshake_tools_list_prompts_and_protocol_errors() {
             // tools/list: 11 inline closed tools, 0 $ref, 0 outputSchema, 3 alwaysLoad.
             let listed = client.request("tools/list", json!({})).await;
             let tools = listed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 11);
+            assert_eq!(tools.len(), 7);
             let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
             names.sort_unstable();
             let mut expected = TOOL_NAMES.to_vec();
@@ -356,19 +356,10 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                     json!({ "job_id": "j1", "search_resume": { "offset_bytes": 0 } }),
                     "search_resume",
                 ),
-                ("doctor", json!({ "which": "   " }), "doctor.which"),
-                ("doctor", json!({ "which_shell": "pwsh" }), "which"),
-                (
-                    "file_locks",
-                    json!({ "path": "relative/file.txt" }),
-                    "file_locks.path",
-                ),
-                (
-                    "file_locks",
-                    json!({ "path": "C:\\temp\\bad\nname.txt" }),
-                    "file_locks.path",
-                ),
-                ("port_listeners", json!({ "port": 0 }), "port"),
+                ("doctor", json!({}), "not found"),
+                ("wsl_doctor", json!({}), "not found"),
+                ("port_listeners", json!({}), "not found"),
+                ("file_locks", json!({}), "not found"),
                 ("unknown_tool", json!({}), "not found"),
             ];
 
@@ -421,7 +412,7 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
 
 #[cfg(windows)]
 #[tokio::test]
-async fn end_to_end_exec_batch_jobs_status_doctor_and_port_listeners() {
+async fn end_to_end_exec_batch_and_jobs() {
     run_in_memory_session(
         McpSessionConfig::default(),
         |mut client, _session| async move {
@@ -438,7 +429,6 @@ async fn end_to_end_exec_batch_jobs_status_doctor_and_port_listeners() {
                     "exec",
                     json!({
                         "command": "printf 'hello-mcp'",
-                        "compact": false,
                     }),
                 )
                 .await;
@@ -506,30 +496,6 @@ async fn end_to_end_exec_batch_jobs_status_doctor_and_port_listeners() {
                 .await;
             assert_eq!(waited["exit_code"], json!(0));
             assert_eq!(waited["stdout"], json!("DONE_WAIT"));
-
-            // 4. doctor (compact) + port_listeners on a live local TCP listener.
-            let doc = client
-                .call_tool_json("doctor", json!({ "which": "git", "compact": true }))
-                .await;
-            assert_eq!(doc["ok"], json!(true));
-            assert!(doc["bash_version"].is_string());
-            assert!(doc["legacy_fallback_encoding"].is_string());
-            assert!(doc.get("search_path").is_none());
-
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let pl = client
-                .call_tool_json("port_listeners", json!({ "port": port, "compact": true }))
-                .await;
-            assert_eq!(pl["ok"], json!(true));
-            assert_eq!(pl["port"], json!(port));
-            let listeners = pl["port_listeners"]["listeners"].as_array().unwrap();
-            assert!(
-                listeners
-                    .iter()
-                    .any(|row| row["pid"].as_u64() == Some(u64::from(std::process::id())))
-            );
-            drop(listener);
 
             drop(client);
         },
@@ -623,7 +589,7 @@ async fn notifications_cancelled_triggers_foreground_handoff() {
 #[tokio::test]
 async fn tool_filter_subsets_tools_list_overrides_eager_and_blocks_hidden_calls() {
     let cfg = McpSessionConfig {
-        tool_filter: ToolFilter::parse(Some("exec,log_read,doctor"), Some("none")).unwrap(),
+        tool_filter: ToolFilter::parse(Some("exec,log_read"), Some("none")).unwrap(),
         ..McpSessionConfig::default()
     };
     run_in_memory_session(cfg, |mut client, _session| async move {
@@ -637,7 +603,7 @@ async fn tool_filter_subsets_tools_list_overrides_eager_and_blocks_hidden_calls(
         let listed = client.request("tools/list", json!({})).await;
         let tools = listed["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["exec", "log_read", "doctor"]);
+        assert_eq!(names, vec!["exec", "log_read"]);
         assert!(tools.iter().all(|t| t.get("_meta").is_none()));
 
         // Calling a disabled tool returns -32602 Tool ... not found even though it exists in the binary.
@@ -800,21 +766,6 @@ async fn reverse_roots_list_invalidation_and_progress_heartbeat() {
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
-}
-
-#[tokio::test]
-async fn doctor_and_wsl_doctor_cwd_timeout_return_unified_tool_error_json() {
-    let err_payload = tool_error_json(
-        json!({ "ok": false, "hint": CWD_LOOKUP_TIMEOUT_HINT }),
-        Some(true),
-    );
-    assert_eq!(err_payload["isError"], Value::Bool(true));
-    assert!(err_payload.get("structuredContent").is_none());
-    let body: Value =
-        serde_json::from_str(err_payload["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(body["ok"], Value::Bool(false));
-    assert!(body["hint"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(body.get("error_code").is_none());
 }
 
 #[cfg(windows)]
@@ -1293,8 +1244,8 @@ async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
             .request(
                 "tools/call",
                 json!({
-                    "name": "doctor",
-                    "arguments": { "compact": true }
+                    "name": "exec",
+                    "arguments": { "command": "cygpath -aw ." }
                 }),
             )
             .await;
@@ -1303,9 +1254,9 @@ async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
             serde_json::from_str(call_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert!(
-            body["cwd"]
+            body["stdout"]
                 .as_str()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&ws_str)),
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case(&ws_str)),
             "expected static --workspace `{ws_str}`, got {body}"
         );
 
@@ -1496,19 +1447,6 @@ async fn modern_2026_enforces_require_cwd_and_never_emits_roots_list_across_stat
                 b4["results"][0]["error_code"], "CWD_REQUIRED",
                 "batch relative item cwd: {b4}"
             );
-
-            // 5. doctor under stateless 2026-07-28 never emits roots/list.
-            let r5 = call_tool_forbid_roots(
-                &mut client,
-                205,
-                json!({
-                    "name": "doctor",
-                    "arguments": {},
-                    "_meta": meta_2026,
-                }),
-            )
-            .await;
-            assert!(r5.get("result").is_some(), "doctor failed: {r5}");
 
             // 6. A subsequent 2025-era request on the SAME session still uses roots/list normally.
             let mut roots_calls = 0usize;

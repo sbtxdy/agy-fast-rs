@@ -87,10 +87,6 @@ impl SearchResume {
     pub fn is_empty(&self) -> bool {
         self.offset_bytes.is_none() && self.stderr_offset_bytes.is_none()
     }
-
-    pub(crate) fn is_absent(sr: &Option<Self>) -> bool {
-        sr.as_ref().is_none_or(Self::is_empty)
-    }
 }
 
 /// Outcome of a text readiness or abort-marker search.
@@ -101,7 +97,7 @@ pub struct TextWaitOutcome {
     pub matched: Option<TextMatch>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub long_lines_skipped: usize,
-    #[serde(skip_serializing_if = "SearchResume::is_absent")]
+    #[serde(skip)]
     pub search_resume: Option<SearchResume>,
 }
 

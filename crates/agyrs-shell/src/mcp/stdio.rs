@@ -12,7 +12,7 @@ use tokio::io::BufReader;
 
 const SHUTDOWN_TIMEOUT_MS: u64 = 15_000;
 
-/// Run the MCP server over process `stdin` / `stdout` with the default 11-tool surface.
+/// Run the MCP server over process `stdin` / `stdout` with the default seven-tool surface.
 pub async fn run_stdio_server() -> io::Result<()> {
     run_stdio_server_with_options(ToolFilter::default(), None).await
 }

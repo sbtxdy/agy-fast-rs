@@ -1,6 +1,5 @@
 //! Multi-file water-filling budget packer and progressive signature degradation.
 
-use super::body::{BodyBlock, pack_body_blocks_to_budget};
 use super::filter::FlatSymbol;
 use super::sample::{
     TopPackContext, build_top_suffix_line_bounds, pick_top_level_omission_footer,
@@ -90,12 +89,6 @@ pub(crate) enum RenderedSection {
         lazy_sigs: Option<LazySignatureSource>,
         full_text: String,
         is_filtered: bool,
-        current_start_line: Option<usize>,
-    },
-    Body {
-        header: String,
-        blocks: Vec<BodyBlock>,
-        full_text: String,
     },
     Static {
         full_text: String,
@@ -118,9 +111,7 @@ enum SignatureDegradeTier {
 impl RenderedSection {
     fn full_text(&self) -> &str {
         match self {
-            Self::Outline { full_text, .. }
-            | Self::Body { full_text, .. }
-            | Self::Static { full_text } => full_text,
+            Self::Outline { full_text, .. } | Self::Static { full_text } => full_text,
         }
     }
 }
@@ -215,7 +206,6 @@ fn build_hybrid_signature_items(symbols: &[FlatSymbol], compact: &[String]) -> O
 struct TopPackBudget {
     chars: usize,
     bytes: usize,
-    current_start_line: Option<usize>,
 }
 
 fn try_pack_all_top_for_items(
@@ -258,7 +248,6 @@ fn try_pack_all_top_for_items(
         header_bytes,
         char_budget,
         byte_budget,
-        current_start_line: budget.current_start_line,
     };
     try_pack_all_top_and_backfill_nested(&ctx, header, top_depth, by_depth, top_chars, top_bytes)
 }
@@ -270,7 +259,6 @@ fn pack_outline_to_budget(
     char_budget: usize,
     byte_budget: usize,
     is_filtered: bool,
-    current_start_line: Option<usize>,
 ) -> String {
     let mut by_depth: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (idx, sym) in symbols.iter().enumerate() {
@@ -289,7 +277,6 @@ fn pack_outline_to_budget(
     let budget = TopPackBudget {
         chars: char_budget,
         bytes: byte_budget,
-        current_start_line,
     };
     let try_pack = |hdr: &str, items: &[FormattedOutlineItem]| {
         try_pack_all_top_for_items(
@@ -358,7 +345,6 @@ fn pack_outline_to_budget(
         header_bytes,
         char_budget,
         byte_budget,
-        current_start_line,
     };
 
     // Branch B0: Prioritize exported top-level APIs over private helpers.
@@ -590,7 +576,6 @@ pub(crate) fn assemble_budgeted_sections(
                 lazy_sigs,
                 full_text: _,
                 is_filtered,
-                current_start_line,
             } if char_sizes[idx] > char_budgets[idx] || byte_sizes[idx] > byte_budgets[idx] => {
                 let no_fields = lazy_sigs.as_ref().and_then(|lazy| {
                     formatted_items
@@ -609,19 +594,11 @@ pub(crate) fn assemble_budgeted_sections(
                     char_budgets[idx],
                     byte_budgets[idx],
                     *is_filtered,
-                    *current_start_line,
                 )
             }
-            RenderedSection::Body {
-                header,
-                blocks,
-                full_text: _,
-            } if char_sizes[idx] > char_budgets[idx] || byte_sizes[idx] > byte_budgets[idx] => {
-                pack_body_blocks_to_budget(header, blocks, char_budgets[idx], byte_budgets[idx])
+            RenderedSection::Outline { full_text, .. } | RenderedSection::Static { full_text } => {
+                full_text.clone()
             }
-            RenderedSection::Outline { full_text, .. }
-            | RenderedSection::Body { full_text, .. }
-            | RenderedSection::Static { full_text } => full_text.clone(),
         })
         .collect();
 

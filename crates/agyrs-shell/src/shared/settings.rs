@@ -93,7 +93,7 @@ pub fn is_compact_default_enabled() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     #[cfg(test)]
     const CACHE: () = ();
-    cached_bool_env(&CACHE, "AGYRS_SHELL_COMPACT_DEFAULT", false)
+    cached_bool_env(&CACHE, "AGYRS_SHELL_COMPACT_DEFAULT", true)
 }
 
 pub fn use_compact(explicit: Option<bool>) -> bool {

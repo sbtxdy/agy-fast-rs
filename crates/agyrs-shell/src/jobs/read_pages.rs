@@ -194,7 +194,6 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
             (stdout_clipped, stderr_clipped),
             Some(ctx.effective_page),
             opts.strip_ansi,
-            ctx.req.compact,
         )
         .with_filter(
             ctx.req.options.filter_regex.as_deref(),

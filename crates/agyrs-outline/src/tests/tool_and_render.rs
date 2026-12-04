@@ -129,7 +129,7 @@ fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
 }
 
 #[test]
-fn quick_outline_supports_signatures_and_include_body_with_merging_and_budget() {
+fn quick_outline_signatures_include_docs_without_implementation() {
     let ws = TempWorkspace::new("rich_modes");
     ws.write(
         "service.rs",
@@ -178,7 +178,7 @@ def run_job(job_id: int) -> str:
 
     let cfg = OutlineRuntimeConfig::default();
 
-    // 1. Default mode regression check (signatures=false, includeBody=false)
+    // 1. Default mode regression check
     let standard = block_on(run_quick_outline(
         json!({ "paths": ["service.rs"] }),
         &ws.dir,
@@ -210,89 +210,6 @@ def run_job(job_id: int) -> str:
     assert!(!sigs.text.contains("hidden_start_body"));
     assert!(!sigs.text.contains("hidden_stop_body"));
     assert!(!sigs.text.contains("secret_py_body"));
-
-    // 3. includeBody: true + filter extracts exact body lines; parent/child overlap is merged
-    //    without duplicating lines; includeBody takes precedence when signatures is also true
-    let body_filtered = block_on(run_quick_outline(
-        json!({
-            "paths": ["service.rs"],
-            "filter": "Engine|start|stop",
-            "signatures": true,
-            "includeBody": true
-        }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(
-        !body_filtered.is_error,
-        "unexpected error: {}",
-        body_filtered.text
-    );
-    assert!(
-        body_filtered
-            .text
-            .starts_with("[note: includeBody takes precedence over signatures]\n"),
-        "expected precedence notice when both signatures and includeBody are true:\n{}",
-        body_filtered.text
-    );
-    assert!(
-        body_filtered
-            .text
-            .contains("L21:     pub fn start(&self) -> usize {")
-    );
-    assert!(body_filtered.text.contains("hidden_start_body"));
-    assert!(body_filtered.text.contains("hidden_stop_body"));
-    assert!(!body_filtered.text.contains("secret_internal_var"));
-    assert_eq!(
-        body_filtered.text.matches("hidden_start_body").count(),
-        2,
-        "overlapping parent/child symbols duplicated body lines:\n{}",
-        body_filtered.text
-    );
-    assert_eq!(
-        body_filtered
-            .text
-            .matches("L21:     pub fn start(&self) -> usize {")
-            .count(),
-        1,
-        "L21 was duplicated:\n{}",
-        body_filtered.text
-    );
-
-    // 4. includeBody strictly enforces maxChars & inline_max_bytes and emits unexpanded hints
-    let mut big_src = String::new();
-    for i in 0..12 {
-        big_src.push_str(&format!(
-            "pub fn handler_{i}() -> usize {{\n    let msg = \"处理任务_{i}_🚀\";\n    msg.len() + {i}\n}}\n\n"
-        ));
-    }
-    ws.write("many.rs", &big_src);
-    let cap = 650usize;
-    let budgeted = block_on(run_quick_outline(
-        json!({
-            "paths": ["many.rs"],
-            "includeBody": true,
-            "maxChars": cap
-        }),
-        &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(cap),
-    ));
-    assert!(!budgeted.is_error, "unexpected error: {}", budgeted.text);
-    assert!(
-        budgeted.text.len() <= cap,
-        "exceeded byte budget: {} > {cap}",
-        budgeted.text.len()
-    );
-    assert!(budgeted.text.chars().count() <= cap, "exceeded char budget");
-    assert!(budgeted.text.contains("L1: pub fn handler_0()"));
-    let footer_line = budgeted.text.lines().last().unwrap_or("");
-    assert!(
-        footer_line.contains("read_file")
-            && footer_line.contains("handler_")
-            && footer_line.contains("(L"),
-        "expected unexpanded symbol hint in footer:\n{}",
-        budgeted.text
-    );
 }
 
 #[test]
@@ -310,10 +227,8 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
             filter: Some("greet".to_string()),
             symbols: None,
             kinds: None,
-            start_line: None,
-            end_line: None,
             exported_only: Some(true),
-            mode: OutlineRenderMode::Signatures,
+            mode: Some(OutlineRenderMode::Signatures),
             precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: Some(4_000),
@@ -332,10 +247,8 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
             filter: None,
             symbols: None,
             kinds: None,
-            start_line: None,
-            end_line: None,
             exported_only: None,
-            mode: OutlineRenderMode::default(),
+            mode: None,
             precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: None,
@@ -351,10 +264,8 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
             filter: None,
             symbols: None,
             kinds: None,
-            start_line: None,
-            end_line: None,
             exported_only: None,
-            mode: OutlineRenderMode::Standard,
+            mode: Some(OutlineRenderMode::Standard),
             precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: None,
@@ -370,14 +281,15 @@ fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
     let parsed = parse_quick_outline_from_json(&json!({
         "outlines": [" src/a.rs "],
         "signatures": true,
-        "includeBody": true,
+        "view": "names",
         "exportedOnly": "true",
         "filter": "  foo  ",
         "maxChars": 2048
     }))
     .expect("valid request");
     assert_eq!(parsed.paths, vec!["src/a.rs"]);
-    assert_eq!(parsed.mode, OutlineRenderMode::IncludeBody);
+    assert_eq!(parsed.mode, Some(OutlineRenderMode::Signatures));
+    assert!(parsed.precedence_note.is_some());
     assert_eq!(parsed.exported_only, Some(true));
     assert_eq!(parsed.filter.as_deref(), Some("foo"));
     assert_eq!(parsed.max_chars, Some(2048));
@@ -411,10 +323,8 @@ fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
                 filter: None,
                 symbols: None,
                 kinds: None,
-                start_line: None,
-                end_line: None,
                 exported_only: None,
-                mode: OutlineRenderMode::Standard,
+                mode: Some(OutlineRenderMode::Standard),
                 precedence_note: None,
                 encoding: RequestedEncoding::Auto,
                 max_chars: None,
@@ -818,8 +728,8 @@ export function 计算总价(单价: number, 数量: number): number {
 }
 
 #[test]
-fn quick_outline_symbols_array_fetches_exact_multi_symbol_bodies_and_rejects_filter_mix() {
-    let ws = TempWorkspace::new("symbols_exact_body");
+fn quick_outline_symbols_array_selects_exact_matches_and_rejects_filter_mix() {
+    let ws = TempWorkspace::new("symbols_exact");
     ws.write(
         "service.rs",
         concat!(
@@ -837,24 +747,14 @@ fn quick_outline_symbols_array_fetches_exact_multi_symbol_bodies_and_rejects_fil
     let out = block_on(run_quick_outline(
         json!({
             "paths": ["service.rs"],
-            "symbols": ["Session::dispatch", "helper"],
-            "includeBody": true
+            "symbols": ["Session::dispatch", "helper"]
         }),
         &ws.dir,
         cfg,
     ));
     assert!(!out.is_error, "unexpected error: {}", out.text);
-    assert!(
-        out.text.contains("pub fn dispatch(&self) -> usize { 42 }"),
-        "{}",
-        out.text
-    );
-    assert!(
-        out.text
-            .contains("pub fn helper() -> &'static str { \"ok\" }"),
-        "{}",
-        out.text
-    );
+    assert!(out.text.contains("dispatch"), "{}", out.text);
+    assert!(out.text.contains("[fn] helper"), "{}", out.text);
     assert!(
         !out.text.contains("dispatch_all"),
         "exact symbols[] must not pull substring sibling dispatch_all: {}",
@@ -864,28 +764,6 @@ fn quick_outline_symbols_array_fetches_exact_multi_symbol_bodies_and_rejects_fil
         !out.text.contains("helper_extra"),
         "exact symbols[] must not pull substring sibling helper_extra: {}",
         out.text
-    );
-
-    // Multi-file symbols[] + includeBody folds 0-match files into a single compact footer line.
-    ws.write("other.rs", "pub fn unrelated() -> i32 { 1 }\n");
-    let multi = block_on(run_quick_outline(
-        json!({
-            "paths": ["service.rs", "other.rs"],
-            "symbols": ["helper"],
-            "includeBody": true
-        }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!multi.is_error, "{}", multi.text);
-    assert!(multi.text.contains("pub fn helper()"), "{}", multi.text);
-    assert!(
-        multi
-            .text
-            .contains("(1 other file(s) had 0 matching symbols: other.rs)")
-            && !multi.text.contains("## Outline: other.rs"),
-        "expected compact 0-match footer: {}",
-        multi.text
     );
 
     let mix_err = block_on(run_quick_outline(

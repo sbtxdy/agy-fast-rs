@@ -147,10 +147,9 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
       "pack.rs",
       `pub fn huge_fn() {\n${bigLines}\n}${gap}pub fn small_tail() -> i32 { 7 }\n`,
     );
-    const outBody = await client.callTool("quick_outline", {
+    const outBody = await client.callTool("read_slices", {
       cwd: outDir,
-      paths: ["pack.rs"],
-      includeBody: true,
+      slices: [{ path: "pack.rs", symbol: "small_tail" }],
       maxChars: 1200,
     });
     assert.equal(outBody.isError, false, outBody.text);

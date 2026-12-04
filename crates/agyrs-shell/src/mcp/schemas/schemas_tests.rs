@@ -28,9 +28,9 @@ fn assert_closed_inline_objects(val: &Value, path: &str) {
 }
 
 #[test]
-fn tool_definitions_cover_exactly_11_closed_inline_tools_with_three_eager() {
+fn tool_definitions_cover_exactly_7_closed_inline_tools_with_three_eager() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 11);
+    assert_eq!(defs.len(), 7);
 
     let names: Vec<&str> = defs.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
@@ -54,25 +54,39 @@ fn tool_definitions_cover_exactly_11_closed_inline_tools_with_three_eager() {
 }
 
 #[test]
-fn exec_batch_item_options_compresses_descriptions_while_preserving_schema_shape() {
+fn removed_tool_arguments_are_absent_and_rejected() {
     let defs = tool_definitions();
-    let batch = defs.iter().find(|t| t["name"] == "exec_batch").unwrap();
-    let top_opts = &batch["inputSchema"]["properties"]["options"];
-    let item_opts =
-        &batch["inputSchema"]["properties"]["commands"]["items"]["properties"]["options"];
-
-    let top_props = top_opts["properties"].as_object().unwrap();
-    let item_props = item_opts["properties"].as_object().unwrap();
-    assert_eq!(
-        top_props.keys().collect::<Vec<_>>(),
-        item_props.keys().collect::<Vec<_>>()
-    );
-    let top_len = serde_json::to_string(top_opts).unwrap().len();
-    let item_len = serde_json::to_string(item_opts).unwrap().len();
+    for tool in &defs {
+        let name = tool["name"].as_str().unwrap();
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        let mut base = minimal_tool_bases(name, &tool["inputSchema"]).remove(0);
+        assert!(!props.contains_key("compact"), "{name}");
+        base.insert("compact".into(), json!(true));
+        assert!(parse_tool_canonical(name, Value::Object(base)).is_err());
+    }
+    for key in [
+        "options",
+        "stream",
+        "include_command",
+        "offset_bytes",
+        "stderr_offset_bytes",
+        "search_resume",
+    ] {
+        assert!(
+            parse_job_wait_args(json!({"job_id":"x", key: null})).is_err(),
+            "{key}"
+        );
+    }
+    for key in ["cursor", "page_size", "audit_id"] {
+        assert!(parse_job_list_args(json!({key:null})).is_err(), "{key}");
+    }
     assert!(
-        item_len < top_len,
-        "item options schema ({item_len}B) should be smaller than top-level ({top_len}B)"
+        parse_exec_batch_args(json!({"commands":[{"command":"echo hi", "options":{}}]})).is_err()
     );
+    for key in ["stdout_encoding", "stderr_encoding"] {
+        assert!(parse_exec_args(json!({"command":"echo hi","options":{key:"auto"}})).is_err());
+        assert!(parse_job_start_args(json!({"command":"echo hi","options":{key:"auto"}})).is_err());
+    }
 }
 
 #[test]
@@ -106,20 +120,7 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
         parse_job_wait_args(json!({ "job_id": "a", "ready": { "text": "OK", "wait_ms": 5 } }))
             .is_err()
     );
-    assert!(parse_job_kill_args(json!({ "job_ids": ["j1", "j1"] }), |_| true).is_err());
-    assert!(parse_doctor_args(json!({ "which_shell": "pwsh" })).is_err());
-    assert!(
-        parse_doctor_args(json!({ "which": "   " }))
-            .unwrap_err()
-            .contains("doctor.which")
-    );
-    assert!(parse_port_listeners_args(json!({ "port": 0 })).is_err());
-    assert!(
-        parse_file_locks_args(json!({ "path": "relative.txt" }))
-            .unwrap_err()
-            .contains("file_locks.path")
-    );
-
+    assert!(parse_job_kill_args(json!({ "job_ids": ["j1", "j1"] }), true).is_err());
     // Removed fields `compact_mode` and `request_id` are strictly rejected by deny_unknown_fields.
     assert!(
         parse_exec_args(
@@ -141,13 +142,13 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
 
 #[test]
 fn tool_definitions_for_applies_subset_and_eager_override() {
-    let f1 = ToolFilter::parse(Some("exec,log_read,file_locks"), Some("none")).unwrap();
+    let f1 = ToolFilter::parse(Some("exec,log_read,job_list"), Some("none")).unwrap();
     let d1 = tool_definitions_for(&f1);
     let names: Vec<&str> = d1.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["exec", "log_read", "file_locks"]);
+    assert_eq!(names, vec!["exec", "log_read", "job_list"]);
     assert!(d1.iter().all(|t| t.get("_meta").is_none()));
 
-    let f2 = ToolFilter::parse(Some("exec,doctor"), Some("doctor")).unwrap();
+    let f2 = ToolFilter::parse(Some("exec,job_wait"), Some("job_wait")).unwrap();
     let d2 = tool_definitions_for(&f2);
     assert_eq!(d2.len(), 2);
     assert!(d2[0].get("_meta").is_none());
@@ -156,57 +157,19 @@ fn tool_definitions_for_applies_subset_and_eager_override() {
 
 fn parse_tool_canonical(name: &str, args: Value) -> Result<Value, String> {
     match name {
-        "exec" => {
-            let (req, compact) = parse_exec_args(args)?;
-            Ok(json!({ "req": req, "compact": compact }))
-        }
-        "exec_batch" => {
-            let (req, compact) = parse_exec_batch_args(args)?;
-            Ok(json!({ "req": req, "compact": compact }))
-        }
-        "job_start" => {
-            let (req, compact) = parse_job_start_args(args)?;
-            Ok(json!({ "req": req, "compact": compact }))
-        }
-        "log_read" => {
-            let (req, compact) = parse_log_read_args(args)?;
-            Ok(json!({ "req": req, "compact": compact }))
-        }
-        "job_wait" => {
-            let (req, compact) = parse_job_wait_args(args)?;
-            Ok(json!({ "req": req, "compact": compact }))
-        }
-        "job_list" => {
-            let (req, compact) = parse_job_list_args(args)?;
-            Ok(json!({ "req": req, "compact": compact }))
-        }
+        "exec" => Ok(json!(parse_exec_args(args)?)),
+        "exec_batch" => Ok(json!(parse_exec_batch_args(args)?)),
+        "job_start" => Ok(json!(parse_job_start_args(args)?)),
+        "log_read" => Ok(json!(parse_log_read_args(args)?)),
+        "job_wait" => Ok(json!(parse_job_wait_args(args)?)),
+        "job_list" => Ok(json!(parse_job_list_args(args)?)),
         "job_kill" => {
-            let (parsed, compact) = parse_job_kill_args(args, |_| false)?;
+            let parsed = parse_job_kill_args(args, false)?;
             let target = match parsed {
                 ParsedJobKill::Single(s) => json!({ "single": s }),
                 ParsedJobKill::Batch(b) => json!({ "batch": b }),
             };
-            Ok(json!({ "target": target, "compact": compact }))
-        }
-        "doctor" => {
-            let (query, compact) = parse_doctor_args(args)?;
-            Ok(json!({ "query": format!("{query:?}"), "compact": compact }))
-        }
-        "wsl_doctor" => {
-            let (cwd, compact) = parse_wsl_doctor_args(args)?;
-            Ok(json!({ "cwd": cwd, "compact": compact }))
-        }
-        "port_listeners" => {
-            let (port, check_excluded, compact) = parse_port_listeners_args(args)?;
-            Ok(json!({
-                "port": port,
-                "check_excluded": check_excluded,
-                "compact": compact,
-            }))
-        }
-        "file_locks" => {
-            let (path, compact) = parse_file_locks_args(args)?;
-            Ok(json!({ "path": path.to_string_lossy(), "compact": compact }))
+            Ok(target)
         }
         other => Err(format!("unexpected tool name in test: {other}")),
     }
@@ -329,7 +292,7 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
     use crate::session::OneShotExecInput;
 
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 11);
+    assert_eq!(defs.len(), 7);
 
     for tool in &defs {
         let name = tool["name"].as_str().unwrap();

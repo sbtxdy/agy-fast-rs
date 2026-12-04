@@ -3,10 +3,7 @@
 use super::{TempWorkspace, block_on};
 use crate::dir_scan::{OutlineTarget, expand_outline_paths_with_caps};
 use crate::tool::run_quick_outline_with_dir_cap;
-use crate::{
-    OutlineRenderMode, OutlineRuntimeConfig, QuickOutlineRequest, TreeSitterAstAnalyzer,
-    run_quick_outline,
-};
+use crate::{OutlineRuntimeConfig, QuickOutlineRequest, TreeSitterAstAnalyzer, run_quick_outline};
 use agyrs_core::encoding::RequestedEncoding;
 use serde_json::json;
 
@@ -156,10 +153,8 @@ fn directory_scan_enforces_file_cap_with_incomplete_banner() {
             filter: None,
             symbols: None,
             kinds: None,
-            start_line: None,
-            end_line: None,
             exported_only: None,
-            mode: OutlineRenderMode::Auto,
+            mode: None,
             precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: None,
@@ -436,7 +431,7 @@ fn kinds_filter_normalizes_aliases_and_composes_with_filter_and_modes() {
     assert!(data_types.text.contains("ApiOpts"), "{}", data_types.text);
     assert!(!data_types.text.contains("init_app"), "{}", data_types.text);
 
-    // 3. Nested member kind ("method") preserves enclosing class in standard mode and extracts only method body in includeBody mode.
+    // 3. Nested member kind ("method") preserves enclosing class in standard mode.
     let methods_std = block_on(run_quick_outline(
         json!({ "paths": ["ts_mod.ts"], "kinds": "method", "filter": "connect" }),
         &ws.dir,
@@ -454,23 +449,6 @@ fn kinds_filter_normalizes_aliases_and_composes_with_filter_and_modes() {
         methods_std.text
     );
     assert!(!methods_std.text.contains("close"), "{}", methods_std.text);
-
-    let methods_body = block_on(run_quick_outline(
-        json!({ "paths": ["ts_mod.ts"], "kinds": "method", "filter": "connect", "includeBody": true }),
-        &ws.dir,
-        cfg,
-    ));
-    assert!(!methods_body.is_error, "{}", methods_body.text);
-    assert!(
-        methods_body.text.contains("connect() { return true; }"),
-        "{}",
-        methods_body.text
-    );
-    assert!(
-        !methods_body.text.contains("close()"),
-        "{}",
-        methods_body.text
-    );
 
     // 4. Nested member kind in view=names renders Parent.member cleanly.
     let methods_names = block_on(run_quick_outline(
@@ -516,10 +494,8 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
             filter: None,
             symbols: None,
             kinds: None,
-            start_line: None,
-            end_line: None,
             exported_only: None,
-            mode: OutlineRenderMode::Auto,
+            mode: None,
             precedence_note: None,
             encoding: RequestedEncoding::Auto,
             max_chars: None,

@@ -293,8 +293,8 @@ pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
     //    access denied, path too long, and GB18030 auto-decoding fallback.
     rules::match_windows_crash_hint(ctx, &detail)
         .or_else(|| rules::match_runtime_hint(ctx, &detail, &programs))
-        .or_else(|| rules::match_permission_lock_path_hint(ctx, &detail))
-        .or_else(|| rules::match_port_conflict_hint(&detail, ctx.exits))
+        .or_else(|| rules::match_permission_lock_path_hint(&detail))
+        .or_else(|| rules::match_port_conflict_hint(&detail))
         .or_else(|| rules::match_encoding_hint(ctx, &detail))
 }
 

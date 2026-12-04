@@ -8,7 +8,7 @@ use super::{
 };
 use crate::protocol::{CodeTools, IpcDispatchRejection, McpServer, ToolCallOverrides};
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
-use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -277,8 +277,78 @@ struct AcceptLoopContext {
     shutdown_rx: oneshot::Receiver<()>,
 }
 
+fn unsafe_workspace_reason(dir: &Path, plugin_root: Option<&Path>) -> Option<String> {
+    if let Some(reason) = detect_unsafe_fallback_cwd(dir, plugin_root) {
+        return Some(reason);
+    }
+    let canon_dir = canonicalize_best_effort(dir);
+    let canon_temp = canonicalize_best_effort(&std::env::temp_dir());
+    if canon_dir == canon_temp {
+        return Some(format!(
+            "the directory ({}) is the system temp root",
+            canon_dir.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(sys_root) = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .filter(|v| !v.is_empty())
+        {
+            let canon_sys = canonicalize_best_effort(Path::new(&sys_root));
+            if rel_posix_under(&canon_sys, &canon_dir).is_some() {
+                return Some(format!(
+                    "the directory ({}) is inside the OS system directory ({})",
+                    canon_dir.display(),
+                    canon_sys.display()
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for sys in ["/etc", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin"] {
+            let sys_path = Path::new(sys);
+            if rel_posix_under(sys_path, &canon_dir).is_some() {
+                return Some(format!(
+                    "the directory ({}) is inside a system directory ({sys})",
+                    canon_dir.display()
+                ));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        let canon_home = canonicalize_best_effort(&home);
+        for sensitive in [".ssh", ".gnupg", ".aws", ".kube"] {
+            let sens_dir = canon_home.join(sensitive);
+            if rel_posix_under(&sens_dir, &canon_dir).is_some() {
+                return Some(format!(
+                    "the directory ({}) is inside a sensitive credential directory ({})",
+                    canon_dir.display(),
+                    sens_dir.display()
+                ));
+            }
+        }
+    }
+    if let Some(pr) = plugin_root {
+        let canon_pr = canonicalize_best_effort(pr);
+        if rel_posix_under(&canon_pr, &canon_dir).is_some() {
+            return Some(format!(
+                "the directory ({}) is inside the plugin directory ({})",
+                canon_dir.display(),
+                canon_pr.display()
+            ));
+        }
+    }
+    None
+}
+
 fn is_safe_initial_root(dir: &Path, plugin_root: Option<&Path>) -> bool {
-    dir.is_dir() && crate::resources::unsafe_workspace_reason(dir, plugin_root).is_none()
+    dir.is_dir() && unsafe_workspace_reason(dir, plugin_root).is_none()
 }
 
 fn format_safe_roots(roots: &[PathBuf], plugin_root: Option<&Path>) -> Vec<String> {

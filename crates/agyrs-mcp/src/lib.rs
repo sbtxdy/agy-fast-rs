@@ -6,7 +6,6 @@ mod contract_tests;
 pub mod edit_services;
 pub mod ipc;
 pub mod protocol;
-pub mod resources;
 pub mod tools;
 
 use crate::cli::{
@@ -406,7 +405,6 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
         let server = Arc::new(
             McpServer::new(registered)
                 .with_workspace_root_sync(true)
-                .with_plugin_root(plugin_root.clone())
                 .with_default_root(workspace_dir),
         );
         let ipc_handle = if enable_ipc {
@@ -471,10 +469,7 @@ mod contract_snapshot_tests {
         let init = &lines[0]["result"];
         assert_eq!(init["serverInfo"]["name"], "agyrs");
         assert_eq!(init["protocolVersion"], "2025-03-26");
-        assert_eq!(
-            init["capabilities"]["resources"],
-            json!({ "subscribe": false, "listChanged": false })
-        );
+        assert_eq!(init["capabilities"], json!({"tools": {}}));
 
         let tools = lines[1]["result"]["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools
@@ -523,58 +518,5 @@ mod contract_snapshot_tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["error"]["code"], -32700);
         assert_eq!(msgs[1]["id"], 99);
-    }
-
-    #[tokio::test]
-    async fn public_contract_snapshot_resources_wire_protocol() {
-        let wire = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://agyrs-cli/SKILL.md"}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":""}}"#,
-            "\n",
-        );
-        let out = run_wire_exchange(wire.as_bytes()).await;
-        let text = String::from_utf8(out).expect("utf8 output");
-        let lines: Vec<Value> = text
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("valid json line"))
-            .collect();
-        assert_eq!(lines.len(), 6);
-
-        let by_id = |id: i64| -> &Value {
-            lines
-                .iter()
-                .find(|v| v["id"] == json!(id))
-                .unwrap_or_else(|| panic!("missing response for id {id}"))
-        };
-
-        assert_eq!(
-            by_id(1)["result"]["capabilities"]["resources"],
-            json!({ "subscribe": false, "listChanged": false })
-        );
-        let listed = by_id(2)["result"]["resources"]
-            .as_array()
-            .expect("resources array");
-        assert_eq!(listed.len(), 4);
-        assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
-        assert_eq!(
-            by_id(4)["result"]["contents"][0]["uri"],
-            "skill://agyrs-cli/SKILL.md"
-        );
-        assert!(
-            by_id(4)["result"]["contents"][0]["text"]
-                .as_str()
-                .is_some_and(|s| s.contains("agyrs"))
-        );
-        assert_eq!(by_id(5)["error"]["code"], -32002);
-        assert_eq!(by_id(6)["error"]["code"], -32602);
     }
 }

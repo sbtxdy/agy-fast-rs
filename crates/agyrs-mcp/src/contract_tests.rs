@@ -320,11 +320,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("kinds", "--kinds"),
             ("filter", "--filter"),
             ("symbols", "--symbol"),
-            ("startLine", "--start-line"),
-            ("endLine", "--end-line"),
             ("exportedOnly", "--exported"),
             ("signatures", "--signatures"),
-            ("includeBody", "--include-body"),
             ("encoding", "--encoding"),
             ("maxChars", "--max-chars"),
         ],
@@ -665,8 +662,6 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
         "compact type fields",
         "view",
         "kinds",
-        "startLine",
-        "endLine",
     ] {
         assert!(
             outline_desc.contains(token),
@@ -680,8 +675,6 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
         "compact type fields",
         "--view",
         "--kinds",
-        "--start-line",
-        "--end-line",
     ] {
         assert!(
             outline_help.contains(token),

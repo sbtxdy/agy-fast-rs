@@ -3,7 +3,7 @@
 use serde::Serialize;
 use std::borrow::Cow;
 
-pub const TOOL_NAMES: [&str; 11] = [
+pub const TOOL_NAMES: [&str; 7] = [
     "exec",
     "exec_batch",
     "job_start",
@@ -11,47 +11,24 @@ pub const TOOL_NAMES: [&str; 11] = [
     "job_wait",
     "job_list",
     "job_kill",
-    "doctor",
-    "wsl_doctor",
-    "port_listeners",
-    "file_locks",
 ];
 
 pub const EAGER_TOOLS: [&str; 3] = ["exec", "exec_batch", "log_read"];
 
-pub const READ_ONLY_TOOLS: [&str; 7] = [
-    "log_read",
-    "job_wait",
-    "job_list",
-    "doctor",
-    "wsl_doctor",
-    "port_listeners",
-    "file_locks",
-];
+pub const READ_ONLY_TOOLS: [&str; 3] = ["log_read", "job_wait", "job_list"];
 
 pub const INSTRUCTIONS: &str = concat!(
-    "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) and diagnostics MCP server. Runs with full user permissions outside any sandbox.\n",
+    "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.\n",
     "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.\n",
     "Chain dependent commands in exec, use exec_batch for 2-8 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
-    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; use doctor, wsl_doctor, port_listeners and file_locks for diagnostics."
+    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics."
 );
 
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-shell/SKILL.md");
 
-const DIAG_TOOL_CLI_PAIRS: [(&str, &str); 4] = [
-    ("doctor", "doctor"),
-    ("wsl_doctor", "wsl-doctor"),
-    ("port_listeners", "port-listeners"),
-    ("file_locks", "file-locks"),
-];
-
 /// Which MCP tools are reachable by the current caller so failure hints never point at hidden tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReachableExits {
-    pub doctor: bool,
-    pub wsl_doctor: bool,
-    pub port_listeners: bool,
-    pub file_locks: bool,
     pub job_start: bool,
     pub job_wait: bool,
     pub job_kill: bool,
@@ -61,10 +38,6 @@ pub struct ReachableExits {
 impl ReachableExits {
     pub const fn all_mcp() -> Self {
         Self {
-            doctor: true,
-            wsl_doctor: true,
-            port_listeners: true,
-            file_locks: true,
             job_start: true,
             job_wait: true,
             job_kill: true,
@@ -74,10 +47,6 @@ impl ReachableExits {
 
     pub const fn cli_only() -> Self {
         Self {
-            doctor: false,
-            wsl_doctor: false,
-            port_listeners: false,
-            file_locks: false,
             job_start: false,
             job_wait: false,
             job_kill: false,
@@ -95,10 +64,6 @@ impl ReachableExits {
 
     pub fn from_tool_filter(filter: &ToolFilter) -> Self {
         Self {
-            doctor: filter.is_enabled("doctor"),
-            wsl_doctor: filter.is_enabled("wsl_doctor"),
-            port_listeners: filter.is_enabled("port_listeners"),
-            file_locks: filter.is_enabled("file_locks"),
             job_start: filter.is_enabled("job_start"),
             job_wait: filter.is_enabled("job_wait"),
             job_kill: filter.is_enabled("job_kill"),
@@ -118,17 +83,6 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     if filter.enabled_tools() == TOOL_NAMES {
         return Cow::Borrowed(INSTRUCTIONS);
     }
-    let enabled_diag: Vec<&str> = DIAG_TOOL_CLI_PAIRS
-        .iter()
-        .filter(|(mcp_name, _)| filter.is_enabled(mcp_name))
-        .map(|(mcp_name, _)| *mcp_name)
-        .collect();
-    let cli_diag: Vec<&str> = DIAG_TOOL_CLI_PAIRS
-        .iter()
-        .filter(|(mcp_name, _)| !filter.is_enabled(mcp_name))
-        .map(|(_, cli_name)| *cli_name)
-        .collect();
-
     let mut workflow_clauses: Vec<String> = Vec::new();
     if filter.is_enabled("exec") {
         workflow_clauses.push("Chain dependent commands in exec".to_string());
@@ -147,21 +101,6 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
         workflow_clauses.push("log_read for snapshots or paging".to_string());
     }
 
-    let diag_clause = if cli_diag.is_empty() {
-        "use doctor, wsl_doctor, port_listeners and file_locks for diagnostics.".to_string()
-    } else if enabled_diag.is_empty() {
-        format!(
-            "run CLI `agyrs {} --json` for diagnostics.",
-            cli_diag.join("|")
-        )
-    } else {
-        format!(
-            "use {} for MCP diagnostics and CLI `agyrs {} --json` for the rest.",
-            enabled_diag.join(", "),
-            cli_diag.join("|")
-        )
-    };
-
     let follow_clause = if filter.is_enabled("log_read") {
         "Follow hint and read_hint;"
     } else {
@@ -169,7 +108,7 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     };
 
     let mut lines = vec![
-        "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) and diagnostics MCP server. Runs with full user permissions outside any sandbox.".to_string(),
+        "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
         "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.".to_string(),
     ];
     if !workflow_clauses.is_empty() {
@@ -189,7 +128,7 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
         lines.push(line);
     }
     lines.push(format!(
-        "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} {diag_clause}"
+        "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics."
     ));
     Cow::Owned(lines.join("\n"))
 }
@@ -217,7 +156,7 @@ fn canonical_tool_name(raw: &str) -> Option<&'static str> {
 impl ToolFilter {
     /// Parse optional `--tools` and `--eager-tools` comma-separated tool lists.
     ///
-    /// - `tools = None` enables all 11 tools in canonical order.
+    /// - `tools = None` enables all seven tools in canonical order.
     /// - `eager_tools = None` marks enabled tools in [`EAGER_TOOLS`] as eager.
     /// - `eager_tools = Some("none")` marks all enabled tools as lazy (on-demand).
     pub fn parse(tools: Option<&str>, eager_tools: Option<&str>) -> Result<Self, String> {
@@ -439,7 +378,7 @@ mod tests {
         assert!(default.is_eager("exec_batch"));
         assert!(default.is_eager("log_read"));
         assert!(!default.is_eager("job_start"));
-        assert_eq!(TOOL_NAMES.len(), 11);
+        assert_eq!(TOOL_NAMES.len(), 7);
     }
 
     #[test]
@@ -449,25 +388,17 @@ mod tests {
         assert_eq!(default.enabled_tools(), TOOL_NAMES);
         assert_eq!(default.eager_tools(), EAGER_TOOLS);
 
-        let diag_only = ToolFilter::parse(
-            Some("file_locks, port_listeners, doctor, doctor"),
-            Some("NONE"),
-        )
-        .unwrap();
-        assert_eq!(
-            diag_only.enabled_tools(),
-            &["doctor", "port_listeners", "file_locks"]
-        );
-        assert!(diag_only.eager_tools().is_empty());
-        assert!(diag_only.is_enabled("file_locks"));
-        assert!(!diag_only.is_enabled("exec"));
+        for diagnostic in ["doctor", "wsl_doctor", "port_listeners", "file_locks"] {
+            assert!(ToolFilter::parse(Some(diagnostic), None).is_err());
+        }
 
-        let subset_default_eager = ToolFilter::parse(Some("exec,doctor"), None).unwrap();
-        assert_eq!(subset_default_eager.enabled_tools(), &["exec", "doctor"]);
+        let subset_default_eager = ToolFilter::parse(Some("exec,job_wait"), None).unwrap();
+        assert_eq!(subset_default_eager.enabled_tools(), &["exec", "job_wait"]);
         assert_eq!(subset_default_eager.eager_tools(), &["exec"]);
 
-        let custom_eager = ToolFilter::parse(Some("exec,doctor"), Some("doctor,doctor")).unwrap();
-        assert_eq!(custom_eager.eager_tools(), &["doctor"]);
+        let custom_eager =
+            ToolFilter::parse(Some("exec,job_wait"), Some("job_wait,job_wait")).unwrap();
+        assert_eq!(custom_eager.eager_tools(), &["job_wait"]);
 
         // Invalid inputs: empty, whitespace, case mismatch, retired tool, empty segments, disabled eager
         assert!(ToolFilter::parse(Some(""), None).is_err());
@@ -488,8 +419,8 @@ mod tests {
         assert!(!ro_all.is_enabled("job_kill"));
 
         let ro_sub =
-            ToolFilter::parse_with_read_only(Some("exec,doctor,log_read"), None, true).unwrap();
-        assert_eq!(ro_sub.enabled_tools(), &["log_read", "doctor"]);
+            ToolFilter::parse_with_read_only(Some("exec,job_wait,log_read"), None, true).unwrap();
+        assert_eq!(ro_sub.enabled_tools(), &["log_read", "job_wait"]);
         assert_eq!(ro_sub.eager_tools(), &["log_read"]);
 
         assert!(ToolFilter::parse_with_read_only(Some("exec,job_kill"), None, true).is_err());
@@ -512,22 +443,15 @@ mod tests {
         )
         .unwrap();
         let exits = ReachableExits::from_tool_filter(&plugin_default);
-        assert!(!exits.doctor);
-        assert!(!exits.wsl_doctor);
-        assert!(!exits.port_listeners);
-        assert!(!exits.file_locks);
         assert!(exits.job_start);
         assert!(exits.job_wait);
         let text = instructions_for(&plugin_default);
         assert!(text.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"));
         assert!(!text.contains("use doctor, wsl_doctor"));
 
-        // Partial diagnostic exposure mentions only enabled MCP tools + CLI for the rest,
-        // and omits disabled execution/job/log tools.
-        let partial = ToolFilter::parse(Some("exec,doctor"), Some("exec")).unwrap();
+        let partial = ToolFilter::parse(Some("exec"), Some("exec")).unwrap();
         let partial_text = instructions_for(&partial);
-        assert!(partial_text.contains("use doctor for MCP diagnostics"));
-        assert!(partial_text.contains("agyrs wsl-doctor|port-listeners|file-locks --json"));
+        assert!(partial_text.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"));
         assert!(!partial_text.contains("exec_batch"));
         assert!(!partial_text.contains("job_start"));
         assert!(!partial_text.contains("log_read"));
@@ -535,10 +459,10 @@ mod tests {
         // --read-only keeps MCP diagnostics but must not advertise hidden mutating tools.
         let ro = ToolFilter::parse_with_read_only(None, None, true).unwrap();
         let ro_exits = ReachableExits::from_tool_filter(&ro);
-        assert!(ro_exits.doctor && ro_exits.log_read && ro_exits.job_wait);
+        assert!(ro_exits.log_read && ro_exits.job_wait);
         assert!(!ro_exits.job_start && !ro_exits.job_kill);
         let ro_text = instructions_for(&ro);
-        assert!(ro_text.contains("use doctor, wsl_doctor, port_listeners and file_locks"));
+        assert!(ro_text.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"));
         assert!(ro_text.contains("job_wait/job_list"));
         assert!(!ro_text.contains("in exec"));
         assert!(!ro_text.contains("exec_batch"));

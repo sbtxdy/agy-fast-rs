@@ -125,9 +125,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     }
 
     if req.wait_for_output && (readiness || req.options.tail_lines.is_some()) {
-        return Err(
-            "wait_for_output needs forward byte cursors. Omit ready and tail_lines.".to_string(),
-        );
+        return Err("wait_for_output cannot be combined with ready or tail_lines.".to_string());
     }
     if req.log_id.is_some()
         && (req.job_id.is_some() || readiness || req.wait_ms.is_some() || req.wait_for_output)
@@ -405,12 +403,14 @@ async fn read_target_body(
 
     let mut eff_offset = req.offset_bytes;
     let mut eff_stderr_offset = req.stderr_offset_bytes;
-    if req.wait_for_output {
+    if req.wait_for_output
+        && let Some((stdout, stderr)) = target.channels()
+    {
         if req.stream != Some(StreamSelection::Stderr) {
-            eff_offset.get_or_insert(0);
+            eff_offset.get_or_insert_with(|| stdout.readable_bytes());
         }
         if req.stream != Some(StreamSelection::Stdout) && !target.merge_stderr() {
-            eff_stderr_offset.get_or_insert(0);
+            eff_stderr_offset.get_or_insert_with(|| stderr.readable_bytes());
         }
     }
 
@@ -550,7 +550,6 @@ fn attach_job_read_hint(
                 (clipped.stdout, clipped.stderr),
                 page_bytes,
                 strip_ansi,
-                req.compact,
             )
             .with_filter(
                 req.options.filter_regex.as_deref(),

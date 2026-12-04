@@ -3,7 +3,6 @@
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::{StreamEncoding, complete_utf16_end, decode_bytes};
 use crate::shared::limits::COMPACT_SCREEN_BYTES;
-use crate::shared::settings::is_compact_default_enabled;
 use serde_json::{Map, Value, json};
 
 /// Maximum payload bytes reserved for stream text within one compact screen.
@@ -43,8 +42,6 @@ pub struct ReadHintArgs {
     pub page_bytes: Option<usize>,
     /// Caller's `strip_ansi` setting; `false` emits `"strip_ansi": false`.
     pub strip_ansi: bool,
-    /// Explicit caller `compact` preference (`Some(true)` / `Some(false)` preserved verbatim).
-    pub compact: Option<bool>,
     /// Optional `filter_regex` pattern preserved when paging/fitting filtered reads.
     pub filter_regex: Option<String>,
     /// Optional `case_insensitive` flag preserved alongside `filter_regex`.
@@ -64,7 +61,6 @@ impl ReadHintArgs {
         clipped: (Option<u64>, Option<u64>),
         page_bytes: Option<usize>,
         strip_ansi: bool,
-        compact: Option<bool>,
     ) -> Self {
         Self {
             handle,
@@ -76,7 +72,6 @@ impl ReadHintArgs {
             stderr_clipped_line_start: include_stderr.then_some(clipped.1).flatten(),
             page_bytes,
             strip_ansi,
-            compact,
             filter_regex: None,
             case_insensitive: None,
             context_lines: None,
@@ -200,12 +195,8 @@ pub fn screen_page_bytes_for_channels(
 }
 
 /// Build an executable `log_read {...}` hint string prioritizing `clipped_line_start`
-/// and preserving explicit `compact` and `strip_ansi: false` caller settings.
+/// and preserving `strip_ansi: false` caller settings.
 pub fn build_read_hint(args: &ReadHintArgs) -> String {
-    build_read_hint_with_compact_default(args, is_compact_default_enabled())
-}
-
-pub fn build_read_hint_with_compact_default(args: &ReadHintArgs, compact_default: bool) -> String {
     let mut root = Map::new();
     match &args.handle {
         ReadHintHandle::JobId(id) => {
@@ -237,15 +228,6 @@ pub fn build_read_hint_with_compact_default(args: &ReadHintArgs, compact_default
             .or(args.stderr_offset)
             .unwrap_or(0);
         root.insert("stderr_offset_bytes".to_string(), json!(offset));
-    }
-
-    let compact_override = match args.compact {
-        Some(explicit) => Some(explicit),
-        None if args.page_bytes.is_some() && !compact_default => Some(true),
-        None => None,
-    };
-    if let Some(c) = compact_override {
-        root.insert("compact".to_string(), json!(c));
     }
 
     let mut options = Map::new();
@@ -392,77 +374,65 @@ mod tests {
 
     #[test]
     fn builds_read_hint_prioritizing_clipped_line_start_and_preserving_flags() {
-        let hint = build_read_hint_with_compact_default(
-            &ReadHintArgs {
-                handle: ReadHintHandle::LogId("log-42".to_string()),
-                include_stdout: true,
-                include_stderr: false,
-                stdout_offset: Some(0),
-                stderr_offset: None,
-                stdout_clipped_line_start: Some(12_345),
-                stderr_clipped_line_start: None,
-                page_bytes: Some(1536),
-                strip_ansi: false,
-                compact: Some(true),
-                filter_regex: None,
-                case_insensitive: None,
-                context_lines: None,
-                max_matches: None,
-            },
-            true,
-        );
+        let hint = build_read_hint(&ReadHintArgs {
+            handle: ReadHintHandle::LogId("log-42".to_string()),
+            include_stdout: true,
+            include_stderr: false,
+            stdout_offset: Some(0),
+            stderr_offset: None,
+            stdout_clipped_line_start: Some(12_345),
+            stderr_clipped_line_start: None,
+            page_bytes: Some(1536),
+            strip_ansi: false,
+            filter_regex: None,
+            case_insensitive: None,
+            context_lines: None,
+            max_matches: None,
+        });
         assert_eq!(
             hint,
-            r#"log_read {"log_id":"log-42","stream":"stdout","offset_bytes":12345,"compact":true,"options":{"tail_bytes":1536,"strip_ansi":false}}"#
+            r#"log_read {"log_id":"log-42","stream":"stdout","offset_bytes":12345,"options":{"tail_bytes":1536,"strip_ansi":false}}"#
         );
 
-        let both = build_read_hint_with_compact_default(
-            &ReadHintArgs {
-                handle: ReadHintHandle::JobId("job-7".to_string()),
-                include_stdout: true,
-                include_stderr: true,
-                stdout_offset: Some(4096),
-                stderr_offset: Some(0),
-                stdout_clipped_line_start: None,
-                stderr_clipped_line_start: Some(800),
-                page_bytes: None,
-                strip_ansi: true,
-                compact: None,
-                filter_regex: None,
-                case_insensitive: None,
-                context_lines: None,
-                max_matches: None,
-            },
-            false,
-        );
+        let both = build_read_hint(&ReadHintArgs {
+            handle: ReadHintHandle::JobId("job-7".to_string()),
+            include_stdout: true,
+            include_stderr: true,
+            stdout_offset: Some(4096),
+            stderr_offset: Some(0),
+            stdout_clipped_line_start: None,
+            stderr_clipped_line_start: Some(800),
+            page_bytes: None,
+            strip_ansi: true,
+            filter_regex: None,
+            case_insensitive: None,
+            context_lines: None,
+            max_matches: None,
+        });
         assert_eq!(
             both,
             r#"log_read {"job_id":"job-7","stream":"both","offset_bytes":4096,"stderr_offset_bytes":800,"options":{"tail_bytes":4096}}"#
         );
 
-        // Running handoff without explicit stream offsets omits stream/offset keys and sets compact: true when page_bytes is specified and compact_default is false.
-        let handoff = build_read_hint_with_compact_default(
-            &ReadHintArgs {
-                handle: ReadHintHandle::JobId("job-9".to_string()),
-                include_stdout: false,
-                include_stderr: false,
-                stdout_offset: None,
-                stderr_offset: None,
-                stdout_clipped_line_start: None,
-                stderr_clipped_line_start: None,
-                page_bytes: Some(512),
-                strip_ansi: true,
-                compact: None,
-                filter_regex: None,
-                case_insensitive: None,
-                context_lines: None,
-                max_matches: None,
-            },
-            false,
-        );
+        // Running handoff without explicit stream offsets omits stream/offset keys.
+        let handoff = build_read_hint(&ReadHintArgs {
+            handle: ReadHintHandle::JobId("job-9".to_string()),
+            include_stdout: false,
+            include_stderr: false,
+            stdout_offset: None,
+            stderr_offset: None,
+            stdout_clipped_line_start: None,
+            stderr_clipped_line_start: None,
+            page_bytes: Some(512),
+            strip_ansi: true,
+            filter_regex: None,
+            case_insensitive: None,
+            context_lines: None,
+            max_matches: None,
+        });
         assert_eq!(
             handoff,
-            r#"log_read {"job_id":"job-9","compact":true,"options":{"tail_bytes":512}}"#
+            r#"log_read {"job_id":"job-9","options":{"tail_bytes":512}}"#
         );
     }
     #[test]
@@ -474,13 +444,12 @@ mod tests {
             (None, None),
             Some(1024),
             true,
-            Some(true),
         )
         .with_filter(Some("ERROR|FATAL"), Some(true), Some(2), Some(50));
-        let hint = build_read_hint_with_compact_default(&args, true);
+        let hint = build_read_hint(&args);
         assert_eq!(
             hint,
-            r#"log_read {"job_id":"job-11","stream":"stdout","offset_bytes":256,"compact":true,"options":{"tail_bytes":1024,"filter_regex":"ERROR|FATAL","case_insensitive":true,"context_lines":2,"max_matches":50}}"#
+            r#"log_read {"job_id":"job-11","stream":"stdout","offset_bytes":256,"options":{"tail_bytes":1024,"filter_regex":"ERROR|FATAL","case_insensitive":true,"context_lines":2,"max_matches":50}}"#
         );
     }
 
