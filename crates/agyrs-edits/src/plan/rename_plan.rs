@@ -162,6 +162,7 @@ fn inspect_rename_source(
             )]);
         }
         if is_symlink {
+            crate::plan::planner::check_whole_file_rev(item, None).map_err(|err| vec![err])?;
             let link_target = fs::read_link(&effective_src_path).map_err(|e| {
                 vec![format!(
                     "{}: {}",
@@ -187,6 +188,11 @@ fn inspect_rename_source(
                     conflicts,
                 )]
             })?;
+        if item.expected_rev.is_some() {
+            let text = crate::plan::planner::decode_optional_diff_text(&orig_buf, &item.rel_path);
+            crate::plan::planner::check_whole_file_rev(item, text.as_deref())
+                .map_err(|err| vec![err])?;
+        }
         return Ok(MoveSourceState {
             effective_src_path,
             original_bytes: Some(orig_buf.clone()),
@@ -311,6 +317,18 @@ fn plan_same_key_rename(
     }
 
     if item.hunks.is_empty() {
+        if item.expected_rev.is_some() {
+            match inspect_rename_source(item, src_path.clone(), conflicts) {
+                Ok(source) => {
+                    let mut plan =
+                        build_rename_plan(item, source, src_path, false, RenameDestInfo::default());
+                    plan.is_no_op = true;
+                    plans.push(plan);
+                }
+                Err(errs) => errors.extend(errs),
+            }
+            return;
+        }
         match fs::symlink_metadata(&src_path) {
             Ok(lst) if lst.is_dir() => {
                 errors.push(format!("{}: refusing to rename a directory", item.rel_path));

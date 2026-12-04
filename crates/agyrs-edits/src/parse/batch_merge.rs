@@ -266,6 +266,7 @@ fn collect_entries_and_check_collisions(
 }
 
 struct ValidatedEntry {
+    expected_rev: Option<String>,
     abs_path: PathBuf,
     write_target_path: PathBuf,
     path_key: String,
@@ -316,8 +317,26 @@ fn validate_single_entry(
         None
     };
 
+    let expected_rev = match entry.expected_rev {
+        Some(rev) if rev.len() == 12 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(rev.to_ascii_lowercase())
+        }
+        Some(_) => return Err(format!("{rel_path}: 'expectedRev' must be 12 hex digits")),
+        None => None,
+    };
     let has_create = entry.create.is_some();
-    let has_hunks = !entry.hunks.is_empty();
+    let hunks = if let Some(patch) = entry.patch {
+        if has_create || entry.delete || !entry.hunks.is_empty() {
+            return Err(format!(
+                "{rel_path}: 'patch' cannot be combined with 'hunks', 'create', or 'delete'"
+            ));
+        }
+        crate::parse::patch_parse::parse_patch(&patch)
+            .map_err(|err| format!("{rel_path}: {err}"))?
+    } else {
+        entry.hunks
+    };
+    let has_hunks = !hunks.is_empty();
     let has_delete = entry.delete;
     let has_rename = resolved_rename_abs.is_some();
 
@@ -351,6 +370,7 @@ fn validate_single_entry(
 
     if has_create {
         return Ok(ValidatedEntry {
+            expected_rev,
             abs_path,
             write_target_path,
             path_key,
@@ -384,6 +404,7 @@ fn validate_single_entry(
     }
 
     Ok(ValidatedEntry {
+        expected_rev,
         abs_path,
         write_target_path,
         path_key,
@@ -394,7 +415,7 @@ fn validate_single_entry(
         rename_to_abs,
         rename_target_path,
         rename_rel_path,
-        hunks: entry.hunks,
+        hunks,
     })
 }
 
@@ -456,6 +477,7 @@ pub(crate) fn merge_and_validate_entries(
             creates_by_path.insert(
                 entry.path_key,
                 MergedEditEntry {
+                    expected_rev: entry.expected_rev,
                     abs_path: entry.abs_path,
                     write_target_path: entry.write_target_path,
                     rel_path: entry.rel_path,
@@ -474,6 +496,20 @@ pub(crate) fn merge_and_validate_entries(
         let has_delete = entry.delete;
         let has_rename = entry.rename_target_path.is_some();
         if let Some(existing) = merged_by_path.get_mut(&entry.path_key) {
+            if let Some(rev) = entry.expected_rev {
+                if existing
+                    .expected_rev
+                    .as_ref()
+                    .is_some_and(|old| old != &rev)
+                {
+                    errors.push(format!(
+                        "{}: conflicting 'expectedRev' across duplicate entries",
+                        entry.rel_path
+                    ));
+                    continue;
+                }
+                existing.expected_rev = Some(rev);
+            }
             if has_delete || existing.delete {
                 errors.push(format!(
                     "{}: duplicate entries cannot mix 'delete' with other edits",
@@ -504,6 +540,7 @@ pub(crate) fn merge_and_validate_entries(
             merged_by_path.insert(
                 entry.path_key,
                 MergedEditEntry {
+                    expected_rev: entry.expected_rev,
                     abs_path: entry.abs_path,
                     write_target_path: entry.write_target_path,
                     rel_path: entry.rel_path,

@@ -5,6 +5,7 @@ mod diagnostics_and_regex;
 mod hardening;
 mod planning;
 mod regressions;
+mod revision_patch;
 mod transactions;
 mod validation;
 mod verify_and_syntax;

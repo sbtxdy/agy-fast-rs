@@ -1,0 +1,85 @@
+//! Exact matching for patches and for rebasing an edit onto a changed revision.
+
+use crate::plan::diagnostics::offset_to_line;
+use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome};
+use crate::types::MatchSpan;
+
+pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
+    let prefix = format!("{} hunk #{}", ctx.display_path, ctx.idx + 1);
+    if ctx.hunk.regex || ctx.hunk.end_target.is_some() {
+        return SingleHunkOutcome::Error(format!(
+            "{prefix}: changed revision requires a unique literal target covering the edited text"
+        ));
+    }
+    let content = ctx.normalized_content;
+    let target = ctx.norm_target;
+    let hint = ctx
+        .hunk
+        .patch_anchor
+        .as_ref()
+        .map(|anchor| anchor.old_start);
+    let (mut first, mut hits, mut nearby, mut near_hits) = (0, 0, 0, 0);
+    let mut pos = ctx.window_start;
+    while let Some(rel) = content[pos..ctx.window_end].find(target) {
+        let start = pos + rel;
+        let end = start + target.len();
+        if hint.is_none()
+            || ((start == 0 || content.as_bytes()[start - 1] == b'\n')
+                && (target.ends_with('\n') || end == content.len()))
+        {
+            hits += 1;
+            if hits == 1 {
+                first = start;
+            }
+            if hint.is_some_and(|line| offset_to_line(ctx.line_starts, start).abs_diff(line) <= 30)
+            {
+                nearby = start;
+                near_hits += 1;
+            }
+            if hits > 1 && (hint.is_none() || near_hits > 1) {
+                break;
+            }
+        }
+        // Probe overlapping occurrences too. Patch anchors always start on line boundaries.
+        let step = if hint.is_some() {
+            content[start..ctx.window_end]
+                .find('\n')
+                .map_or(ctx.window_end - start, |i| i + 1)
+        } else {
+            target.chars().next().map_or(1, char::len_utf8)
+        };
+        pos = start + step;
+    }
+
+    let start = match (hits, near_hits) {
+        (0, _) => {
+            return SingleHunkOutcome::Error(format!("{prefix}: exact target text not found"));
+        }
+        (1, _) => first,
+        (_, 1) => nearby,
+        _ => {
+            return SingleHunkOutcome::Error(format!(
+                "{prefix}: exact target is ambiguous; add surrounding context"
+            ));
+        }
+    };
+    let end = start + target.len();
+    if hint.is_some()
+        && !ctx.norm_replacement.is_empty()
+        && !ctx.norm_replacement.ends_with('\n')
+        && end != content.len()
+    {
+        return SingleHunkOutcome::Error(format!(
+            "{prefix}: patch new-side EOF marker does not match file end"
+        ));
+    }
+    SingleHunkOutcome::Matched {
+        spans: vec![MatchSpan {
+            start,
+            end,
+            replacement: ctx.norm_replacement.to_string(),
+            hunk_index: ctx.idx,
+        }],
+        notes: Vec::new(),
+    }
+}

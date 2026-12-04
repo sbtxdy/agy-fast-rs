@@ -25,8 +25,18 @@ impl InsertMode {
     }
 }
 
+/// Verified coordinates from a parsed unified diff. Context lines anchor the match
+/// but are excluded from the byte ranges written to disk.
+#[derive(Debug, Clone)]
+pub struct PatchAnchor {
+    pub(crate) old_start: usize,
+    pub(crate) changes: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EditHunk {
+    /// Original line hint for exact, whole-line unified diff matching.
+    pub patch_anchor: Option<PatchAnchor>,
     pub target: String,
     pub replacement: String,
     pub end_target: Option<String>,
@@ -69,6 +79,8 @@ impl FromStr for SyntaxCheckMode {
 #[derive(Debug, Clone, Default)]
 pub struct FileEditInput {
     pub path: String,
+    pub expected_rev: Option<String>,
+    pub patch: Option<String>,
     pub hunks: Vec<EditHunk>,
     pub create: Option<String>,
     pub overwrite: bool,
@@ -107,6 +119,7 @@ pub(crate) struct PreparedBatch {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MergedEditEntry {
+    pub(crate) expected_rev: Option<String>,
     pub(crate) abs_path: PathBuf,
     pub(crate) write_target_path: PathBuf,
     pub(crate) rel_path: String,

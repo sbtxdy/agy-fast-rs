@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 
 pub(crate) struct ParsedJsonEdit {
     pub(crate) path: Option<String>,
+    pub(crate) expected_rev: Option<String>,
+    pub(crate) patch: Option<String>,
     pub(crate) hunks: Vec<EditHunk>,
     pub(crate) create: Option<String>,
     pub(crate) overwrite: bool,
@@ -144,6 +146,7 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
         return Err(errors);
     }
     Ok(EditHunk {
+        patch_anchor: None,
         target,
         replacement,
         end_target,
@@ -272,8 +275,25 @@ pub(crate) fn parse_and_normalize_input_edits(
             }
         };
 
-        let has_other_op = create.is_some() || delete || rename_to.is_some() || has_flat_hunk;
+        let mut optional_string = |key: &str| match entry_obj.get(key) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                entry_errors.push(format!("'{key}' must be a string"));
+                None
+            }
+        };
+        let expected_rev = optional_string("expectedRev");
+        let patch = optional_string("patch");
+        let has_other_op =
+            patch.is_some() || create.is_some() || delete || rename_to.is_some() || has_flat_hunk;
         let has_non_null_hunks = entry_obj.get("hunks").is_some_and(|v| !v.is_null());
+        if patch.is_some() && (has_flat_hunk || has_non_null_hunks || create.is_some() || delete) {
+            entry_errors.push(
+                "'patch' is exclusive with flat hunk fields, 'hunks', 'create', and 'delete'"
+                    .to_string(),
+            );
+        }
         if has_flat_hunk {
             if has_non_null_hunks {
                 entry_errors.push(
@@ -366,6 +386,8 @@ pub(crate) fn parse_and_normalize_input_edits(
 
         parsed_edits.push(ParsedJsonEdit {
             path,
+            patch,
+            expected_rev,
             hunks: normalized_hunks,
             create,
             overwrite,

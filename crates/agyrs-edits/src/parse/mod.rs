@@ -3,4 +3,5 @@
 pub(crate) mod batch_merge;
 pub(crate) mod diagnostics;
 pub(crate) mod hunk_parse;
+pub(crate) mod patch_parse;
 pub(crate) mod validation;

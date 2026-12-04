@@ -10,4 +10,5 @@ pub(crate) mod regex_match;
 pub(crate) mod reindent;
 pub(crate) mod rename_plan;
 pub(crate) mod sig_impact;
+pub(crate) mod strict_match;
 pub(crate) mod syntax_check;

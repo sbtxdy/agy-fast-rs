@@ -46,7 +46,7 @@ pub use crate::services::{
 };
 pub use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,
-    MAX_EDITS_PER_CALL, SyntaxCheckMode, VerifySpec,
+    MAX_EDITS_PER_CALL, PatchAnchor, SyntaxCheckMode, VerifySpec,
 };
 pub use agyrs_verify::{StandaloneVerifyConfig, run_standalone_verify};
 
@@ -403,7 +403,7 @@ async fn run_transaction(
         engine.notify_paths_mutated(&mutated_paths);
     }
 
-    let summary_lines = format_plan_summary_lines(&active_plans);
+    let summary_lines = format_plan_summary_lines(&active_plans, batch.dry_run);
     let no_op_count = active_plans.iter().filter(|p| p.is_no_op).count();
     let written_count = active_plans.len().saturating_sub(no_op_count);
 

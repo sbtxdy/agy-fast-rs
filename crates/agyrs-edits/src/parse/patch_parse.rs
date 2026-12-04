@@ -1,0 +1,112 @@
+//! Parse a single unified diff into exact, whole-line replacements.
+use crate::types::{EditHunk, PatchAnchor};
+
+const NO_NEWLINE: &str = r"\ No newline at end of file";
+const MULTI_FILE: &str =
+    "patch contains multiple file sections; split them into separate edits[] entries";
+
+fn parse_range(field: &str, sign: char) -> Option<(usize, usize)> {
+    let range = field.strip_prefix(sign)?;
+    let (start, len) = range.split_once(',').unwrap_or((range, "1"));
+    if !start.bytes().all(|b| b.is_ascii_digit()) || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (start, len) = (start.parse().ok()?, len.parse().ok()?);
+    (len == 0 || start > 0).then_some((start, len))
+}
+
+fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
+    let ranges = line.strip_prefix("@@ ")?.split_once(" @@")?.0;
+    let (old, new) = ranges.split_once(' ')?;
+    let (start, old_len) = parse_range(old, '-')?;
+    let (_, new_len) = parse_range(new, '+')?;
+    Some((start, old_len, new_len))
+}
+
+pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
+    let mut lines = patch.lines().peekable();
+    if lines.next_if(|s| s.starts_with("diff --git ")).is_some() {
+        lines.next_if(|s| s.starts_with("index "));
+    }
+    if let Some(old) = lines.next_if(|s| s.starts_with("--- ")) {
+        let new = lines
+            .next_if(|s| s.starts_with("+++ "))
+            .ok_or("patch missing +++ file header")?;
+        if [old, new]
+            .iter()
+            .any(|header| header[4..].trim().split('\t').next() == Some("/dev/null"))
+        {
+            return Err("use 'create' or 'delete' for whole-file operations".into());
+        }
+    }
+    let mut hunks = Vec::new();
+    let (mut old_eof, mut new_eof) = (false, false);
+    while let Some(header) = lines.next() {
+        if header.starts_with("--- ") || header.starts_with("diff --git ") {
+            return Err(MULTI_FILE.into());
+        }
+        let (start, old_len, new_len) =
+            hunk_header(header).ok_or("patch expected @@ -old[,len] +new[,len] @@ header")?;
+        if old_len == 0 {
+            return Err("patch needs context or a deleted line to anchor each hunk".into());
+        }
+        let (mut old, mut new) = (String::new(), String::new());
+        let (mut old_count, mut new_count) = (0, 0);
+        let mut changes = Vec::new();
+        let mut change_start = None;
+        while old_count < old_len || new_count < new_len {
+            let line = lines
+                .next()
+                .ok_or("patch ended before declared hunk line counts")?;
+            let (use_old, use_new) = match line.as_bytes().first() {
+                Some(b' ') => (true, true),
+                Some(b'-') => (true, false),
+                Some(b'+') => (false, true),
+                _ => return Err("patch hunk body or declared line counts are invalid".into()),
+            };
+            if use_old && use_new {
+                if let Some((old_start, new_start)) = change_start.take() {
+                    changes.push((old_start..old.len(), new_start..new.len()));
+                }
+            } else {
+                change_start.get_or_insert((old.len(), new.len()));
+            }
+            let at_eof = lines.next_if(|s| *s == NO_NEWLINE).is_some();
+            for (include, buf, count, limit, eof) in [
+                (use_old, &mut old, &mut old_count, old_len, &mut old_eof),
+                (use_new, &mut new, &mut new_count, new_len, &mut new_eof),
+            ] {
+                if include {
+                    if *eof || *count == limit {
+                        return Err("patch hunk exceeds its declared count or EOF marker".into());
+                    }
+                    *count += 1;
+                    buf.push_str(&line[1..]);
+                    *eof = at_eof;
+                    if !at_eof {
+                        buf.push('\n');
+                    }
+                }
+            }
+        }
+        if old.is_empty() {
+            return Err("patch has no source text to anchor the hunk".into());
+        }
+        if let Some((old_start, new_start)) = change_start {
+            changes.push((old_start..old.len(), new_start..new.len()));
+        }
+        hunks.push(EditHunk {
+            patch_anchor: Some(PatchAnchor {
+                old_start: start,
+                changes,
+            }),
+            target: old,
+            replacement: new,
+            ..Default::default()
+        });
+    }
+    if hunks.is_empty() {
+        return Err("patch requires at least one unified diff hunk".into());
+    }
+    Ok(hunks)
+}

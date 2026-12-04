@@ -25,6 +25,8 @@ pub const VERIFY_SPEC_KEYS: &[&str] = &["command", "cwd", "timeoutSec"];
 
 pub const EDIT_ENTRY_KEYS: &[&str] = &[
     "path",
+    "expectedRev",
+    "patch",
     "hunks",
     "create",
     "overwrite",

@@ -325,6 +325,8 @@ pub fn parse_apply_edits_from_json(
         }
         edits.push(FileEditInput {
             path: raw_path,
+            expected_rev: entry.expected_rev,
+            patch: entry.patch,
             hunks: entry.hunks,
             create: entry.create,
             overwrite: entry.overwrite,

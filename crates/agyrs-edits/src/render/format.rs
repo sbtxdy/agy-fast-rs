@@ -254,54 +254,84 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
     }
 }
 
-pub(crate) fn format_plan_summary_lines(plans: &[PlannedWrite]) -> Vec<String> {
+fn committed_revision(plan: &PlannedWrite) -> Option<String> {
+    if plan.kind == PlanKind::Delete
+        || (plan.kind == PlanKind::Rename && plan.original_bytes.is_none())
+    {
+        return None;
+    }
+    // Hash the actual encoded result. For ordinary UTF-8 files this borrows
+    // the output directly and allocates only when normalizing CRLF.
+    let bytes = &plan.new_bytes;
+    if !bytes.contains(&0)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        return Some(agyrs_core::rev::content_rev(
+            &agyrs_core::encoding::normalize_crlf_cow(body),
+        ));
+    }
+    let decoded = agyrs_core::encoding::decode_text_buffer_with_gb_fallback(
+        bytes,
+        &plan.rel_path,
+        agyrs_core::encoding::RequestedEncoding::Auto,
+        true,
+    )
+    .ok()?;
+    Some(agyrs_core::rev::content_rev(
+        &agyrs_core::encoding::normalize_crlf_cow(&decoded.raw_content),
+    ))
+}
+
+fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
+    let rev = if dry_run { None } else { committed_revision(p) };
+    let revision_suffix = rev.map(|s| format!(" [rev:{s}]")).unwrap_or_default();
+    let notes_suffix: String = p
+        .match_notes
+        .iter()
+        .map(|note| format!(" [{note}]"))
+        .collect();
+    if p.is_no_op {
+        return format!(
+            "- {}: unchanged (no-op: replacement identical to target){notes_suffix}{revision_suffix}",
+            p.rel_path
+        );
+    }
+    let delta = p.line_delta;
+    let matches = p.hunk_count;
+    let plural = if matches == 1 { "" } else { "es" };
+    match p.kind {
+        PlanKind::Delete => format!("- {}: deleted, lines {delta:+}", p.rel_path),
+        PlanKind::Rename => {
+            let dest = p.rename_rel_path.as_deref().unwrap_or(&p.rel_path);
+            let hunk_part = if matches > 0 {
+                format!(" + updated ({matches} match{plural}{notes_suffix}), lines {delta:+}")
+            } else {
+                String::new()
+            };
+            format!(
+                "- {} -> {dest}: renamed{hunk_part}{revision_suffix}",
+                p.rel_path
+            )
+        }
+        PlanKind::Write => {
+            let action = if p.created {
+                "created".to_string()
+            } else {
+                format!("updated ({matches} match{plural})")
+            };
+            format!(
+                "- {}: {action}{notes_suffix}, lines {delta:+}{revision_suffix}",
+                p.rel_path
+            )
+        }
+    }
+}
+
+pub(crate) fn format_plan_summary_lines(plans: &[PlannedWrite], dry_run: bool) -> Vec<String> {
     plans
         .iter()
-        .map(|p| {
-            if p.is_no_op {
-                return format!(
-                    "- {}: unchanged (no-op: replacement identical to target)",
-                    p.rel_path
-                );
-            }
-            let delta_str = if p.line_delta >= 0 {
-                format!("+{}", p.line_delta)
-            } else {
-                p.line_delta.to_string()
-            };
-            let notes_suffix = if p.match_notes.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", p.match_notes.join(", "))
-            };
-            let plural = if p.hunk_count == 1 { "" } else { "es" };
-            match p.kind {
-                PlanKind::Delete => format!("- {}: deleted, lines {delta_str}", p.rel_path),
-                PlanKind::Rename => {
-                    let rename_rel = p.rename_rel_path.as_deref().unwrap_or(&p.rel_path);
-                    let hunk_part = if p.hunk_count > 0 {
-                        format!(
-                            " + updated ({} match{plural}{notes_suffix}), lines {delta_str}",
-                            p.hunk_count
-                        )
-                    } else {
-                        String::new()
-                    };
-                    format!("- {} -> {rename_rel}: renamed{hunk_part}", p.rel_path)
-                }
-                PlanKind::Write => {
-                    let action = if p.created {
-                        "created".to_string()
-                    } else {
-                        format!("updated ({} match{plural})", p.hunk_count)
-                    };
-                    format!(
-                        "- {}: {action}{notes_suffix}, lines {delta_str}",
-                        p.rel_path
-                    )
-                }
-            }
-        })
+        .map(|p| format_plan_summary(p, dry_run))
         .collect()
 }
 

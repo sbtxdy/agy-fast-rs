@@ -107,7 +107,21 @@ pub(crate) fn read_and_plan_text_hunks(
                 (info.eol, raw, norm)
             }
         };
-    let planned = plan_hunks_for_content(&normalized_original, &item.hunks, &item.rel_path);
+    let stale = item.expected_rev.as_deref().and_then(|expected| {
+        let actual = agyrs_core::rev::content_rev(&normalized_original);
+        (actual != expected).then_some((expected, actual))
+    });
+    let mut planned = plan_hunks_for_content(
+        &normalized_original,
+        &item.hunks,
+        &item.rel_path,
+        stale.as_ref().map(|(_, rev)| rev.as_str()),
+    );
+    if let Some((old, current)) = stale {
+        planned
+            .match_notes
+            .push(format!("rebased: {old} -> {current}"));
+    }
     if !planned.errors.is_empty() {
         return Err(planned.errors);
     }
@@ -154,11 +168,7 @@ pub(crate) fn read_and_plan_text_hunks(
         is_no_op,
         applied_matches: planned.applied_matches,
         line_delta,
-        match_notes: if is_no_op {
-            Vec::new()
-        } else {
-            planned.match_notes
-        },
+        match_notes: planned.match_notes,
         normalized_original,
         new_normalized: planned.new_normalized,
     })
@@ -182,10 +192,35 @@ pub(crate) fn build_write_plan_from_hunks(
     plan
 }
 
-fn decode_optional_diff_text(raw: &[u8], path_label: &str) -> Option<String> {
+pub(crate) fn decode_optional_diff_text(raw: &[u8], path_label: &str) -> Option<String> {
     decode_text_buffer_with_gb_fallback(raw, path_label, RequestedEncoding::Auto, true)
         .ok()
         .map(|d| d.raw_content)
+}
+
+/// A whole-file operation has no text anchor to rebase, so require the exact snapshot.
+pub(crate) fn check_whole_file_rev(
+    item: &MergedEditEntry,
+    text: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected) = &item.expected_rev else {
+        return Ok(());
+    };
+    let source = text.ok_or_else(|| {
+        format!(
+            "{}: 'expectedRev' requires an existing regular text file",
+            item.rel_path
+        )
+    })?;
+    let actual = agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(source));
+    if &actual != expected {
+        let snippet = crate::plan::closest_region::revision_context(source, "", Some(1));
+        return Err(format!(
+            "{}: 'expectedRev' mismatch; expected {expected} [rev:{actual}]\n{snippet}",
+            item.rel_path
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn plan_delete_entry(
@@ -223,6 +258,10 @@ pub(crate) fn plan_delete_entry(
     }
 
     if lst.file_type().is_symlink() {
+        if let Err(error) = check_whole_file_rev(item, None) {
+            errors.push(error);
+            return;
+        }
         let link_target = match fs::read_link(&actual_path) {
             Ok(t) => t,
             Err(err) => {
@@ -260,6 +299,10 @@ pub(crate) fn plan_delete_entry(
         }
     };
     let orig_text = decode_optional_diff_text(&orig_buf, &item.rel_path);
+    if let Err(error) = check_whole_file_rev(item, orig_text.as_deref()) {
+        errors.push(error);
+        return;
+    }
     let old_lines = orig_text.as_deref().map_or(0, count_lines) as isize;
     confirmed_vacated_keys.insert(normalize_path_key(&actual_path));
 
@@ -415,6 +458,10 @@ pub(crate) fn plan_create_entry(
         decode_text_buffer_with_gb_fallback(buf, &item.rel_path, RequestedEncoding::Auto, true).ok()
     });
     let old_text = orig_decoded.as_ref().map(|d| d.raw_content.clone());
+    if let Err(error) = check_whole_file_rev(item, old_text.as_deref()) {
+        errors.push(error);
+        return;
+    }
     let old_lines = old_text.as_deref().map_or(0, count_lines) as isize;
 
     let create_body = create_text.strip_prefix('\u{FEFF}').unwrap_or(create_text);

@@ -391,6 +391,33 @@ fn find_closest_region_match<'a>(
     })
 }
 
+pub(crate) fn revision_context(text: &str, target: &str, hint: Option<usize>) -> String {
+    use std::fmt::Write;
+    let lines = split_content_lines(text);
+    if lines.is_empty() {
+        return "(empty file)".into();
+    }
+    let center = text
+        .find(target)
+        .map(|offset| text[..offset].bytes().filter(|b| *b == b'\n').count() + 1)
+        .or_else(|| find_closest_region_match(text, target, None, None).map(|m| m.best_start + 1))
+        .or(hint)
+        .unwrap_or(1)
+        .clamp(1, lines.len());
+    let from = center.saturating_sub(8).max(1);
+    let to = center.saturating_add(8).min(lines.len());
+    let mut out = format!("Current lines {from}-{to}:");
+    for (i, line) in lines[from - 1..to].iter().enumerate() {
+        let _ = write!(
+            out,
+            "\n  {} | {}",
+            from + i,
+            clip_chars_with_ellipsis(line, 240)
+        );
+    }
+    out
+}
+
 pub(crate) fn find_closest_region_inline_diff(
     normalized_content: &str,
     norm_target: &str,
