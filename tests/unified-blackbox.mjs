@@ -288,7 +288,8 @@ test('EOF reaps the live job subtree within two seconds and a fresh session has 
 
 test('CLI exec --verify-compact compacts noisy build logs with the injected compactor', options, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-cli-compact-'))
-  const state = mkdtempSync(join(tmpdir(), 'agyrs-unified-state-'))
+  const state = join(dir, 'state')
+  mkdirSync(state)
   mkdirSync(join(dir, 'src'))
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
   writeFileSync(

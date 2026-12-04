@@ -426,8 +426,9 @@ mod tests {
         // Mutate alpha.rs and notify write-through synchronously.
         std::thread::sleep(std::time::Duration::from_millis(15));
         fs::write(&file_a, "pub fn gamma_replaced_sym() -> usize { 42 }\n").unwrap();
-        engine.notify_paths_mutated(std::slice::from_ref(&file_a));
-        repo.sync_if_needed(true);
+        engine.put_diff_cache("before-hook".into(), "cached".into());
+        engine.invalidate_paths(std::slice::from_ref(&file_a));
+        assert!(engine.get_diff_cache("before-hook").is_none());
         {
             let st = repo.read_state();
             let tri = st.trigrams.as_ref().expect("trigrams updated");
