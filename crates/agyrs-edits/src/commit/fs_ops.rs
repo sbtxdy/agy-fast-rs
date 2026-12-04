@@ -62,12 +62,17 @@ pub(crate) fn collect_writable_roots(
 
 /// Check the private journal location against every configured workspace.
 pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
-    is_path_within_dir(path, workspace)
+    let canon_path = canonicalize_target_path(path);
+    let (norm_ws, canon_ws) = anchor_workspace_boundary(workspace);
+    let matches =
+        |root: &Path| is_path_within_dir(path, root) || is_path_within_dir(&canon_path, root);
+    matches(&norm_ws)
+        || matches(&canon_ws)
         || PROCESS_WRITABLE_DIRS
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .iter()
-            .any(|(_, canon)| is_path_within_dir(path, canon))
+            .any(|(norm, canon)| matches(norm) || matches(canon))
 }
 
 /// Registers process-wide `--read-only-dir` boundaries enforced on every `apply_edits` call.
@@ -559,4 +564,39 @@ pub(crate) fn has_windows_parent_dir_case_change(src_abs: &Path, dst_abs: &Path)
         }
     }
     strip_drive(&s) != strip_drive(&d)
+}
+
+#[cfg(test)]
+pub(crate) fn create_dir_alias(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create symlink dir");
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("spawn mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn remove_dir_alias(link: &Path) {
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(link);
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_dir(link);
+    }
 }

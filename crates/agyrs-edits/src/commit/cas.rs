@@ -379,10 +379,11 @@ fn check_target_boundary_under_lock(
 
     if let Some(roots) = policy.writable_roots {
         let check_real = check_real_target || (!operates_on_link && is_leaf_symlink);
-        // Plans store resolved targets. Both the entry and its resolved parent/leaf
-        // must still be inside the same root captured at authorization time.
-        let allowed = roots.iter().any(|(_, canon)| {
-            is_path_within_dir(target, canon)
+        // Plans may carry either the lexical root spelling or canonical path (e.g. macOS
+        // /var -> /private/var or Windows 8.3 short paths). Both the entry and its resolved
+        // parent/leaf must still stay inside the same root captured at authorization time.
+        let allowed = roots.iter().any(|(norm, canon)| {
+            (is_path_within_dir(target, norm) || is_path_within_dir(target, canon))
                 && is_path_within_dir(&link_path, canon)
                 && parent_real
                     .as_deref()
@@ -590,5 +591,72 @@ mod tests {
         );
         rename_with_hunks.hunk_count = 1;
         assert_eq!(plan_boundary_check_flags(&rename_with_hunks), (true, true));
+    }
+
+    #[test]
+    fn verify_plans_boundaries_allows_aliased_root_but_blocks_cross_root_escape() {
+        use super::{LockBoundaryPolicy, verify_plans_boundaries_under_lock};
+        use crate::commit::fs_ops::{
+            anchor_workspace_boundary, create_dir_alias, remove_dir_alias,
+        };
+        use crate::tests::TestDir;
+        use std::fs;
+
+        let dir = TestDir::new("cas-aliased-root");
+        let real_ws = dir.path().join("real_ws");
+        let real_other = dir.path().join("real_other");
+        let alias_ws = dir.path().join("alias_ws");
+        let alias_other = dir.path().join("alias_other");
+        fs::create_dir_all(&real_ws).expect("mkdir real_ws");
+        fs::create_dir_all(&real_other).expect("mkdir real_other");
+        create_dir_alias(&real_ws, &alias_ws);
+        create_dir_alias(&real_other, &alias_other);
+
+        let (norm_ws, canon_ws) = anchor_workspace_boundary(&alias_ws);
+        let (norm_other, canon_other) = anchor_workspace_boundary(&alias_other);
+        assert_ne!(norm_ws, canon_ws);
+
+        fs::write(real_ws.join("ok.txt"), "hello").expect("seed ok");
+        let mut ok_plan = PlannedWrite::new(
+            PlanKind::Write,
+            alias_ws.join("ok.txt"),
+            "ok.txt".to_string(),
+        );
+        ok_plan.hunk_count = 1;
+        let ok_res = verify_plans_boundaries_under_lock(
+            vec![ok_plan],
+            &LockBoundaryPolicy {
+                writable_roots: Some(&[(norm_ws.clone(), canon_ws.clone())]),
+                read_only_dirs: &[],
+            },
+        );
+        assert_eq!(ok_res.stale_count, 0, "errors={:?}", ok_res.errors);
+
+        let escape_dir = real_ws.join("escape_dir");
+        create_dir_alias(&real_other, &escape_dir);
+        fs::write(real_other.join("secret.txt"), "secret").expect("seed secret");
+        let mut escape_plan = PlannedWrite::new(
+            PlanKind::Write,
+            alias_ws.join("escape_dir").join("secret.txt"),
+            "escape_dir/secret.txt".to_string(),
+        );
+        escape_plan.hunk_count = 1;
+        let escape_res = verify_plans_boundaries_under_lock(
+            vec![escape_plan],
+            &LockBoundaryPolicy {
+                writable_roots: Some(&[(norm_ws, canon_ws), (norm_other, canon_other)]),
+                read_only_dirs: &[],
+            },
+        );
+        assert_eq!(escape_res.stale_count, 1);
+        assert!(
+            escape_res.errors[0].contains("TOCTOU boundary guard"),
+            "unexpected errors: {:?}",
+            escape_res.errors
+        );
+
+        remove_dir_alias(&escape_dir);
+        remove_dir_alias(&alias_ws);
+        remove_dir_alias(&alias_other);
     }
 }

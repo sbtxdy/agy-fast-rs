@@ -244,3 +244,30 @@ async fn directory_only_rollback_lists_and_counts_removed_and_recreated_director
     .await;
     assert_eq!(noop_dry, "No changes to restore.");
 }
+
+#[test]
+fn check_workspace_rejects_aliased_workspace_root_containing_journal() {
+    use crate::commit::fs_ops::{create_dir_alias, remove_dir_alias};
+
+    let dir = TestDir::new("checkpoint-aliased-root");
+    let real_root = dir.path().join("real_root");
+    let outside_real = dir.path().join("outside_real");
+    let alias_root = dir.path().join("alias_root");
+    let outside_alias = dir.path().join("outside_alias");
+    fs::create_dir_all(&real_root).expect("mkdir real_root");
+    fs::create_dir_all(&outside_real).expect("mkdir outside_real");
+    create_dir_alias(&real_root, &alias_root);
+    create_dir_alias(&outside_real, &outside_alias);
+
+    let session1 = Session::open_in(&real_root.join("private/tx"), 5000).expect("open session1");
+    assert!(session1.check_workspace(&alias_root).is_err());
+    assert!(session1.check_workspace(&outside_alias).is_ok());
+    drop(session1);
+
+    let session2 = Session::open_in(&alias_root.join("private/tx2"), 5000).expect("open session2");
+    assert!(session2.check_workspace(&real_root).is_err());
+    drop(session2);
+
+    remove_dir_alias(&alias_root);
+    remove_dir_alias(&outside_alias);
+}
