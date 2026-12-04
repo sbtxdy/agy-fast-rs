@@ -11,7 +11,7 @@
 - **输入与输出硬上限**：
   - `diff_impact`：`paths <= 40`、`maxCallersPerSymbol` `1..=30`（默认 `8`）、`MAX_AST_FILES = 80`、`maxChars >= 1,000`。
   - `dep_graph`：`paths <= 20`、`depth` `1..=5`（默认 `1`）、`MAX_FOCUS_FILES = 60`、`MAX_SCAN_FILES = 10,000`、`MAX_KNOWN_FILES = 20,000`、`maxChars >= 1,000`。
-- **常驻热态加速**：`diff_impact` 命中基于 Git 状态指纹的验证缓存；`dep_graph` 在 `RepoHandle::dep_graph_extension` 中增量复用图数据与按代际键缓存的渲染结果，且无并发死锁。
+- **常驻热态加速**：`diff_impact` 命中基于 Git 状态指纹的验证缓存，调用方扫描复用 `dep_graph` 已缓存的新鲜 `ImportResolver`（`cached_resolver_if_fresh`）并把构造函数目标所属类名纳入三元组索引剪枝；`dep_graph` 在 `CachedRepoDepGraph` 中以 `Arc<Vec<ImportedModule>>` 增量复用与跨 `FileAstCache` 零重解析重建（仅文件集变动时经 `with_updated_known_files` 增量更新 `ImportResolver`），同时按代际键缓存渲染结果且无并发死锁。
 - **Windows 零 packfile 句柄锁泄漏**：纯 Rust `gix-odb` 对象库在读完所需 blob 后立即释放，避免后续 `git gc` 或清理临时仓库遭遇 Windows mmap 锁。
 
 ## 3. 使用场景（User Stories）

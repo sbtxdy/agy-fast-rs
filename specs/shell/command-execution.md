@@ -28,7 +28,7 @@
   - `exec::runner::tests::real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tree_kill`
   - `exec::bash_process::tests::prepares_direct_and_script_bash_commands`
   - `tests/shell-blackbox/run.mjs`（Case 3、Case 13）
-- [x] **PowerShell 7 管道 `stdin`、`[Console]::In` 与 `clean` 块退出码语义**：
+- [x] **PowerShell 7 安全单层直嵌快路径、AST 包装回退、管道 `stdin`、`[Console]::In` 与 `clean` 块退出码语义**：无 `stdin` 且通过 `can_use_direct_pwsh_wrapper` 词法安全判定的命令直走单层 `try { ... } finally { ... }` 包装（`build_pwsh_direct_source`），免除嵌套 Base64 与双重 `[ScriptBlock]::Create` 开销；携带 `stdin` 或含脚本根声明（`param`/`begin`/`process`/`end`/`clean`/`using`/`#requires`/`class`/`enum`/`trap`）、顶层 `return`/`break`/`continue`、here-string、反引号、块注释、双引号内 `$(`、智能引号或括号/引号不匹配时保守回退 `build_pwsh_ast_source` AST 包装。
   - `exec::runner::tests::real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes`
   - `exec::native_process::tests::prepares_inline_and_file_pwsh_commands`
 - [x] **Python `-X utf8 -u` 内联与长脚本执行**：
@@ -43,10 +43,12 @@
   - `exec::preflight::tests::normalizes_and_validates_wsl_cwds`
   - `exec::preflight::tests::rejects_incomplete_unc_path`
   - `env::path_stat::tests::concurrent_waiters_respect_individual_cancel_and_timeout_without_breaking_peers`
-- [x] **运行时探测、注册表 `Path` 末尾追加、`WindowsApps` 降权与 UTF-8 环境**：
+- [x] **运行时探测、`NotFound` 短 TTL（30 s）负缓存、并发单飞合并（`coalesce_in_flight`）、注册表 `Path` 末尾追加、`WindowsApps` 降权与 UTF-8 环境**：
   - `env::detect::tests::detect_bash_includes_companion_dirs_for_non_msys_layouts`
   - `env::detect::tests::detect_python_skips_windowsapps_stub_and_finds_real_install`
   - `env::detect::tests::detect_python_windowsapps_only_returns_timeout_when_budget_expired`
+  - `env::detect::native::tests::caches_not_found_within_ttl_until_force_refresh`
+  - `env::tests::coalesce_in_flight_shares_single_probe_across_concurrent_callers`
   - `env::detect::tests::env_snapshot_appends_missing_registry_paths_without_reordering`
   - `env::child_env::tests::injects_utf8_lang_only_when_lang_and_lc_all_are_unset_or_empty`
   - `env::child_env::tests::injects_utf8_home_for_non_ascii_userprofile_without_overwriting_explicit_home`

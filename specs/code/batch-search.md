@@ -8,7 +8,7 @@ AI 反复串行执行 `grep`、`find`、`git` 会把大量注释、字符串、�
 
 ## 2. 可量化达标标准（Success Metrics）
 
-- **批量并行**：单次调用支持 `1..=20` 条异构查询（`MAX_QUERIES_PER_CALL = 20`）；冷态单趟融合扫盘，常驻 MCP 热态直走内存索引与三元组加速，且结果与冷盘一致。
+- **批量并行与热/冷路径加速**：单次调用支持 `1..=20` 条异构查询（`MAX_QUERIES_PER_CALL = 20`）；冷态多查询共享 `BatchWalkCache`（按 `SharedWalkKey` 复用目录遍历）并走单趟融合扫盘，常驻 MCP 热态直走内存索引（基于预排字典序 `lex_order_indices`/`lex_rank` 与特殊文件跳表 `special_skip_indices`/`non_utf8_auto_indices`，对 `<3B`/`All` 退化走惰性批物化，`maxResults` 截断探测走零分配 `probe_files_only`，`AstBatchFilter` 主匹配未落噪音时跳过重复正则重扫）与三元组加速，且结果与冷盘一致。
 - **严格输出与深度上限**：遵守 `maxChars`（`500..=inline_max_bytes`，默认 `inline_max_bytes - 500 = 9300`）、`maxResults`（`1..=200`，默认 `40`）、`maxLineChars`（`80..=2000`，默认 `240`）、`contextLines`（`0..=10`，默认 `0`）与 `maxDepth`（`1..=32`）。
 - **覆盖度诚实承诺**：扫描因超限/超时/超大文件而不完整时必须明示 `[incomplete scan: ...]`；普通的 `maxResults` 截断绝不误报为不完整扫描。
 

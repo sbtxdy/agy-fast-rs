@@ -10,7 +10,7 @@
 
 - **多语言覆盖**：支持 **18 种 Tree-sitter 语法**（12 种代码：TS、TSX、JS、Rust、Python、Go、C、C++、Java、C#、PHP、Ruby；6 种标记/配置：HTML、CSS、JSON、TOML、YAML、Bash）与 **12 种轻量格式**（Markdown、Vue、Svelte、SQL、Diff、CSV、TSV、Makefile、Dockerfile、GDScript、Kotlin、Swift）。
 - **批量、目录展开与字节预算**：单次支持 `1..=40` 个文件或目录路径（`MAX_OUTLINES = 40`）；目录路径自动遵守 `.gitignore`/`.ignore` 展开最多 `200` 个受支持文件（`MAX_DIR_OUTLINE_FILES = 200`，深度 `<= 32`、`<= 20,000` 目录、`12s` 超时，触限明示 `[incomplete dir scan: ...]`），输出严守 `maxChars`（`1,000..=inline_max_bytes`，默认 `inline_max_bytes - 500 = 9300`）。
-- **单次解析复用**：共享 `analyze_bundle` 一次 Tree-sitter 解析同时产出符号表、噪音区间与导入列表，并依托 `(len, mtime_ns)` 校验复用 `FileAstCache`。
+- **单次解析复用与目录热索引直读**：共享 `analyze_bundle` 一次 Tree-sitter 解析同时产出符号表、噪音区间与导入列表，并依托 `(len, mtime_ns)` 校验复用 `FileAstCache`（词法键先行命中）；`extract_imports` 先经关键字预筛（`source_may_have_imports`）跳过无导入语句文件的解析；常规目录展开优先复用 `WorkspaceEngine` 内存文件表与已加载文本（`try_walk_dir_from_workspace`）免重复扫盘重读。
 
 ## 3. 使用场景（User Stories）
 

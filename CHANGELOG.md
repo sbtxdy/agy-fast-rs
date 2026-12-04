@@ -4,6 +4,17 @@ All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Core Workspace & Git Guard Hot Paths (`agyrs-core`, `agyrs-snapshot`)**: Sharded `FileAstCache` across 16 buckets with lexical-first zero-syscall warm lookups; switched `TrigramIndex` to two-phase `FxHash` (`TrigramDedupTable`) extraction with $O(1)$ incremental byte accounting and `batch_update_files`; moved incremental dirty-path stat/read/trigram computation outside `state.write()` locks; added zero-alloc ASCII extension `detect_file_lang`, open-handle + 2s safety-window `.git/config` cache, and parallelized snapshot git/tree probes.
+- **Search, Outline & Analysis Pipelines (`agyrs-search`, `agyrs-outline`, `agyrs-analyze`)**: Added pre-sorted lexicographic/special-skip indices, lazy batch materialization for `<3B`/`All` scans, zero-alloc `probe_files_only` and `AstBatchFilter` primary-span fast path, plus shared cold `BatchWalkCache`; reused `WorkspaceEngine` file tables for `quick_outline` directory views and `source_may_have_imports` prefiltering; enabled incremental `Arc<Vec<ImportedModule>>` & `with_updated_known_files` updates in `dep_graph` and cached `ImportResolver` + constructor trigram pruning in `diff_impact`.
+- **Atomic Edits, Verify & IPC Startup (`agyrs-edits`, `agyrs-verify`, `agyrs-mcp`, `agyrs-app`)**: Parallelized `apply_edits` validation/planning (`>= 4` files), Phase 2 CAS checks (with a 2s aged-file `len`/`mtime` fast window), and `sig_impact` (reusing warm `FileAstCache` pre-edit symbols); replaced multi-megabyte line vector materialization in `agyrs-verify` with single-pass `terminal_norm` + `StreamGreenFolder` + 3-byte ASCII prefiltering; added lazy Windows `ExecutionService` construction on CLI paths, synchronous IPC warmed-root syncing, and dual `2025`/`2026-07-28` `tools/list` pre-caching in `UnifiedSession`.
+- **Windows Shell Execution & Streaming Logs (`agyrs-shell`)**: Added a direct `try { ... } finally { ... }` fast path (`can_use_direct_pwsh_wrapper`) for safe `pwsh` commands without `stdin` (preserving full AST fallback for declarations/control-flow/complex syntax); added `NotFound` TTL negative caching and `coalesce_in_flight` single-flight probe deduplication; split `OutputChannel` `spill` vs `inner` mutexes, added C1 CSI/OSC introducer byte detection, 1 MiB line-aligned block ANSI stripping, and `TailSelectionSnapshot` budget re-rendering.
+
+### Fixed
+- **Review & Concurrency Hardening (`agyrs-analyze`, `agyrs-core`, `agyrs-edits`, `agyrs-mcp`, `agyrs-shell`)**: Guarded `dep_graph` incremental cache rebuilds against stale generations, preserved warm `ast_cache` across passing `verify` runs while evicting on rollback, tightened `pwsh` direct-wrapper control-flow/quote guards and `has_ansi_start_bytes` boundary checks, and enforced IPC explicit-`cwd` root safety boundaries.
+
 ## [2.0.0] - 2026-12-03
 
 Major Windows architectural consolidation merging the code engine and native shell & diagnostics engine into a single `agyrs.exe` binary and unified `mcpServers.agyrs` MCP service, plus cross-engine verification/lock sharing, dual-fingerprint install verification, dynamic screen budgets, and multi-round audit hardening.
