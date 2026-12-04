@@ -125,7 +125,7 @@ node scripts/verify-install.mjs --check-source
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.svg" />
-    <img alt="agyrs v2.0.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
+    <img alt="agyrs v3.0.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
   </picture>
 </p>
 

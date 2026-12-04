@@ -125,7 +125,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-en-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-en-light.svg" />
-    <img alt="agyrs v2.0.0 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
+    <img alt="agyrs v3.0.0 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
   </picture>
 </p>
 

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agyrs-analyze"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-app"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-edits",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-core"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "encoding_rs",
  "ignore",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-edits"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-mcp"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-analyze",
  "agyrs-core",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-outline"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "ignore",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-search"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-shell"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-win32",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-snapshot"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "serde",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-verify"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "agyrs-core",
  "regex",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-win32"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "sha2 0.10.9",
  "thiserror",
