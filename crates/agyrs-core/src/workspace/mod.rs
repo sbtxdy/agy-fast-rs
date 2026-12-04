@@ -1487,7 +1487,8 @@ mod tests {
         }
         assert_eq!(repo.pending_unreadable_count(), 0);
 
-        // 2) Permanently locked file stops retrying after MAX_UNREADABLE_RETRY_ATTEMPTS (8).
+        // 2) Permanently locked file stops retrying after MAX_UNREADABLE_RETRY_ATTEMPTS (8),
+        //    even if early watcher events arrive while still inside the backoff window.
         let _perm_lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1498,6 +1499,32 @@ mod tests {
         repo.sync_if_needed(true);
         assert_eq!(repo.pending_unreadable_count(), 1);
 
+        // Early watcher events before retry_after expires must still advance attempts toward cap.
+        for _ in 0..8 {
+            repo.apply_write_through_pre_normalized(vec![canonicalize_best_effort(&file_b)]);
+            repo.sync_if_needed(true);
+        }
+        assert_eq!(
+            repo.pending_unreadable_count(),
+            0,
+            "early watcher events must not reset retry count or prevent convergence to cap"
+        );
+        drop(_perm_lock);
+
+        // Verify timed backoff expiration path also converges to cap.
+        let file_c = root.join("gamma_perm_lock.rs");
+        fs::write(&file_c, "pub fn permanent_lock_timed() -> u32 { 77 }\n").unwrap();
+        repo.apply_write_through_pre_normalized(vec![canonicalize_best_effort(&file_c)]);
+        repo.sync_if_needed(true);
+        let _perm_lock_c = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file_c)
+            .expect("exclusively lock gamma_perm_lock.rs");
+        repo.apply_write_through_pre_normalized(vec![canonicalize_best_effort(&file_c)]);
+        repo.sync_if_needed(true);
+        assert_eq!(repo.pending_unreadable_count(), 1);
         for _ in 0..10 {
             repo.expire_pending_unreadable_for_test();
             repo.sync_if_needed(true);

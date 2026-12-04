@@ -393,7 +393,12 @@ async fn run_apply_cli_with_services_and_ipc_dir(
             entered_at,
         )
         .await;
-    if !dry_run && !out.is_error {
+    let may_have_mutated_disk = !dry_run
+        && (!out.is_error
+            || out.text.starts_with("Partial edit applied (")
+            || out.text.contains("incomplete rollback")
+            || out.text.contains("[effects: applied"));
+    if may_have_mutated_disk {
         for (target_cwd, paths) in mutated_groups {
             if let Some(dir) = ipc_runtime_dir {
                 crate::ipc::client::notify_external_writes_in_dir(&target_cwd, &paths, Some(dir))
@@ -699,6 +704,39 @@ mod tests {
             ast_cache
                 .get_outline_canonical(&canon_ext, fp_ext)
                 .is_none()
+        );
+
+        // 4. bestEffort partial apply (a.txt succeeds, c.txt fails Phase 1) still notifies cache.
+        let fp_a_v2 = FileFingerprint::from_path(&canon_a).expect("stat a v2");
+        ast_cache.put_outline_canonical(
+            &canon_a,
+            fp_a_v2,
+            Arc::from("cached a v2"),
+            Arc::new(vec![]),
+        );
+        let partial_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&["--cwd", &cwd_str, "--read-only-dir", &ro_str]),
+            Some(
+                r#"{"bestEffort":true,"edits":[
+                    {"path":"a.txt","hunks":[{"target":"alpha_v2","replacement":"alpha_v3"}]},
+                    {"path":"c.txt","hunks":[{"target":"MISSING_TARGET","replacement":"nope"}]}
+                ]}"#,
+            ),
+            &services,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("partial outcome");
+        assert_eq!(partial_res.exit_code, 1);
+        assert!(
+            partial_res.stderr.contains("Partial edit applied ("),
+            "stderr: {}",
+            partial_res.stderr
+        );
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "alpha_v3\n");
+        assert!(
+            ast_cache.get_outline_canonical(&canon_a, fp_a_v2).is_none(),
+            "partial bestEffort apply must still invalidate modified file cache"
         );
 
         handle.shutdown().await;

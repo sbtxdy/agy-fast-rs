@@ -696,7 +696,10 @@ impl RepoHandle {
         }
         let now = Instant::now();
         for (key, abs_path) in existing_unreadable {
-            let prev = due_attempts.get(&key).copied().unwrap_or(0);
+            let prev = due_attempts
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| d.pending_unreadable.get(&key).map_or(0, |(_, _, n)| *n));
             if prev >= MAX_UNREADABLE_RETRY_ATTEMPTS {
                 d.pending_unreadable.remove(&key);
                 continue;
