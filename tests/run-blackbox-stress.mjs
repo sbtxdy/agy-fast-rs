@@ -912,7 +912,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     writeFile(wsDir, "src/app.rs", "pub fn external_write() -> i32 { 2 }\n");
     const hook = runBin(["hook-post-tool"], {
       cwd: wsDir, env: { AGYRS_IPC_DIR: ipcDir },
-      input: JSON.stringify({ cwd: wsDir, toolCall: { args: { Path: "src/app.rs" } } }),
+      input: JSON.stringify({ workspacePaths: [wsDir], toolCall: { name: "edit_file", args: { Path: "src/app.rs" } } }),
     });
     assert.equal(hook.status, 0, hook.stderr);
     assert.deepEqual(JSON.parse(hook.stdout), {});

@@ -376,8 +376,8 @@ export async function s11PluginPackagingAndSync({
     );
 
     const post = hooksJson["agyrs-snapshot"].PostToolUse[0];
-    assert.equal(post.command, `"${targetBin}" hook-post-tool`);
-    assert.equal(post.timeout, 2);
+    assert.equal(post.hooks[0].command, `"${targetBin}" hook-post-tool`);
+    assert.equal(post.hooks[0].timeout, 2);
     assert.ok(new RegExp(post.matcher).test("write_file"));
     assert.ok(new RegExp(post.matcher).test("edit_file"));
     assert.equal(new RegExp(post.matcher).test("read_file"), false);

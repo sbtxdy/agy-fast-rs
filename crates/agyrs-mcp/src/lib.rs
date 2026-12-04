@@ -84,6 +84,36 @@ async fn read_hook_stdin(read_budget: Duration) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn hook_workspace<'a>(
+    payload: &'a serde_json::Value,
+    path: &'a std::path::Path,
+) -> Option<&'a std::path::Path> {
+    use std::path::Path;
+    let accepts = |root: &Path| {
+        root.is_absolute()
+            && (!path.is_absolute() || agyrs_core::paths::rel_posix_under(root, path).is_some())
+    };
+    if let Some(cwd) = payload["cwd"]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| accepts(p))
+    {
+        return Some(cwd);
+    }
+    if let Some(roots) = payload["workspacePaths"].as_array() {
+        let mut matching = roots
+            .iter()
+            .filter_map(|v| v.as_str().map(Path::new))
+            .filter(|p| accepts(p));
+        if path.is_absolute() {
+            return matching.max_by_key(|p| p.components().count());
+        }
+        let single = matching.next()?;
+        return matching.next().is_none().then_some(single);
+    }
+    path.parent().filter(|p| p.is_absolute())
+}
+
 pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let parent = exe.parent()?;
@@ -179,13 +209,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                         .filter(|s| !s.trim().is_empty())
                     {
                         let path = std::path::Path::new(raw);
-                        if let Some(cwd) = payload
-                            .get("cwd")
-                            .and_then(|v| v.as_str())
-                            .map(std::path::Path::new)
-                            .filter(|p| p.is_absolute())
-                            .or_else(|| path.parent().filter(|p| p.is_absolute()))
-                        {
+                        if let Some(cwd) = hook_workspace(&payload, path) {
                             ipc::client::notify_external_write(cwd, path).await;
                         }
                     }
