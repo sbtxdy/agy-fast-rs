@@ -533,6 +533,39 @@ function Read-ToolSelection {
     }
 }
 
+function Merge-ExtraArgs {
+    param([object[]]$ArgList)
+    $valueFlags = @("--writable-dir", "--read-only-dir")
+    $seenFlags = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $seenPairs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $merged = @()
+    for ($i = 0; $i -lt $ArgList.Count; $i++) {
+        $item = [string]$ArgList[$i]
+        if (-not $item) { continue }
+        if ($item -in $valueFlags -and ($i + 1) -lt $ArgList.Count) {
+            $val = [string]$ArgList[$i + 1]
+            $pairKey = "$item`0$val"
+            if ($seenPairs.Add($pairKey)) {
+                $merged += @($item, $val)
+            }
+            $i++
+            continue
+        }
+        $flag, $inlineVal = $item -split "=", 2
+        if ($null -ne $inlineVal -and $flag -in $valueFlags) {
+            $pairKey = "$flag`0$inlineVal"
+            if ($seenPairs.Add($pairKey)) {
+                $merged += $item
+            }
+            continue
+        }
+        if ($seenFlags.Add($item)) {
+            $merged += $item
+        }
+    }
+    return $merged
+}
+
 function Render-McpConfigJson {
     param($Template, $Existing, [switch]$ReplaceTemplates)
     $doc = if ($Existing) { $Existing } else { $Template }
@@ -576,7 +609,11 @@ function Render-McpConfigJson {
             $flag, $csv = $argv[$i] -split "=", 2
             if ($flag -notin @("--tools", "--eager-tools")) { continue }
             $inline = $null -ne $csv
-            if (-not $inline) { $i++; $csv = $argv[$i] }
+            if (-not $inline) {
+                $i++
+                if ($i -ge $argv.Count) { throw "Missing value for $flag in mcp_config.json" }
+                $csv = $argv[$i]
+            }
             $names = [string[]](Split-UniqueCsv $csv)
             $kept = @($names | Where-Object { $_ -notin $CliOnlyDiagnostics })
             if ($kept.Count -eq $names.Count) { continue }
@@ -631,8 +668,8 @@ function Render-McpConfigJson {
     if (-not $Existing -or $ReplaceTemplates) {
         $extras += @($defaultCode.OtherArgs)
     }
-    # Preserve option/value pairs, including repeated directory grants.
-    $extras = @($extras + @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs) | Where-Object { $_ })
+    # Preserve option/value pairs, including repeated directory grants, while deduplicating standalone flags.
+    $extras = @(Merge-ExtraArgs (@($extras) + @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs)))
     if ($readOnlyMerged) {
         $enabled = @($enabled | Where-Object { $_ -notin $ReadOnlyDeniedTools })
         if ($extras -notcontains "--read-only") { $extras += "--read-only" }

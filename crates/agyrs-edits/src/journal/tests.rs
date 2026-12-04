@@ -237,4 +237,10 @@ async fn directory_only_rollback_lists_and_counts_removed_and_recreated_director
         );
         assert_eq!(parent.is_dir(), should_exist);
     }
+    let noop_dry = checkpoint(
+        root,
+        json!({"action":"rollback","target":"empty-dir","dryRun":true}),
+    )
+    .await;
+    assert_eq!(noop_dry, "No changes to restore.");
 }

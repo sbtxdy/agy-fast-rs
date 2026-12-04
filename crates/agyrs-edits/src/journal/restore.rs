@@ -470,6 +470,9 @@ pub(super) fn rollback(
     let mut plans = checked.fresh_plans;
     plans.extend(held_dirs);
 
+    if plans.is_empty() && remove_dirs.is_empty() && restore_dirs.is_empty() {
+        return Ok("No changes to restore.".into());
+    }
     let paths: BTreeSet<_> = plans
         .iter()
         .map(|p| &p.write_target_path)
@@ -484,9 +487,6 @@ pub(super) fn rollback(
         .join("\n");
     if dry {
         return Ok(format!("Would restore {count} path(s):\n{paths}"));
-    }
-    if plans.is_empty() && remove_dirs.is_empty() && restore_dirs.is_empty() {
-        return Ok("No changes to restore.".into());
     }
     let (plans, created_dirs, warnings) =
         commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, &locks)?;

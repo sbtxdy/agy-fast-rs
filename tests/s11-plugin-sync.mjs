@@ -906,6 +906,20 @@ export async function s11PluginPackagingAndSync({
           false,
         );
 
+        // Legacy dual-server migration deduplicates standalone flags (--ipc) while preserving repeatable directory pairs.
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: {
+          code: { command: unifiedCodeBin, args: ["--ipc", "--writable-dir", baseTmp, "--writable-dir", unifiedDir] },
+          shell: { command: unifiedShellBin, args: ["--ipc", "--tools", "exec,log_read"] }
+        }}));
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const migratedDedupArgs = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs.args;
+        assert.equal(migratedDedupArgs.filter((a) => a === "--ipc").length, 1);
+        const dirStart = migratedDedupArgs.indexOf("--writable-dir");
+        assert.ok(dirStart >= 0);
+        assert.deepEqual(migratedDedupArgs.slice(dirStart, dirStart + 4), [
+          "--writable-dir", baseTmp, "--writable-dir", unifiedDir
+        ]);
+
         // Preserved older unified mcp_config.json (missing --ipc and using legacy 4096 preview bytes)
         // must remain untouched on disk without -ForceTemplates while emitting a non-destructive NOTICE.
         const staleUnifiedRaw =
