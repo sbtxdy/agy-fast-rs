@@ -177,6 +177,9 @@ async fn detects_owned_tcp_listener_inside_command_job() {
 
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
     if !ps_exe.is_file() {
+        let _ = crate::shared::require_env_test(
+            "detects_owned_tcp_listener_inside_command_job: Windows PowerShell unavailable",
+        );
         return;
     }
     let script = format!(
@@ -296,6 +299,9 @@ async fn port_wait_aborts_immediately_on_abort_on_text() {
 async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_listener() {
     // Skip cleanly if this host cannot bind IPv6 loopback or lacks Windows PowerShell.
     let Ok(v6_probe) = std::net::TcpListener::bind("[::1]:0") else {
+        let _ = crate::shared::require_env_test(
+            "verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_listener: IPv6 loopback [::1] unavailable",
+        );
         return;
     };
     let v6_only_port = v6_probe.local_addr().unwrap().port();
@@ -303,6 +309,9 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
 
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
     if !ps_exe.is_file() {
+        let _ = crate::shared::require_env_test(
+            "verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_listener: Windows PowerShell unavailable",
+        );
         return;
     }
 
@@ -441,6 +450,9 @@ async fn exited_branch_drains_large_buffered_output_to_catch_trailing_abort_on_t
 
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
     if !ps_exe.is_file() {
+        let _ = crate::shared::require_env_test(
+            "exited_branch_drains_large_buffered_output_to_catch_trailing_abort_on_text: Windows PowerShell unavailable",
+        );
         return;
     }
 

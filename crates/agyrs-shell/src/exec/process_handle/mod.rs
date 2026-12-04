@@ -6,7 +6,7 @@ mod stop;
 use crate::exec::runtimes::Runtime;
 use crate::exec::wsl_process::WslScopeControl;
 use crate::output::{ChannelConfig, OutputChannel, RawByteTap, StreamEncoding};
-use crate::shared::limits::EXIT_DRAIN_MS;
+use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS, WSL_EXIT_WATCH_WAIT_MS};
 use crate::win32::{CommandJob, SpawnedProcess, terminate_process_handle, wait_process_handle};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -526,34 +526,50 @@ impl ProcessHandle {
         }
     }
 
+    fn total_output_bytes(&self) -> u64 {
+        self.stdout
+            .total_bytes()
+            .saturating_add(self.stderr.total_bytes())
+    }
+
     fn note_stream_eof(&self) {
         if self.streams_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.streams_done_notify.notify_waiters();
         }
     }
 
-    async fn wait_for_streams_drain(&self, budget: Duration) {
-        if self.streams_remaining.load(Ordering::Acquire) == 0 {
+    async fn wait_for_streams_drain(&self, idle_budget: Duration, hard_cap: Duration) {
+        let streams_done = || self.streams_remaining.load(Ordering::Acquire) == 0;
+        if streams_done() {
             return;
         }
-        let deadline = tokio::time::Instant::now() + budget;
+        let hard_deadline = tokio::time::Instant::now() + hard_cap;
+        let mut last_bytes = self.total_output_bytes();
+        let mut idle_deadline = (tokio::time::Instant::now() + idle_budget).min(hard_deadline);
         loop {
-            let notified = self.streams_done_notify.notified();
-            if self.streams_remaining.load(Ordering::Acquire) == 0 {
+            let mut notified = std::pin::pin!(self.streams_done_notify.notified());
+            notified.as_mut().enable();
+            if streams_done() || tokio::time::Instant::now() >= hard_deadline {
                 return;
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
+            let tick_until = idle_deadline.min(hard_deadline);
             tokio::select! {
                 biased;
-                () = notified => {
-                    if self.streams_remaining.load(Ordering::Acquire) == 0 {
+                () = &mut notified => {
+                    if streams_done() {
                         return;
                     }
                 }
-                () = tokio::time::sleep(remaining) => return,
+                () = tokio::time::sleep_until(tick_until) => {
+                    let cur_bytes = self.total_output_bytes();
+                    let now = tokio::time::Instant::now();
+                    if cur_bytes > last_bytes && now < hard_deadline {
+                        last_bytes = cur_bytes;
+                        idle_deadline = (now + idle_budget).min(hard_deadline);
+                    } else {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -567,25 +583,30 @@ impl ProcessHandle {
                 st.lifecycle = LifecycleState::Draining;
             }
         }
-
         if let Some(ref wsl) = self.wsl {
             wsl.notify_shell_exited();
         }
-
-        // If an explicit graceful stop is currently in flight, wait until its grace window ends
-        // before cutting off the stream drain so workers can flush cleanup output.
+        // Wait until an in-flight graceful stop releases before cutting off stream drain.
         let mut in_flight_rx = self.stop_in_flight_rx.clone();
         if *in_flight_rx.borrow() {
             let _ = in_flight_rx.wait_for(|active| !*active).await;
         }
-
         if self.is_settled() {
             return;
         }
-
-        self.wait_for_streams_drain(Duration::from_millis(EXIT_DRAIN_MS))
-            .await;
-
+        let wsl_wait = async {
+            if let Some(ref wsl) = self.wsl {
+                wsl.wait_exit_watch(Duration::from_millis(WSL_EXIT_WATCH_WAIT_MS))
+                    .await;
+            }
+        };
+        tokio::join!(
+            self.wait_for_streams_drain(
+                Duration::from_millis(EXIT_DRAIN_MS),
+                Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS),
+            ),
+            wsl_wait,
+        );
         self.finalize_settlement(Some(exit_code));
     }
 

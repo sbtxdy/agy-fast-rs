@@ -679,6 +679,9 @@ mod tests {
     async fn completed_hints_cover_crash_side_effects_and_standalone_sleep_with_bg_job() {
         let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
         else {
+            let _ = crate::shared::require_env_test(
+                "completed_hints_cover_crash_side_effects_and_standalone_sleep_with_bg_job: Git Bash unavailable",
+            );
             return;
         };
         let cwd = std::env::temp_dir();
@@ -920,6 +923,9 @@ mod tests {
 
         let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
         else {
+            let _ = crate::shared::require_env_test(
+                "single_stream_handoff_preserves_full_budget_and_tightens_extreme_escapes: Git Bash unavailable",
+            );
             return;
         };
         let cwd = std::env::temp_dir();

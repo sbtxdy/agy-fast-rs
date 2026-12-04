@@ -392,13 +392,12 @@ pub(super) fn finalize_job_record(
         job.retained_descendants.store(true, Ordering::Release);
     }
 
-    if !job.apply_finish(&snapshot, status, error_code, hint.clone()) {
-        return;
-    }
-
     let spill_bytes = spill_size(&job.handle);
     let actions = {
         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !job.apply_finish(&snapshot, status, error_code, hint.clone()) {
+            return;
+        }
         st.prune_settled_evicted_controls();
         let mut actions = Vec::new();
         if st.jobs.contains_key(&job.job_id) {

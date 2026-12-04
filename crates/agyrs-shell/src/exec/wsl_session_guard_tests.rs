@@ -1,5 +1,7 @@
 use super::*;
+use crate::exec::WslStopResult;
 use crate::exec::wsl_process::ControlInit;
+use crate::exec::wsl_session_stop::stop_session_bound_scope;
 use std::path::PathBuf;
 
 #[cfg(windows)]
@@ -57,14 +59,20 @@ fn spawn_registered_mock_session_guard(
     let guard = Arc::new(SessionWslGuard {
         key: key.clone(),
         service_unit: format!("agyrs-shell-sess-test-{}.service", Uuid::new_v4().simple()),
-        stdin: Mutex::new(spawned.stdin.take()),
+        stdin_tx: Mutex::new(None),
         guard_proc,
         ready_state: (Mutex::new(None), Condvar::new()),
         ended_rx,
+        unhealthy: AtomicBool::new(false),
+        closing: AtomicBool::new(false),
         watchers: Mutex::new(HashMap::new()),
         next_seq: AtomicU64::new(1),
         pending_replies: Mutex::new(HashMap::new()),
     });
+    assert!(
+        guard.spawn_stdin_writer(spawned.stdin.take()),
+        "spawn mock session guard stdin writer"
+    );
 
     WSL_SESSION_DAEMONS
         .lock()
@@ -118,10 +126,65 @@ fn make_session_bound_control(
 }
 
 #[cfg(windows)]
+pub(crate) struct MockSessionGuardHandle {
+    guard: Arc<SessionWslGuard>,
+    pub(crate) pid: u32,
+    pub(crate) monitor: std::thread::JoinHandle<()>,
+}
+
+#[cfg(windows)]
+impl MockSessionGuardHandle {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.guard.is_alive()
+    }
+
+    pub(crate) fn wait_ready_blocking(&self, timeout: Duration) -> bool {
+        self.guard.wait_ready_blocking(timeout)
+    }
+
+    pub(crate) fn bind_control(
+        &self,
+        executable: PathBuf,
+        distro: &str,
+        unit_name: &str,
+    ) -> Arc<WslScopeControl> {
+        make_session_bound_control(&self.guard, executable, distro, unit_name)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_mock_session_guard_for_test(
+    session_id: u64,
+    distro: &str,
+    executable: PathBuf,
+    args: Vec<String>,
+) -> MockSessionGuardHandle {
+    let (guard, pid, monitor) =
+        spawn_registered_mock_session_guard(session_id, distro, executable, args);
+    MockSessionGuardHandle {
+        guard,
+        pid,
+        monitor,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_session_guard_registered_for_test(session_id: u64, distro: &str) -> bool {
+    let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
+    WSL_SESSION_DAEMONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+}
+
+#[cfg(windows)]
 #[tokio::test]
 async fn session_guard_rpc_protocol_handles_cwd_state_grace_stop_and_watchers() {
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
     if !ps_exe.is_file() {
+        let _ = crate::shared::require_env_test(
+            "session_guard_rpc_protocol_handles_cwd_state_grace_stop_and_watchers: Windows PowerShell unavailable",
+        );
         return;
     }
 
@@ -251,6 +314,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 async fn session_guard_crash_unblocks_rpcs_preserves_unconfirmed_watchers_and_falls_back() {
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
     if !ps_exe.is_file() {
+        let _ = crate::shared::require_env_test(
+            "session_guard_crash_unblocks_rpcs_preserves_unconfirmed_watchers_and_falls_back: Windows PowerShell unavailable",
+        );
         return;
     }
 

@@ -1188,12 +1188,17 @@ try {
             try { $reloadJson = $reloadRaw | ConvertFrom-Json } catch {}
         }
         if ($reloadJson) {
-            switch ([string]$reloadJson.status) {
+            $reloadStatus = [string](Get-ConfigField $reloadJson "status")
+            $reloadMatched = Get-ConfigField $reloadJson "matched"
+            $reloadResults = @(Get-ConfigField $reloadJson "results" | Where-Object { $null -ne $_ })
+            $resetSessions = @($reloadResults | Where-Object { (Get-ConfigField $_ "checkpoints_reset") -eq $true }).Count
+            $hasCheckpointReset = ((Get-ConfigField $reloadJson "checkpoints_reset") -eq $true) -or ($resetSessions -gt 0)
+            switch ($reloadStatus) {
                 "none" {
                     Write-Host "    No active --hot-reload supervisor detected (changes take effect on next session)." -ForegroundColor DarkGray
                 }
                 "reloaded" {
-                    Write-Host "==> Hot-reloaded $($reloadJson.matched) active MCP session(s)" -ForegroundColor Green
+                    Write-Host "==> Hot-reloaded $reloadMatched active MCP session(s)" -ForegroundColor Green
                 }
                 "deferred" {
                     Write-Host "==> Hot-reload deferred for active job(s)/call(s); will swap automatically when idle." -ForegroundColor Yellow
@@ -1202,8 +1207,12 @@ try {
                     Write-Host "==> Active MCP worker already matches installed binary SHA-256." -ForegroundColor Cyan
                 }
                 default {
-                    Write-Warning "Hot-reload reported status='$($reloadJson.status)' (exit=$reloadCode); restart host if needed: $reloadRaw"
+                    Write-Warning "Hot-reload reported status='$reloadStatus' (exit=$reloadCode); restart host if needed: $reloadRaw"
                 }
+            }
+            if ($hasCheckpointReset) {
+                $scope = if ($resetSessions -gt 0) { " in $resetSessions session(s)" } else { "" }
+                Write-Warning "Hot-reload cleared active in-memory checkpoints$scope (in-memory edit snapshots are not preserved across worker replacement)."
             }
         } elseif ($reloadCode -ne 0) {
             Write-Warning "Hot-reload check exited with $reloadCode; restart host if needed."

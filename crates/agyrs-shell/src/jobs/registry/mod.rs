@@ -14,8 +14,8 @@ use crate::jobs::service::StreamSelection;
 use crate::output::OutputChannel;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    EXIT_DRAIN_MS, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_RETAINED_JOBS,
-    MAX_RETAINED_SPILL_BYTES,
+    EXIT_DRAIN_HARD_CAP_MS, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS,
+    MAX_RETAINED_JOBS, MAX_RETAINED_SPILL_BYTES,
 };
 use crate::shared::tools::ReachableExits;
 use chrono::Utc;
@@ -445,7 +445,7 @@ impl JobRegistry {
                 let mut res = job_clone.handle.stop(KillReason::Shutdown, 0).await;
                 if was_running {
                     let _ = tokio::time::timeout(
-                        Duration::from_millis(EXIT_DRAIN_MS + KILL_GRACE_MS),
+                        Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
                         job_clone.handle.wait_settled(),
                     )
                     .await;

@@ -8,6 +8,11 @@ async fn has_git_bash() -> bool {
         .is_ok()
 }
 
+async fn require_git_bash(test_name: &str) -> bool {
+    has_git_bash().await
+        || crate::shared::require_env_test(&format!("{test_name}: Git Bash unavailable"))
+}
+
 fn stdin_json_args(log_dir: Option<&str>, pretty: bool) -> ExecArgs {
     ExecArgs {
         stdin_json: true,
@@ -151,7 +156,7 @@ async fn rejects_missing_flag_unknown_fields_oversized_and_blank_log_dir() {
 
 #[tokio::test]
 async fn real_bash_exec_all_three_input_modes_pretty_and_options_match() {
-    if !has_git_bash().await {
+    if !require_git_bash("real_bash_exec_all_three_input_modes_pretty_and_options_match").await {
         return;
     }
     let work = std::env::temp_dir().join(format!("gitbash-cli-modes-{}", Uuid::new_v4()));
@@ -280,7 +285,7 @@ async fn real_bash_exec_all_three_input_modes_pretty_and_options_match() {
 
 #[tokio::test]
 async fn real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir() {
-    if !has_git_bash().await {
+    if !require_git_bash("real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir").await {
         return;
     }
     let work = std::env::temp_dir().join(format!("gitbash-cli-exec-{}", Uuid::new_v4()));
@@ -403,7 +408,7 @@ async fn real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir() {
 
 #[tokio::test]
 async fn real_git_bash_named_flags_tail_bytes_and_output_encoding() {
-    if !has_git_bash().await {
+    if !require_git_bash("real_git_bash_named_flags_tail_bytes_and_output_encoding").await {
         return;
     }
     let work = std::env::temp_dir().join(format!("agyrs-cli-exec-n2-{}", Uuid::new_v4()));
@@ -449,7 +454,14 @@ async fn real_git_bash_named_flags_tail_bytes_and_output_encoding() {
     assert_eq!(v_enc["stdout"], "中文");
     assert_eq!(v_enc["stderr"], "错误");
 
-    // 3. Invalid flag values report accurate flag names and exit 1.
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn named_flag_validation_rejects_invalid_values_without_git_bash() {
+    let work = std::env::temp_dir();
+
+    // Invalid flag values report accurate flag names and exit 1 without requiring Git Bash.
     for (args, expected_flag) in [
         (
             ExecArgs {
@@ -491,8 +503,6 @@ async fn real_git_bash_named_flags_tail_bytes_and_output_encoding() {
             "expected {expected_flag} in error: {out_err}"
         );
     }
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 struct StubVerifyCompactor;
@@ -510,7 +520,7 @@ impl crate::session::BuildOutputCompactor for StubVerifyCompactor {
 
 #[tokio::test]
 async fn exec_cli_injects_output_compactor_for_verify_compact() {
-    if !has_git_bash().await {
+    if !require_git_bash("exec_cli_injects_output_compactor_for_verify_compact").await {
         return;
     }
     let work = std::env::temp_dir().join(format!("agyrs-cli-compact-{}", Uuid::new_v4()));

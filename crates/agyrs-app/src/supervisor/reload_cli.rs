@@ -308,7 +308,7 @@ fn aggregate_status(results: &[Value]) -> &'static str {
     "ok"
 }
 
-fn format_json_outcome(results: &[Value], all_ok: bool) -> CliOutcome {
+pub(super) fn format_json_outcome(results: &[Value], all_ok: bool) -> CliOutcome {
     let mut root = Map::new();
     root.insert("ok".to_string(), Value::Bool(all_ok));
     root.insert("matched".to_string(), json!(results.len()));
@@ -322,6 +322,15 @@ fn format_json_outcome(results: &[Value], all_ok: bool) -> CliOutcome {
             }
         }
     }
+    if results.iter().any(|r| r.get("checkpoints_reset").is_some()) {
+        let any_checkpoints_reset = results
+            .iter()
+            .any(|r| r.get("checkpoints_reset").and_then(Value::as_bool) == Some(true));
+        root.insert(
+            "checkpoints_reset".to_string(),
+            Value::Bool(any_checkpoints_reset),
+        );
+    }
     root.insert("results".to_string(), Value::Array(results.to_vec()));
     let text = Value::Object(root).to_string();
     CliOutcome {
@@ -331,7 +340,7 @@ fn format_json_outcome(results: &[Value], all_ok: bool) -> CliOutcome {
     }
 }
 
-fn format_human_line(r: &Value, status_only: bool) -> String {
+pub(super) fn format_human_line(r: &Value, status_only: bool) -> String {
     let pid = r.get("pid").and_then(Value::as_u64).unwrap_or(0);
     if status_only {
         let state = r.get("state").and_then(Value::as_str).unwrap_or("unknown");
@@ -349,7 +358,14 @@ fn format_human_line(r: &Value, status_only: bool) -> String {
             let old_p = r.get("old_worker_pid").and_then(Value::as_u64).unwrap_or(0);
             let new_p = r.get("new_worker_pid").and_then(Value::as_u64).unwrap_or(0);
             let ms = r.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
-            format!("Reloaded supervisor pid={pid}: worker {old_p} -> {new_p} ({ms}ms)")
+            let line = format!("Reloaded supervisor pid={pid}: worker {old_p} -> {new_p} ({ms}ms)");
+            if r.get("checkpoints_reset").and_then(Value::as_bool) == Some(true) {
+                format!(
+                    "{line}\nWarning: active in-memory checkpoints for supervisor pid={pid} were reset by hot-reload."
+                )
+            } else {
+                line
+            }
         }
         "deferred" => {
             let jobs = r.get("active_jobs").and_then(Value::as_u64).unwrap_or(0);

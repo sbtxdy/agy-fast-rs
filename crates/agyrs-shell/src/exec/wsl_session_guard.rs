@@ -3,11 +3,7 @@
 //! preserving crash-proof `BindsTo=<session-guard>.service` cleanup on Windows host exit.
 
 use crate::env::{invalidate_wsl_probe_cache, windows_root};
-use crate::exec::wsl_process::{
-    GRACEFUL_SIGNAL_SCRIPT, WSL_CONTROL_TIMEOUT, WSL_POLL_INTERVAL, WslScopeControl, WslStopResult,
-    wsl_exec_prefix,
-};
-use crate::shared::limits::MAX_GRACEFUL_MS;
+use crate::exec::wsl_process::{WslScopeControl, wsl_exec_prefix};
 use crate::win32::{
     OwnedHandle, SpawnSpec, spawn_process_no_console, terminate_process_handle,
     wait_process_handle, wait_process_handle_timeout,
@@ -18,7 +14,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
@@ -27,6 +24,7 @@ use uuid::Uuid;
 
 const SESSION_GUARD_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_GUARD_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
+const SESSION_GUARD_STDIN_QUEUE: usize = 256;
 
 const SESSION_GUARD_PY: &str = include_str!("../../assets/wsl-session-guard.py");
 
@@ -40,10 +38,12 @@ static WSL_SESSION_DAEMONS: LazyLock<Mutex<HashMap<SessionDaemonKey, Arc<Session
 pub(super) struct SessionWslGuard {
     key: SessionDaemonKey,
     service_unit: String,
-    stdin: Mutex<Option<File>>,
+    stdin_tx: Mutex<Option<SyncSender<String>>>,
     guard_proc: Arc<OwnedHandle>,
     ready_state: (Mutex<Option<bool>>, Condvar),
     ended_rx: watch::Receiver<bool>,
+    unhealthy: AtomicBool,
+    closing: AtomicBool,
     watchers: Mutex<HashMap<String, Weak<WslScopeControl>>>,
     next_seq: AtomicU64,
     pending_replies: Mutex<HashMap<u64, oneshot::Sender<String>>>,
@@ -59,7 +59,7 @@ impl SessionWslGuard {
     }
 
     pub(super) fn is_alive(&self) -> bool {
-        !*self.ended_rx.borrow()
+        !self.unhealthy.load(Ordering::Acquire) && !*self.ended_rx.borrow()
     }
 
     pub(super) fn register_scope(&self, unit_name: &str, control: &Arc<WslScopeControl>) {
@@ -70,8 +70,8 @@ impl SessionWslGuard {
         map.insert(unit_name.to_string(), Arc::downgrade(control));
     }
 
-    pub(super) fn send_watch(&self, unit_name: &str) {
-        let _ = self.write_line(&format!("WATCH {unit_name}\n"));
+    pub(super) fn send_watch(&self, unit_name: &str) -> bool {
+        self.write_line(&format!("WATCH {unit_name}\n")).is_ok()
     }
 
     pub(super) fn fire_stop_best_effort(&self, unit_name: &str) {
@@ -141,6 +141,7 @@ impl SessionWslGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&seq);
+            self.mark_unhealthy();
             return None;
         }
         match tokio::time::timeout(timeout, rx).await {
@@ -150,26 +151,107 @@ impl SessionWslGuard {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&seq);
+                self.mark_unhealthy();
                 None
             }
         }
     }
 
+    fn spawn_stdin_writer(self: &Arc<Self>, stdin: Option<File>) -> bool {
+        let Some(mut file) = stdin else {
+            return false;
+        };
+        let (tx, rx) = sync_channel::<String>(SESSION_GUARD_STDIN_QUEUE);
+        let writer_guard = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("gitbash-wsl-sguard-in".to_string())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    if writer_guard.unhealthy.load(Ordering::Acquire)
+                        || writer_guard.closing.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if file.write_all(line.as_bytes()).is_err() || file.flush().is_err() {
+                        writer_guard.mark_unhealthy();
+                        break;
+                    }
+                }
+                drop(file);
+            })
+            .is_err()
+        {
+            self.mark_unhealthy();
+            return false;
+        }
+        let mut slot = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.closing.load(Ordering::Acquire) && !self.unhealthy.load(Ordering::Acquire) {
+            *slot = Some(tx);
+        }
+        true
+    }
+
     fn write_line(&self, line: &str) -> std::io::Result<()> {
-        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut file) = *guard else {
+        if !self.is_alive() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "WSL session guard stdin closed",
+                "WSL session guard unhealthy or closed",
             ));
-        };
-        file.write_all(line.as_bytes())?;
-        file.flush()
+        }
+        let tx = {
+            let guard = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WSL session guard stdin closed",
+            )
+        })?;
+        if tx.try_send(line.to_string()).is_err() {
+            self.mark_unhealthy();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WSL session guard stdin writer closed or saturated",
+            ));
+        }
+        Ok(())
     }
 
     fn close_stdin(&self) {
-        let file = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        drop(file);
+        self.closing.store(true, Ordering::Release);
+        let tx = self
+            .stdin_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(tx);
+    }
+
+    pub(super) fn mark_unhealthy(&self) {
+        if !self.unhealthy.swap(true, Ordering::AcqRel) {
+            self.close_stdin();
+            self.pending_replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            remove_daemon_if_same_ptr(&self.key, self);
+            let watchers: Vec<Weak<WslScopeControl>> = self
+                .watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, weak)| weak)
+                .collect();
+            for weak in watchers {
+                if let Some(ctrl) = weak.upgrade() {
+                    ctrl.on_session_guard_exited();
+                }
+            }
+            if !*self.ended_rx.borrow() {
+                let _ = terminate_process_handle(&self.guard_proc, 1);
+            }
+        }
     }
 
     fn set_ready(&self, ok: bool) {
@@ -265,13 +347,20 @@ impl SessionWslGuard {
     }
 }
 
-fn remove_daemon_if_same(key: &SessionDaemonKey, target: &Arc<SessionWslGuard>) {
+fn remove_daemon_if_same_ptr(key: &SessionDaemonKey, target: *const SessionWslGuard) {
     let mut map = WSL_SESSION_DAEMONS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, target)) {
+    if map
+        .get(key)
+        .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), target))
+    {
         map.remove(key);
     }
+}
+
+fn remove_daemon_if_same(key: &SessionDaemonKey, target: &Arc<SessionWslGuard>) {
+    remove_daemon_if_same_ptr(key, Arc::as_ptr(target));
 }
 
 /// Obtain or lazily start the persistent `SessionWslGuard` for `(session_id, distro)`.
@@ -297,6 +386,9 @@ pub(super) fn acquire_session_guard(
         let ready = guard.wait_ready_blocking(SESSION_GUARD_READY_TIMEOUT);
         if !ready || !guard.is_alive() || session_close.is_some_and(CancellationToken::is_cancelled)
         {
+            if !ready {
+                guard.mark_unhealthy();
+            }
             return None;
         }
         return Some(guard);
@@ -345,10 +437,12 @@ pub(super) fn acquire_session_guard(
     let guard = Arc::new(SessionWslGuard {
         key: key.clone(),
         service_unit,
-        stdin: Mutex::new(spawned.stdin.take()),
+        stdin_tx: Mutex::new(None),
         guard_proc: Arc::clone(&guard_proc),
         ready_state: (Mutex::new(None), Condvar::new()),
         ended_rx,
+        unhealthy: AtomicBool::new(false),
+        closing: AtomicBool::new(false),
         watchers: Mutex::new(HashMap::new()),
         next_seq: AtomicU64::new(1),
         pending_replies: Mutex::new(HashMap::new()),
@@ -376,11 +470,13 @@ pub(super) fn acquire_session_guard(
     };
     match outcome {
         InsertOutcome::Aborted => {
+            drop(spawned.stdin.take());
             guard.close_stdin();
             let _ = terminate_process_handle(&guard.guard_proc, 1);
             return None;
         }
         InsertOutcome::UseExisting(other) => {
+            drop(spawned.stdin.take());
             guard.close_stdin();
             let _ = terminate_process_handle(&guard.guard_proc, 1);
             let ready = other.wait_ready_blocking(SESSION_GUARD_READY_TIMEOUT);
@@ -388,11 +484,20 @@ pub(super) fn acquire_session_guard(
                 || !other.is_alive()
                 || session_close.is_some_and(CancellationToken::is_cancelled)
             {
+                if !ready {
+                    other.mark_unhealthy();
+                }
                 return None;
             }
             return Some(other);
         }
         InsertOutcome::Inserted => {}
+    }
+
+    if !guard.spawn_stdin_writer(spawned.stdin.take()) {
+        remove_daemon_if_same(&key, &guard);
+        guard.set_ready(false);
+        return None;
     }
 
     if let Some(mut stderr) = spawned.stderr.take() {
@@ -424,9 +529,7 @@ pub(super) fn acquire_session_guard(
 
     if !guard.wait_ready_blocking(SESSION_GUARD_READY_TIMEOUT) || !guard.is_alive() {
         invalidate_wsl_probe_cache();
-        remove_daemon_if_same(&key, &guard);
-        guard.close_stdin();
-        let _ = terminate_process_handle(&guard.guard_proc, 1);
+        guard.mark_unhealthy();
         return None;
     }
     if session_close.is_some_and(CancellationToken::is_cancelled) {
@@ -521,122 +624,8 @@ pub async fn probe_wsl_cwd_via_session_guard(
     guard.verify_cwd(linux_candidate, timeout).await
 }
 
-async fn query_or_fallback(
-    sg: &SessionWslGuard,
-    ctrl: &WslScopeControl,
-    timeout: Duration,
-) -> Option<String> {
-    match sg.query_active_state(ctrl.unit_name(), timeout).await {
-        Some(state) => Some(state),
-        None => ctrl.query_active_state(timeout).await,
-    }
-}
-
-async fn stop_or_fallback(sg: &SessionWslGuard, ctrl: &WslScopeControl) -> Option<String> {
-    match sg.stop_scope(ctrl.unit_name(), WSL_CONTROL_TIMEOUT).await {
-        Some(st) => Some(st),
-        None => {
-            let stop_args = ["/usr/bin/systemctl", "--user", "stop", ctrl.scope_unit()];
-            let _ = ctrl
-                .run_guest_capture(&stop_args, WSL_CONTROL_TIMEOUT)
-                .await;
-            ctrl.query_active_state(WSL_CONTROL_TIMEOUT).await
-        }
-    }
-}
-
-/// Stop one session-bound WSL scope using the warm guard pipe (with direct `wsl.exe` fallback).
-pub(super) async fn stop_session_bound_scope(
-    ctrl: &WslScopeControl,
-    sg: &SessionWslGuard,
-    grace_ms: u64,
-    shell_exited: bool,
-) -> WslStopResult {
-    let unit_name = ctrl.unit_name();
-    let session_aborted = ctrl.is_session_aborted();
-    let initial = query_or_fallback(sg, ctrl, WSL_CONTROL_TIMEOUT).await;
-
-    let mut stopped_gracefully = false;
-    if initial.as_deref() == Some("active") && grace_ms > 0 && !session_aborted {
-        let grace = Duration::from_millis(grace_ms.min(MAX_GRACEFUL_MS));
-        let deadline = Instant::now() + grace;
-        let signaled = match sg.send_grace(unit_name, grace).await {
-            Some(ok) => ok,
-            None => ctrl
-                .run_guest_capture(
-                    &[
-                        "/bin/bash",
-                        "-p",
-                        "-c",
-                        GRACEFUL_SIGNAL_SCRIPT,
-                        "stop",
-                        unit_name,
-                    ],
-                    grace,
-                )
-                .await
-                .is_ok_and(|(code, _)| code == Some(0)),
-        };
-        if signaled {
-            loop {
-                if ctrl.is_session_aborted() {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let observed =
-                    query_or_fallback(sg, ctrl, remaining.min(WSL_CONTROL_TIMEOUT)).await;
-                if observed
-                    .as_deref()
-                    .is_some_and(|s| matches!(s, "inactive" | "failed"))
-                {
-                    stopped_gracefully = true;
-                    break;
-                }
-                let sleep_for = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(WSL_POLL_INTERVAL);
-                if sleep_for.is_zero() {
-                    break;
-                }
-                tokio::time::sleep(sleep_for).await;
-            }
-        }
-    }
-
-    let mut did_stop = initial.as_deref() != Some("inactive");
-    let mut final_state = if did_stop && !stopped_gracefully {
-        stop_or_fallback(sg, ctrl).await
-    } else {
-        query_or_fallback(sg, ctrl, WSL_CONTROL_TIMEOUT).await
-    };
-
-    // If `systemd-run --scope` finished registering right after `initial` saw `inactive`, stop it now.
-    if final_state.as_deref() == Some("active") {
-        did_stop = true;
-        final_state = stop_or_fallback(sg, ctrl).await;
-    }
-
-    if !matches!(final_state.as_deref(), Some("inactive" | "failed")) {
-        return WslStopResult {
-            confirmed: None,
-            method: None,
-        };
-    }
-
-    // While `wsl.exe` is still alive during startup without `LAUNCH_GATE`, do not seal
-    // `confirmed_stopped` yet — caller kills `wsl.exe` first and re-verifies no late scope started.
-    if !did_stop && !shell_exited {
-        return WslStopResult {
-            confirmed: Some(false),
-            method: None,
-        };
-    }
-
-    ctrl.finish_session_stop(did_stop, stopped_gracefully)
-}
+#[cfg(test)]
+pub(crate) use tests::{is_session_guard_registered_for_test, spawn_mock_session_guard_for_test};
 
 fn take_session_daemons(session_id: u64) -> Vec<Arc<SessionWslGuard>> {
     let mut map = WSL_SESSION_DAEMONS

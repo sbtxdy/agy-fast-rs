@@ -1837,3 +1837,241 @@ async fn stale_reverse_rpc_reply_is_dropped_after_swap() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn supervisor_recovers_from_active_worker_broken_pipe_without_exiting() {
+    let w1_stdin_closed = Arc::new(tokio::sync::Notify::new());
+    let w1_release_stdout = Arc::new(tokio::sync::Notify::new());
+    let w2_stdin_closed = Arc::new(tokio::sync::Notify::new());
+    let w2_release_stdout = Arc::new(tokio::sync::Notify::new());
+
+    let make_stdin_drop_script = |stdin_closed: Arc<tokio::sync::Notify>,
+                                  release_stdout: Arc<tokio::sync::Notify>|
+     -> ScriptFn {
+        Arc::new(move |pid, read_half, mut write_half| {
+            let stdin_closed = Arc::clone(&stdin_closed);
+            let release_stdout = Arc::clone(&release_stdout);
+            Box::pin(async move {
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                    let Some(id) = val.get("id").cloned() else {
+                        continue;
+                    };
+                    let reply = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": { "listChanged": false } },
+                                "serverInfo": { "name": "agyrs", "version": "3.0.0" }
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": [{"name": "a"}] }
+                        }),
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": { "pid": pid } }),
+                    };
+                    let _ =
+                        write_framed(&mut write_half, WireFormat::Ndjson, reply.to_string()).await;
+                    if method == "ping" {
+                        // Drop stdin read half while keeping stdout open so the next active.stdin
+                        // write deterministically hits BrokenPipe before WorkerFrame::Eof arrives.
+                        drop(reader);
+                        stdin_closed.notify_one();
+                        release_stdout.notified().await;
+                        break;
+                    }
+                }
+            })
+        })
+    };
+
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            901,
+            Some("s1".into()),
+            make_stdin_drop_script(Arc::clone(&w1_stdin_closed), Arc::clone(&w1_release_stdout)),
+        )),
+        Ok((
+            902,
+            Some("s2".into()),
+            make_stdin_drop_script(Arc::clone(&w2_stdin_closed), Arc::clone(&w2_release_stdout)),
+        )),
+        Ok((
+            903,
+            Some("s3".into()),
+            scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
+        )),
+    ]));
+    let w1 = spawner.spawn_worker().await.unwrap();
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    // Trigger W1 to drop its stdin pipe after serving id=2.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        901
+    );
+    timeout(Duration::from_secs(3), w1_stdin_closed.notified())
+        .await
+        .unwrap();
+
+    // Send id=3 while W1's stdin is broken -> supervisor recovers W2 and serves id=3 on W2.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let ping3 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(ping3["id"], 3);
+    assert_eq!(ping3["result"]["pid"], 902);
+    w1_release_stdout.notify_one();
+
+    // W2 dropped its stdin after answering ping id=3; trigger reload so start_drain_probe hits BrokenPipe.
+    timeout(Duration::from_secs(3), w2_stdin_closed.notified())
+        .await
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    let reload_out = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+    assert!(!reload_out.ok);
+    assert_eq!(reload_out.status, "failed");
+    w2_release_stdout.notify_one();
+
+    // Supervisor stays alive on W3 and serves subsequent requests cleanly.
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let ping4 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(ping4["id"], 4);
+    assert_eq!(ping4["result"]["pid"], 903);
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn reload_cli_warns_when_hot_reload_resets_checkpoints() {
+    let reset_entry = json!({
+        "ok": true,
+        "status": "reloaded",
+        "pid": 1234,
+        "old_worker_pid": 100,
+        "new_worker_pid": 200,
+        "elapsed_ms": 42,
+        "checkpoints_reset": true
+    });
+    let warned = super::reload_cli::format_human_line(&reset_entry, false);
+    assert!(
+        warned.starts_with("Reloaded supervisor pid=1234: worker 100 -> 200 (42ms)"),
+        "unexpected prefix: {warned}"
+    );
+    let warned_lower = warned.to_ascii_lowercase();
+    assert!(
+        warned_lower.contains("warning") && warned_lower.contains("checkpoints"),
+        "expected explicit checkpoint-reset warning, got: {warned}"
+    );
+
+    let clean_entry = json!({
+        "ok": true,
+        "status": "reloaded",
+        "pid": 1234,
+        "old_worker_pid": 100,
+        "new_worker_pid": 200,
+        "elapsed_ms": 42,
+        "checkpoints_reset": false
+    });
+    let clean = super::reload_cli::format_human_line(&clean_entry, false);
+    assert_eq!(
+        clean,
+        "Reloaded supervisor pid=1234: worker 100 -> 200 (42ms)"
+    );
+    assert!(!clean.to_ascii_lowercase().contains("warning"));
+    assert!(!clean.to_ascii_lowercase().contains("checkpoint"));
+
+    let multi_json = super::reload_cli::format_json_outcome(&[clean_entry, reset_entry], true);
+    assert_eq!(multi_json.exit_code, 0);
+    let parsed: Value = serde_json::from_str(&multi_json.stdout).unwrap();
+    assert_eq!(parsed["matched"], 2);
+    assert_eq!(parsed["status"], "reloaded");
+    assert_eq!(parsed["checkpoints_reset"], true);
+    assert_eq!(parsed["results"][0]["checkpoints_reset"], false);
+    assert_eq!(parsed["results"][1]["checkpoints_reset"], true);
+
+    let status_entry = json!({
+        "ok": true,
+        "pid": 1234,
+        "state": "running",
+        "worker_pid": 200,
+        "reload_pending": false
+    });
+    let status_json = super::reload_cli::format_json_outcome(&[status_entry], true);
+    let status_parsed: Value = serde_json::from_str(&status_json.stdout).unwrap();
+    assert!(status_parsed.get("checkpoints_reset").is_none());
+}

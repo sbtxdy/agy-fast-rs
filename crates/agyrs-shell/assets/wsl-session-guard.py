@@ -2,6 +2,7 @@ import base64, os, select, shutil, subprocess, sys, time
 
 uid = str(os.getuid())
 watched = set()
+SYSTEMCTL_TIMEOUT_SECS = 5
 
 
 def emit(line):
@@ -9,30 +10,38 @@ def emit(line):
 
 
 def scope_active(unit):
-    r = subprocess.run(
-        ["/usr/bin/systemctl", "--user", "--quiet", "is-active", unit + ".scope"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return r.returncode == 0
+    try:
+        r = subprocess.run(
+            ["/usr/bin/systemctl", "--user", "--quiet", "is-active", unit + ".scope"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=SYSTEMCTL_TIMEOUT_SECS,
+        )
+        return r.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return None
 
 
 def scope_state(unit):
-    r = subprocess.run(
-        [
-            "/usr/bin/systemctl",
-            "--user",
-            "show",
-            "--property=ActiveState",
-            "--value",
-            unit + ".scope",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    return r.returncode, r.stdout.decode("utf-8", "replace").strip()
+    try:
+        r = subprocess.run(
+            [
+                "/usr/bin/systemctl",
+                "--user",
+                "show",
+                "--property=ActiveState",
+                "--value",
+                unit + ".scope",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=SYSTEMCTL_TIMEOUT_SECS,
+        )
+        return r.returncode, r.stdout.decode("utf-8", "replace").strip()
+    except (subprocess.TimeoutExpired, OSError):
+        return 1, ""
 
 
 def cleanup_runtime(unit):
@@ -60,13 +69,16 @@ while True:
             cmd = parts[0]
             if cmd == "WATCH" and len(parts) == 2:
                 u = parts[1]
-                if scope_active(u):
+                active = scope_active(u)
+                if active is True:
                     watched.add(u)
                     emit("RETAINED " + u)
-                else:
+                elif active is False:
                     watched.discard(u)
                     cleanup_runtime(u)
                     emit("STOPPED " + u)
+                else:
+                    watched.add(u)
             elif cmd == "CWD" and len(parts) == 3:
                 seq = parts[1]
                 try:
@@ -109,27 +121,34 @@ while True:
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        timeout=SYSTEMCTL_TIMEOUT_SECS,
                     )
                     rc = r.returncode
-                except OSError:
+                except (subprocess.TimeoutExpired, OSError):
                     rc = 1
                 emit(f"REPLY {seq} {rc}")
             elif cmd == "STOP" and len(parts) == 3:
                 seq, u = parts[1], parts[2]
-                subprocess.run(
-                    ["/usr/bin/systemctl", "--user", "stop", u + ".scope"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                watched.discard(u)
-                cleanup_runtime(u)
+                try:
+                    subprocess.run(
+                        ["/usr/bin/systemctl", "--user", "stop", u + ".scope"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=SYSTEMCTL_TIMEOUT_SECS,
+                    )
+                except (subprocess.TimeoutExpired, OSError):
+                    emit(f"REPLY {seq} 1 ")
+                    continue
                 rc, st = scope_state(u)
+                if rc == 0 and st in ("inactive", "failed"):
+                    watched.discard(u)
+                    cleanup_runtime(u)
                 emit(f"REPLY {seq} {rc} {st}")
     if watched and (time.monotonic() - last_poll) >= 0.25:
         last_poll = time.monotonic()
         for u in list(watched):
-            if not scope_active(u):
+            if scope_active(u) is False:
                 watched.discard(u)
                 cleanup_runtime(u)
                 emit("STOPPED " + u)

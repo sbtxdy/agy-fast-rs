@@ -1,7 +1,10 @@
 //! Shared supervisor state, worker tracking, and low-level stdio framing helpers.
 
 use super::control::{ReloadOutcome, ReloadRequest, SupervisorControl};
-use super::protocol::{BootstrapState, QueuedHostFrame, SwappedWorker, write_framed};
+use super::protocol::{
+    BootstrapState, QueuedHostFrame, SwappedWorker, jsonrpc_error_frame, request_id_to_value,
+    write_framed,
+};
 use super::worker::{BoxAsyncWrite, WorkerExitFuture, WorkerReadEvent, WorkerSpawner};
 use agyrs_core::mcp_proto::{RequestIdKey, WireFormat};
 use serde_json::Value;
@@ -145,14 +148,34 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         format!("__agyrs_sup_{tag}_{}", self.sup_seq)
     }
 
-    pub(super) async fn flush_queued_to_active(&mut self) -> io::Result<()> {
+    pub(super) async fn try_flush_queued_to_active(&mut self) -> bool {
         while let Some(frame) = self.pending_host_queue.pop_front() {
-            self.send_queued_frame(frame).await?;
+            if let Err(failed_frame) = self.try_send_queued_frame(frame).await {
+                self.pending_host_queue.push_front(failed_frame);
+                return false;
+            }
         }
-        Ok(())
+        true
     }
 
-    pub(super) async fn send_queued_frame(&mut self, frame: QueuedHostFrame) -> io::Result<()> {
+    pub(super) async fn flush_queued_to_active(&mut self) -> io::Result<()> {
+        if self.try_flush_queued_to_active().await {
+            return Ok(());
+        }
+        self.recover_unexpected_worker_exit().await
+    }
+
+    pub(super) async fn try_send_queued_frame(
+        &mut self,
+        frame: QueuedHostFrame,
+    ) -> Result<(), QueuedHostFrame> {
+        if self
+            .send_to_active_worker(frame.raw_json.clone())
+            .await
+            .is_err()
+        {
+            return Err(frame);
+        }
         for k in frame.req_keys {
             self.in_flight_client_reqs.insert(k);
         }
@@ -162,7 +185,15 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         for k in frame.tools_list_keys {
             self.pending_tools_list_reqs.insert(k);
         }
-        self.send_to_active_worker(frame.raw_json).await
+        Ok(())
+    }
+
+    pub(super) async fn send_queued_frame(&mut self, frame: QueuedHostFrame) -> io::Result<()> {
+        if let Err(failed_frame) = self.try_send_queued_frame(frame).await {
+            self.pending_host_queue.push_front(failed_frame);
+            return self.recover_unexpected_worker_exit().await;
+        }
+        Ok(())
     }
 
     pub(super) fn fail_followup_reloads(
@@ -180,6 +211,25 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             replies,
             ReloadOutcome::failed(old_worker_pid, 0, elapsed_ms, error),
         );
+    }
+
+    pub(super) async fn fail_in_flight_requests_to_host(&mut self) -> io::Result<()> {
+        let failed_ids: Vec<_> = self.in_flight_client_reqs.drain().collect();
+        for key in failed_ids {
+            let msg = jsonrpc_error_frame(
+                &request_id_to_value(&key),
+                -32603,
+                "Internal error: agyrs worker exited unexpectedly; restarting",
+            );
+            self.send_to_host(msg).await?;
+        }
+        self.pending_init_reqs.clear();
+        self.pending_tools_list_reqs.clear();
+        if self.outbound_worker_reqs.len() > 256 {
+            let cur_gen = self.active.generation;
+            self.outbound_worker_reqs.retain(|_, (g, _)| *g == cur_gen);
+        }
+        Ok(())
     }
 
     pub(super) async fn shutdown(mut self) {

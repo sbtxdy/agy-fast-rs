@@ -121,6 +121,7 @@ struct ChannelShared {
     /// Global lock order: always acquire `spill` before `inner`, never `spill` while holding `inner`.
     spill: Mutex<Option<SpillSink>>,
     inner: Mutex<ChannelInner>,
+    total_bytes: AtomicU64,
     notify: Arc<Notify>,
     raw_tap: Option<RawByteTap>,
 }
@@ -167,6 +168,7 @@ impl OutputChannel {
                 spill_dir: config.spill_dir,
                 spill: Mutex::new(None),
                 inner: Mutex::new(inner),
+                total_bytes: AtomicU64::new(0),
                 notify: Arc::new(Notify::new()),
                 raw_tap,
             }),
@@ -205,6 +207,9 @@ impl OutputChannel {
                 }
                 inner.memory.extend_from_slice(chunk);
                 inner.total_bytes = inner.total_bytes.saturating_add(chunk.len() as u64);
+                self.shared
+                    .total_bytes
+                    .store(inner.total_bytes, Ordering::Release);
                 drop(inner);
                 if let Some(ref tap) = self.shared.raw_tap {
                     tap.on_chunk(chunk);
@@ -248,6 +253,9 @@ impl OutputChannel {
                 };
                 inner.tail_ring.push(chunk);
                 inner.total_bytes = inner.total_bytes.saturating_add(chunk.len() as u64);
+                self.shared
+                    .total_bytes
+                    .store(inner.total_bytes, Ordering::Release);
                 head_for_spill
             };
 
@@ -308,7 +316,7 @@ impl OutputChannel {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.lock().total_bytes
+        self.shared.total_bytes.load(Ordering::Acquire)
     }
 
     pub fn head_bytes(&self) -> usize {

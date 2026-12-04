@@ -11,6 +11,7 @@ mod runner;
 mod runtimes;
 mod wsl_process;
 mod wsl_session_guard;
+mod wsl_session_stop;
 mod wsl_spawn;
 
 pub use bash_process::{
@@ -43,4 +44,8 @@ pub use wsl_process::{
     WslScopeControl, WslSpawnOptions, WslSpawnedProcess, WslStopResult, drain_wsl_guards,
 };
 pub use wsl_session_guard::{drain_session_daemons_sync, probe_wsl_cwd_via_session_guard};
+#[cfg(test)]
+pub(crate) use wsl_session_guard::{
+    is_session_guard_registered_for_test, spawn_mock_session_guard_for_test,
+};
 pub use wsl_spawn::spawn_wsl_process;

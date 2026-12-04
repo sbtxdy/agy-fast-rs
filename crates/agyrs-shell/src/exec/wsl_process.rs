@@ -2,9 +2,8 @@
 //! graceful SIGTERM drain signaling, cgroup verification and session-close guard draining.
 
 use crate::env::{decode_wsl_output, windows_root};
-use crate::exec::wsl_session_guard::{
-    SessionWslGuard, drain_session_daemons, stop_session_bound_scope,
-};
+use crate::exec::wsl_session_guard::{SessionWslGuard, drain_session_daemons};
+use crate::exec::wsl_session_stop::stop_session_bound_scope;
 #[cfg(test)]
 use crate::shared::WSL_COMMAND_PY;
 use crate::shared::limits::MAX_GRACEFUL_MS;
@@ -118,16 +117,18 @@ pub struct WslScopeControl {
     session_id: Option<u64>,
     session_close: Option<CancellationToken>,
     opened: AtomicBool,
-    closing: AtomicBool,
+    closing: Arc<AtomicBool>,
     shell_exited: AtomicBool,
     retained: AtomicBool,
     confirmed_stopped: AtomicBool,
     last_stop_result: Mutex<Option<WslStopResult>>,
-    guard_stdin: Mutex<Option<File>>,
+    guard_stdin: Arc<Mutex<Option<File>>>,
     guard_proc: Option<Arc<crate::win32::OwnedHandle>>,
     session_guard: Option<Arc<SessionWslGuard>>,
     pending_child_stdin: Mutex<Option<File>>,
     guard_ended_rx: watch::Receiver<bool>,
+    exit_watch_tx: watch::Sender<bool>,
+    exit_watch_rx: watch::Receiver<bool>,
     stop_lock: tokio::sync::Mutex<()>,
 }
 
@@ -136,15 +137,18 @@ impl WslScopeControl {
         if !self.confirmed_stopped.load(Ordering::Acquire) {
             self.retained.store(true, Ordering::Release);
         }
+        let _ = self.exit_watch_tx.send(true);
     }
 
     pub(super) fn on_session_guard_stopped(&self) {
         self.retained.store(false, Ordering::Release);
         self.confirmed_stopped.store(true, Ordering::Release);
+        let _ = self.exit_watch_tx.send(true);
     }
 
     pub(super) fn on_session_guard_exited(&self) {
         self.retained.store(false, Ordering::Release);
+        let _ = self.exit_watch_tx.send(true);
     }
 
     pub(crate) fn is_session_bound(&self) -> bool {
@@ -208,6 +212,7 @@ impl WslScopeControl {
 
     pub(super) fn close_guard(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        let _ = self.exit_watch_tx.send(true);
         let guard_in = self
             .guard_stdin
             .lock()
@@ -220,10 +225,12 @@ impl WslScopeControl {
     /// Inform the guard service that the direct `wsl.exe` command shell has exited.
     /// The guard stays alive and reports `retained\n` if cgroup descendants remain active.
     pub fn notify_shell_exited(&self) {
-        self.shell_exited.store(true, Ordering::Release);
+        if self.shell_exited.swap(true, Ordering::AcqRel) {
+            return;
+        }
         if let Some(ref sg) = self.session_guard {
-            if !self.closing.load(Ordering::Acquire) {
-                sg.send_watch(&self.unit_name);
+            if self.closing.load(Ordering::Acquire) || !sg.send_watch(&self.unit_name) {
+                let _ = self.exit_watch_tx.send(true);
             }
             return;
         }
@@ -232,13 +239,64 @@ impl WslScopeControl {
             return;
         }
         if self.closing.load(Ordering::Acquire) {
+            let _ = self.exit_watch_tx.send(true);
             return;
         }
-        let mut guard = self.guard_stdin.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut file) = *guard {
-            let _ = file.write_all(b"finished\n");
-            let _ = file.flush();
+        let Some(mut file) = self
+            .guard_stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            let _ = self.exit_watch_tx.send(true);
+            return;
+        };
+        let slot = Arc::clone(&self.guard_stdin);
+        let closing = Arc::clone(&self.closing);
+        let exit_tx = self.exit_watch_tx.clone();
+        let write_op = move || {
+            let ok = file.write_all(b"finished\n").is_ok() && file.flush().is_ok();
+            if ok && !closing.load(Ordering::Acquire) {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if !closing.load(Ordering::Acquire) {
+                    *guard = Some(file);
+                    return;
+                }
+            }
+            drop(file);
+            let _ = exit_tx.send(true);
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(write_op);
+        } else if std::thread::Builder::new()
+            .name("gitbash-wsl-notify".to_string())
+            .spawn(write_op)
+            .is_err()
+        {
+            let _ = self.exit_watch_tx.send(true);
         }
+    }
+
+    /// Wait briefly for the guard's exit watch ack (`RETAINED`/`STOPPED`/guard exit) so
+    /// post-exit `job_list.active_total` observes retained WSL descendants without a zero gap.
+    pub(crate) async fn wait_exit_watch(&self, timeout: Duration) {
+        let mut rx = self.exit_watch_rx.clone();
+        if *rx.borrow()
+            || *self.guard_ended_rx.borrow()
+            || self.confirmed_stopped.load(Ordering::Acquire)
+            || self.retained.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let mut ended_rx = self.guard_ended_rx.clone();
+        let _ = tokio::time::timeout(timeout, async {
+            tokio::select! {
+                biased;
+                _ = rx.wait_for(|done| *done) => {}
+                _ = ended_rx.wait_for(|done| *done) => {}
+            }
+        })
+        .await;
     }
 
     /// Synchronously tear down the guard process if `ProcessHandle` construction fails mid-spawn.
@@ -520,6 +578,7 @@ pub(super) struct ControlInit {
 
 impl WslScopeControl {
     pub(super) fn from_init(init: ControlInit) -> Arc<Self> {
+        let (exit_watch_tx, exit_watch_rx) = watch::channel(false);
         Arc::new(Self {
             executable: init.executable,
             distro: init.distro,
@@ -529,16 +588,18 @@ impl WslScopeControl {
             session_id: init.session_id,
             session_close: init.session_close,
             opened: AtomicBool::new(init.opened),
-            closing: AtomicBool::new(false),
+            closing: Arc::new(AtomicBool::new(false)),
             shell_exited: AtomicBool::new(false),
             retained: AtomicBool::new(false),
             confirmed_stopped: AtomicBool::new(false),
             last_stop_result: Mutex::new(None),
-            guard_stdin: Mutex::new(init.guard_stdin),
+            guard_stdin: Arc::new(Mutex::new(init.guard_stdin)),
             guard_proc: init.guard_proc,
             session_guard: init.session_guard,
             pending_child_stdin: Mutex::new(init.pending_child_stdin),
             guard_ended_rx: init.guard_ended_rx,
+            exit_watch_tx,
+            exit_watch_rx,
             stop_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -569,6 +630,7 @@ pub(super) fn run_wsl_guard_monitor(
         if control.opened.load(Ordering::Acquire) {
             if greeting == "retained\n" {
                 control.retained.store(true, Ordering::Release);
+                let _ = control.exit_watch_tx.send(true);
                 keep_reading_greeting = false;
             } else if !"retained\n".starts_with(&greeting) {
                 keep_reading_greeting = false;
@@ -624,6 +686,7 @@ pub(super) fn run_wsl_guard_monitor(
     if let Some(sid) = control.session_id {
         unregister_session_guard(sid, &control.unit_name);
     }
+    let _ = control.exit_watch_tx.send(true);
     let _ = guard_ended_tx.send(true);
 }
 

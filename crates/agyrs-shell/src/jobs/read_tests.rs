@@ -515,9 +515,11 @@ async fn job_wait_for_output_wakes_incrementally_across_stdout_stderr_timeout_ca
     use std::time::{Duration, Instant};
 
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
-    if !ps_exe.is_file() {
-        return;
-    }
+    assert!(
+        ps_exe.is_file(),
+        "Windows PowerShell built-in must exist at {}",
+        ps_exe.display()
+    );
 
     let reg = test_registry();
     let script = r#"
@@ -909,9 +911,11 @@ async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
     use crate::win32::{SpawnSpec, spawn_process};
 
     let cmd_exe = system_exe("cmd.exe");
-    if !cmd_exe.is_file() {
-        return;
-    }
+    assert!(
+        cmd_exe.is_file(),
+        "Windows cmd.exe built-in must exist at {}",
+        cmd_exe.display()
+    );
 
     let reg = test_registry();
     let spawned = spawn_process(&SpawnSpec {
@@ -1203,83 +1207,86 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
         use crate::win32::{SpawnSpec, spawn_process};
 
         let cmd_exe = system_exe("cmd.exe");
-        if cmd_exe.is_file() {
-            let spawned = spawn_process(&SpawnSpec {
-                executable: cmd_exe,
-                args: vec![
-                    "/d".to_string(),
-                    "/c".to_string(),
-                    "echo NOISE_JOB&echo ERROR_ROOT: job_wait>&2&exit 2".to_string(),
-                ],
-                cwd: std::env::temp_dir(),
-                env: Vec::new(),
-                has_stdin: false,
-                merge_stderr: false,
-                use_job: true,
-            })
-            .expect("spawn job_wait verify_compact test");
-            let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-                spawned,
+        assert!(
+            cmd_exe.is_file(),
+            "Windows cmd.exe built-in must exist at {}",
+            cmd_exe.display()
+        );
+        let spawned = spawn_process(&SpawnSpec {
+            executable: cmd_exe,
+            args: vec![
+                "/d".to_string(),
+                "/c".to_string(),
+                "echo NOISE_JOB&echo ERROR_ROOT: job_wait>&2&exit 2".to_string(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        })
+        .expect("spawn job_wait verify_compact test");
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Pwsh,
+            cwd: std::env::temp_dir(),
+            merge_stderr: false,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .unwrap();
+        let job = reg
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: Some("a-vc-job".to_string()),
                 runtime: Runtime::Pwsh,
-                cwd: std::env::temp_dir(),
-                merge_stderr: false,
-                stdout_encoding: StreamEncoding::Auto,
-                stderr_encoding: StreamEncoding::Auto,
-                strip_ansi: true,
-                spill_dir: None,
-                stdout_tap: None,
-                stderr_tap: None,
-                stdin_bytes: None,
-                temp_script: None,
-                wsl: None,
+                distro: None,
+                command: "verify_compact job_wait".to_string(),
+                cwd: std::env::temp_dir().display().to_string(),
+                handle,
+                requested_timeout_ms: 10_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
             })
             .unwrap();
-            let job = reg
-                .register_job(JobRegistration {
-                    mode: JobMode::Background,
-                    audit_id: Some("a-vc-job".to_string()),
-                    runtime: Runtime::Pwsh,
-                    distro: None,
-                    command: "verify_compact job_wait".to_string(),
-                    cwd: std::env::temp_dir().display().to_string(),
-                    handle,
-                    requested_timeout_ms: 10_000,
-                    queued_ms: 0,
-                    warnings: Vec::new(),
-                    spawn_error: None,
-                })
-                .unwrap();
 
-            let waited = read_job_with_compactor(
-                &ReadJobRequest {
-                    job_id: Some(job.job_id.clone()),
-                    wait_ms: Some(5_000),
-                    compact: Some(true),
-                    options: ReadOptions {
-                        verify_compact: Some(true),
-                        ..ReadOptions::default()
-                    },
-                    ..ReadJobRequest::default()
+        let waited = read_job_with_compactor(
+            &ReadJobRequest {
+                job_id: Some(job.job_id.clone()),
+                wait_ms: Some(5_000),
+                compact: Some(true),
+                options: ReadOptions {
+                    verify_compact: Some(true),
+                    ..ReadOptions::default()
                 },
-                &reg,
-                CancellationToken::new(),
-                None,
-                Some(COMPACT_SCREEN_BYTES),
-                Some(&ReadTestCompactor),
-            )
-            .await
-            .unwrap();
-            assert_eq!(waited["still_running"], false);
-            assert_eq!(waited["exit_code"], 2);
-            assert_eq!(
-                waited["verify_summary"].as_str(),
-                Some("COMPACT(code=Some(2)): ERROR_ROOT: job_wait")
-            );
-            assert!(waited.get("stdout").is_none());
-            assert!(waited.get("stderr").is_none());
-            assert!(waited["read_hint"].as_str().is_some());
-            reg.kill_all_jobs().await;
-        }
+                ..ReadJobRequest::default()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+            Some(&ReadTestCompactor),
+        )
+        .await
+        .unwrap();
+        assert_eq!(waited["still_running"], false);
+        assert_eq!(waited["exit_code"], 2);
+        assert_eq!(
+            waited["verify_summary"].as_str(),
+            Some("COMPACT(code=Some(2)): ERROR_ROOT: job_wait")
+        );
+        assert!(waited.get("stdout").is_none());
+        assert!(waited.get("stderr").is_none());
+        assert!(waited["read_hint"].as_str().is_some());
+        reg.kill_all_jobs().await;
     }
 }
 
@@ -1421,93 +1428,101 @@ async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_outpu
     let reg = test_registry();
     let ping_exe = system_exe("ping.exe");
     let cmd_exe = system_exe("cmd.exe");
-    if cmd_exe.is_file() && ping_exe.is_file() {
-        let spawned = spawn_process(&SpawnSpec {
-            executable: cmd_exe,
-            args: vec![
-                "/d".to_string(),
-                "/c".to_string(),
-                "(for /L %i in (1,1,100) do @echo LIVE_LINE_%i_0123456789abcdef0123456789abcdef)&ping -n 6 127.0.0.1 >NUL".to_string(),
-            ],
-            cwd: std::env::temp_dir(),
-            env: Vec::new(),
-            has_stdin: false,
-            merge_stderr: false,
-            use_job: true,
-        })
-        .expect("spawn running verify_compact test");
-        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-            spawned,
+    assert!(
+        cmd_exe.is_file(),
+        "Windows cmd.exe built-in must exist at {}",
+        cmd_exe.display()
+    );
+    assert!(
+        ping_exe.is_file(),
+        "Windows ping.exe built-in must exist at {}",
+        ping_exe.display()
+    );
+    let spawned = spawn_process(&SpawnSpec {
+        executable: cmd_exe,
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "(for /L %i in (1,1,100) do @echo LIVE_LINE_%i_0123456789abcdef0123456789abcdef)&ping -n 6 127.0.0.1 >NUL".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .expect("spawn running verify_compact test");
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Pwsh,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+        wsl: None,
+    })
+    .unwrap();
+    let job = reg
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: Some("a-vc-running".to_string()),
             runtime: Runtime::Pwsh,
-            cwd: std::env::temp_dir(),
-            merge_stderr: false,
-            stdout_encoding: StreamEncoding::Auto,
-            stderr_encoding: StreamEncoding::Auto,
-            strip_ansi: true,
-            spill_dir: None,
-            stdout_tap: None,
-            stderr_tap: None,
-            stdin_bytes: None,
-            temp_script: None,
-            wsl: None,
+            distro: None,
+            command: "running verify_compact".to_string(),
+            cwd: std::env::temp_dir().display().to_string(),
+            handle,
+            requested_timeout_ms: 10_000,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
         })
         .unwrap();
-        let job = reg
-            .register_job(JobRegistration {
-                mode: JobMode::Background,
-                audit_id: Some("a-vc-running".to_string()),
-                runtime: Runtime::Pwsh,
-                distro: None,
-                command: "running verify_compact".to_string(),
-                cwd: std::env::temp_dir().display().to_string(),
-                handle,
-                requested_timeout_ms: 10_000,
-                queued_ms: 0,
-                warnings: Vec::new(),
-                spawn_error: None,
-            })
-            .unwrap();
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while job.handle.stdout().total_bytes() <= COMPACT_SCREEN_BYTES as u64
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        let resp = read_job_with_compactor(
-            &ReadJobRequest {
-                job_id: Some(job.job_id.clone()),
-                wait_ms: Some(100),
-                compact: Some(true),
-                options: ReadOptions {
-                    verify_compact: Some(true),
-                    ..ReadOptions::default()
-                },
-                ..ReadJobRequest::default()
-            },
-            &reg,
-            CancellationToken::new(),
-            None,
-            Some(COMPACT_SCREEN_BYTES),
-            Some(&RunningTestCompactor),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resp["still_running"], true);
-        assert!(
-            resp.get("verify_summary").is_none(),
-            "running job must not emit verify_summary: {resp}"
-        );
-        assert!(
-            resp["stdout"].as_str().unwrap_or("").contains("LIVE_LINE_"),
-            "running job must retain live stdout: {resp}"
-        );
-        assert!(
-            resp["read_hint"].as_str().is_some(),
-            "expected read_hint: {resp}"
-        );
-        reg.kill_all_jobs().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while job.handle.stdout().total_bytes() <= COMPACT_SCREEN_BYTES as u64
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+
+    let resp = read_job_with_compactor(
+        &ReadJobRequest {
+            job_id: Some(job.job_id.clone()),
+            wait_ms: Some(100),
+            compact: Some(true),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+        Some(&RunningTestCompactor),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resp["still_running"], true);
+    assert!(
+        resp.get("verify_summary").is_none(),
+        "running job must not emit verify_summary: {resp}"
+    );
+    assert!(
+        resp["stdout"].as_str().unwrap_or("").contains("LIVE_LINE_"),
+        "running job must retain live stdout: {resp}"
+    );
+    assert!(
+        resp["read_hint"].as_str().is_some(),
+        "expected read_hint: {resp}"
+    );
+    reg.kill_all_jobs().await;
 }

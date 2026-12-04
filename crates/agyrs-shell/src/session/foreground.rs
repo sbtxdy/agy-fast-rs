@@ -18,7 +18,7 @@ use crate::session::service::{
     CallCtx, ExecutionService, base_exec_audit, build_job_registration, ensure_server_job_attached,
 };
 use crate::session::validate::ExecuteRequest;
-use crate::shared::limits::{EXIT_DRAIN_MS, FOREGROUND_MS, KILL_GRACE_MS};
+use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, FOREGROUND_MS, KILL_GRACE_MS};
 use crate::shared::tools::ReachableExits;
 use regex::Regex;
 use serde_json::Value;
@@ -487,7 +487,7 @@ impl ExecutionService {
             let _ = handle.stop(reason, 0).await;
         }
         let _ = tokio::time::timeout(
-            Duration::from_millis(EXIT_DRAIN_MS + KILL_GRACE_MS),
+            Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
             handle.wait_settled(),
         )
         .await;
@@ -619,6 +619,9 @@ mod tests {
     async fn tracked_handles_after_drain_for_close_rejects_new_in_flight_and_descendants() {
         let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
         else {
+            let _ = crate::shared::require_env_test(
+                "tracked_handles_after_drain_for_close_rejects_new_in_flight_and_descendants: Git Bash unavailable",
+            );
             return;
         };
         let cwd = std::env::temp_dir();
@@ -671,6 +674,9 @@ mod tests {
      {
         let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
         else {
+            let _ = crate::shared::require_env_test(
+                "settle_foreground_handoff_during_close_stops_process_discards_job_and_returns_server_closed: Git Bash unavailable",
+            );
             return;
         };
         let cwd = std::env::temp_dir();

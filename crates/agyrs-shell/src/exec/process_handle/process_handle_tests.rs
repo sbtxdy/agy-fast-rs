@@ -94,3 +94,137 @@ async fn handle_stops_long_running_tree_and_records_kill_reason() {
     assert_eq!(snap.killed_by, Some(KillReason::Kill));
     assert!(!handle.has_live_descendants());
 }
+
+#[cfg(windows)]
+fn make_drain_test_handle(streams: usize) -> Arc<ProcessHandle> {
+    let (done_tx, done_rx) = watch::channel(None);
+    let (kill_fail_tx, kill_fail_rx) = watch::channel(0);
+    let (stop_in_flight_tx, stop_in_flight_rx) = watch::channel(false);
+    Arc::new(ProcessHandle {
+        pid: 0,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout: OutputChannel::new(StreamEncoding::Auto, true),
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        started_at: Utc::now(),
+        started_instant: Instant::now(),
+        job: None,
+        wsl: None,
+        temp_script: Mutex::new(None),
+        state: Mutex::new(HandleState {
+            lifecycle: LifecycleState::Draining,
+            direct_exited: true,
+            raw_exit_code: Some(0),
+            killed_by: None,
+            kill_failed: false,
+            kill_pending: false,
+            kill_queued: 0,
+            kill_attempt: 0,
+            stop_method: None,
+            requested_timeout_ms: 0,
+            active_timeout_ms: 0,
+            timeout_gen: 0,
+            settled_snapshot: None,
+        }),
+        timeout_task: Mutex::new(None),
+        streams_remaining: AtomicUsize::new(streams),
+        streams_done_notify: Notify::new(),
+        done_tx,
+        done_rx,
+        kill_fail_tx,
+        kill_fail_rx,
+        stop_in_flight_tx,
+        stop_in_flight_rx,
+        stop_mutex: tokio::sync::Mutex::new(()),
+    })
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup() {
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Concurrent `note_stream_eof` racing `wait_for_streams_drain` must never lose wakeup.
+    let race_start = Instant::now();
+    for _ in 0..64 {
+        let h = make_drain_test_handle(1);
+        let h_eof = Arc::clone(&h);
+        let eof_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            h_eof.note_stream_eof();
+        });
+        h.wait_for_streams_drain(
+            Duration::from_millis(EXIT_DRAIN_MS),
+            Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS),
+        )
+        .await;
+        eof_task.await.unwrap();
+        assert_eq!(h.streams_remaining.load(Ordering::Acquire), 0);
+    }
+    assert!(
+        race_start.elapsed() < Duration::from_millis(250),
+        "lost wakeup hit drain timeout across 64 races: {:?}",
+        race_start.elapsed()
+    );
+
+    // 2. Active late output exceeding single 250ms tick keeps draining up to hard cap.
+    let h_late = make_drain_test_handle(1);
+    let h_writer = Arc::clone(&h_late);
+    let writer = tokio::spawn(async move {
+        for chunk in [b"late-chunk-1\n".as_slice(), b"late-chunk-2\n".as_slice()] {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            h_writer.stdout().push(chunk);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        h_writer.stdout().push(b"FINAL_LATE_MARKER\n");
+        h_writer.stdout().finish();
+        h_writer.note_stream_eof();
+    });
+    h_late
+        .wait_for_streams_drain(
+            Duration::from_millis(EXIT_DRAIN_MS),
+            Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS),
+        )
+        .await;
+    writer.await.unwrap();
+    let captured = String::from_utf8_lossy(&h_late.stdout().memory_head()).into_owned();
+    assert!(
+        captured.contains("FINAL_LATE_MARKER"),
+        "drain cut off late output prematurely: {captured:?}"
+    );
+
+    // 3. Idle stream exits on single idle tick; nonstop stream stops at bounded hard cap.
+    let h_idle = make_drain_test_handle(1);
+    let idle_start = Instant::now();
+    h_idle
+        .wait_for_streams_drain(Duration::from_millis(60), Duration::from_millis(400))
+        .await;
+    assert!(
+        idle_start.elapsed() < Duration::from_millis(250),
+        "idle drain waited too long: {:?}",
+        idle_start.elapsed()
+    );
+
+    let h_cap = make_drain_test_handle(1);
+    let stop_dribble = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_dribble);
+    let h_dribble = Arc::clone(&h_cap);
+    let dribbler = tokio::spawn(async move {
+        while !stop_flag.load(Ordering::Acquire) {
+            h_dribble.stdout().push(b"x");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let cap_start = Instant::now();
+    h_cap
+        .wait_for_streams_drain(Duration::from_millis(60), Duration::from_millis(180))
+        .await;
+    let cap_elapsed = cap_start.elapsed();
+    stop_dribble.store(true, Ordering::Release);
+    dribbler.await.unwrap();
+    assert!(
+        cap_elapsed >= Duration::from_millis(140) && cap_elapsed < Duration::from_millis(450),
+        "hard cap must bound continuous pipe activity cleanly: {cap_elapsed:?}"
+    );
+}

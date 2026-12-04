@@ -3,6 +3,7 @@
 //! Windows native switch advice, and unified session failure auditing.
 
 mod workspace;
+mod wsl;
 
 pub(crate) use workspace::posix_system_dir_hint;
 pub use workspace::{
@@ -11,14 +12,10 @@ pub use workspace::{
 
 use crate::audit::{AuditRecord, flush_audit, spawn_audit_append};
 use crate::env::{
-    DetectError, WslContext, WslError, WslProbeResult, build_child_env, cached_wsl_distro_info,
-    detect_bash, detect_pwsh, detect_python, effective_process_path, has_windowsapps_on_path,
-    probe_wsl, translate_wsl_cwd_candidate,
+    DetectError, WslContext, WslError, build_child_env, detect_bash, detect_pwsh, detect_python,
+    effective_process_path, has_windowsapps_on_path,
 };
-use crate::exec::{
-    PreflightError, Runtime, check_windows_cwd, check_windows_switch_warning,
-    probe_wsl_cwd_via_session_guard,
-};
+use crate::exec::{PreflightError, Runtime, check_windows_cwd, check_windows_switch_warning};
 use crate::jobs::AuditTarget;
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::error_code::ErrorCode;
@@ -33,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use workspace::resolve_cwd_stage;
+#[cfg(test)]
+use wsl::probe_wsl_with_guard_then_fallback;
+use wsl::resolve_wsl_probe;
 
 /// Inputs required to admit one command execution.
 #[derive(Debug, Clone)]
@@ -432,30 +432,7 @@ async fn resolve_runtime_stage(
         let session_id = ctx.req.session_id;
         let cwd_req = cwd_display.clone();
         let probe_res = run_cancellable(cancel, shutdown, |tok| async move {
-            if let Some(sid) = session_id
-                && let Some(cached) = cached_wsl_distro_info()
-                && let Ok(candidate) = translate_wsl_cwd_candidate(&cwd_req, &cached.drives)
-                && let Some(verified) =
-                    probe_wsl_cwd_via_session_guard(sid, &cached.distro, &candidate, budget).await
-            {
-                return match verified {
-                    Ok(linux_cwd) => Ok(WslProbeResult {
-                        context: WslContext {
-                            distro: cached.distro,
-                            linux_cwd,
-                            home: cached.home,
-                            mount_root: cached.mount_root,
-                        },
-                        executable: cached.executable,
-                        doctor: None,
-                    }),
-                    Err(()) => Err(WslError::new(
-                        ErrorCode::InvalidCwd,
-                        "Set cwd to an existing, accessible directory in the selected WSL distribution.",
-                    )),
-                };
-            }
-            probe_wsl(&cwd_req, false, budget, tok).await
+            resolve_wsl_probe(session_id, &cwd_req, budget, tok).await
         })
         .await;
         return match probe_res {

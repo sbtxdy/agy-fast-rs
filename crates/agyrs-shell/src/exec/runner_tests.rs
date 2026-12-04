@@ -53,6 +53,9 @@ async fn launch_reports_enoent_and_invalidates_missing_executable() {
 async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tree_kill() {
     let cancel = CancellationToken::new();
     let Ok(det) = detect_bash(false, Duration::from_secs(5), cancel.clone()).await else {
+        let _ = crate::shared::require_env_test(
+            "real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tree_kill: Git Bash unavailable",
+        );
         return;
     };
     let child_env = build_child_env(Some(&det), None, true);
@@ -210,6 +213,9 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
 async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes() {
     let cancel = CancellationToken::new();
     let Ok(pwsh_path) = detect_pwsh(false, Duration::from_secs(5), cancel).await else {
+        let _ = crate::shared::require_env_test(
+            "real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes: PowerShell unavailable",
+        );
         return;
     };
     let env = build_child_env(None, None, false).vars;
@@ -301,6 +307,9 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
 async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately() {
     let cancel_probe = CancellationToken::new();
     let Ok(det) = detect_bash(false, Duration::from_secs(5), cancel_probe).await else {
+        let _ = crate::shared::require_env_test(
+            "foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately: Git Bash unavailable",
+        );
         return;
     };
     let env = build_child_env(Some(&det), None, true).vars;
@@ -405,6 +414,9 @@ async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately
 async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
     let cancel = CancellationToken::new();
     let Ok(py_path) = detect_python(false, Duration::from_secs(5), cancel).await else {
+        let _ = crate::shared::require_env_test(
+            "real_python_executes_inline_and_long_script_with_utf8_and_stdin: Python unavailable",
+        );
         return;
     };
     let env = build_child_env(None, py_path.parent(), false).vars;

@@ -30,9 +30,13 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             return Ok(());
         };
 
+        let mut worker_dead = false;
         for raw in plan.immediate_to_active {
-            if !matches!(self.state, ProxyState::Swapping) {
-                self.send_to_active_worker(raw).await?;
+            if !matches!(self.state, ProxyState::Swapping)
+                && self.send_to_active_worker(raw).await.is_err()
+            {
+                worker_dead = true;
+                break;
             }
         }
         let mut cancelled_in_flight = false;
@@ -46,10 +50,17 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                     self.pending_init_reqs.remove(k);
                     self.pending_tools_list_reqs.remove(k);
                 }
-                if !matches!(self.state, ProxyState::Swapping) {
-                    self.send_to_active_worker(cancel_json).await?;
+                if !worker_dead
+                    && !matches!(self.state, ProxyState::Swapping)
+                    && self.send_to_active_worker(cancel_json).await.is_err()
+                {
+                    worker_dead = true;
                 }
             }
+        }
+        if worker_dead {
+            self.recover_unexpected_worker_exit().await?;
+            cancelled_in_flight = false;
         }
 
         if let Some(frame) = plan.forward_or_queue {
@@ -57,31 +68,52 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                 if self.pending_host_queue.len() >= MAX_PENDING_HOST_QUEUE {
                     if matches!(self.state, ProxyState::Draining { .. }) {
                         let prev = std::mem::replace(&mut self.state, ProxyState::Running);
-                        if let ProxyState::Draining {
-                            started_at,
-                            expected_sha256,
-                            force,
-                            waiters,
-                            ..
-                        } = prev
-                        {
-                            self.state = ProxyState::ReloadDeferred {
+                        let old_pid = self.active.pid;
+                        let fg = self.in_flight_client_reqs.len() as u64;
+                        let (started_at, expected_sha256, force, waiters) = match prev {
+                            ProxyState::Draining {
+                                started_at,
                                 expected_sha256,
                                 force,
-                                next_probe_at: Instant::now() + DEFER_RECHECK_INTERVAL,
-                            };
-                            reply_reload_waiters(
                                 waiters,
-                                ReloadOutcome::deferred(
-                                    self.active.pid,
-                                    self.last_active_jobs.unwrap_or(0),
-                                    self.in_flight_client_reqs.len() as u64,
-                                    started_at.elapsed().as_millis() as u64,
-                                ),
-                            );
+                                ..
+                            } => (Some(started_at), expected_sha256, force, waiters),
+                            _ => (None, None, false, Vec::new()),
+                        };
+                        self.state = ProxyState::ReloadDeferred {
+                            expected_sha256,
+                            force,
+                            next_probe_at: Instant::now() + DEFER_RECHECK_INTERVAL,
+                        };
+                        if self.try_flush_queued_to_active().await {
+                            if let Some(started) = started_at {
+                                reply_reload_waiters(
+                                    waiters,
+                                    ReloadOutcome::deferred(
+                                        old_pid,
+                                        self.last_active_jobs.unwrap_or(0),
+                                        fg,
+                                        started.elapsed().as_millis() as u64,
+                                    ),
+                                );
+                            }
+                            self.send_queued_frame(frame).await?;
+                        } else {
+                            if let Some(started) = started_at {
+                                reply_reload_waiters(
+                                    waiters,
+                                    ReloadOutcome::failed(
+                                        old_pid,
+                                        fg,
+                                        started.elapsed().as_millis() as u64,
+                                        "worker exited unexpectedly while flushing deferred requests",
+                                    ),
+                                );
+                            }
+                            self.state = ProxyState::Running;
+                            self.pending_host_queue.push_back(frame);
+                            self.recover_unexpected_worker_exit().await?;
                         }
-                        self.flush_queued_to_active().await?;
-                        self.send_queued_frame(frame).await?;
                     } else {
                         for k in &frame.req_keys {
                             let err = jsonrpc_error_frame(

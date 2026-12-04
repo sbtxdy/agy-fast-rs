@@ -9,6 +9,7 @@ impl WslScopeControl {
         confirmed_stopped: bool,
     ) -> (Arc<Self>, watch::Sender<bool>) {
         let (guard_ended_tx, guard_ended_rx) = watch::channel(confirmed_stopped);
+        let (exit_watch_tx, exit_watch_rx) = watch::channel(confirmed_stopped);
         let control = Arc::new(Self {
             executable: PathBuf::from(r"C:\__agyrs_shell_nonexistent_wsl__.exe"),
             distro: "TestDistro".to_string(),
@@ -18,16 +19,18 @@ impl WslScopeControl {
             session_id: None,
             session_close: None,
             opened: AtomicBool::new(opened),
-            closing: AtomicBool::new(false),
+            closing: Arc::new(AtomicBool::new(false)),
             shell_exited: AtomicBool::new(false),
             retained: AtomicBool::new(false),
             confirmed_stopped: AtomicBool::new(confirmed_stopped),
             last_stop_result: Mutex::new(None),
-            guard_stdin: Mutex::new(None),
+            guard_stdin: Arc::new(Mutex::new(None)),
             guard_proc: Some(Arc::new(guard_proc)),
             session_guard: None,
             pending_child_stdin: Mutex::new(None),
             guard_ended_rx,
+            exit_watch_tx,
+            exit_watch_rx,
             stop_lock: tokio::sync::Mutex::new(()),
         });
         (control, guard_ended_tx)
@@ -77,6 +80,9 @@ async fn resolve_mock_guard_command(
             Duration::from_secs(20),
         ));
     }
+    let _ = crate::shared::require_env_test(
+        "wsl_process_tests: neither Python nor Windows PowerShell available for mock guard",
+    );
     None
 }
 
@@ -135,6 +141,7 @@ fn spawn_monitored_mock_guard(
 
     let pid = guard.pid;
     let (guard_ended_tx, guard_ended_rx) = watch::channel(false);
+    let (exit_watch_tx, exit_watch_rx) = watch::channel(false);
     let guard_proc = Arc::new(guard.process_handle);
     let control = Arc::new(WslScopeControl {
         executable: PathBuf::from(r"C:\__agyrs_shell_nonexistent_wsl__.exe"),
@@ -145,16 +152,18 @@ fn spawn_monitored_mock_guard(
         session_id: None,
         session_close: None,
         opened: AtomicBool::new(opened_initially),
-        closing: AtomicBool::new(false),
+        closing: Arc::new(AtomicBool::new(false)),
         shell_exited: AtomicBool::new(false),
         retained: AtomicBool::new(false),
         confirmed_stopped: AtomicBool::new(false),
         last_stop_result: Mutex::new(None),
-        guard_stdin: Mutex::new(guard.stdin.take()),
+        guard_stdin: Arc::new(Mutex::new(guard.stdin.take())),
         guard_proc: Some(Arc::clone(&guard_proc)),
         session_guard: None,
         pending_child_stdin: Mutex::new(None),
         guard_ended_rx,
+        exit_watch_tx,
+        exit_watch_rx,
         stop_lock: tokio::sync::Mutex::new(()),
     });
 

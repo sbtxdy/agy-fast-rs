@@ -418,6 +418,9 @@ async fn real_git_bash_sees_canonical_uppercase_lang_lc_all_and_ci() {
     let Ok(det) =
         crate::env::detect_bash(false, Duration::from_secs(5), CancellationToken::new()).await
     else {
+        let _ = crate::shared::require_env_test(
+            "real_git_bash_sees_canonical_uppercase_lang_lc_all_and_ci: Git Bash unavailable",
+        );
         return;
     };
 

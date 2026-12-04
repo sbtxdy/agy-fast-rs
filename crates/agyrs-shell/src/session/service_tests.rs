@@ -39,6 +39,7 @@ async fn has_git_bash() -> bool {
 
 async fn real_git_bash_guard() -> Option<tokio::sync::SemaphorePermit<'static>> {
     if !has_git_bash().await {
+        let _ = crate::shared::require_env_test("service_tests: Git Bash unavailable");
         return None;
     }
     Some(

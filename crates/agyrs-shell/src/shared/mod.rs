@@ -46,3 +46,23 @@ where
 {
     Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
+
+#[cfg(test)]
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Gate environment-dependent tests without silently skipping in CI.
+/// Panics when `CI` or `AGYRS_REQUIRE_ENV_TESTS=1` is active; logs `[SKIP]` and returns
+/// `false` locally so developers can tell skipped tests apart from executed assertions.
+#[cfg(test)]
+pub(crate) fn require_env_test(reason: &str) -> bool {
+    if env_truthy("CI") || env_truthy("AGYRS_REQUIRE_ENV_TESTS") {
+        panic!("required environment for test is unavailable: {reason}");
+    }
+    eprintln!("[SKIP] {reason}");
+    false
+}

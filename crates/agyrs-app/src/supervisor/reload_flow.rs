@@ -1,10 +1,7 @@
 //! Blue-green reload transitions, worker crash recovery, and supervisor shutdown.
 
 use super::control::{ControlCommand, ReloadOutcome, StatusOutcome};
-use super::protocol::{
-    SwappedWorker, compute_tools_digest, handshake_and_probe_worker, jsonrpc_error_frame,
-    request_id_to_value,
-};
+use super::protocol::{SwappedWorker, compute_tools_digest, handshake_and_probe_worker};
 use super::proxy::{ActiveWorker, ProxyCtx, ProxyState, SwapInFlight, reply_reload_waiters};
 use super::worker::{WorkerIo, spawn_worker_reader};
 use serde_json::{Map, Value, json};
@@ -103,8 +100,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             );
             reply_reload_waiters(waiters, out);
             self.state = ProxyState::Running;
-            self.flush_queued_to_active().await?;
-            return Ok(());
+            return self.recover_unexpected_worker_exit().await;
         }
         self.state = ProxyState::ProbingDrain {
             probe_id,
@@ -241,16 +237,30 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                 force,
                 next_probe_at: Instant::now() + DEFER_RECHECK_INTERVAL,
             };
-            self.flush_queued_to_active().await?;
-            reply_reload_waiters(
-                waiters,
-                ReloadOutcome::deferred(
-                    self.active.pid,
-                    active_jobs,
-                    fg,
-                    started_at.elapsed().as_millis() as u64,
-                ),
-            );
+            let old_pid = self.active.pid;
+            if self.try_flush_queued_to_active().await {
+                reply_reload_waiters(
+                    waiters,
+                    ReloadOutcome::deferred(
+                        old_pid,
+                        active_jobs,
+                        fg,
+                        started_at.elapsed().as_millis() as u64,
+                    ),
+                );
+            } else {
+                reply_reload_waiters(
+                    waiters,
+                    ReloadOutcome::failed(
+                        old_pid,
+                        fg,
+                        started_at.elapsed().as_millis() as u64,
+                        "worker exited unexpectedly while flushing deferred requests",
+                    ),
+                );
+                self.state = ProxyState::Running;
+                self.recover_unexpected_worker_exit().await?;
+            }
             return Ok(());
         }
 
@@ -271,6 +281,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                 };
                 return Ok(());
             }
+            self.active_exited_during_swap = true;
         }
 
         self.spawn_swap_task(started_at, waiters);
@@ -392,33 +403,50 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                     force,
                     next_probe_at: Instant::now() + DEFER_RECHECK_INTERVAL,
                 };
-                self.flush_queued_to_active().await?;
-                reply_reload_waiters(
-                    waiters,
-                    ReloadOutcome::deferred(
-                        self.active.pid,
-                        self.last_active_jobs.unwrap_or(0),
-                        self.in_flight_client_reqs.len() as u64,
-                        started_at.elapsed().as_millis() as u64,
-                    ),
-                );
+                let old_pid = self.active.pid;
+                let fg = self.in_flight_client_reqs.len() as u64;
+                if self.try_flush_queued_to_active().await {
+                    reply_reload_waiters(
+                        waiters,
+                        ReloadOutcome::deferred(
+                            old_pid,
+                            self.last_active_jobs.unwrap_or(0),
+                            fg,
+                            started_at.elapsed().as_millis() as u64,
+                        ),
+                    );
+                } else {
+                    reply_reload_waiters(
+                        waiters,
+                        ReloadOutcome::failed(
+                            old_pid,
+                            fg,
+                            started_at.elapsed().as_millis() as u64,
+                            "worker exited unexpectedly while flushing deferred requests",
+                        ),
+                    );
+                    self.state = ProxyState::Running;
+                    self.recover_unexpected_worker_exit().await?;
+                }
             }
             ProxyState::ProbingDrain {
                 started_at,
                 waiters,
                 ..
             } => {
-                self.state = ProxyState::Running;
-                self.flush_queued_to_active().await?;
+                let old_pid = self.active.pid;
+                let fg = self.in_flight_client_reqs.len() as u64;
                 reply_reload_waiters(
                     waiters,
                     ReloadOutcome::failed(
-                        self.active.pid,
-                        self.in_flight_client_reqs.len() as u64,
+                        old_pid,
+                        fg,
                         started_at.elapsed().as_millis() as u64,
                         "drainStatus probe timed out after 2s",
                     ),
                 );
+                self.state = ProxyState::Running;
+                self.flush_queued_to_active().await?;
             }
             ProxyState::ProbingW1Tools {
                 started_at,
@@ -512,50 +540,34 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
 
     pub(super) async fn recover_unexpected_worker_exit(&mut self) -> io::Result<()> {
         let crashed_pid = self.active.pid;
-        let failed_ids: Vec<_> = self.in_flight_client_reqs.drain().collect();
-        for key in failed_ids {
-            let msg = jsonrpc_error_frame(
-                &request_id_to_value(&key),
-                -32603,
-                "Internal error: agyrs worker exited unexpectedly; restarting",
-            );
-            self.send_to_host(msg).await?;
-        }
-        self.pending_init_reqs.clear();
-        self.pending_tools_list_reqs.clear();
-        if self.outbound_worker_reqs.len() > 256 {
-            let cur_gen = self.active.generation;
-            self.outbound_worker_reqs.retain(|_, (g, _)| *g == cur_gen);
-        }
+        self.fail_in_flight_requests_to_host().await?;
 
         let prev_state = std::mem::replace(&mut self.state, ProxyState::Running);
-        match prev_state {
-            ProxyState::Draining {
-                started_at,
+        if let ProxyState::Draining {
+            started_at,
+            waiters,
+            ..
+        }
+        | ProxyState::ProbingDrain {
+            started_at,
+            waiters,
+            ..
+        }
+        | ProxyState::ProbingW1Tools {
+            started_at,
+            waiters,
+            ..
+        } = prev_state
+        {
+            reply_reload_waiters(
                 waiters,
-                ..
-            }
-            | ProxyState::ProbingDrain {
-                started_at,
-                waiters,
-                ..
-            }
-            | ProxyState::ProbingW1Tools {
-                started_at,
-                waiters,
-                ..
-            } => {
-                reply_reload_waiters(
-                    waiters,
-                    ReloadOutcome::failed(
-                        crashed_pid,
-                        0,
-                        started_at.elapsed().as_millis() as u64,
-                        "worker exited unexpectedly before reload completed",
-                    ),
-                );
-            }
-            _ => {}
+                ReloadOutcome::failed(
+                    crashed_pid,
+                    0,
+                    started_at.elapsed().as_millis() as u64,
+                    "worker exited unexpectedly before reload completed",
+                ),
+            );
         }
         self.fail_followup_reloads(
             crashed_pid,
@@ -583,8 +595,10 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                 Ok(swapped) => {
                     self.activate_worker(swapped.worker, swapped.tools_digest)
                         .await?;
-                    self.flush_queued_to_active().await?;
-                    return Ok(());
+                    if self.try_flush_queued_to_active().await {
+                        return Ok(());
+                    }
+                    self.fail_in_flight_requests_to_host().await?;
                 }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;

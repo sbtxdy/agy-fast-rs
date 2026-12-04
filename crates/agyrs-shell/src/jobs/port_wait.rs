@@ -479,6 +479,9 @@ mod buffered_abort_tests {
 
         let ps_exe = crate::env::system_tool(&[r"WindowsPowerShell\v1.0\powershell.exe"]);
         if !ps_exe.is_file() {
+            let _ = crate::shared::require_env_test(
+                "listening_port_drains_buffered_abort_on_text_deterministically: Windows PowerShell unavailable",
+            );
             return;
         }
         // Emit >300 KiB single line ending in FATAL_PORT_ABORT and immediately bind the port.
