@@ -3,6 +3,7 @@
 mod ast;
 mod decode;
 mod parse;
+mod pattern;
 mod render;
 mod runner;
 mod scan;

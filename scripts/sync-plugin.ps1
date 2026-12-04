@@ -545,6 +545,16 @@ function Render-McpConfigJson {
     $shell = Get-ConfigField $servers shell
     $legacy = $null -ne $code -or $null -ne $shell
     $unified = Get-ConfigField $servers agyrs
+    $updatedDefaults = $false
+    foreach ($entry in @($unified, $code, $shell)) {
+        $envSettings = Get-ConfigField $entry env
+        foreach ($oldDefault in @{ AGYRS_MAX_INLINE_BYTES = "9800"; AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = "9216" }.GetEnumerator()) {
+            if ((Get-ConfigField $envSettings $oldDefault.Key) -eq $oldDefault.Value) {
+                $envSettings.PSObject.Properties[$oldDefault.Key].Value = Get-ConfigField $base.env $oldDefault.Key
+                $updatedDefaults = $true
+            }
+        }
+    }
     $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $SkipShell
     $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
     if ($Existing -and $unified -and -not $legacy -and -not $ReplaceTemplates -and -not $override) {
@@ -585,7 +595,7 @@ function Render-McpConfigJson {
                 $updatedSelection = $true
             }
         }
-        if ($correctCommand -and -not $updatedSelection) { return $null }
+        if ($correctCommand -and -not $updatedSelection -and -not $updatedDefaults) { return $null }
         $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
         return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
     }
@@ -607,7 +617,7 @@ function Render-McpConfigJson {
         $readOnlyMerged = $current.ReadOnly
         $shellChoice.OtherArgs = @()
         $sourceEntries = @($unified)
-        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy) { return $null }
+        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy -and -not $updatedDefaults) { return $null }
     } elseif ($legacy -and -not $ReplaceTemplates) {
         $readOnlyMerged = $codeChoice.ReadOnly -or $shellChoice.ReadOnly
     }
@@ -621,7 +631,8 @@ function Render-McpConfigJson {
     if (-not $Existing -or $ReplaceTemplates) {
         $extras += @($defaultCode.OtherArgs)
     }
-    $extras = @($extras + @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs) | Where-Object { $_ } | Select-Object -Unique)
+    # Preserve option/value pairs, including repeated directory grants.
+    $extras = @($extras + @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs) | Where-Object { $_ })
     if ($readOnlyMerged) {
         $enabled = @($enabled | Where-Object { $_ -notin $ReadOnlyDeniedTools })
         if ($extras -notcontains "--read-only") { $extras += "--read-only" }
@@ -642,7 +653,7 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
-        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "9216"
+        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "16384"
     }
     if ($null -ne (Get-ConfigField $base env)) {
         foreach ($property in $base.env.PSObject.Properties) {
@@ -722,9 +733,9 @@ function Get-PreservedMcpUpgradeHints {
     if ($ShellEnabled) {
         $previewBytes = Get-ConfigField $existingEnv AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
         if ($null -eq $previewBytes -or [string]::IsNullOrWhiteSpace([string]$previewBytes)) {
-            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216"
+            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=16384"
         } elseif (([string]$previewBytes).Trim() -eq "4096") {
-            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096 (default is now 9216)"
+            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096 (default is now 16384)"
         }
     }
     return $hints

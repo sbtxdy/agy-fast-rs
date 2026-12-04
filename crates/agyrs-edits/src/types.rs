@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::SystemTime;
 
-pub const MAX_EDITS_PER_CALL: usize = 50;
+pub const MAX_EDITS_PER_CALL: usize = 100;
 pub const EXAMPLE_APPLY_EDITS: &str = r#"{"cwd":"C:\\path\\to\\repo","edits":[{"path":"src/index.ts","hunks":[{"target":"old","replacement":"new"}]}]}"#;
 
 pub(crate) const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -111,7 +111,7 @@ pub(crate) struct PreparedBatch {
     pub(crate) verify: Option<VerifySpec>,
     pub(crate) verify_timeout_sec: u64,
     pub(crate) max_verify_chars: usize,
-    pub(crate) norm_base: PathBuf,
+    pub(crate) writable_roots: Vec<(PathBuf, PathBuf)>,
     pub(crate) canon_base: PathBuf,
     pub(crate) read_only_dirs: Vec<(PathBuf, PathBuf)>,
     pub(crate) all_entries: Vec<MergedEditEntry>,

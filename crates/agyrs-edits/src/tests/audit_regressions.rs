@@ -1326,7 +1326,7 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
     let ro_hit = verify_plans_boundaries_under_lock(
         plans.clone(),
         &LockBoundaryPolicy {
-            cwd_boundary: Some((&norm_ws, &canon_ws)),
+            writable_roots: Some(&[(norm_ws.clone(), canon_ws.clone())]),
             read_only_dirs: &[(norm_ro_writable, canon_ro_writable)],
         },
     );
@@ -1342,7 +1342,7 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
     let cwd_escape = verify_plans_boundaries_under_lock(
         plans,
         &LockBoundaryPolicy {
-            cwd_boundary: Some((&norm_locked, &canon_locked)),
+            writable_roots: Some(&[(norm_locked, canon_locked)]),
             read_only_dirs: &[],
         },
     );
@@ -1391,7 +1391,7 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
             verify_plans_boundaries_under_lock(
                 vec![create_plan],
                 &LockBoundaryPolicy {
-                    cwd_boundary: Some((&norm_ws, &canon_ws)),
+                    writable_roots: Some(&[(norm_ws.clone(), canon_ws.clone())]),
                     read_only_dirs: &[],
                 },
             )

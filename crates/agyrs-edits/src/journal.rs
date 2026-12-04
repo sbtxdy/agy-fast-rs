@@ -148,7 +148,10 @@ impl Record {
 
 impl Session {
     fn check_workspace(&self, root: &Path) -> Result<(), String> {
-        if crate::commit::fs_ops::is_path_within_dir(&canonicalize_best_effort(&self.dir), root) {
+        if crate::commit::fs_ops::inside_writable_workspace(
+            &canonicalize_best_effort(&self.dir),
+            root,
+        ) {
             Err("Private checkpoint storage would fall inside this workspace".into())
         } else {
             Ok(())

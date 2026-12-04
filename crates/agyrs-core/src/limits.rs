@@ -1,8 +1,8 @@
 //! Hard budget ceilings and runtime limits (SSOT).
 
 /// Inline UTF-8 byte ceiling for MCP tool responses.
-/// Keeps responses safely below host ~10 KB inline spill cutoffs.
-pub const DEFAULT_INLINE_MAX_BYTES: usize = 9_800;
+/// Default Antigravity inline preview budget.
+pub const DEFAULT_INLINE_MAX_BYTES: usize = 16_384;
 pub const MIN_INLINE_MAX_BYTES: usize = 1_024;
 pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
 
@@ -18,7 +18,7 @@ pub const MCP_CALL_BUDGET_SEC: u64 = 150;
 /// Default timeout (s) and compacted character budget for `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SEC: u64 = 60;
 pub const MIN_VERIFY_MAX_CHARS: usize = 300;
-pub const DEFAULT_VERIFY_MAX_CHARS: usize = 4_000;
+pub const DEFAULT_VERIFY_MAX_CHARS: usize = 8_000;
 
 /// Minimum `maxChars` floors for `batch_search`, `quick_outline`, and `agyrs-analyze` tools.
 pub const DEFAULT_SEARCH_MIN_MAX_CHARS: usize = 500;

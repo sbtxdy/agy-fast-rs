@@ -788,7 +788,10 @@ mod tests {
                 .expect("parse max-chars")
         );
         explicit_chars.raise_default_max_bytes_for_json_max_chars(&payload);
-        assert_eq!(explicit_chars.runtime_config().inline_max_bytes, 12_000);
+        assert_eq!(
+            explicit_chars.runtime_config().inline_max_bytes,
+            agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES
+        );
 
         for bad in [
             json!(0),

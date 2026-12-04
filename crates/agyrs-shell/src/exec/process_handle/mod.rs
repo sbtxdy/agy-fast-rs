@@ -492,7 +492,7 @@ impl ProcessHandle {
     }
 
     /// Clear any active lifetime timeout (used when handing off a foreground command with only the
-    /// default 60s lifetime).
+    /// default 120s lifetime).
     pub fn clear_timeout(&self) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

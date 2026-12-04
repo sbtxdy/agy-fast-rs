@@ -163,7 +163,7 @@ fn snapshot_and_outline_subcommands() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr_str(&missing).contains("ERROR"));
 
-    // Explicit --max-chars > 9800 must auto-raise default inline_max_bytes without --max-bytes.
+    // Explicit --max-chars > 16384 must auto-raise default inline_max_bytes without --max-bytes.
     let mut big_src = String::new();
     for i in 0..400 {
         big_src.push_str(&format!(
@@ -184,8 +184,8 @@ fn snapshot_and_outline_subcommands() {
     );
     let big_out = stdout_str(&big_outline);
     assert!(
-        big_out.len() > 11_000,
-        "outline --max-chars 20000 should exceed default 9800B cap (got {}B)",
+        big_out.len() > 16_384,
+        "outline --max-chars 20000 should exceed default 16384B cap (got {}B)",
         big_out.len()
     );
 }
@@ -980,6 +980,77 @@ fn apply_cwd_boundary_blocks_by_default_and_allows_env_opt_out() {
 }
 
 #[test]
+fn cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries() {
+    let parent = TempDirGuard::new("writable-dirs");
+    let ws = parent.path().join("workspace");
+    for name in ["workspace", "lib", "ui", "deny", "lib/private"] {
+        std::fs::create_dir_all(parent.path().join(name)).expect("mkdir fixture");
+    }
+    let apply = |args: Value| {
+        run_bin_with_env(
+            &[
+                "apply",
+                "--json-stdin",
+                "--writable-dir",
+                "../lib",
+                "--writable-dir=../ui",
+                "--read-only-dir",
+                "../lib/private",
+            ],
+            Some(&ws),
+            Some(args.to_string().as_bytes()),
+            &[],
+            &["AGYRS_ALLOW_OUTSIDE_CWD"],
+        )
+    };
+    let create = apply(json!({"edits": [
+        {"path": "local.txt", "create": "local"},
+        {"path": "../lib/a.txt", "create": "external"},
+        {"path": "../ui/b.txt", "create": "external"}
+    ]}));
+    assert!(create.status.success(), "{}", stderr_str(&create));
+    for (path, message) in [
+        ("../deny/file.txt", "outside workspace cwd"),
+        ("../lib/private/file.txt", "read-only directory"),
+        ("../ui/.git/config", "Git internal"),
+    ] {
+        let blocked = apply(json!({"edits":[{"path":"../lib/a.txt","renameTo":path}]}));
+        assert!(
+            stderr_str(&blocked).contains(message),
+            "{}",
+            stderr_str(&blocked)
+        );
+        assert!(!ws.join(path).exists());
+        assert_eq!(
+            std::fs::read_to_string(ws.join("../lib/a.txt")).expect("source intact"),
+            "external"
+        );
+    }
+    let verify = apply(json!({"edits":[{"path":"new.txt","create":"new"}],
+        "verify":{"command":"echo checked","cwd":"../lib"}}));
+    assert!(
+        stderr_str(&verify).contains("verify.cwd"),
+        "{}",
+        stderr_str(&verify)
+    );
+    assert!(!ws.join("new.txt").exists());
+    #[cfg(windows)]
+    let alias = std::os::windows::fs::symlink_dir(ws.join("../deny"), ws.join("../lib/link"));
+    #[cfg(unix)]
+    let alias = std::os::unix::fs::symlink(ws.join("../deny"), ws.join("../lib/link"));
+    if alias.is_ok() {
+        let escaped =
+            apply(json!({"edits":[{"path":"../lib/link/escape.txt","create":"escaped"}]}));
+        assert!(
+            stderr_str(&escaped).contains("via symlink"),
+            "{}",
+            stderr_str(&escaped)
+        );
+        assert!(!ws.join("../deny/escape.txt").exists());
+    }
+}
+
+#[test]
 fn cli_mcp_flag_misuse_emits_actionable_hints() {
     let ws = TempDirGuard::new("cli-mcp-hints");
     let cases: &[(&[&str], &str)] = &[
@@ -1343,8 +1414,21 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     );
 
     // 2. Start live `agyrs mcp --ipc` and wait for session-<pid>.json to appear.
+    let grant = TempDirGuard::new("ipc-writable-root");
+    let alias_dir = TempDirGuard::new("ipc-grant-alias");
+    let alias = alias_dir.path().join("sibling");
+    #[cfg(windows)]
+    let link_dir = std::os::windows::fs::symlink_dir;
+    #[cfg(unix)]
+    let link_dir = std::os::unix::fs::symlink;
+    let grant_name = if link_dir(grant.path(), &alias).is_ok() {
+        alias.as_path()
+    } else {
+        grant.path()
+    };
     let mut host = Command::new(BIN)
-        .args(["mcp", "--ipc"])
+        .args(["mcp", "--ipc", "--writable-dir"])
+        .arg(grant_name)
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
         .stdin(Stdio::piped())
@@ -1421,6 +1505,101 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
         stdout_str(&search2)
     );
 
+    let ipc = ipc_dir.path().to_str().expect("UTF-8 fixture");
+    let scoped = |args: &[&str], input: Option<&[u8]>| {
+        run_bin_with_env(
+            args,
+            Some(ws.path()),
+            input,
+            &[("AGYRS_IPC_DIR", ipc)],
+            &["AGYRS_ALLOW_OUTSIDE_CWD"],
+        )
+    };
+    let mark = scoped(&["checkpoint", "mark", "before-external"], None);
+    assert!(mark.status.success(), "{}", stderr_str(&mark));
+    let external_file = grant_name.join("child/file.txt");
+    let edit = json!({"edits":[{"path":external_file,"create":"granted"}]}).to_string();
+    let changed = scoped(&["apply", "--json-stdin"], Some(edit.as_bytes()));
+    assert!(changed.status.success(), "{}", stderr_str(&changed));
+    assert_eq!(
+        std::fs::read_to_string(&external_file).expect("external content"),
+        "granted"
+    );
+    let dir_selector = grant_name.join("child");
+    let selectors = [
+        dir_selector.to_str().expect("UTF-8 directory"),
+        external_file.to_str().expect("UTF-8 file"),
+    ];
+    if grant_name == alias {
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).expect("remove directory symlink");
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).expect("remove directory symlink");
+        link_dir(alias_dir.path(), &alias).expect("retarget grant alias");
+        let denied = scoped(
+            &[
+                "checkpoint",
+                "rollback",
+                "before-external",
+                "--path",
+                selectors[1],
+            ],
+            None,
+        );
+        assert!(
+            !denied.status.success(),
+            "changed alias must not select a tracked file"
+        );
+        assert!(grant.path().join("child/file.txt").exists());
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).expect("remove redirected symlink");
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).expect("remove redirected symlink");
+        link_dir(grant.path(), &alias).expect("restore original alias");
+    }
+    let rolled = scoped(
+        &[
+            "checkpoint",
+            "rollback",
+            "before-external",
+            "--path",
+            selectors[0],
+            "--path",
+            selectors[1],
+        ],
+        None,
+    );
+    assert!(rolled.status.success(), "{}", stderr_str(&rolled));
+    assert!(
+        !grant.path().join("child").exists(),
+        "rollback removes transaction-created directory"
+    );
+
+    let local_grant = TempDirGuard::new("ipc-cli-local-grant");
+    let local_file = local_grant.path().join("local.txt");
+    let local_edit = json!({"edits":[{"path":local_file,"create":"local grant"}]}).to_string();
+    let local = scoped(
+        &[
+            "apply",
+            "--json-stdin",
+            "--writable-dir",
+            local_grant.path().to_str().expect("UTF-8 fixture"),
+        ],
+        Some(local_edit.as_bytes()),
+    );
+    assert!(local.status.success(), "{}", stderr_str(&local));
+    let deletion = json!({"edits":[{"path":local_file,"delete":true}]}).to_string();
+    let denied = scoped(&["apply", "--json-stdin"], Some(deletion.as_bytes()));
+    assert!(
+        stderr_str(&denied).contains("outside workspace cwd"),
+        "{}",
+        stderr_str(&denied)
+    );
+    assert!(
+        local_file.exists(),
+        "a CLI grant must never change the resident host policy"
+    );
+
     // 3. Wrong explicit token and `--no-ipc` must both silently fall back and still succeed.
     let disc_raw = std::fs::read_to_string(&expected_discovery).expect("read discovery json");
     let disc_json: Value = serde_json::from_str(&disc_raw).expect("parse discovery json");
@@ -1481,25 +1660,25 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
 
     // 1. Seed large Rust file for `outline` and `search`.
     let mut big_symbols = String::new();
-    for i in 0..400 {
+    for i in 0..750 {
         big_symbols.push_str(&format!(
-            "pub fn generated_budget_symbol_{i:03}(value: i32) -> i32 {{ value + {i} }}\n"
+            "pub fn generated_budget_symbol_{i:03}(longer_argument_name: i32) -> i32 {{ longer_argument_name + {i} }}\n"
         ));
     }
     std::fs::write(root.join("src/big_symbols.rs"), big_symbols).expect("write big_symbols.rs");
 
-    // 2. Expand `src/impact.rs` with 350 newly added functions for `diff-impact`.
+    // Generate one complete symbol section between the 16 KiB default and the 20,000-byte override.
     let mut big_impact = String::from("pub fn seed_fn() -> i32 { 0 }\n");
-    for i in 0..350 {
+    for i in 0..400 {
         big_impact.push_str(&format!(
             "pub fn added_diff_impact_budget_fn_{i:03}(input_val: i32) -> i32 {{ input_val + {i} }}\n"
         ));
     }
     std::fs::write(root.join("src/impact.rs"), big_impact).expect("write big impact.rs");
 
-    // 3. Seed 350 TypeScript modules imported by `src/entry.ts` for `dep-graph`.
+    // 3. Seed 750 TypeScript modules imported by `src/entry.ts` for `dep-graph`.
     let mut entry_ts = String::new();
-    for i in 0..350 {
+    for i in 0..750 {
         let mod_name = format!("dep_graph_budget_module_{i:03}");
         std::fs::write(
             root.join(format!("src/{mod_name}.ts")),
@@ -1574,8 +1753,8 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
         let raised_out = stdout_str(&raised);
         let raised_len = raised_out.trim_end_matches(['\r', '\n']).len();
         assert!(
-            raised_len > 11_000,
-            "{subcmd} JSON maxChars=20000 should exceed default 9800B cap (got {raised_len}B)"
+            raised_len > 16_384,
+            "{subcmd} JSON maxChars=20000 should exceed default 16384B cap (got {raised_len}B)"
         );
         assert!(
             raised_len <= 20_000,

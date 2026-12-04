@@ -14,7 +14,7 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 | Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + docs + 2-level tree, then Git status/commits (`2800 B` cap; `--stable-prefix` omits Git) |
 | Map symbols / dirs / signatures | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--signatures` skeleton (+ compact type fields), `-f` filter or exact `-s/--symbol Parent::member` |
 | Fast search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query via flags (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 parallel queries via JSON |
-| Atomic multi-file edits (1–50 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | Two-phase CAS + reverse rollback + flat single-hunk shorthand or `hunks[]` + whole-line `endTarget`/`insert` + `--syntax-check strict\|warn` + `--rollback-on-verify-fail` + `[api-impact]` hint |
+| Atomic multi-file edits (1–100 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | Two-phase CAS + reverse rollback + flat single-hunk shorthand or `hunks[]` + whole-line `endTarget`/`insert` + `--syntax-check strict\|warn` + `--rollback-on-verify-fail` + `[api-impact]` hint |
 | AST git diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | Symbol-level `+`/`-`/`[SIG CHANGED]` diff summary + cross-file caller scan (`--base ref\|a..b\|a...b\|main...WORKTREE`) |
 | Static module dependency graph | `agyrs dep-graph [FLAGS] <PATHS...>` | Zero-LSP deps/rdeps & focus-scoped cycles (TS/JS workspaces + tsconfig refs/extends, Rust, Py, Go, C/C++, Vue/Svelte; `-d deps` parses reachable subgraph only) |
 | Noise-compacted build/test check | `agyrs verify [FLAGS] [--] <COMMAND...>` | Captures up to 8 MiB, folds green noise, extracts failure lines (`CI=1 NO_COLOR=1`) |
@@ -99,5 +99,5 @@ agyrs schema batch_search --pretty                                     # inspect
 
 - **Never pass multiline source code through shell flags**: Always feed `apply` via `--json-file` or a **single-quoted** heredoc (`<<'EOF'`) so the shell never expands `$vars`, backticks, or backslashes.
 - **Always use `--` before patterns or git flags starting with `-`**: e.g. `agyrs search -t git -- diff --stat` or `agyrs search -- "--dry-run"`.
-- **Keep `--max-bytes` bounded in agent turns**: Default `9800 B` protects context windows; only raise `--max-bytes` when redirecting output to a file or filtering via pipe.
+- **Keep `--max-bytes` bounded in agent turns**: Default `16384 B` protects context windows; only raise `--max-bytes` when redirecting output to a file or filtering via pipe.
 - **Never use `sed`/`perl`/`python` regex one-liners to patch source files** when `agyrs apply` is available.

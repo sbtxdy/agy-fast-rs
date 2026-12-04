@@ -15,6 +15,61 @@ pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
 
 static PROCESS_READ_ONLY_DIRS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
+// Freeze each grant's destination at startup so replacing a symlink cannot expand the grant.
+static PROCESS_WRITABLE_DIRS: RwLock<Vec<(PathBuf, PathBuf)>> = RwLock::new(Vec::new());
+
+fn anchor_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    dirs.iter()
+        .map(|raw| {
+            let norm = agyrs_core::paths::resolve_checked_path(&raw.to_string_lossy(), base)?;
+            let canon = fs::canonicalize(&norm)
+                .ok()
+                .filter(|dir| dir.is_dir())
+                .ok_or_else(|| {
+                    format!(
+                        "--writable-dir path is not an existing directory: {}",
+                        norm.display()
+                    )
+                })?;
+            Ok((strip_windows_verbatim(norm), strip_windows_verbatim(canon)))
+        })
+        .collect()
+}
+
+pub fn set_process_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<(), String> {
+    let roots = anchor_writable_dirs(base, dirs)?;
+    *PROCESS_WRITABLE_DIRS
+        .write()
+        .unwrap_or_else(|err| err.into_inner()) = roots;
+    Ok(())
+}
+
+pub(crate) fn collect_writable_roots(
+    base: (&Path, &Path),
+    extra_dirs: &[PathBuf],
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut roots = vec![(base.0.to_owned(), base.1.to_owned())];
+    roots.extend(
+        PROCESS_WRITABLE_DIRS
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .cloned(),
+    );
+    roots.extend(anchor_writable_dirs(base.0, extra_dirs)?);
+    Ok(roots)
+}
+
+/// Check the private journal location against every configured workspace.
+pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
+    is_path_within_dir(path, workspace)
+        || PROCESS_WRITABLE_DIRS
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|(_, canon)| is_path_within_dir(path, canon))
+}
+
 /// Registers process-wide `--read-only-dir` boundaries enforced on every `apply_edits` call.
 pub fn set_process_read_only_dirs(dirs: Vec<PathBuf>) {
     let mut guard = PROCESS_READ_ONLY_DIRS

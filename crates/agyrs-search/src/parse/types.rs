@@ -21,7 +21,7 @@ pub const MAX_MAX_DEPTH: usize = 32;
 pub const DIR_SEARCH_MAX_FILE_BYTES: usize =
     agyrs_core::workspace::repo::MAX_INDEXED_FILE_BYTES as usize;
 pub const SINGLE_FILE_SEARCH_MAX_BYTES: usize = 50 * 1024 * 1024;
-pub const DIR_PER_FILE_CAP: usize = 50;
+pub const DIR_PER_FILE_CAP: usize = 100;
 pub const DEFAULT_WITH_STATS_MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_WALK_TIMEOUT_MS: u64 = 12_000;
 pub const DEFAULT_WALK_MAX_DIRS: usize = 20_000;

@@ -43,6 +43,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --tools <CSV>            Comma-separated subset of MCP tools to expose\n\
                --read-only              Expose only read-only tools (annotations.readOnlyHint == true)\n\
                --read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
+               --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable)\n\
                --workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)\n\
                --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
                -h, --help               Show this help",
@@ -82,7 +83,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --signatures             API skeleton mode: docs, declaration signatures, and compact type fields\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
                --max-chars <N>          Character budget within max-bytes\n\
-               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 16384 / env)\n\
                --json-file <FILE>       Read JSON object {paths,...} or string array from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
@@ -125,7 +126,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --include-ignored        Search ignored directories (dist/build/target/.gitignore)\n\
                --with-stats             Include line counts and sizes on glob queries\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
-               -w, --word               Whole-word boundary matching (text queries only)\n\
+               -w, --word               Whole ASCII identifier matching (text and regex)\n\
                --enclosing              Annotate AST enclosing symbols and def/ref counts\n\
                --role <ROLE>            Filter AST enclosing role: all (default) | def | ref\n\
                --no-comments            Exclude matches inside AST comments\n\
@@ -133,7 +134,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --code-only              Shorthand for --no-comments --no-strings\n\
                --cwd <DIR>              Workspace root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
-               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 16384 / env)\n\
                --timeout <SEC>          Query timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read batch JSON ({queries,...} or query array/object) from file\n\
                --json-stdin             Read batch JSON payload from stdin\n\
@@ -144,13 +145,13 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs apply --json-file <FILE> [OPTIONS]\n\
                     agyrs apply --json-stdin [OPTIONS] < patch.json\n\
              \n\
-             Applies 1..=50 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
+             Applies 1..=100 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
              Each entry accepts expectedRev from read/apply. A single-file unified diff in patch replaces hunks[].\n\
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: endTarget replaces a whole-line range; insert=before|after inserts whole lines.\n\
-             Writes and verify.cwd are confined to workspace --cwd by default (set AGYRS_ALLOW_OUTSIDE_CWD=1 to opt out).\n\
+             Writes and verify.cwd default to the workspace. --writable-dir extends file edits only.\n\
              \n\
              Options:\n\
                --json-file <FILE>       Read edit payload JSON from file\n\
@@ -167,7 +168,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --verify-timeout <SEC>   Inline verify timeout in seconds (1..=150)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --read-only-dir <DIR>    Forbid edits under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
-               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 16384 / env)\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
@@ -181,8 +183,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options (must appear before <COMMAND>):\n\
                --cwd <DIR>              Working directory (default: current dir)\n\
                -t, --timeout <SEC>      Timeout in seconds (1..=3600, default: 60)\n\
-               --max-chars <N>          Max compacted output chars (300..=1048576, default: 4000)\n\
-               --max-bytes <N>          UTF-8 byte ceiling (256..=1048576, default: 9800 / env)\n\
+               --max-chars <N>          Max compacted output chars (300..=1048576, default: 8000)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (256..=1048576, default: 16384 / env)\n\
                -h, --help               Show this help",
         ),
         "diff-impact" => Some(
@@ -202,7 +204,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
-               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 16384 / env)\n\
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
@@ -222,7 +224,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --external               Include external/third-party package imports\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
-               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 16384 / env)\n\
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read JSON payload ({paths,...} or string array) from file\n\
                --json-stdin             Read JSON payload from stdin\n\

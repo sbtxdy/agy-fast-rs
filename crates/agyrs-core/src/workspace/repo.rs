@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-/// Maximum single file size loaded into the in-memory content/trigram store (2 MiB, matching `agyrs-search`).
-pub const MAX_INDEXED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum single file size loaded into the in-memory content/trigram store (8 MiB, matching `agyrs-search`).
+pub const MAX_INDEXED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum number of files tracked in a single workspace snapshot.
 pub const MAX_INDEXED_FILES: usize = 50_000;
 /// If dirty paths exceed this threshold between syncs, switch to an incremental catalog diff.

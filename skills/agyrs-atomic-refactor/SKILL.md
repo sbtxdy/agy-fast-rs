@@ -1,6 +1,6 @@
 ---
 name: agyrs-atomic-refactor
-description: Safe multi-file atomic refactoring and noise-compacted TDD verification loop using `agyrs` (MCP or CLI). Use when applying coordinated edits, renames, or deletions across 2–50 files, or running tight red-green refactor cycles with CAS protection and rollback.
+description: Safe multi-file atomic refactoring and noise-compacted TDD verification loop using `agyrs` (MCP or CLI). Use when applying coordinated edits, renames, or deletions across 2–100 files, or running tight red-green refactor cycles with CAS protection and rollback.
 ---
 
 # Atomic Multi-File Refactor & Compact Verify Loop (`agyrs`)
@@ -10,6 +10,7 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 ## 4-Step Execution Protocol
 
 ### 1. Lock Scope & Read Exact Context
+- To edit a second workspace, pass `--writable-dir <DIR>` when starting the MCP host or running `agyrs apply`. Repeat the flag for additional directories. Read-only directory restrictions still apply.
 - Use `read_slices` or `agyrs read src/lib.rs:20-40 src/api.rs::Client::send` to read target regions together. Copy each file’s `rev` into its edit as `expectedRev`. For a single-file unified diff, pass `{path, expectedRev, patch}`. Each hunk needs exact context or deleted lines.
 - Prefer exact `target` + `startLine`/`endLine` bounds over broad `regex` / `replaceAll`. For single-hunk edits, you can use the flat shorthand `{ path, target, replacement, ... }` directly instead of `hunks[]` (mutually exclusive with `hunks`/`create`/`delete`). For anchored edits, note that `endTarget` replaces a **whole-line** range (pass `endLine` or a more specific `endTarget` if multiple matches exist after `target`) and `insert: "before"|"after"` performs **whole-line** insertion.
 - Keep changes minimal: touch only the files locked in your plan/recon scope.

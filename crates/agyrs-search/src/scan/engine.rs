@@ -319,10 +319,7 @@ pub(crate) fn scan_decoded_content_with_seed(
             };
             (lines, count, sink.file_truncated)
         }
-        CompiledMatcher::MultiLine {
-            regex,
-            enforce_word_boundary,
-        } => {
+        CompiledMatcher::MultiLine { regex } => {
             let context_lines = if effective_output_mode == OutputMode::Content {
                 ctx.query.context_lines
             } else {
@@ -332,7 +329,6 @@ pub(crate) fn scan_decoded_content_with_seed(
                 content,
                 regex,
                 MultilineScanParams {
-                    enforce_word_boundary: *enforce_word_boundary,
                     output_mode: effective_output_mode,
                     collect_lines: effective_collect_lines,
                     limit: ctx.raw_multiline_limit,

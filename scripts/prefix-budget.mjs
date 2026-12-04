@@ -25,7 +25,7 @@ const LIMITS = {
   pluginRuleTemplateBytes: 5_000,
   skillFrontmattersTotalBytes: 3_500,
   eagerToolsSchemaBytes: 11_500,
-  allToolsSchemaBytes: 32_000,
+  allToolsSchemaBytes: 28_000,
   snapshotPayloadBytes: 3_200,
   turn0TotalBytes: 22_000,
 };
@@ -98,7 +98,7 @@ function coldMcpToolsList(binPath) {
     input: requests,
     encoding: "utf8",
     timeout: 15_000,
-    env: { ...process.env, AGYRS_MAX_INLINE_BYTES: "9800", AGYRS_SESSION_IPC: "0" },
+    env: { ...process.env, AGYRS_MAX_INLINE_BYTES: "16384", AGYRS_SESSION_IPC: "0" },
   });
   if (res.error) {
     throw new Error(`failed to spawn ${binPath}: ${res.error.message}`);

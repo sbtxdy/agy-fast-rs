@@ -235,7 +235,7 @@ impl FileLocksDiagnosis {
     }
 }
 
-/// Compact first-screen PID summary used when `file_locks` or `port_listeners` exceeds the dynamic screen budget (`1024..=9800` B, default `9216` B).
+/// Compact first-screen PID summary used when `file_locks` or `port_listeners` exceeds the dynamic screen budget (`1024..=16384` B, default `16384` B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PidSummary {
     pub total: usize,

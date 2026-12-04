@@ -101,6 +101,7 @@ impl EditServices {
         &'a self,
         entered_at: Instant,
         read_only_dirs: &'a [PathBuf],
+        writable_dirs: &'a [PathBuf],
     ) -> EditBindings<'a> {
         EditBindings {
             verify_runner: self
@@ -110,6 +111,7 @@ impl EditServices {
             entered_at: Some(entered_at),
             log_read_enabled: self.log_read_enabled,
             extra_read_only_dirs: read_only_dirs,
+            extra_writable_dirs: writable_dirs,
             command_execution_allowed: self.command_execution_allowed,
             lock_diagnostics: self
                 .backend
@@ -141,7 +143,7 @@ impl EditServices {
             cwd,
             config,
             Some(analyzer),
-            services.bindings(call.entered_at.unwrap_or_else(Instant::now), &[]),
+            services.bindings(call.entered_at.unwrap_or_else(Instant::now), &[], &[]),
         )
         .await
     }
@@ -188,6 +190,7 @@ impl EditServices {
         cwd: &Path,
         config: ToolRuntimeConfig,
         read_only_dirs: &[PathBuf],
+        writable_dirs: &[PathBuf],
         entered_at: Instant,
     ) -> ToolOutput {
         agyrs_edits::run_apply_edits_request_with_services(
@@ -195,7 +198,7 @@ impl EditServices {
             cwd,
             config,
             Some(Arc::new(agyrs_outline::TreeSitterAstAnalyzer)),
-            self.bindings(entered_at, read_only_dirs),
+            self.bindings(entered_at, read_only_dirs, writable_dirs),
         )
         .await
     }

@@ -359,7 +359,7 @@ export async function s11PluginPackagingAndSync({
     assert.equal(mcpJson.mcpServers.shell, undefined);
     if (process.platform === "win32") {
       const codeOnlyEnv = mcpJson.mcpServers[serviceName].env || {};
-      assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "9800");
+      assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "16384");
       assert.deepEqual(
         Object.keys(codeOnlyEnv).filter((k) => k.startsWith("AGYRS_SHELL_")),
         [],
@@ -708,11 +708,11 @@ export async function s11PluginPackagingAndSync({
         assert.equal(new Set(enabled).size, 14);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
-        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "9800");
+        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "16384");
         assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
         assert.equal(server.env.AGYRS_SHELL_STRUCTURED_CONTENT, "0");
         assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
-        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
+        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "16384");
 
         // Verify unified dual-fingerprint manifest, sync-plugin -Verify, and tamper detection.
         const unifiedManifestPath = path.join(unifiedDir, ".install-manifest.json");
@@ -820,6 +820,8 @@ export async function s11PluginPackagingAndSync({
         // A previously unified install can also have CLI-only diagnostics in either CSV form.
         merged.args = ["--tools=batch_search,apply_edits,log_read,doctor", "--eager-tools", "batch_search,doctor", "--ipc"];
         merged.tools.doctor = { eager: true };
+        merged.env.AGYRS_MAX_INLINE_BYTES = "9800";
+        merged.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = "9216";
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(migrated));
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
         const updatedUnified = readJsonNoBom(unifiedMcpPath).parsed;
@@ -827,6 +829,8 @@ export async function s11PluginPackagingAndSync({
           "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--ipc",
         ]);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
+        assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "16384");
+        assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "16384");
         assert.equal(updatedUnified.mcpServers.unrelated.command, process.execPath);
 
         // Unknown or blank -ShellTools fails fast before mutating disk.
@@ -846,6 +850,12 @@ export async function s11PluginPackagingAndSync({
           assert.notEqual(invalidToolErr.status, 0);
         }
 
+        // A profile change must preserve each repeatable directory option and its operand.
+        const directoryArgs = ["--writable-dir", baseTmp, "--writable-dir", unifiedDir,
+          "--read-only-dir", baseTmp, "--read-only-dir", unifiedDir];
+        updatedUnified.mcpServers.agyrs.args.push(...directoryArgs);
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(updatedUnified));
+
         // A normal resync preserves the effective code-only profile in both the manifest and skills.
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
         const codeOnlyConfig = fs.readFileSync(unifiedMcpPath, "utf8");
@@ -854,6 +864,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
         assert.equal(fs.existsSync(unifiedSkillPath), false);
         const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
+        assert.deepEqual(codeOnlyTools.slice(-directoryArgs.length), directoryArgs);
         assert.deepEqual(codeOnlyTools.slice(0, 4), ["--profile", "code", "--tools", "batch_search,apply_edits"]);
 
         // Legacy code-only install (without mcpServers.shell) upgrades cleanly without injecting shell env vars.
@@ -865,6 +876,7 @@ export async function s11PluginPackagingAndSync({
         const { parsed: legacyCodeOnly } = readJsonNoBom(unifiedMcpPath);
         assert.deepEqual(Object.keys(legacyCodeOnly.mcpServers), ["agyrs"]);
         assert.equal(legacyCodeOnly.mcpServers.agyrs.args[legacyCodeOnly.mcpServers.agyrs.args.indexOf("--profile") + 1], "code");
+        assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "16384");
         assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_SHELL_COMPACT_DEFAULT, undefined);
         assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_BASH, undefined);
         assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
@@ -911,7 +923,7 @@ export async function s11PluginPackagingAndSync({
                     "batch_search,apply_edits,exec",
                   ],
                   env: {
-                    AGYRS_MAX_INLINE_BYTES: "9800",
+                    AGYRS_MAX_INLINE_BYTES: "12000",
                     AGYRS_SHELL_COMPACT_DEFAULT: "1",
                     AGYRS_SHELL_STRUCTURED_CONTENT: "0",
                     AGYRS_SHELL_REQUIRE_CWD: "1",
@@ -939,7 +951,7 @@ export async function s11PluginPackagingAndSync({
           staleNoticeOut.includes("NOTICE:") &&
             staleNoticeOut.includes("--ipc") &&
             staleNoticeOut.includes("4096") &&
-            staleNoticeOut.includes("9216") &&
+            staleNoticeOut.includes("16384") &&
             staleNoticeOut.includes("-ForceTemplates"),
           `Expected non-destructive upgrade NOTICE for missing --ipc and 4096 preview bytes, got:\n${staleNoticeOut}`,
         );

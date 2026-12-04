@@ -1,4 +1,4 @@
-//! Compact-screen log retention (1024..=9800 B, plugin default 9216 B), deferred screen
+//! Compact-screen log retention (1024..=16384 B, plugin default 16384 B), deferred screen
 //! retention, and head/tail/non-head screen fitting.
 
 use super::{

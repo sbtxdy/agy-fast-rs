@@ -15,7 +15,7 @@ async fn oversized_file_reports_incomplete_scan_banner_and_skip_note() {
     let ws = TempWorkspace::new("oversized-skip");
     let big_content = format!(
         "OVERSIZED_NEEDLE\n{}",
-        format!("{}\n", "a".repeat(100)).repeat(21_500)
+        "a".repeat(crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES + 1)
     );
     ws.write_file("big/huge.txt", &big_content);
 
@@ -43,7 +43,7 @@ async fn oversized_file_reports_incomplete_scan_banner_and_skip_note() {
         "missing incomplete banner in q1:\n{q1}"
     );
     assert!(
-        q1.contains("skipped 1 oversized file (>2 MiB): big/huge.txt"),
+        q1.contains("skipped 1 oversized file (>8 MiB): big/huge.txt"),
         "missing oversized skip note in q1:\n{q1}"
     );
     assert!(
@@ -73,7 +73,7 @@ async fn summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists() {
         "src/huge.txt",
         &format!(
             "SUMMARY_NEEDLE\n{}",
-            format!("{}\n", "x".repeat(100)).repeat(21_500)
+            "x".repeat(crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES + 1)
         ),
     );
 
@@ -101,7 +101,7 @@ async fn summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists() {
         "expected incomplete marker on Total line:\n{q1}"
     );
     assert!(
-        q1.contains("skipped 1 oversized file (>2 MiB): src/huge.txt"),
+        q1.contains("skipped 1 oversized file (>8 MiB): src/huge.txt"),
         "expected oversized skip note in summary:\n{q1}"
     );
     assert!(
@@ -428,7 +428,7 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
     }
     ws_budget.write_file(
         &format!("{prefix}/oversized.txt"),
-        &format!("{}\n", "z".repeat(100)).repeat(21_500),
+        &"z".repeat(crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES + 1),
     );
 
     let budget_cfg = SearchRuntimeConfig {

@@ -171,8 +171,8 @@ class McpClient {
     const text = res.result.content?.[0]?.text ?? "";
     const isError = Boolean(res.result.isError);
     assert.ok(
-      Buffer.byteLength(text, "utf8") <= 9_800,
-      `${name} exceeded 9800B ceiling: ${Buffer.byteLength(text, "utf8")}B`,
+      Buffer.byteLength(text, "utf8") <= 16_384,
+      `${name} exceeded 16384B ceiling: ${Buffer.byteLength(text, "utf8")}B`,
     );
     return { text, isError };
   }

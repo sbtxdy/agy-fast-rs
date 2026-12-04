@@ -15,6 +15,7 @@ pub struct Options {
     pub workspace: Option<PathBuf>,
     pub explicit_workspace: bool,
     pub read_only_dirs: Vec<PathBuf>,
+    pub writable_dirs: Vec<PathBuf>,
     pub command: Option<String>,
     pub args: Vec<String>,
 }
@@ -49,6 +50,7 @@ impl Options {
                         | "--verify-timeout"
                         | "--max-verify-chars"
                         | "--read-only-dir"
+                        | "--writable-dir"
                         | "--cwd"
                         | "--max-bytes"
                         | "--json-file"
@@ -79,6 +81,7 @@ impl Options {
                     options.workspace = Some(PathBuf::from(take()?));
                     options.explicit_workspace = true;
                 }
+                "--writable-dir" if server => options.writable_dirs.push(PathBuf::from(take()?)),
                 "--read-only-dir" if server => options.read_only_dirs.push(PathBuf::from(take()?)),
                 _ if options.command.is_none()
                     && (!arg.starts_with('-')
@@ -105,7 +108,10 @@ impl Options {
     }
 
     pub fn configure_workspace(&mut self) -> Result<(), String> {
-        if self.workspace.is_none() && self.read_only_dirs.is_empty() {
+        if self.workspace.is_none()
+            && self.read_only_dirs.is_empty()
+            && self.writable_dirs.is_empty()
+        {
             return Ok(());
         }
         let cwd = std::env::current_dir()
@@ -127,6 +133,7 @@ impl Options {
             .map(|dir| resolve(dir, &cwd, "--workspace"))
             .transpose()?;
         let root = self.workspace.as_deref().unwrap_or(&cwd);
+        agyrs_edits::set_process_writable_dirs(root, &self.writable_dirs)?;
         let dirs = self
             .read_only_dirs
             .iter()

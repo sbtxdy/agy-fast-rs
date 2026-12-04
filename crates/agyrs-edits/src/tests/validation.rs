@@ -11,8 +11,8 @@ use std::fs;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn atomic_50_file_batch_write_and_limit_guard() {
-    let dir = TestDir::new("batch50");
+async fn atomic_full_file_batch_write_and_limit_guard() {
+    let dir = TestDir::new("batch-limit");
     let mut edits = Vec::new();
     for i in 0..MAX_EDITS_PER_CALL {
         let rel = format!("f_{i:02}.txt");
@@ -25,21 +25,28 @@ async fn atomic_50_file_batch_write_and_limit_guard() {
 
     let out = run_apply_edits(json!({ "edits": edits }), dir.path(), default_cfg()).await;
     assert!(!out.is_error, "unexpected error: {}", out.text);
-    assert!(out.text.contains("Applied edits to 50 file(s):"));
+    assert!(
+        out.text
+            .contains(&format!("Applied edits to {MAX_EDITS_PER_CALL} file(s):"))
+    );
     assert!(out.text.len() <= default_cfg().inline_max_bytes);
     for i in 0..MAX_EDITS_PER_CALL {
         let content = fs::read_to_string(dir.path().join(format!("f_{i:02}.txt"))).expect("read");
         assert_eq!(content, format!("value = {}\n", i + 100));
     }
 
-    // 51 entries must be rejected without touching disk.
+    // One entry above the limit must be rejected without touching disk.
     let mut too_many = Vec::new();
     for i in 0..=MAX_EDITS_PER_CALL {
         too_many.push(json!({ "path": format!("x_{i}.txt"), "create": "x" }));
     }
     let reject = run_apply_edits(json!({ "edits": too_many }), dir.path(), default_cfg()).await;
     assert!(reject.is_error);
-    assert!(reject.text.contains("at most 50"));
+    assert!(
+        reject
+            .text
+            .contains(&format!("at most {MAX_EDITS_PER_CALL}"))
+    );
 }
 
 #[tokio::test]
@@ -283,7 +290,11 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
     )
     .await;
     assert!(over_limit.is_error);
-    assert!(over_limit.text.contains("at most 50"));
+    assert!(
+        over_limit
+            .text
+            .contains(&format!("at most {MAX_EDITS_PER_CALL}"))
+    );
 
     // Invalid base cwd rejected
     let missing_cwd = dir.path().join("no-such-dir");

@@ -79,39 +79,27 @@ fn format_edit_display_path(base_cwd: &Path, abs_path: &Path) -> String {
     to_posix_path(&norm_target.to_string_lossy())
 }
 
-#[derive(Clone, Copy)]
-struct CwdBoundary<'a> {
-    norm: &'a Path,
-    canon: &'a Path,
-}
-
 fn check_outside_cwd_boundary(
     abs_path: &Path,
     chosen: &Path,
     extra_target_to_check: Option<&Path>,
-    boundary: CwdBoundary<'_>,
+    roots: &[(PathBuf, PathBuf)],
     rel_path: &str,
     verb: &str,
 ) -> Result<(), String> {
-    let chosen_ok = is_path_within_dir(chosen, boundary.canon);
-    let extra_ok =
-        extra_target_to_check.is_none_or(|other| is_path_within_dir(other, boundary.canon));
-    let lexical_ok = crate::commit::fs_ops::is_lexical_boundary_ok(
-        abs_path,
-        boundary.norm,
-        chosen_ok && extra_ok,
-    );
-    if lexical_ok && chosen_ok && extra_ok {
-        return Ok(());
+    let mut via_symlink = "";
+    for (norm, canon) in roots {
+        let canon_ok = is_path_within_dir(chosen, canon)
+            && extra_target_to_check.is_none_or(|other| is_path_within_dir(other, canon));
+        if crate::commit::fs_ops::is_lexical_boundary_ok(abs_path, norm, canon_ok) {
+            if canon_ok {
+                return Ok(());
+            }
+            via_symlink = " (resolved target escapes cwd via symlink)";
+        }
     }
-    let via_symlink = if lexical_ok && (!chosen_ok || !extra_ok) {
-        " (resolved target escapes cwd via symlink)"
-    } else {
-        ""
-    };
-    let cwd_display = to_posix_path(&boundary.norm.to_string_lossy());
     Err(format!(
-        "{rel_path}: refusing to {verb} outside workspace cwd ({cwd_display}){via_symlink}. Pass 'cwd' pointing to the target workspace, or set AGYRS_ALLOW_OUTSIDE_CWD=1 to allow cross-workspace writes."
+        "{rel_path}: refusing to {verb} outside workspace cwd and configured writable directories{via_symlink}. Use --writable-dir DIR for a specific directory or AGYRS_ALLOW_OUTSIDE_CWD=1 for unrestricted writes."
     ))
 }
 
@@ -121,7 +109,7 @@ fn resolve_safe_paths(
     operates_on_link: bool,
     check_extra_boundary: bool,
     is_rename: bool,
-    boundary: Option<CwdBoundary<'_>>,
+    boundary: Option<&[(PathBuf, PathBuf)]>,
     read_only_dirs: &[(PathBuf, PathBuf)],
 ) -> Result<PathBuf, String> {
     if is_windows_reserved_device_path(&abs_path.to_string_lossy()) {
@@ -134,12 +122,13 @@ fn resolve_safe_paths(
     // so out-of-workspace SMB paths never trigger network stalls or NTLM auth probes.
     if let Some(bound) = boundary
         && is_windows_unc_path(&abs_path.to_string_lossy())
-        && !is_path_within_dir(abs_path, bound.norm)
+        && !bound
+            .iter()
+            .any(|(norm, _)| is_path_within_dir(abs_path, norm))
     {
         let verb = if is_rename { "rename into" } else { "modify" };
-        let cwd_display = to_posix_path(&bound.norm.to_string_lossy());
         return Err(format!(
-            "{rel_path}: refusing to {verb} outside workspace cwd ({cwd_display}). Pass 'cwd' pointing to the target workspace, or set AGYRS_ALLOW_OUTSIDE_CWD=1 to allow cross-workspace writes."
+            "{rel_path}: refusing to {verb} outside workspace cwd and configured writable directories. Use --writable-dir DIR or AGYRS_ALLOW_OUTSIDE_CWD=1."
         ));
     }
     let is_leaf_symlink = fs::symlink_metadata(abs_path).is_ok_and(|m| m.file_type().is_symlink());
@@ -284,7 +273,7 @@ fn validate_single_entry(
     i: usize,
     entry: FileEditInput,
     effective_base: &Path,
-    boundary: Option<CwdBoundary<'_>>,
+    boundary: Option<&[(PathBuf, PathBuf)]>,
     read_only_dirs: &[(PathBuf, PathBuf)],
 ) -> Result<ValidatedEntry, String> {
     if entry.path.trim().is_empty() || entry.path.contains('\0') {
@@ -422,16 +411,10 @@ fn validate_single_entry(
 pub(crate) fn merge_and_validate_entries(
     edits: Vec<FileEditInput>,
     norm_base: &Path,
-    canon_base: &Path,
-    allow_outside_cwd: bool,
+    boundary: Option<&[(PathBuf, PathBuf)]>,
     read_only_dirs: &[(PathBuf, PathBuf)],
 ) -> (Vec<MergedEditEntry>, Vec<String>) {
     let effective_base = norm_base;
-    let boundary = (!allow_outside_cwd).then_some(CwdBoundary {
-        norm: effective_base,
-        canon: canon_base,
-    });
-
     let validated: Vec<Result<ValidatedEntry, String>> = if edits.len() >= 4 {
         edits
             .into_par_iter()

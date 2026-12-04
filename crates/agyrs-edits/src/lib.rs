@@ -39,7 +39,9 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use crate::commit::fs_ops::{ENV_READ_ONLY_DIRS, set_process_read_only_dirs};
+pub use crate::commit::fs_ops::{
+    ENV_READ_ONLY_DIRS, set_process_read_only_dirs, set_process_writable_dirs,
+};
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::services::{
@@ -253,6 +255,7 @@ async fn run_transaction(
         config,
         allow_outside_cwd,
         services.extra_read_only_dirs,
+        services.extra_writable_dirs,
     ) {
         Ok(b) => b,
         Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
@@ -317,7 +320,7 @@ async fn run_transaction(
         let pending_verify =
             batch.verify.is_some() && batch.rollback_on_verify_fail && errors.is_empty();
         let best_effort = batch.best_effort;
-        let norm_base = batch.norm_base;
+        let writable_roots = batch.writable_roots;
         let canon_base = batch.canon_base;
         let read_only_dirs = batch.read_only_dirs;
         let conflicts_bg = conflicts.clone();
@@ -335,8 +338,7 @@ async fn run_transaction(
             )?;
 
             let boundary_policy = LockBoundaryPolicy {
-                cwd_boundary: (!allow_outside_cwd)
-                    .then_some((norm_base.as_path(), canon_base.as_path())),
+                writable_roots: (!allow_outside_cwd).then_some(&writable_roots),
                 read_only_dirs: &read_only_dirs,
             };
             let active_plans = apply_lock_check(

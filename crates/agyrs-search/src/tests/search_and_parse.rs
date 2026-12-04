@@ -53,7 +53,7 @@ async fn multiline_and_word_boundary_semantics() {
     let ws = TempWorkspace::new("multi-wb");
     ws.write_file(
         "src/code.js",
-        "const foobar = 1;\nconst $foo = 2;\nconst x = foo + 3;\nfn_start(\n  arg_val\n);\n",
+        "const foobar = 1;\nconst $foo = 2;\nconst x = foo + 3;\nfn_start(\n  arg_val\n);\nbar\nfoo_end\nfn_start(\n  arg_value_suffix\n);\n",
     );
 
     let analyzer = Arc::new(NoopAstAnalyzer);
@@ -61,8 +61,8 @@ async fn multiline_and_word_boundary_semantics() {
         json!({
             "queries": [
                 { "type": "text", "pattern": "foo", "wordBoundary": true },
-                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true },
-                { "type": "regex", "pattern": "foo", "wordBoundary": true }
+                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "wordBoundary": true },
+                { "type": "regex", "pattern": "fo|foo|^bar$", "wordBoundary": true }
             ]
         }),
         &ws.root,
@@ -71,17 +71,76 @@ async fn multiline_and_word_boundary_semantics() {
     )
     .await;
 
-    assert!(!out.is_error, "only 1/3 should fail: {}", out.text);
+    assert!(
+        !out.is_error && !out.text.contains("[partial"),
+        "{}",
+        out.text
+    );
     assert!(out.text.contains("  3: const x = foo + 3;"));
     assert!(!out.text.contains("foobar"));
     assert!(!out.text.contains("$foo"));
     assert!(out.text.contains("  4: fn_start("));
     assert!(out.text.contains("  5:   arg_val"));
+    let regex_section = out.text.split("## Query 3 ").nth(1).expect("third query");
     assert!(
-        out.text
-            .contains("wordBoundary is only supported for type: \"text\"")
+        regex_section.contains("  3: const x = foo + 3;"),
+        "{regex_section}"
     );
-    assert!(out.text.contains("[partial: 1/3 queries failed]"));
+    assert!(regex_section.contains("  7: bar"), "{regex_section}");
+    assert!(!out.text.contains("foo_end") && !out.text.contains("arg_value_suffix"));
+}
+
+#[test]
+fn regex_words_reuse_delimiters_and_advance_empty_utf8_matches() {
+    use crate::pattern::SpanRegex;
+    for (pattern, text, expected) in [
+        (r"foo|foobar", "foo,foobar;$foo", vec![(0, 3), (4, 10)]),
+        (r"\+", "+++", vec![(0, 1), (1, 2), (2, 3)]),
+        (r"(?:)", "字+", vec![(0, 0), (3, 3), (4, 4)]),
+        (r"^K$", "K", vec![(0, 3)]),
+        ("foo", "Kfoo", vec![(3, 6)]),
+    ] {
+        let mut query = SearchQuery::new(SearchQueryType::Regex, pattern);
+        query.word_boundary = true;
+        query.case_sensitive = false;
+        let re = SpanRegex::compile(&query).expect("compile word pattern");
+        assert_eq!(
+            re.spans(text).collect::<Vec<_>>(),
+            expected,
+            "{pattern:?} in {text:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn regex_words_keep_inner_spans_for_counts_and_ast_filters() {
+    let ws = TempWorkspace::new("regex-word-spans");
+    ws.write_file(
+        "src/app.rs",
+        "/* foobar */ $foo;\n/* foobar */ foobar();\nfn foobar() {}\n",
+    );
+    let out = run_batch_search(json!({ "queries": [
+        { "type": "regex", "pattern": "(?x) foo | foobar # choices", "wordBoundary": true, "excludeComments": true, "outputMode":"summary" },
+        { "type": "regex", "pattern": "foo|foobar", "wordBoundary": true, "enclosingRole":"def" },
+        { "type": "regex", "pattern": "foo|foobar", "wordBoundary": true, "outputMode":"count", "multiline":true }
+    ]}), &ws.root, SearchRuntimeConfig::default(), Arc::new(MockAstAnalyzer::new())).await;
+    assert!(
+        !out.is_error && !out.text.contains("[partial"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Total: 2 matches across 1 files"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("[def fn foobar] fn foobar() {}"),
+        "{}",
+        out.text
+    );
+    let multiline = out.text.split("## Query 3 ").nth(1).expect("third query");
+    assert!(multiline.contains("app.rs: 4"), "{multiline}");
 }
 
 #[tokio::test]
@@ -314,14 +373,14 @@ async fn typed_batch_search_request_validates_limits_and_errors() {
     assert!(too_many.is_error);
     assert!(too_many.text.contains("supports at most"));
 
-    let mut bad_wb = SearchQuery::new(SearchQueryType::Regex, "hello");
-    bad_wb.word_boundary = true;
+    let mut regex_word = SearchQuery::new(SearchQueryType::Regex, "hello");
+    regex_word.word_boundary = true;
     let partial = run_batch_search_request(
         BatchSearchRequest {
             queries: vec![
                 SearchQuery::new(SearchQueryType::Text, "hello"),
                 SearchQuery::new(SearchQueryType::Text, ""),
-                bad_wb,
+                regex_word,
             ],
             max_chars: None,
         },
@@ -337,10 +396,5 @@ async fn typed_batch_search_request_validates_limits_and_errors() {
             .text
             .contains("Query 'pattern' must be a non-empty string")
     );
-    assert!(
-        partial
-            .text
-            .contains("wordBoundary is only supported for type: \"text\"")
-    );
-    assert!(partial.text.contains("[partial: 2/3 queries failed]"));
+    assert!(partial.text.contains("[partial: 1/3 queries failed]"));
 }

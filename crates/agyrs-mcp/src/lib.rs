@@ -273,6 +273,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
     let mut tool_filter: Option<HashSet<String>> = None;
     let mut read_only = false;
     let mut read_only_dirs: Vec<PathBuf> = Vec::new();
+    let mut writable_dirs: Vec<PathBuf> = Vec::new();
     let mut workspace_dir: Option<PathBuf> = std::env::var_os("AGYRS_WORKSPACE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -300,7 +301,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                 }
                 read_only = true;
             }
-            "--read-only-dir" | "--workspace" | "--tools" => {
+            "--read-only-dir" | "--writable-dir" | "--workspace" | "--tools" => {
                 let val = match inline_val {
                     Some(v) => v,
                     None => {
@@ -334,10 +335,10 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                             "Error: {flag} requires a non-empty directory path"
                         )));
                     }
-                    if flag == "--read-only-dir" {
-                        read_only_dirs.push(PathBuf::from(trimmed));
-                    } else {
-                        workspace_dir = Some(PathBuf::from(trimmed));
+                    match flag {
+                        "--read-only-dir" => read_only_dirs.push(PathBuf::from(trimmed)),
+                        "--writable-dir" => writable_dirs.push(PathBuf::from(trimmed)),
+                        _ => workspace_dir = Some(PathBuf::from(trimmed)),
                     }
                 }
             }
@@ -374,6 +375,9 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
         canonical
     });
     let ro_anchor = workspace_dir.as_deref().unwrap_or(&startup_cwd);
+    if let Err(err) = agyrs_edits::set_process_writable_dirs(ro_anchor, &writable_dirs) {
+        emit_cli_outcome_sync(CliOutcome::usage_err(err));
+    }
     if !read_only_dirs.is_empty() {
         let normalized_ro: Vec<PathBuf> = read_only_dirs
             .into_iter()

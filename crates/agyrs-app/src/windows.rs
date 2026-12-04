@@ -12,7 +12,7 @@ use agyrs_shell::cli::{CliAction, run_cli_as_with_compactor};
 use agyrs_win32::win32;
 use std::io::Write;
 
-const HOST_USAGE: &str = "agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--workspace DIR] [--ipc]";
+const HOST_USAGE: &str = "agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc]";
 
 fn usage(message: impl Into<String>) -> ! {
     emit_cli_outcome_sync(CliOutcome::usage_err(message))
@@ -101,18 +101,20 @@ pub fn run(args: Vec<String>) -> ! {
         }
         emit_cli_outcome_sync(CliOutcome::ok(""));
     }
-    if !options.read_only_dirs.is_empty() {
+    if !options.read_only_dirs.is_empty() || !options.writable_dirs.is_empty() {
         if sub != "apply" {
-            usage("--read-only-dir is supported by agyrs mcp and agyrs apply.");
+            usage("Directory permissions are supported by agyrs mcp and agyrs apply.");
         }
-        let mut dirs = Vec::new();
-        for dir in &options.read_only_dirs {
-            dirs.extend([
-                "--read-only-dir".to_owned(),
-                dir.to_string_lossy().into_owned(),
-            ]);
+        let mut flags = Vec::new();
+        for (flag, dirs) in [
+            ("--read-only-dir", &options.read_only_dirs),
+            ("--writable-dir", &options.writable_dirs),
+        ] {
+            for dir in dirs {
+                flags.extend([flag.to_owned(), dir.to_string_lossy().into_owned()]);
+            }
         }
-        options.args.splice(0..0, dirs);
+        options.args.splice(0..0, flags);
     }
     if options.explicit_workspace {
         usage("--workspace is an MCP server option. Use the subcommand's --cwd for a CLI call.");

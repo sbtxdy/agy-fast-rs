@@ -339,7 +339,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_EDITS_PER_CALL,
-                    "description": "1-50 file ops; flat target+replacement and hunks[] are mutually exclusive.",
+                    "description": format!("1-{MAX_EDITS_PER_CALL} file ops; flat target+replacement and hunks[] are mutually exclusive."),
                     "items": {
                         "type": "object",
                         "properties": Value::Object(edit_item_props),

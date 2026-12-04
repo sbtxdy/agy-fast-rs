@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 const CAS_MTIME_FAST_WINDOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct LockBoundaryPolicy<'a> {
-    pub(crate) cwd_boundary: Option<(&'a Path, &'a Path)>,
+    pub(crate) writable_roots: Option<&'a [(PathBuf, PathBuf)]>,
     pub(crate) read_only_dirs: &'a [(PathBuf, PathBuf)],
 }
 
@@ -377,22 +377,21 @@ fn check_target_boundary_under_lock(
         ));
     }
 
-    if let Some((norm_base, canon_base)) = policy.cwd_boundary {
-        let link_ok = is_path_within_dir(&link_path, canon_base);
-        let parent_ok = parent_real
-            .as_deref()
-            .is_none_or(|p| is_path_within_dir(p, canon_base));
-        let real_within = if same_real_and_link {
-            link_ok
-        } else {
-            is_path_within_dir(&real_path, canon_base)
-        };
-        let real_ok = !check_real_target || real_within;
-        let unexpected_symlink_escape = !operates_on_link && is_leaf_symlink && !real_within;
-        if !link_ok || !parent_ok || !real_ok || unexpected_symlink_escape {
-            let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+    if let Some(roots) = policy.writable_roots {
+        let check_real = check_real_target || (!operates_on_link && is_leaf_symlink);
+        // Plans store resolved targets. Both the entry and its resolved parent/leaf
+        // must still be inside the same root captured at authorization time.
+        let allowed = roots.iter().any(|(_, canon)| {
+            is_path_within_dir(target, canon)
+                && is_path_within_dir(&link_path, canon)
+                && parent_real
+                    .as_deref()
+                    .is_none_or(|parent| is_path_within_dir(parent, canon))
+                && (!check_real || same_real_and_link || is_path_within_dir(&real_path, canon))
+        });
+        if !allowed {
             return Some(format!(
-                "{label}: target escaped workspace cwd ({cwd_display}) before commit (TOCTOU boundary guard)"
+                "{label}: target escaped workspace cwd and configured writable directories before commit (TOCTOU boundary guard)"
             ));
         }
     }

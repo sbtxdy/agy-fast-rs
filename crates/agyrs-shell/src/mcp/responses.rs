@@ -1,7 +1,7 @@
 //! MCP tool response formatting, `structuredContent` envelope wrapping, and error responses.
 //!
 //! All payload compacting, healthy `doctor` projection, `previewOverlap` deduplication,
-//! canonical key ordering, and compact screen checks (1024..=9800 B, plugin default 9216 B) live in [`crate::shared::present`].
+//! canonical key ordering, and compact screen checks (1024..=16384 B, plugin default 16384 B) live in [`crate::shared::present`].
 
 use crate::jobs::StreamSelection;
 use crate::shared::limits::MAX_COMPACT_SCREEN_BYTES;
@@ -25,8 +25,7 @@ pub(crate) fn resolve_compact_text_budget(
 
 /// Returns `Some(budget)` when compact text-only screen fitting is active: compact enabled,
 /// `structuredContent` disabled, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` configured within
-/// `MIN_PREVIEW_BYTES..=MAX_COMPACT_SCREEN_BYTES` (1,024..=9,800 B). Leaving it unset stays at
-/// `DEFAULT_PREVIEW_BYTES` (16 KiB) and returns `None`.
+/// `MIN_PREVIEW_BYTES..=MAX_COMPACT_SCREEN_BYTES` (1,024..=16,384 B). The default preview is 16 KiB.
 pub fn compact_text_budget(compact: Option<bool>) -> Option<usize> {
     resolve_compact_text_budget(
         use_compact(compact),
@@ -211,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_dynamic_compact_text_budget_up_to_cap_and_disables_default_16k() {
+    fn resolves_dynamic_compact_text_budget_up_to_inclusive_16k_cap() {
         use crate::shared::limits::{
             COMPACT_SCREEN_BYTES, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES, DEFAULT_PREVIEW_BYTES,
             MAX_COMPACT_SCREEN_BYTES,
@@ -223,14 +222,18 @@ mod tests {
         );
         assert_eq!(
             resolve_compact_text_budget(true, false, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
-            Some(9_216)
+            Some(16_384)
         );
         assert_eq!(
             resolve_compact_text_budget(true, false, MAX_COMPACT_SCREEN_BYTES),
-            Some(9_800)
+            Some(16_384)
         );
         assert_eq!(
             resolve_compact_text_budget(true, false, DEFAULT_PREVIEW_BYTES),
+            Some(16_384)
+        );
+        assert_eq!(
+            resolve_compact_text_budget(true, false, MAX_COMPACT_SCREEN_BYTES + 1),
             None
         );
         assert_eq!(

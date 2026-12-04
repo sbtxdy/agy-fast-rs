@@ -131,6 +131,7 @@ dependencies = [
  "ignore",
  "rayon",
  "regex",
+ "regex-syntax",
  "serde_json",
  "tokio",
 ]

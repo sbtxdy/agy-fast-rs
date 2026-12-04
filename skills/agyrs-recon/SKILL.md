@@ -57,7 +57,7 @@ Copy this single-call `batch_search` template to map module directories, candida
 
 ## Coverage Honesty & Red Flags (Stop & Correct)
 
-- **Never claim exhaustive coverage ("no other callers") when `[incomplete scan: ...; matches are a lower bound]` appears** at the top of output (triggered by skipping `>2 MiB` files, unreadable paths, non-UTF-8 encodings, or scan budgets). First narrow `path`/`glob`, pass an explicit `encoding`, or target an oversized file directly via `path: "<file>"` (single-file limit: `50 MiB`).
+- **Never claim exhaustive coverage ("no other callers") when `[incomplete scan: ...; matches are a lower bound]` appears** at the top of output (triggered by skipping `>8 MiB` files, unreadable paths, non-UTF-8 encodings, or scan budgets). First narrow `path`/`glob`, pass an explicit `encoding`, or target an oversized file directly via `path: "<file>"` (single-file limit: `50 MiB`).
 - **Never run unconstrained `outputMode: "content"` searches across a whole repo** before checking hit volume with `summary` or `count`.
 - **Never page through a 2,000-line file in arbitrary 200-line chunks**: Run `outline` once, then read full symbol-bounded ranges.
 - **Never claim a symbol has "no other callers"** without running a whole-word (`wordBoundary` / `-w`) search across the workspace (including tests and configs).

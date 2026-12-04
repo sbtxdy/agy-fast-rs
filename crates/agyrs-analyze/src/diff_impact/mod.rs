@@ -46,7 +46,7 @@ pub const MIN_CALLERS_PER_SYMBOL: usize = 1;
 pub const MAX_CALLERS_PER_SYMBOL: usize = 30;
 pub const DEFAULT_CALLERS_PER_SYMBOL: usize = 8;
 
-const MAX_AST_FILES: usize = 80;
+const MAX_AST_FILES: usize = 200;
 const FALLBACK_ADVICE: &str =
     "fall back to `batch_search` git diff queries and `quick_outline` on changed files.";
 

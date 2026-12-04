@@ -1,4 +1,4 @@
-//! Tests for hot-index ignored/hidden subdir fallback, 2 MiB parity, default lockfile skipping,
+//! Tests for hot-index ignored/hidden subdir fallback, 8 MiB parity, default lockfile skipping,
 //! `type: "glob"` default case-insensitivity, and checked path validation.
 
 use super::{MockAstAnalyzer, TempWorkspace};
@@ -151,7 +151,7 @@ async fn indexed_hidden_default_ignored_and_gitignored_subdirs_fallback_cleanly(
 }
 
 #[tokio::test]
-async fn oversized_2mib_file_consistent_between_hot_index_and_cold_disk() {
+async fn oversized_file_consistent_between_hot_index_and_cold_disk() {
     assert_eq!(
         DIR_SEARCH_MAX_FILE_BYTES as u64,
         agyrs_core::workspace::repo::MAX_INDEXED_FILE_BYTES
@@ -161,10 +161,15 @@ async fn oversized_2mib_file_consistent_between_hot_index_and_cold_disk() {
     ws.write_file("src/small.rs", "const OVERSIZED_PARITY_TOKEN: usize = 1;\n");
     let big_content = format!(
         "OVERSIZED_PARITY_TOKEN\n{}",
-        format!("{}\n", "a".repeat(100)).repeat(21_500)
+        "a".repeat(crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES + 1)
     );
     assert!(big_content.len() > DIR_SEARCH_MAX_FILE_BYTES);
     ws.write_file("big/huge.txt", &big_content);
+    let at_limit = format!(
+        "OVERSIZED_PARITY_TOKEN\n{}",
+        " ".repeat(DIR_SEARCH_MAX_FILE_BYTES - "OVERSIZED_PARITY_TOKEN\n".len())
+    );
+    ws.write_file("big/allowed.txt", &at_limit);
 
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
     let payload = json!({
@@ -187,18 +192,19 @@ async fn oversized_2mib_file_consistent_between_hot_index_and_cold_disk() {
     assert!(!hot.is_error, "hot error: {}", hot.text);
     assert_eq!(
         hot.text, cold.text,
-        "hot indexed search must match cold disk output on >2 MiB files"
+        "hot indexed search must match cold disk output on >8 MiB files"
     );
 
     let secs = split_sections(&hot.text, 2);
     assert!(secs[0].contains("src/small.rs"), "q1:\n{}", secs[0]);
+    assert!(secs[0].contains("big/allowed.txt"), "q1:\n{}", secs[0]);
     assert!(
         secs[0].contains("[incomplete scan: 1 oversized; matches are a lower bound]"),
         "q1:\n{}",
         secs[0]
     );
     assert!(
-        secs[0].contains("skipped 1 oversized file (>2 MiB): big/huge.txt"),
+        secs[0].contains("skipped 1 oversized file (>8 MiB): big/huge.txt"),
         "q1:\n{}",
         secs[0]
     );
@@ -208,7 +214,7 @@ async fn oversized_2mib_file_consistent_between_hot_index_and_cold_disk() {
         secs[1]
     );
     assert!(
-        secs[1].contains("skipped 1 oversized file (>2 MiB): big/huge.txt"),
+        secs[1].contains("skipped 1 oversized file (>8 MiB): big/huge.txt"),
         "q2:\n{}",
         secs[1]
     );
@@ -599,7 +605,7 @@ async fn non_git_workspace_first_search_on_subdir_honors_root_ignore() {
 async fn single_file_exceeding_max_results_hot_and_cold_parity() {
     let ws = TempWorkspace::new("single-file-cap-parity");
     let mut heavy = String::new();
-    for _ in 0..55 {
+    for _ in 0..105 {
         heavy.push_str("/* M_NDL */ M_NDL;\n");
     }
     ws.write_file("f_0000.rs", &heavy);
@@ -616,7 +622,7 @@ async fn single_file_exceeding_max_results_hot_and_cold_parity() {
         "queries": [
             { "type": "text", "pattern": "M_NDL" },
             { "type": "text", "pattern": "M_NDL", "maxResults": 50 },
-            { "type": "text", "pattern": "M_NDL", "maxResults": 100 },
+            { "type": "text", "pattern": "M_NDL", "maxResults": 120 },
             { "type": "text", "pattern": "M_NDL", "multiline": true },
             { "type": "text", "pattern": "M_NDL", "excludeComments": true }
         ]
@@ -644,14 +650,14 @@ async fn single_file_exceeding_max_results_hot_and_cold_parity() {
     );
     assert!(
         cold_secs[1].contains("truncated at 50 matches; 2 files total (1 omitted)")
-            && cold_secs[1].contains("per-file cap (50) reached in: f_0000.rs"),
+            && !cold_secs[1].contains("per-file cap"),
         "q2 (maxResults=50):\n{}",
         cold_secs[1]
     );
     assert!(
-        cold_secs[2].contains("truncated at 51 matches")
-            && cold_secs[2].contains("per-file cap (50) reached in: f_0000.rs"),
-        "q3 (maxResults=100):\n{}",
+        cold_secs[2].contains("truncated at 101 matches")
+            && cold_secs[2].contains("per-file cap (100) reached in: f_0000.rs"),
+        "q3 (maxResults=120):\n{}",
         cold_secs[2]
     );
     assert!(

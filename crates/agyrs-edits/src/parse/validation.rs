@@ -373,6 +373,7 @@ pub(crate) fn prepare_request_batch(
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
     extra_read_only_dirs: &[PathBuf],
+    extra_writable_dirs: &[PathBuf],
 ) -> Result<PreparedBatch, ToolOutput> {
     let max_bytes = config.inline_max_bytes;
 
@@ -487,12 +488,16 @@ pub(crate) fn prepare_request_batch(
             verify_chars_upper,
         );
 
+    let writable_roots = crate::commit::fs_ops::collect_writable_roots(
+        (&norm_base, &canon_base),
+        extra_writable_dirs,
+    )
+    .map_err(|err| validation_plain_err(&err, max_bytes))?;
     let read_only_dirs = collect_read_only_dir_boundaries(&norm_base, extra_read_only_dirs);
     let (all_entries, errors) = merge_and_validate_entries(
         request.edits,
         &norm_base,
-        &canon_base,
-        allow_outside_cwd,
+        (!allow_outside_cwd).then_some(writable_roots.as_slice()),
         &read_only_dirs,
     );
     if !errors.is_empty() {
@@ -508,7 +513,7 @@ pub(crate) fn prepare_request_batch(
         verify: request.verify,
         verify_timeout_sec,
         max_verify_chars,
-        norm_base,
+        writable_roots,
         canon_base,
         read_only_dirs,
         all_entries,
@@ -532,5 +537,5 @@ pub(crate) fn prepare_batch_entries_with_outside_cwd(
     allow_outside_cwd: bool,
 ) -> Result<PreparedBatch, ToolOutput> {
     let request = parse_apply_edits_from_json(args, config.inline_max_bytes)?;
-    prepare_request_batch(request, base_cwd, config, allow_outside_cwd, &[])
+    prepare_request_batch(request, base_cwd, config, allow_outside_cwd, &[], &[])
 }

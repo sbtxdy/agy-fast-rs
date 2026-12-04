@@ -101,7 +101,7 @@ async fn real_git_bash_foreground_completion_and_timeout_handoff() {
         compact_handoff.get("timed_out").is_none(),
         "compact handoff must omit timed_out: {compact_handoff}"
     );
-    // Default 60s timeout is cleared on handoff -> timeout_ms == 0
+    // Default 120s timeout is cleared on handoff -> timeout_ms == 0
     assert_eq!(handoff["timeout_ms"], 0);
     let job_id = handoff["job_id"].as_str().unwrap().to_string();
     assert!(handoff["hint"].as_str().unwrap().contains("job_wait"));
@@ -1462,7 +1462,7 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
 }
 
 #[tokio::test]
-async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
+async fn real_git_bash_16kib_compact_screen_fit_and_batch_stay_within_budget() {
     use crate::jobs::{ReadJobRequest, ReadOptions, StreamSelection, read_job};
     use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
     use crate::shared::present::{PresentOptions, present_to_json_string};
@@ -1470,19 +1470,19 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-9kib-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("gitbash-session-16kib-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
     let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
 
     let mut expected = String::new();
-    for i in 1..=360 {
+    for i in 1..=700 {
         expected.push_str(&format!(
             "line-{i:04} status=ok path=crates/agyrs-shell/src/module_{i:02}.rs\n"
         ));
     }
     assert!(expected.len() > budget * 2);
-    let fixture = dir.join("nine_kib.txt");
+    let fixture = dir.join("sixteen_kib.txt");
     std::fs::write(&fixture, &expected).unwrap();
     let fixture_posix = fixture.to_string_lossy().replace('\\', "/");
 
@@ -1506,7 +1506,7 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
     let (compact, wire) = present_to_json_string(res, PresentOptions::new(true, false, None));
     assert!(
         wire.len() <= budget && wire.len() > COMPACT_SCREEN_BYTES,
-        "9 KiB fitted exec response should use expanded budget within {budget} B, got {}",
+        "16 KiB fitted exec response should use expanded budget within {budget} B, got {}",
         wire.len()
     );
 
@@ -1515,7 +1515,7 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
     let rh: Value = serde_json::from_str(
         compact["read_hint"]
             .as_str()
-            .expect("9 KiB overflow must emit read_hint")
+            .expect("16 KiB overflow must emit read_hint")
             .strip_prefix("log_read ")
             .unwrap(),
     )
@@ -1524,8 +1524,8 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
     let mut cursor = rh["offset_bytes"].as_u64().unwrap();
     let page_bytes = rh["options"]["tail_bytes"].as_u64().unwrap() as usize;
     assert!(
-        page_bytes > COMPACT_SCREEN_BYTES && page_bytes <= 8_192,
-        "9 KiB page_bytes should scale beyond 4 KiB, got {page_bytes}"
+        page_bytes > COMPACT_SCREEN_BYTES && page_bytes <= budget - 1_024,
+        "16 KiB page_bytes should scale beyond 4 KiB, got {page_bytes}"
     );
     assert_eq!(cursor, head.len() as u64);
 
@@ -1556,7 +1556,7 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
         );
         assert!(
             page_wire.len() <= budget,
-            "9 KiB follow-up page must stay <= {budget} B, got {}",
+            "16 KiB follow-up page must stay <= {budget} B, got {}",
             page_wire.len()
         );
         let chunk = page["stdout"].as_str().unwrap();
@@ -1599,7 +1599,7 @@ async fn real_git_bash_9kib_compact_screen_fit_and_batch_stay_within_budget() {
         present_to_json_string(batch.clone(), PresentOptions::new(true, false, None));
     assert!(
         batch_wire.len() <= budget && batch_wire.len() > COMPACT_SCREEN_BYTES,
-        "9 KiB exec_batch should fit <= {budget} B while keeping richer failure output, got {}",
+        "16 KiB exec_batch should fit <= {budget} B while keeping richer failure output, got {}",
         batch_wire.len()
     );
     assert_eq!(batch["failed"], 1);

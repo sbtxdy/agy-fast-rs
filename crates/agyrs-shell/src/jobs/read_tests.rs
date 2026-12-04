@@ -998,7 +998,7 @@ async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
 }
 
 #[tokio::test]
-async fn default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint() {
+async fn default_snapshot_log_read_fits_16kib_screen_budget_with_scaled_read_hint() {
     use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
 
     let reg = test_registry();
@@ -1007,7 +1007,7 @@ async fn default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint
     stdout.push(line.repeat(500).as_bytes());
     stdout.finish();
     let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-9kib-snap".to_string()),
+        audit_id: Some("a-16kib-snap".to_string()),
         runtime: Runtime::Bash,
         cwd: r"C:\Work".to_string(),
         merge_stderr: false,
@@ -1042,15 +1042,15 @@ async fn default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint
     );
     assert!(
         wire_strict > COMPACT_SCREEN_BYTES,
-        "9 KiB snapshot should use the expanded budget beyond 4 KiB (got {wire_strict} B)"
+        "16 KiB snapshot should use the expanded budget beyond 4 KiB (got {wire_strict} B)"
     );
     let hint = out["read_hint"].as_str().expect("read_hint present");
     let json_part = hint.strip_prefix("log_read ").expect("log_read prefix");
     let parsed: Value = serde_json::from_str(json_part).expect("valid read_hint json");
     let suggested = parsed["options"]["tail_bytes"].as_u64().unwrap() as usize;
     assert!(
-        suggested > 4_096 && suggested <= 8_192,
-        "9 KiB read_hint tail_bytes should scale beyond 4 KiB, got {suggested}"
+        suggested > 8_192 && suggested <= budget - 1_024,
+        "16 KiB read_hint tail_bytes should scale beyond 4 KiB, got {suggested}"
     );
 }
 

@@ -2,8 +2,8 @@
 
 use super::format::format_empty_body;
 use crate::parse::types::{
-    DIR_PER_FILE_CAP, FileMatches, MAX_SKIP_SAMPLES, SearchQuery, SkipNotesInfo, TextCost,
-    TextSearchResult, measure_cost,
+    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, FileMatches, MAX_SKIP_SAMPLES, SearchQuery,
+    SkipNotesInfo, TextCost, TextSearchResult, measure_cost,
 };
 use agyrs_core::paths::{extract_common_base_dir, parent_posix};
 use std::collections::HashMap;
@@ -258,8 +258,9 @@ pub fn format_skip_notes(info: &SkipNotesInfo, include_samples: bool) -> String 
         let n = info.oversized_skipped;
         let noun = plural(n, "file", "files");
         let sample_part = format_skip_samples(&info.oversized_samples, include_samples);
+        let mib = DIR_SEARCH_MAX_FILE_BYTES / (1024 * 1024);
         lines.push(format!(
-            "[note: skipped {n} oversized {noun} (>2 MiB){sample_part} — search directly with path: \"<file>\" (50 MiB cap)]"
+            "[note: skipped {n} oversized {noun} (>{mib} MiB){sample_part} — search directly with path: \"<file>\" (50 MiB cap)]"
         ));
     }
     lines.join("\n")

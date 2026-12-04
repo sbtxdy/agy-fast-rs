@@ -4,9 +4,9 @@ use super::AstCaches;
 use crate::parse::types::{
     EnclosingTag, SearchLine, SearchQuery, SearchQueryType, TextSearchResult,
 };
+use crate::pattern::SpanRegex;
 use agyrs_core::{AstAnalyzer, OutlineSymbol};
 use rayon::prelude::*;
-use regex::{Regex, RegexBuilder};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -17,24 +17,6 @@ pub struct IndexedOutlineSymbol {
     pub end_line: usize,
     pub depth: usize,
     pub decl_line: usize,
-}
-
-pub fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-pub fn has_word_boundary(text: &str, start: usize, end: usize) -> bool {
-    let bytes = text.as_bytes();
-    let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-    let after_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
-    before_ok && after_ok
-}
-
-pub fn find_word_boundary_span_in_line(line: &str, scan_regex: &Regex) -> Option<(usize, usize)> {
-    scan_regex
-        .find_iter(line)
-        .find(|m| has_word_boundary(line, m.start(), m.end()))
-        .map(|m| (m.start(), m.end()))
 }
 
 fn normalize_symbol_name_for_match(sym_name: &str) -> (String, String) {
@@ -174,7 +156,7 @@ pub(crate) fn classify_matched_line(
     line: &mut SearchLine,
     symbols: &[IndexedOutlineSymbol],
     query: &SearchQuery,
-    line_regex: Option<&Regex>,
+    line_regex: Option<&SpanRegex>,
 ) -> bool {
     let first_token: &str = match query.query_type {
         SearchQueryType::Text => &query.pattern,
@@ -218,7 +200,7 @@ pub(crate) fn classify_matched_line(
         if query.query_type == SearchQueryType::Regex
             && let Some(re) = line_regex
         {
-            extra_tokens.extend(re.find_iter(&line.text).skip(1).map(|m| m.as_str()));
+            extra_tokens.extend(re.spans(&line.text).skip(1).map(|(s, e)| &line.text[s..e]));
         } else if !line.extra_match_spans.is_empty() {
             for &(s, e) in &line.extra_match_spans {
                 if e > s
@@ -284,21 +266,11 @@ pub(crate) fn extract_indexed_symbols_from_source(
     flatten_outline_symbols(&raw_symbols)
 }
 
-pub(crate) fn build_query_line_regex(query: &SearchQuery, include_text: bool) -> Option<Regex> {
-    if query.multiline {
+pub(crate) fn build_query_line_regex(query: &SearchQuery, include_text: bool) -> Option<SpanRegex> {
+    if query.multiline || (query.query_type != SearchQueryType::Regex && !include_text) {
         return None;
     }
-    let pattern = match query.query_type {
-        SearchQueryType::Regex => query.pattern.clone(),
-        SearchQueryType::Text if include_text => regex::escape(&query.pattern),
-        _ => return None,
-    };
-    RegexBuilder::new(&pattern)
-        .case_insensitive(!query.case_sensitive)
-        .multi_line(true)
-        .crlf(true)
-        .build()
-        .ok()
+    SpanRegex::compile(query).ok()
 }
 
 pub fn annotate_enclosing_matches(

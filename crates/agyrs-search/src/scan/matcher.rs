@@ -1,63 +1,43 @@
 //! Pattern compilation, `grep-searcher` line sink, multiline span scanner, and context trimming.
 
-use crate::ast::enclosing::{find_word_boundary_span_in_line, has_word_boundary};
 use crate::parse::types::{OutputMode, SearchLine, SearchQuery, SearchQueryType};
+use crate::pattern::{SpanRegex, word_line_pattern, word_pattern};
 use agyrs_core::lang::resolve_file_type_globs;
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
-use regex::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 
 pub enum CompiledMatcher {
     SingleLine {
         matcher: RegexMatcher,
-        word_scan_regex: Option<Regex>,
+        word_scan_regex: Option<SpanRegex>,
     },
     MultiLine {
-        regex: Regex,
-        enforce_word_boundary: bool,
+        regex: SpanRegex,
     },
 }
 
 pub fn compile_matcher(query: &SearchQuery) -> Result<CompiledMatcher, String> {
     if query.multiline {
-        let pat = match query.query_type {
-            SearchQueryType::Text => regex::escape(&query.pattern),
-            SearchQueryType::Regex => query.pattern.clone(),
-            _ => return Err("Internal error: non-text query passed to text engine".to_string()),
-        };
-        let regex = RegexBuilder::new(&pat)
-            .case_insensitive(!query.case_sensitive)
-            .multi_line(true)
-            .dot_matches_new_line(true)
-            .crlf(true)
-            .build()
-            .map_err(|e| format!("Invalid regex '{}': {e}", query.pattern))?;
         return Ok(CompiledMatcher::MultiLine {
-            regex,
-            enforce_word_boundary: query.word_boundary && query.query_type == SearchQueryType::Text,
+            regex: SpanRegex::compile(query)?,
         });
     }
 
     match query.query_type {
-        SearchQueryType::Text if query.word_boundary => {
-            let escaped = regex::escape(&query.pattern);
-            let bounded_pat = format!(r"(?:^|[^A-Za-z0-9_$\r\n]){escaped}(?:$|[^A-Za-z0-9_$\r\n])");
+        SearchQueryType::Text | SearchQueryType::Regex if query.word_boundary => {
+            let fragment = word_pattern(query)?;
             let matcher = RegexMatcherBuilder::new()
                 .case_insensitive(!query.case_sensitive)
                 .multi_line(true)
                 .crlf(true)
-                .build(&bounded_pat)
-                .map_err(|e| format!("Invalid pattern '{}': {e}", query.pattern))?;
-            let word_scan_regex = RegexBuilder::new(&escaped)
-                .case_insensitive(!query.case_sensitive)
-                .build()
+                .build(&word_line_pattern(&fragment))
                 .map_err(|e| format!("Invalid pattern '{}': {e}", query.pattern))?;
             Ok(CompiledMatcher::SingleLine {
                 matcher,
-                word_scan_regex: Some(word_scan_regex),
+                word_scan_regex: Some(SpanRegex::compile(query)?),
             })
         }
         SearchQueryType::Text | SearchQueryType::Regex => {
@@ -137,7 +117,7 @@ fn strip_line_ending(bytes: &[u8]) -> &[u8] {
 
 pub struct LineCollectSink<'a> {
     pub matcher: &'a RegexMatcher,
-    pub word_scan_regex: Option<&'a Regex>,
+    pub word_scan_regex: Option<&'a SpanRegex>,
     pub output_mode: OutputMode,
     pub collect_lines: bool,
     pub per_file_cap: usize,
@@ -168,7 +148,7 @@ impl Sink for LineCollectSink<'_> {
         let clean = strip_line_ending(mat.bytes());
         let text = String::from_utf8_lossy(clean).into_owned();
         let match_span = if let Some(ws_re) = self.word_scan_regex {
-            find_word_boundary_span_in_line(&text, ws_re)
+            ws_re.spans(&text).next()
         } else {
             self.matcher
                 .find(text.as_bytes())
@@ -257,7 +237,6 @@ struct MatchedLineSpans {
 
 #[derive(Debug, Clone, Copy)]
 pub struct MultilineScanParams {
-    pub enforce_word_boundary: bool,
     pub output_mode: OutputMode,
     pub collect_lines: bool,
     pub limit: usize,
@@ -272,23 +251,17 @@ enum MultilineStep {
 
 fn classify_multiline_match(
     content: &str,
-    m: regex::Match<'_>,
+    (start, raw_end): (usize, usize),
     previous_end: &mut Option<usize>,
-    enforce_word_boundary: bool,
 ) -> MultilineStep {
-    let start = m.start();
     if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
         return MultilineStep::Break;
     }
     let bytes = content.as_bytes();
-    if m.is_empty()
+    if start == raw_end
         && (*previous_end == Some(start)
             || (start > 0 && bytes[start - 1] == b'\r' && bytes.get(start) == Some(&b'\n')))
     {
-        return MultilineStep::Skip;
-    }
-    let raw_end = m.end();
-    if enforce_word_boundary && !has_word_boundary(content, start, raw_end) {
         return MultilineStep::Skip;
     }
     *previous_end = Some(raw_end);
@@ -297,7 +270,7 @@ fn classify_multiline_match(
 
 pub fn scan_multiline_content(
     content: &str,
-    regex: &Regex,
+    regex: &SpanRegex,
     params: MultilineScanParams,
 ) -> (Vec<SearchLine>, usize, bool) {
     let bytes = content.as_bytes();
@@ -305,13 +278,8 @@ pub fn scan_multiline_content(
 
     if !params.collect_lines && params.output_mode.is_summary_like() {
         let mut count = 0usize;
-        for m in regex.find_iter(content) {
-            match classify_multiline_match(
-                content,
-                m,
-                &mut previous_end,
-                params.enforce_word_boundary,
-            ) {
+        for m in regex.spans(content) {
+            match classify_multiline_match(content, m, &mut previous_end) {
                 MultilineStep::Break => break,
                 MultilineStep::Skip => continue,
                 MultilineStep::Match(_, _) => {
@@ -334,13 +302,8 @@ pub fn scan_multiline_content(
         let mut line_start = 0usize;
         let mut next_break = content.find('\n');
 
-        for m in regex.find_iter(content) {
-            let (start, raw_end) = match classify_multiline_match(
-                content,
-                m,
-                &mut previous_end,
-                params.enforce_word_boundary,
-            ) {
+        for m in regex.spans(content) {
+            let (start, raw_end) = match classify_multiline_match(content, m, &mut previous_end) {
                 MultilineStep::Break => break,
                 MultilineStep::Skip => continue,
                 MultilineStep::Match(s, e) => (s, e),
@@ -404,13 +367,8 @@ pub fn scan_multiline_content(
     let mut next_break = content.find('\n');
     let mut file_truncated = false;
 
-    for m in regex.find_iter(content) {
-        let (start, raw_end) = match classify_multiline_match(
-            content,
-            m,
-            &mut previous_end,
-            params.enforce_word_boundary,
-        ) {
+    for m in regex.spans(content) {
+        let (start, raw_end) = match classify_multiline_match(content, m, &mut previous_end) {
             MultilineStep::Break => break,
             MultilineStep::Skip => continue,
             MultilineStep::Match(s, e) => (s, e),

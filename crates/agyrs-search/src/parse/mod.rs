@@ -38,12 +38,6 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
             EXAMPLE_BATCH_SEARCH,
         ));
     }
-    if query.word_boundary && query.query_type == SearchQueryType::Regex {
-        return Err(
-            "wordBoundary is only supported for type: \"text\" queries (for regex queries, include explicit boundaries such as \\b in pattern)"
-                .to_string(),
-        );
-    }
     if query.kind != GlobKind::File && query.query_type != SearchQueryType::Glob {
         return Err("kind is only supported for type: \"glob\" queries".to_string());
     }

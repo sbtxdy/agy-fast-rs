@@ -20,6 +20,7 @@ struct PreparedApplyCli {
     base_cwd: PathBuf,
     runtime_cfg: ToolRuntimeConfig,
     read_only_dirs: Vec<PathBuf>,
+    writable_dirs: Vec<PathBuf>,
     no_ipc: bool,
 }
 
@@ -43,7 +44,8 @@ async fn prepare_apply_cli(
     let mut verify_cwd: Option<String> = None;
     let mut verify_timeout: Option<u64> = None;
     let mut max_verify_chars: Option<usize> = None;
-    let mut read_only_dirs: Vec<PathBuf> = Vec::new();
+    let mut read_only_dirs = Vec::new();
+    let mut writable_dirs = Vec::new();
     let mut i = 0;
 
     while i < args.len() {
@@ -99,14 +101,19 @@ async fn prepare_apply_cli(
                     CLI_MAX_BYTES_CEILING,
                 )?);
             }
-            "--read-only-dir" => {
-                let raw = take_value(args, &mut i, inline_val, "--read-only-dir")?;
+            "--read-only-dir" | "--writable-dir" => {
+                let raw = take_value(args, &mut i, inline_val, flag)?;
                 if raw.trim().is_empty() {
-                    return Err(CliOutcome::usage_err(
-                        "Error: option '--read-only-dir' cannot be empty.",
-                    ));
+                    return Err(CliOutcome::usage_err(format!(
+                        "Error: option '{flag}' cannot be empty."
+                    )));
                 }
-                read_only_dirs.push(PathBuf::from(raw.trim()));
+                let dirs = if flag == "--read-only-dir" {
+                    &mut read_only_dirs
+                } else {
+                    &mut writable_dirs
+                };
+                dirs.push(PathBuf::from(raw.trim()));
             }
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, false, false)? => {}
             other if other.starts_with('-') => {
@@ -248,6 +255,7 @@ async fn prepare_apply_cli(
         base_cwd,
         runtime_cfg,
         read_only_dirs,
+        writable_dirs,
         no_ipc: common.no_ipc,
     })))
 }
@@ -279,6 +287,7 @@ pub(super) async fn run_apply_cli_with_services(
     let has_env_ro_dirs =
         std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
     if prepared.read_only_dirs.is_empty()
+        && prepared.writable_dirs.is_empty()
         && !has_env_ro_dirs
         && let Some(out) = try_forward_cli_ipc(
             "apply_edits",
@@ -298,6 +307,7 @@ pub(super) async fn run_apply_cli_with_services(
             &prepared.base_cwd,
             prepared.runtime_cfg,
             &prepared.read_only_dirs,
+            &prepared.writable_dirs,
             entered_at,
         )
         .await;

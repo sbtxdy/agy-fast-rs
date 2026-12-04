@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn content_partial_releases_all_loaded_content_and_trigram_budget_is_enforced() {
-        assert_eq!(repo::MAX_INDEXED_FILE_BYTES, 2 * 1024 * 1024);
+        assert_eq!(repo::MAX_INDEXED_FILE_BYTES, 8 * 1024 * 1024);
 
         let root = make_local_test_dir("partial-release");
         // High-diversity ~320 B file: raw text fits in 1,024 B, but text + trigrams exceeds 1,024 B.

@@ -93,7 +93,7 @@ impl Session {
         .filter(|p| p.is_absolute())
         .ok_or_else(|| io::Error::other("private runtime directory unavailable"))?;
         let store = base.join("agyrs").join("tx");
-        if crate::commit::fs_ops::is_path_within_dir(
+        if crate::commit::fs_ops::inside_writable_workspace(
             &agyrs_core::paths::canonicalize_best_effort(&store),
             root,
         ) {

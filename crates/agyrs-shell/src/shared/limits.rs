@@ -1,11 +1,11 @@
 //! Canonical execution, job, output and protocol limits (SSOT).
 
 pub const MIN_TIMEOUT_MS: u64 = 1_000;
-pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
-/// Ceiling for one foreground call: must return before typical 60s MCP client timeouts.
-pub const FOREGROUND_MS: u64 = 45_000;
+/// Ceiling for one foreground call: must return before the Antigravity host call deadline.
+pub const FOREGROUND_MS: u64 = 90_000;
 pub const QUEUE_FLOOR_MS: u64 = 250;
 pub const MAX_CONCURRENCY: usize = 4;
 pub const INLINE_VERIFY_CONCURRENCY: usize = 1;
@@ -19,7 +19,7 @@ pub const MAX_RETAINED_SPILL_BYTES: u64 = 256 * 1024 * 1024;
 pub const SPILL_TOTAL_CAP_BYTES: u64 = 512 * 1024 * 1024;
 
 pub const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
-pub const MAX_JOB_WAIT_MS: u64 = 50_000;
+pub const MAX_JOB_WAIT_MS: u64 = 90_000;
 pub const KILL_SETTLE_WAIT_MS: u64 = 2_400;
 
 pub const MAX_GRACEFUL_MS: u64 = 15_000;
@@ -39,8 +39,8 @@ pub const DEFAULT_PREVIEW_BYTES: usize = 16 * 1024;
 pub const MIN_PREVIEW_BYTES: usize = 1_024;
 pub const FAILURE_TAIL_BYTES: usize = 8 * 1024;
 pub const COMPACT_SCREEN_BYTES: usize = 4_096;
-pub const DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES: usize = 9_216;
-pub const MAX_COMPACT_SCREEN_BYTES: usize = 9_800;
+pub const DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES: usize = 16_384;
+pub const MAX_COMPACT_SCREEN_BYTES: usize = 16_384;
 
 pub const CWD_PROBE_TIMEOUT_MS: u64 = 2_500;
 pub const ROOTS_TIMEOUT_MS: u64 = 2_500;

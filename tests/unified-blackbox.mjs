@@ -1,6 +1,9 @@
 // Windows integration contracts across code tools, the execution service and the plugin's one MCP connection.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer } from 'node:net'
+import { createInterface } from 'node:readline'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -156,6 +159,46 @@ test('the post-write hook is fail-open without IPC or a usable path', options, (
     assert.equal(out.status,0,out.stderr)
     assert.equal(out.stderr,'')
     assert.deepEqual(JSON.parse(out.stdout),{})
+  }
+})
+
+test('post-write invalidation reaches both sessions only after a successful edit', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-hook-windows-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const received = []
+  for (const id of [1, 2]) {
+    const token = createHash('sha256').update(dir + id).digest('hex').slice(0, 32)
+    const endpoint = '\\\\.\\pipe\\agyrs-hook-test-' + token
+    const server = createServer(socket => {
+      const input = createInterface({ input: socket })
+      input.once('line', line => {
+        received.push({ id, frame: JSON.parse(line) })
+        socket.end('{"ok":true}\n')
+      })
+    })
+    server.listen(endpoint)
+    await once(server, 'listening')
+    t.after(() => new Promise(resolve => server.close(resolve)))
+    writeFileSync(join(dir, 'session-' + id + '.json'), JSON.stringify({
+      version: 1, pid: process.pid, endpoint, token, roots: [dir],
+    }))
+  }
+  async function notify(error) {
+    const env = { ...process.env, AGYRS_IPC_DIR: dir, AGYRS_NO_IPC: '0' }
+    delete env.AGYRS_IPC_ENDPOINT
+    delete env.AGYRS_IPC_TOKEN
+    const child = spawn(executable, ['hook-post-tool'], { cwd: dir, env, windowsHide: true })
+    const finished = once(child, 'close')
+    child.stdin.end(JSON.stringify({ cwd: dir, error, toolCall: { args: { Path: 'subject.txt' } } }))
+    assert.equal((await finished)[0], 0)
+  }
+  await notify('write failed')
+  assert.deepEqual(received, [])
+  await notify(null)
+  assert.deepEqual(received.map(({ id }) => id).sort(), [1, 2])
+  for (const { frame } of received) {
+    assert.equal(frame.op, 'InvalidatePaths')
+    assert.deepEqual(frame.paths, ['subject.txt'])
   }
 })
 

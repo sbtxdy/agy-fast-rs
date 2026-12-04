@@ -8,7 +8,7 @@
         "--ipc"
       ],
       "env": {
-        "AGYRS_MAX_INLINE_BYTES": "9800"
+        "AGYRS_MAX_INLINE_BYTES": "16384"
       },
       "tools": {
         "batch_search": {

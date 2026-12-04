@@ -1,16 +1,13 @@
 //! AST-assisted noise filtering (`excludeComments`, `excludeStrings`) and `enclosingRole` filtering.
 
 pub use super::AstCaches;
-use super::enclosing::{
-    annotate_enclosing_matches, build_query_line_regex, classify_matched_line, has_word_boundary,
-};
+use super::enclosing::{annotate_enclosing_matches, build_query_line_regex, classify_matched_line};
 use super::line_noise_slice;
 use crate::parse::types::{
-    EnclosingRole, FileMatches, OutputMode, SearchLine, SearchQuery, SearchQueryType,
-    TextSearchResult,
+    EnclosingRole, FileMatches, OutputMode, SearchLine, SearchQuery, TextSearchResult,
 };
+use crate::pattern::SpanRegex;
 use agyrs_core::{AstAnalyzer, NoiseKind, NoiseSpan};
-use regex::Regex;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -50,31 +47,21 @@ impl AstPostprocessStats {
 }
 
 struct LineMatchScanner {
-    regex: Option<Regex>,
-    enforce_word_boundary: bool,
+    regex: Option<SpanRegex>,
 }
 
 impl LineMatchScanner {
     fn from_query(query: &SearchQuery) -> Self {
-        let regex = build_query_line_regex(query, true);
-        let enforce_word_boundary =
-            regex.is_some() && query.query_type == SearchQueryType::Text && query.word_boundary;
         Self {
-            regex,
-            enforce_word_boundary,
+            regex: build_query_line_regex(query, true),
         }
     }
 
     fn find_all_spans(&self, line_text: &str) -> Vec<(usize, usize)> {
-        let Some(ref re) = self.regex else {
-            return Vec::new();
-        };
-        re.find_iter(line_text)
-            .filter(|m| {
-                !self.enforce_word_boundary || has_word_boundary(line_text, m.start(), m.end())
-            })
-            .map(|m| (m.start(), m.end()))
-            .collect()
+        self.regex
+            .as_ref()
+            .map(|re| re.spans(line_text).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -209,7 +196,7 @@ pub(crate) struct AstBatchFilter<'a> {
     caches: &'a AstCaches,
     run_enclosing: bool,
     scanner: Option<LineMatchScanner>,
-    line_regex: Option<Regex>,
+    line_regex: Option<SpanRegex>,
 }
 
 impl<'a> AstBatchFilter<'a> {

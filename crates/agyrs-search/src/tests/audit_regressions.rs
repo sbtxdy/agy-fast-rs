@@ -276,7 +276,7 @@ async fn content_truncation_and_omitted_probe_preserve_skip_counts() {
     for i in 0..70 {
         ws.write_file(&format!("src/f_{i:02}.txt"), "PROBE_SKIP_TOKEN line\n");
     }
-    let huge_body = format!("{}\n", "a".repeat(100)).repeat(21_500);
+    let huge_body = "a".repeat(crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES + 1);
     // f_10_huge.txt lands inside the first 64-file chunk after maxResults=2 truncates;
     // zzz_probe_huge.txt lands past offset 64 inside probe_omitted_content_files.
     ws.write_file("src/f_10_huge.txt", &huge_body);
@@ -303,7 +303,7 @@ async fn content_truncation_and_omitted_probe_preserve_skip_counts() {
         out.text
     );
     assert!(
-        out.text.contains("skipped 2 oversized files (>2 MiB)"),
+        out.text.contains("skipped 2 oversized files (>8 MiB)"),
         "missing oversized skip note:\n{}",
         out.text
     );
