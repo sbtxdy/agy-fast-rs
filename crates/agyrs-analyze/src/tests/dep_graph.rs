@@ -490,3 +490,41 @@ async fn dep_graph_preserves_cycles_and_compacts_deep_hops_under_tight_budget() 
         out.text
     );
 }
+
+#[tokio::test]
+async fn dep_graph_respects_antigravityignore() {
+    let dir = TempDirGuard::new("dep-graph-agyignore");
+    dir.write(".antigravityignore", "generated/\n");
+    dir.write("src/core.ts", "export const coreVal = 1;\n");
+    dir.write(
+        "src/app.ts",
+        "import { coreVal } from './core';\nexport const appVal = coreVal;\n",
+    );
+    dir.write(
+        "generated/auto.ts",
+        "import { coreVal } from '../src/core';\nexport const autoVal = coreVal;\n",
+    );
+
+    let out = run_dep_graph(
+        json!({
+            "paths": ["src/core.ts"],
+            "direction": "rdeps",
+            "depth": 2
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("src/app.ts"),
+        "expected src/app.ts rdep:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("generated/auto.ts"),
+        ".antigravityignore file leaked into rdeps:\n{}",
+        out.text
+    );
+}

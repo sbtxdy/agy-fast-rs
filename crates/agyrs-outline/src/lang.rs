@@ -56,6 +56,7 @@ fn dispatch_lightweight_symbols(lang: FileLang, lines: &[&str]) -> Vec<OutlineSy
         FileLang::Markdown => lightweight::markup::extract_markdown_symbols(lines),
         FileLang::Vue => lightweight::markup::extract_sfc_symbols(lines, false),
         FileLang::Svelte => lightweight::markup::extract_sfc_symbols(lines, true),
+        FileLang::Astro => lightweight::markup::extract_astro_symbols(lines),
         FileLang::Sql => lightweight::data::extract_sql_symbols(lines),
         FileLang::Diff => lightweight::data::extract_diff_symbols(lines),
         FileLang::Csv => lightweight::data::extract_delimited_symbols(lines, "csv", ','),
@@ -65,6 +66,7 @@ fn dispatch_lightweight_symbols(lang: FileLang, lines: &[&str]) -> Vec<OutlineSy
         FileLang::GdScript => lightweight::code::extract_gdscript_symbols(lines),
         FileLang::Kotlin => lightweight::code::extract_kotlin_swift_symbols(lines, true),
         FileLang::Swift => lightweight::code::extract_kotlin_swift_symbols(lines, false),
+        FileLang::Dart => lightweight::dart::extract_dart_symbols(lines),
         _ => Vec::new(),
     }
 }

@@ -101,7 +101,7 @@ pub fn list_resources_result() -> Value {
     resources.push(json!({
         "uri": SNAPSHOT_RESOURCE_URI,
         "name": "Workspace Snapshot",
-        "description": "Live read-only workspace briefing (Git status/commits, manifests, docs, 2-level layout; <= 2,800 B).",
+        "description": "Live read-only workspace briefing (manifests, docs, 2-level layout, Git status/commits; <= 2,800 B).",
         "mimeType": "text/plain"
     }));
 

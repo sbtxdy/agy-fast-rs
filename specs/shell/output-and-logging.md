@@ -20,13 +20,13 @@
 
 ## 4. 验收条件与测试锚点（Acceptance Criteria）
 
-- [x] **UTF-8 / GB18030 / UTF-16LE / 混合编码边界与 ANSI 状态机**：
+- [x] **UTF-8 / GB18030 / UTF-16LE / 混合编码边界与 ANSI 状态机（含 7-bit ESC 与 C1 CSI/OSC 起始字节快检 `has_ansi_start_bytes`）**：
   - `output::encoding::tests::decodes_gb18030_two_and_four_byte_boundaries`
   - `output::encoding::tests::decodes_utf16le_bom_and_surrogate_pairs`
   - `output::encoding::tests::decodes_mixed_utf8_and_gb18030_lines_without_poisoning`
   - `output::ansi::tests::strips_csi_osc_and_single_char_escapes`
   - `output::ansi::tests::streams_ansi_state_across_page_boundaries`
-- [x] **三层存储、磁盘转存上限、共享读失效处理与直通全量落盘**：
+- [x] **三层存储（`OutputChannel` 分离 `spill`/`inner` 双锁防读端阻塞磁盘转存 I/O）、磁盘转存上限、共享读失效处理与直通全量落盘**：
   - `output::channel::tests::spills_beyond_memory_cap_and_handles_vanished_spill_error`
   - `output::channel::tests::raw_tap_streams_all_bytes_beyond_memory_and_spill_caps`
   - `output::tail_ring::tests::retains_partial_and_wrapped_bytes_in_order`
@@ -36,10 +36,12 @@
   - `output::window_read::tests::restores_cross_page_csi_and_long_osc_ansi_states`
   - `output::window_read::tests::read_auto_window_aligns_gb18030_without_newlines_under_64kib`
   - `output::window_read::tests::preview_head_and_tail_computes_overlap_and_failure_tail`
-- [x] **正则行过滤、块级快速跳扫（含零宽/空匹配正则防死循环）与被截断行首直跳**：
+- [x] **正则行过滤、1 MiB 块级行对齐快速 ANSI 剥离与 SIMD 跳扫（含零宽/空匹配正则防死循环）、`TailSelectionSnapshot` 跨预算重渲染复用与被截断行首直跳**：
   - `output::log_lines::tests::filters_regex_with_deduplicated_context_and_ansi_stripping`
   - `output::log_lines::tests::block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chunk_context`
   - `output::log_lines::tests::block_prefilter_terminates_cleanly_on_empty_matching_regexes`
+  - `output::log_lines::tests::ansi_block_fast_path_matches_exact_selection_with_context_and_osc_fallback`
+  - `output::log_lines::tests::tail_selection_snapshot_matches_fresh_select_log_lines_across_budgets`
   - `output::log_lines::tests::tail_bytes_without_offset_selects_newest_and_sets_clipped_line_start`
   - `tests/shell-blackbox/run.mjs`（Case 5）
 - [x] **动态紧凑首屏拟合（4 KiB / 9 KiB）、批处理/默认快照/移交收口、实测转义页长与无损重构**：

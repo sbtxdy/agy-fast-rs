@@ -71,8 +71,9 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
   2. **单进程环境变量 `builtin eval`**：非 `login`、无非空 `BASH_ENV` 且 `<= MAX_ENV_COMMAND_BYTES`（`16 KiB`）→ 通过 `AGYRS_SHELL_COMMAND_SOURCE` + `EVALUATE_ENV_SCRIPT` 单进程执行（免写临时文件、免二次派生）。
   3. **单进程临时脚本 `builtin eval`**：超 16 KiB 且非 `profile_isolated`（或超 `MSYS_EXEC_ARGUMENT_BYTES = 1 MiB`）→ 写入带尾部 `.` 哨兵（防 `$(<file)` 吞掉源码末尾换行）的临时脚本，经 `AGYRS_SHELL_COMMAND_SCRIPT` + `EVALUATE_SCRIPT` 执行（启动失败由 `cleanup_failed_temp_script`、退出与释放由 `ProcessHandle::cleanup_temp_script` 清理）。
   4. **`-p` 隔离 loader**：`login` 或非空 `BASH_ENV` 且 `<= 1 MiB` 时，先起 `bash -p -c <loader>` 读出脚本并 `unset AGYRS_SHELL_COMMAND_SCRIPT`，再 `exec "$BASH" -lc/-c -- "${1%.}"`，防止用户 profile/`BASH_ENV` 干扰读脚本阶段。
-- **PowerShell 7 AST 包装与 `clean` 退出码语义**（`src/exec/native_process.rs`）：
-  - `build_pwsh_source` 在 PowerShell 7 端通过 `[ScriptBlock]::Create($body)` 获取 AST，按源码偏移倒序改写 `BeginBlock` / `ProcessBlock` / `EndBlock` / `CleanBlock`：
+- **PowerShell 7 安全直嵌快路径与 AST 包装回退**（`src/exec/native_process.rs`）：
+  - `build_pwsh_source` 在 `!has_stdin && can_use_direct_pwsh_wrapper(command)` 成立时走 `build_pwsh_direct_source`，直接将命令嵌入单层 `try { ... } finally { ... }` 包装并沿用 `PostCommandLookupAction` 与 `LASTEXITCODE` 引用变化结算逻辑，免除嵌套 Base64 与双次 `[ScriptBlock]::Create` 开销；
+  - 凡包含脚本根声明（`param`/`begin`/`process`/`end`/`clean`/`dynamicparam`/`using`/`trap`/`class`/`enum`/`cmdletbinding`/`outputtype`/`#requires`）、顶层控制流（`return`/`break`/`continue`）、here-string（`@'`/`@"`）、反引号、块注释（`<#`）、双引号内 `$(`、智能引号、花括号/引号不匹配或存在 `stdin` 时，保守回退至 `build_pwsh_ast_source`，在 PowerShell 7 端通过 `[ScriptBlock]::Create($body)` 获取 AST 按源码偏移倒序改写 `BeginBlock` / `ProcessBlock` / `EndBlock` / `CleanBlock`：
     - 非 Clean 块包裹 `try { ... } finally { ... }`，结合 `PostCommandLookupAction` 记录命令前后的 `LASTEXITCODE` 引用变化（`ReferenceEquals`），精确区分原生退出码与 PowerShell 异常失败；
     - `CleanBlock` 单独包裹 `try { ... } catch { if (!$gitbashExitCode) { $gitbashExitCode = 1 }; throw }`，保证 `clean` 块抛错时脚本最终返回非零退出码而非被吞为 0；
     - 仅当 `has_stdin` 时进一步静态扫描 AST（`$input`、`CommandMetadata` 的 `ValueFromPipeline`、`ProcessBlock` 外层未被 `catch`/`trap`/`switch`/局部 `foreach` 遮蔽的 `$_`/`$PSItem`），仅在确需管道输入时才用 `[Console]::ReadLine()` 逐行喂入；
@@ -86,15 +87,15 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 
 ### 2.3 `src/output/` — 三层缓冲、有界回看与单句柄扫描
 
-- **三层混合流存储与共享只读转存句柄**（`src/output/channel.rs`、`src/output/tail_ring.rs`、`src/output/spill.rs`）：
-  - `OutputChannel` 结合 **`CHANNEL_MEMORY_CAP_BYTES = 512 KiB` 内存头** + **`TailRing`（默认 `DEFAULT_TAIL_RING_CAPACITY = 16 KiB`）环形真尾** + **`SPILL_CAP_BYTES = 64 MiB` 单流磁盘转存**（`64 KiB` `BufWriter`、全局 `SPILL_TOTAL_CAP_BYTES = 512 MiB` 归属感知 GC）；另有 `RawByteTap` 在截断前直通全量原始字节（服务于一次性 CLI `--log-dir`）。即使转存触顶或外部删除临时文件，内存头与环形真尾仍可支撑失败诊断和静默提示。
+- **三层混合流存储、分离 `spill` 锁与共享只读转存句柄**（`src/output/channel.rs`、`src/output/tail_ring.rs`、`src/output/spill.rs`、`src/output/ansi.rs`）：
+  - `OutputChannel` 结合 **`CHANNEL_MEMORY_CAP_BYTES = 512 KiB` 内存头** + **`TailRing`（默认 `DEFAULT_TAIL_RING_CAPACITY = 16 KiB`）环形真尾** + **`SPILL_CAP_BYTES = 64 MiB` 单流磁盘转存**（`64 KiB` `BufWriter`、全局 `SPILL_TOTAL_CAP_BYTES = 512 MiB` 归属感知 GC）；将磁盘转存 `spill: Mutex<Option<SpillSink>>` 与内存状态 `inner: Mutex<ChannelInner>` 拆锁（严格锁序：先 `spill` 后 `inner`，内存快路径仅锁 `inner`），使读端查询状态不阻塞于磁盘 I/O；写入侧调用 `has_ansi_start_bytes` 同时快速扫描 7-bit ESC（`0x1B`）与 UTF-8 / UTF-16LE 的 C1 CSI/OSC 引导字节记录 `first_ansi_offset`。另有 `RawByteTap` 在截断前直通全量原始字节（服务于一次性 CLI `--log-dir`）。即使转存触顶或外部删除临时文件，内存头与环形真尾仍可支撑失败诊断和静默提示。
   - Windows 下 `SpillSink::open_reader` 以 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 打开并缓存共享只读句柄及 `creation_time`（`CachedReadHandle`），续读先借 `fs::metadata` 核验路径存在且 `creation_time` 一致再复用，避免连续 `log_read` 分页反复触发 `CreateFileW`/杀软重扫；`SpillReader` 使用无状态 `FileExt::seek_read` 消除 `seek` 系统调用；`SpillSink::stat_len` 遇元数据失败先释放 `cached_reader` 再复查，确保 NTFS delete-pending 准确收敛为 `NotFound`。
 - **有界回看分页与跨页 ANSI 状态恢复**（`src/output/window_read/mod.rs`、`src/output/window_read/decoders.rs`）：
   - GB18030 / Auto-GB 随机 seek 向前回溯最多 `OUTPUT_CAP_BYTES`（`64 KiB`）定位最近 `\n` 行首以对齐字符边界（`read_gb_window` 在 `min_offset == 0 && requested <= 128 KiB` 且无换行时回退至 0）；
   - 跨页 ANSI/OSC 状态由 `ansi_state_at_with_fallback` 在 `ANSI_RECOVERY_LOOKBACK_BYTES = 2048` 字节有界窗口内（起点不早于 `first_ansi_offset`）扫描恢复，避免随机分页退化为 O(文件大小) 从头重扫。
-- **共享单句柄行扫描与块级 SIMD 正则跳扫**（`src/output/line_scan.rs`、`src/output/log_lines.rs`、`src/output/log_lines_fast.rs`）：
+- **共享单句柄行扫描、块级 ANSI 剥离、SIMD 正则跳扫与尾部预算快照**（`src/output/line_scan.rs`、`src/output/log_lines.rs`、`src/output/log_lines_fast.rs`）：
   - `RawReader` 内存头直读 + 单句柄复用 `SpillReader`，连同 `newline_forward` / `newline_backward` / `strip_line_ending` / `rewind_to_line_start` / `index_at_byte` 由 `log_lines` 与 `text_wait` 共用，避免重复实现并消除逐块重复 `open`/`stat`。
-  - `log_lines_fast.rs` 提供 `BlockPrefilter`（基于 `multi_line(true)`，含 `$` 且不含 `.` 时另备 `crlf(true)`），对 `SCAN_CHUNK_BYTES = 1 MiB` 内无 ANSI 且经 `no_overlong_lines`（步长 `OVERLONG_STEP_BYTES = MAX_REGEX_LINE / 2`）步进证明无超长行的整块数据执行 SIMD 跳扫，命中行再以原始单行正则复核；显式排除 `\A`/`\z`/`\Z` 及 `has_inline_multiline_or_negated_flag` 捕获的 `(?m)` / 含 `-` 否定标志组（防覆盖 `.multi_line(true)` 语义）；`context_lines > 0` 的非匹配行通过固定容量 `PrecedingRing` 复用槽位缓冲实现稳态零堆分配。
+  - `log_lines_fast.rs` 提供 `BlockPrefilter`（基于 `multi_line(true)`，含 `$` 且不含 `.` 时另备 `crlf(true)`），对 `SCAN_CHUNK_BYTES = 1 MiB` 整块数据先经 `no_overlong_lines`（步长 `OVERLONG_STEP_BYTES = MAX_REGEX_LINE / 2`）步进证明无超长行：无 ANSI 时直接走 SIMD 跳扫；存在 ANSI 且块首处于 `AnsiMode::Normal` 时经 `strip_ansi_block_line_aligned` 块级剥离后继续整块 SIMD 跳扫（遇跨行 OSC/未闭合序列自动回退逐行状态机），命中行再以原始单行正则复核；显式排除 `\A`/`\z`/`\Z` 及 `has_inline_multiline_or_negated_flag` 捕获的 `(?m)` / 含 `-` 否定标志组（防覆盖 `.multi_line(true)` 语义）；`context_lines > 0` 的非匹配行通过固定容量 `PrecedingRing` 复用槽位缓冲实现稳态零堆分配；`from_end` 选行同时生成 `TailSelectionSnapshot`，供紧凑首屏二分拟合以不同 `tail_bytes` 预算直接重渲染，无需重复扫描日志。
 - **实测转义密度翻页估算**（`src/output/read_hint.rs`）：
   - `channel_expansion_ratio` 扫描前 `SAMPLE_SCAN_BYTES = 4096` 字节，对已落定 UTF-8（4 KiB 采样切片截断末尾多字节字符且 `err.error_len().is_none()` 时取合法前缀）与 `StreamEncoding::Utf16Le`（经 `complete_utf16_end` 对齐解码）按实际 JSON 转义增量叠加 `+8%` 安全余量（`108 / 100`，单流正文上限 `body_budget_cap(screen_budget)` 在 4 KiB 下为 `3072` B、9 KiB 下为 `8192` B）计算建议页大小；仅对未落定流、单字节未对齐 UTF-16LE 或真实非 UTF-8（如 GB18030）流回退保守 2 倍估算，避免因普通换行或 UTF-16LE 字节流触发 2 倍估算而使翻页轮数翻倍。
 
@@ -150,7 +151,7 @@ Tier 0  src/shared/（零业务依赖 SSOT：常量、设置、错误码、凭�
 - **注册表 `Path` 仅末尾追加不重排与共享 `effective_process_path`**：`missing_registry_path_entries`（`src/env/registry_path.rs`）通过 `normalize_path_dir_key` 去引号/反斜杠小写化对比后，仅将进程缺失的 `HKLM`（先）与 `HKCU`（后）注册表条目按原序去重**追加到 `PATH` 末尾**，绝不重排宿主 `PATH` 既有顺序；缓存 TTL 为 `REGISTRY_PATH_TTL = 5s`，`doctor` 传 `force_refresh = true` 强刷并向 `warnings` 报告缺失项。所有需检测 `has_windowsapps_on_path` 的调用点（如 `session/admission/mod.rs` 的 `probe_real_python_dir_for_env`）须统一调用 `effective_process_path`（合并大小写 `PATH` 变体与注册表缺失项），不得直读裸 `std::env::var("PATH")`，否则会与子进程实际 `PATH` 脱节。
 - **非空 `LANG`/`LC_ALL` 尊重与关键变量大写规范化**：`build_child_env_from` 仅在宿主 `LANG` 与 `LC_ALL` 均未设或仅空白时注入 `LANG=C.UTF-8`，切勿覆盖宿主显式配置；同时将 `MSYSTEM`/`PATH`/`LANG`/`LC_ALL`/`CI` 及默认表键名统一规范化为标准大写并去重大小写变体，避免大小写敏感的 MSYS2 Shell 读不到宿主混合大小写键。
 - **网络路径免缓存**：`detect_bash_with_snapshot` 与 `detect_native_with_snapshot` 使用 `!is_network_path(...)` 判定可缓存的本地可执行文件路径，避免缓存易断连的网络共享路径。
-- **`WindowsApps` Python 别名与超时区分**：`detect_native_with_snapshot`（`src/env/detect/native.rs`）先排除 `WindowsApps` 查找常规 `python.exe`，未命中时再逐个调用 `inspect_windowsapps_python_alias` 静态解析重解析点（避免触发微软商店弹窗）；遍历前后均检查 `deadline` 置位 `timed_out = true`，确保预算耗尽时准确返回 `DetectError::Timeout`（`PYTHON_DETECTION_TIMEOUT`）而非误报 `DetectError::NotFound`。
+- **`WindowsApps` Python 别名、`NotFound` 负缓存与单飞请求合并**（`src/env/detect/native.rs`、`src/env/mod.rs`、`src/env/wsl.rs`）：`detect_native_with_snapshot` 先排除 `WindowsApps` 查找常规 `python.exe`，未命中时再逐个调用 `inspect_windowsapps_python_alias` 静态解析重解析点（避免触发微软商店弹窗）；遍历前后均检查 `deadline` 置位 `timed_out = true`，确保预算耗尽时准确返回 `DetectError::Timeout`（`PYTHON_DETECTION_TIMEOUT`）而非误报 `DetectError::NotFound`。非超时且未命中时按 `DISCOVERY_TTL = 30s` 写入 `NotFound` 负缓存（`force_refresh` 清除）；并发调用同键异步探测（`env::wsl` 与并发探针共享 `env::coalesce_in_flight`）合并为单飞请求并让跟随者各自遵守自身的 `timeout` 与 `cancel`。
 
 ### 3.6 MCP 帧大小上限（`agyrs-core/src/mcp_proto/mod.rs`）
 

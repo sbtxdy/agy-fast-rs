@@ -42,6 +42,43 @@ pub(crate) fn parse_cargo_toml(raw: &str, prefix: &str) -> String {
     }
 }
 
+fn package_script_priority(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "test"
+            | "build"
+            | "lint"
+            | "typecheck"
+            | "check"
+            | "dev"
+            | "start"
+            | "format"
+            | "fmt"
+            | "verify"
+            | "ci"
+            | "e2e"
+    ) {
+        return 0;
+    }
+    if lower.starts_with("test:")
+        || lower.starts_with("test-")
+        || lower.starts_with("build:")
+        || lower.starts_with("build-")
+        || lower.starts_with("lint:")
+        || lower.starts_with("lint-")
+        || lower.starts_with("check:")
+        || lower.starts_with("check-")
+        || lower.starts_with("typecheck:")
+        || lower.starts_with("typecheck-")
+        || lower.starts_with("verify:")
+        || lower.starts_with("verify-")
+    {
+        return 1;
+    }
+    2
+}
+
 pub(crate) fn parse_package_json(raw: &str, prefix: &str) -> Option<String> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let obj = val.as_object()?;
@@ -56,13 +93,19 @@ pub(crate) fn parse_package_json(raw: &str, prefix: &str) -> Option<String> {
         .and_then(Value::as_object)
         .map(|scripts| {
             let mut keys: Vec<&str> = scripts.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            keys.into_iter()
-                .take(32)
+            keys.sort_unstable_by(|a, b| {
+                package_script_priority(a)
+                    .cmp(&package_script_priority(b))
+                    .then_with(|| a.cmp(b))
+            });
+            let mut selected: Vec<String> = keys
+                .into_iter()
                 .map(|k| sanitize_snapshot_text(k, Some(48)))
                 .filter(|k| !k.is_empty())
                 .take(12)
-                .collect()
+                .collect();
+            selected.sort_unstable();
+            selected
         })
         .unwrap_or_default();
 
@@ -214,5 +257,28 @@ mod tests {
 
         let py_similar = "[project]\nname = \"cli\"\n[tool.typer]\n[tool.typedoc]\n";
         assert_eq!(parse_pyproject_toml(py_similar, ""), "pyproject.toml (cli)");
+    }
+
+    #[test]
+    fn prioritizes_core_scripts_when_package_json_has_many_scripts() {
+        let raw = r#"{
+            "name": "big-web",
+            "scripts": {
+                "a01": "echo 1", "a02": "echo 2", "a03": "echo 3", "a04": "echo 4",
+                "a05": "echo 5", "a06": "echo 6", "a07": "echo 7", "a08": "echo 8",
+                "a09": "echo 9", "a10": "echo 10", "a11": "echo 11", "a12": "echo 12",
+                "a13": "echo 13", "build": "vite build", "lint": "eslint .",
+                "test": "vitest", "typecheck": "tsc --noEmit"
+            }
+        }"#;
+        let parsed = parse_package_json(raw, "").expect("parse big-web");
+        assert!(parsed.contains("build"), "missing build: {parsed}");
+        assert!(parsed.contains("lint"), "missing lint: {parsed}");
+        assert!(parsed.contains("test"), "missing test: {parsed}");
+        assert!(parsed.contains("typecheck"), "missing typecheck: {parsed}");
+        assert!(
+            !parsed.contains("a13"),
+            "should cap at 12 scripts: {parsed}"
+        );
     }
 }

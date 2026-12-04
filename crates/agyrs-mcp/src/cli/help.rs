@@ -47,17 +47,18 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "session-start" => Some(
             "Usage: agyrs session-start\n\
              \n\
-             Reads SessionStart hook JSON from stdin and writes fail-open injectSteps JSON to stdout.",
+             Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) or Claude Code (`hookSpecificOutput`) JSON to stdout.",
         ),
         "snapshot" => Some(
             "Usage: agyrs snapshot [DIR] [OPTIONS]\n\
              \n\
-             Produces a bounded workspace summary (Git status/commits, manifests, docs, 2-level tree).\n\
+             Produces a bounded workspace summary (manifests, docs, 2-level tree, and optional Git status/commits).\n\
              \n\
              Options:\n\
                --cwd <DIR>              Target directory (alias for positional [DIR], default: current dir)\n\
                --max-bytes <N>          UTF-8 byte ceiling (128..=65536, default: 2800)\n\
                --git-timeout-ms <MS>    Git command timeout in ms (50..=30000, default: 800)\n\
+               --stable-prefix          Omit volatile Git section for byte-identical KV-cache prefixes\n\
                -h, --help               Show this help",
         ),
         "outline" => Some(
@@ -65,7 +66,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs outline --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Extracts symbol/section outlines for 1..=40 file or directory paths (dirs auto-expand up to 200 files;\n\
-             18 Tree-sitter + 12 lightweight formats).\n\
+             18 Tree-sitter + 14 lightweight formats).\n\
              \n\
              Options:\n\
                --cwd <DIR>              Base directory for relative paths (default: current dir)\n\

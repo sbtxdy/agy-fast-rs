@@ -589,6 +589,15 @@ impl RepoHandle {
             return;
         }
         for norm in normalized {
+            if norm
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| crate::ignore_rules::STANDARD_IGNORE_FILENAMES.contains(&name))
+            {
+                d.full_rescan = true;
+                d.dirty_paths.clear();
+                return;
+            }
             d.dirty_paths.insert(norm);
         }
         if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
@@ -716,7 +725,7 @@ pub(super) fn handle_notify_event(
             continue;
         }
 
-        if file_name == ".gitignore" || file_name == ".ignore" {
+        if crate::ignore_rules::STANDARD_IGNORE_FILENAMES.contains(&file_name) {
             d.full_rescan = true;
             continue;
         }

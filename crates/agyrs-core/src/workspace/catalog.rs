@@ -102,6 +102,7 @@ pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCa
         .follow_links(false)
         .hidden(true)
         .ignore(true)
+        .add_custom_ignore_filename(crate::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME)
         .git_ignore(true)
         .git_global(false)
         .git_exclude(in_git_repo)

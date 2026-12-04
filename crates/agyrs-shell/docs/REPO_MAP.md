@@ -61,10 +61,10 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/env/mod.rs` | `env` 严格门面重导出根与 POSIX 单引号转义辅助 `bash_single_quote` |
+| `src/env/mod.rs` | `env` 严格门面重导出根、异步单飞请求合并 `coalesce_in_flight` 与 POSIX 单引号转义辅助 `bash_single_quote` |
 | `src/env/detect/mod.rs` | Git Bash / PowerShell 7 / Python 惰性探测公共类型（`RuntimeKind`、`BashCandidate`、`BashDetection`、`PythonAliasStatus`、`DetectError`）、`EnvSnapshot` 合并大小写 `PATH` 并末尾追加注册表缺失 `Path` 目录、缓存失效与异步 `PATH` 查找公共引擎 |
 | `src/env/detect/bash.rs` | Git Bash / MSYS2 路径探测、MSYS2 及非 MSYS2 布局（如 Niubash / Cygwin）有界伴随工具目录扫描、`Git\bin\bash.exe` 升级为 `Git\usr\bin\bash.exe` 与缓存 |
-| `src/env/detect/native.rs` | PowerShell 7 与 Python 惰性探测缓存、`WindowsApps` 路径识别与商店占位符/已装别名校验（`inspect_windowsapps_python_alias`） |
+| `src/env/detect/native.rs` | PowerShell 7 与 Python 惰性探测缓存（含 30 秒 TTL `NotFound` 负缓存）、`WindowsApps` 路径识别与商店占位符/已装别名校验（`inspect_windowsapps_python_alias`） |
 | `src/env/child_env.rs` | 子进程环境变量构造（Windows 大小写无关合并、`build_child_env` 末尾追加缺失的注册表 `Path` 目录且不重排已有顺序、宿主未设非空 `LANG`/`LC_ALL` 时注入 `LANG=C.UTF-8`、非交互变量注入、MSYS2 PATH 前置、WindowsApps 降权、UTF-8 `$HOME` 与可选凭据过滤） |
 | `src/env/path_stat.rs` | 网络/UNC 路径分类（重导出 `is_network_path`）、文件系统根提取（`filesystem_root`）与异步有界且请求合并的目录/文件元数据探针 `shared_stat_info`（`PathKindInfo`，防离线 UNC 阻塞） |
 | `src/env/registry_path.rs` | 5 秒 TTL 注册表 `Path` 缓存（`cached_registry_paths`）、目录键归一化（`normalize_path_dir_key`）、先系统后用户去重差异追加（`missing_registry_path_entries` / `missing_registry_path_entries_for_process`）与合并进程/注册表 `PATH` 辅助（`effective_process_path`） |
@@ -77,16 +77,16 @@
 | :--- | :--- |
 | `src/output/mod.rs` | `output` 严格门面重导出根（统一暴露 `OutputChannel`、`RawByteTap`、`describe_fatal_exit_code` 等） |
 | `src/output/encoding.rs` | `encoding_rs` UTF-8 快路径 / GB18030 / UTF-16LE / Windows ACP 流式解码与字符边界辅助 |
-| `src/output/ansi.rs` | 跨分片边界的 ANSI / CSI / OSC 状态机剥离、可见文本到原始字节偏移映射与原始字节引导符快检（`has_ansi_start_bytes`） |
+| `src/output/ansi.rs` | 跨分片边界的 ANSI / CSI / OSC 状态机剥离、块级行对齐剥离（`strip_ansi_block_line_aligned`）、可见文本到原始字节偏移映射与 7-bit ESC / C1 CSI/OSC 原始字节引导符快检（`has_ansi_start_bytes`） |
 | `src/output/tail_ring.rs` | 固定容量环形真尾原始字节缓冲区（转存触顶或失败时仍保留真尾） |
 | `src/output/spill.rs` | 64 MiB 单流磁盘转存（64 KiB 缓冲写、Windows `FILE_SHARE_DELETE` 共享读句柄缓存 + `seek_read` + `stat_len` 失效检测）、临时命令脚本写入（`write_command_script`）与 512 MiB 全局配额归属感知 GC |
-| `src/output/channel.rs` | 线程安全 `OutputChannel`（512 KiB 内存头 + 真尾环 + 可选转存 + 异步唤醒 + 实时流式 `RawByteTap`） |
+| `src/output/channel.rs` | 线程安全 `OutputChannel`（512 KiB 内存头 + 真尾环 + 分离 `spill`/`inner` 双锁可选转存 + 异步唤醒 + 实时流式 `RawByteTap`） |
 | `src/output/window_read/mod.rs` | 字符边界对齐的字节偏移/尾部窗口分页（`read_window`）与 2 KiB 有界回看跨页 ANSI 状态恢复（`ansi_state_at`） |
 | `src/output/window_read/decoders.rs` | UTF-16LE、GB18030 与 Auto 流的原始字节窗口切片与字符边界对齐解码器 |
 | `src/output/window_read/preview.rs` | 前台执行头尾组合预览（`preview_head_and_tail`）与紧凑去重用 `preview_overlap` 区间计算 |
 | `src/output/line_scan.rs` | 单句柄 `RawReader`、正反向换行查找、行尾剥离、行首回退与字符边界二分映射（`log_lines` 与 `text_wait` 共用） |
-| `src/output/log_lines.rs` | 完整行扫描、RE2 正则行过滤、`context_lines` 去重、`tail_lines` 与 `clipped_line_start` 行首直跳 |
-| `src/output/log_lines_fast.rs` | `log_lines` 块级 SIMD 正则预筛、超长行步进证明与零分配复用前驱上下文环 |
+| `src/output/log_lines.rs` | 完整行扫描、1 MiB 块级行对齐 ANSI 剥离跳扫、RE2 正则行过滤、`context_lines` 去重、`tail_lines`、生成 `TailSelectionSnapshot` 与 `clipped_line_start` 行首直跳 |
+| `src/output/log_lines_fast.rs` | `log_lines` 块级 SIMD 正则预筛、超长行步进证明、零分配复用前驱上下文环与 `TailSelectionSnapshot` 预算适配选行结构 |
 | `src/output/silence.rs` | 静默时长、4 秒交互提示（含 SSH / npm / 中文 / `[Y,N]?`）、锁等待与 0 输出静默统一只读探针（`probe_silence` / `probe_silence_with_elapsed` / `SilenceDiagnosis`，不终止进程） |
 | `src/output/sanitize.rs` | 展示层裸 `\r` 进度条折叠（`collapse_bare_cr`，零分配快路径）与 UTF-16 感知的二进制/NUL 流检测占位（`detect_binary_stream` / `format_binary_placeholder`） |
 | `src/output/read_hint.rs` | 紧凑首屏 `log_read` 续读提示生成，以及基于 4 KiB 采样实测 UTF-8 / UTF-16LE 的 JSON 转义膨胀率 + 8% 安全余量按屏宽动态估算安全页大小（未落定流、单字节未对齐 UTF-16LE 或非 UTF-8 流回退保守 2 倍估算） |
@@ -110,7 +110,7 @@
 | `src/exec/pathconv.rs` | 非改写式 MSYS2 路径转换开关告警检测（针对直接调用 `cmd` / `cmd.exe`） |
 | `src/exec/preflight.rs` | 异步有界 Windows / WSL 工作目录规范化与预检 |
 | `src/exec/bash_process.rs` | `bash.exe` 命令准备：`-c`/`-lc` 直传与 >7000 字节 / 连续反斜杠分级传输（非登录且无 `BASH_ENV` `<=16 KiB` 走 `AGYRS_SHELL_COMMAND_SOURCE` 单进程 `builtin eval`，超 16 KiB 走临时脚本单进程 `builtin eval`，`login`/`BASH_ENV` `<=1 MiB` 保留 `-p` loader 隔离） |
-| `src/exec/native_process.rs` | PowerShell 7 AST 包装（`ValueFromPipeline` 逐行绑定与 `clean` 退出码语义）与 Python `-X utf8 -u` 启动准备 |
+| `src/exec/native_process.rs` | PowerShell 7 安全单层直嵌快路径（`can_use_direct_pwsh_wrapper` / `build_pwsh_direct_source`）与复杂语法/stdin AST 包装回退（`build_pwsh_ast_source`，`ValueFromPipeline` 逐行绑定与 `clean` 退出码语义），及 Python `-X utf8 -u` 启动准备 |
 | `src/exec/wsl_process.rs` | WSL 2 systemd user scope 控制器（`WslScopeControl`）、guard 生命周期监控与会话关闭 guard 排空 |
 | `src/exec/wsl_session_guard.rs` | 会话级复用 WSL 2 systemd 守卫守护进程（内嵌 `assets/wsl-session-guard.py`，单 `wsl.exe` 管道复用 `CWD`/`WATCH`/`STATE`/`GRACE`/`STOP` 与 `BindsTo` 崩溃自清） |
 | `src/exec/wsl_spawn.rs` | WSL 2 命令启动分发（消费 `WSL_COMMAND_PY`，复用会话守卫单 `wsl.exe` 快路径与独立 per-job guard 回退） |

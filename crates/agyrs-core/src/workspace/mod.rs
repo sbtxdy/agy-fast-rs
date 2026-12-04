@@ -1127,4 +1127,41 @@ mod tests {
         );
         assert!(repo.incremental_sync_count() > inc_after_alpha);
     }
+
+    #[test]
+    fn antigravityignore_filters_catalog_and_reloads_on_edit() {
+        let root = make_local_test_dir("agignore-catalog");
+        let keep_dir = root.join("src");
+        let ignored_dir = root.join("archive");
+        fs::create_dir_all(&keep_dir).unwrap();
+        fs::create_dir_all(&ignored_dir).unwrap();
+        fs::write(keep_dir.join("main.rs"), "pub fn keep() {}\n").unwrap();
+        fs::write(ignored_dir.join("old.rs"), "pub fn hidden() {}\n").unwrap();
+        let agignore = root.join(crate::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME);
+        fs::write(&agignore, "archive/\n").unwrap();
+
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        {
+            let st = repo.read_state();
+            assert!(st.path_to_idx.contains_key("src/main.rs"));
+            assert!(!st.path_to_idx.contains_key("archive/old.rs"));
+        }
+
+        // Modifying `.antigravityignore` triggers full rescan via write-through/watcher hook.
+        fs::write(&agignore, "# allow archive now\n").unwrap();
+        repo.apply_write_through_pre_normalized(vec![canonicalize_best_effort(&agignore)]);
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            assert!(st.path_to_idx.contains_key("archive/old.rs"));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

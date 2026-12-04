@@ -1,4 +1,4 @@
-//! Lightweight scanners for Markdown/MDX and Vue/Svelte SFC.
+//! Lightweight scanners for Markdown/MDX, Vue/Svelte SFC, and Astro components.
 
 use crate::sfc::{attr_has_word, detect_sfc_script_lang, scan_sfc_top_tags};
 use crate::ts::extract::{
@@ -6,6 +6,7 @@ use crate::ts::extract::{
 };
 use crate::ts::markup_config::extract_css_from_str;
 use agyrs_core::OutlineSymbol;
+use agyrs_core::lang::FileLang;
 
 // ---------- Markdown / MDX ----------
 
@@ -323,6 +324,105 @@ pub(crate) fn extract_sfc_symbols(lines: &[&str], is_svelte: bool) -> Vec<Outlin
             None,
             children,
         ));
+    }
+
+    symbols
+}
+
+// ---------- Astro ----------
+
+fn find_astro_frontmatter(lines: &[&str]) -> Option<(usize, usize)> {
+    let open_idx = lines.iter().position(|l| !l.trim().is_empty())?;
+    if lines[open_idx].trim() != "---" {
+        return None;
+    }
+    let mut in_block_comment = false;
+    let mut in_template_str = false;
+    for (idx, line) in lines.iter().enumerate().skip(open_idx + 1) {
+        if !in_block_comment && !in_template_str && line.trim() == "---" {
+            return Some((open_idx, idx));
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            if in_block_comment {
+                if b == b'*' && next == Some(b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_template_str {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if b == b'`' {
+                    in_template_str = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && next == Some(b'/') {
+                break;
+            }
+            if b == b'/' && next == Some(b'*') {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_template_str = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(bytes.len());
+                continue;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_astro_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
+    let mut symbols = Vec::new();
+    let mut body_start = 0usize;
+
+    if let Some((open_idx, close_idx)) = find_astro_frontmatter(lines) {
+        let inner_lines = &lines[open_idx + 1..close_idx];
+        let mut children = Vec::new();
+        if !inner_lines.is_empty() {
+            let inner = inner_lines.join("\n");
+            if !inner.trim().is_empty() {
+                children = extract_ts_js_from_str(FileLang::TypeScript, &inner, inner_lines.len());
+                shift_symbol_lines(&mut children, open_idx + 1);
+            }
+        }
+        symbols.push(make_symbol(
+            "frontmatter".to_string(),
+            "---".to_string(),
+            (open_idx + 1, close_idx + 1),
+            true,
+            None,
+            children,
+        ));
+        body_start = close_idx + 1;
+    }
+
+    if body_start < lines.len() {
+        let mut body_syms = extract_sfc_symbols(&lines[body_start..], true);
+        shift_symbol_lines(&mut body_syms, body_start);
+        symbols.extend(body_syms);
     }
 
     symbols

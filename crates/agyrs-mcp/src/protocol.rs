@@ -2,7 +2,8 @@
 
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{parse_maybe_json_array, parse_maybe_string_or_json_array};
-use agyrs_core::limits::MCP_CALL_BUDGET_SEC;
+use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
+use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, resolve_inline_max_bytes};
 pub use agyrs_core::mcp_proto::{
     ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
     JSONRPC_UNSUPPORTED_PROTOCOL_VERSION as UNSUPPORTED_PROTOCOL_VERSION_CODE,
@@ -765,7 +766,8 @@ where
     let _ = driver.run(BufReader::new(input), output, server).await;
 }
 
-pub fn tool_result(out: ToolOutput) -> Value {
+pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
+    let out = clamp_tool_output_to_wire_bytes(out, max_wire_bytes);
     let mut value = json!({
         "content": [{ "type": "text", "text": out.text }],
         "isError": out.is_error,
@@ -774,6 +776,10 @@ pub fn tool_result(out: ToolOutput) -> Value {
         value["structuredContent"] = content;
     }
     value
+}
+
+pub fn tool_result(out: ToolOutput) -> Value {
+    tool_result_bounded(out, resolve_inline_max_bytes(None))
 }
 
 pub fn parse_tool_arguments_owned(name: &str, raw: Value) -> Result<Map<String, Value>, String> {
@@ -1696,5 +1702,33 @@ mod tests {
             text, "none",
             "second request should resolve default_root after first fetch was cancelled"
         );
+    }
+
+    #[test]
+    fn tool_result_enforces_json_rpc_wire_byte_cap_under_dense_escaping() {
+        // Dense quotes, backslashes, and newlines double wire size under JSON encoding.
+        let dense = "\"\\\"\n".repeat(2_400);
+        assert!(dense.len() < 9_800, "raw text is below 9800 B");
+        let val = tool_result_bounded(ToolOutput::ok(dense), 9_800);
+        let full_rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 9999,
+            "result": val,
+        })
+        .to_string();
+        assert!(
+            full_rpc.len() <= 9_800,
+            "JSON-RPC wire line exceeded 9800 B: got {} B",
+            full_rpc.len()
+        );
+        let text = val["content"][0]["text"].as_str().expect("text");
+        assert!(
+            text.contains("[truncated for wire budget]"),
+            "expected wire truncation marker"
+        );
+
+        // Normal payloads stay untouched without cloning or markers.
+        let normal = tool_result_bounded(ToolOutput::ok("plain result"), 9_800);
+        assert_eq!(normal["content"][0]["text"], "plain result");
     }
 }

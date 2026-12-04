@@ -35,7 +35,7 @@ struct GdRawItem {
     start_idx: usize,
 }
 
-fn indent_width(line: &str) -> usize {
+pub(super) fn indent_width(line: &str) -> usize {
     let mut cols = 0usize;
     for b in line.bytes() {
         match b {
@@ -47,7 +47,11 @@ fn indent_width(line: &str) -> usize {
     cols
 }
 
-fn strip_at_annotations(mut text: &str, allow_dotted: bool, require_ws_boundary: bool) -> &str {
+pub(super) fn strip_at_annotations(
+    mut text: &str,
+    allow_dotted: bool,
+    require_ws_boundary: bool,
+) -> &str {
     while text.starts_with('@') {
         let bytes = text.as_bytes();
         let mut idx = 1usize;
@@ -107,7 +111,7 @@ fn strip_at_annotations(mut text: &str, allow_dotted: bool, require_ws_boundary:
     text
 }
 
-fn skip_quoted_bytes(bytes: &[u8], start: usize) -> usize {
+pub(super) fn skip_quoted_bytes(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut idx = start + 1;
     while idx < bytes.len() && bytes[idx] != quote {
@@ -463,7 +467,7 @@ fn swift_init_re() -> &'static Regex {
     })
 }
 
-fn get_symbol_mut<'a>(
+pub(super) fn get_symbol_mut<'a>(
     roots: &'a mut [OutlineSymbol],
     path: &[usize],
 ) -> Option<&'a mut OutlineSymbol> {
@@ -476,12 +480,21 @@ fn get_symbol_mut<'a>(
 }
 
 #[derive(Default)]
-struct BraceLexState {
-    block_comment_depth: usize,
-    in_triple_quote: bool,
+pub(super) struct BraceLexState {
+    pub(super) block_comment_depth: usize,
+    pub(super) in_triple_quote: bool,
+    pub(super) triple_quote_delim: u8,
 }
 
-fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
+pub(super) fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
+    scan_brace_line_ex(line, state, false)
+}
+
+pub(super) fn scan_brace_line_ex(
+    line: &str,
+    state: &mut BraceLexState,
+    allow_triple_single: bool,
+) -> (usize, usize) {
     let bytes = line.as_bytes();
     let mut open = 0usize;
     let mut close = 0usize;
@@ -503,8 +516,16 @@ fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
             continue;
         }
         if state.in_triple_quote {
-            if bytes[i..].starts_with(b"\"\"\"") {
+            let delim = if state.triple_quote_delim == b'\'' {
+                b"'''"
+            } else {
+                b"\"\"\""
+            };
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i..].starts_with(delim) {
                 state.in_triple_quote = false;
+                state.triple_quote_delim = 0;
                 i += 3;
             } else {
                 i += 1;
@@ -521,6 +542,13 @@ fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
         }
         if bytes[i..].starts_with(b"\"\"\"") {
             state.in_triple_quote = true;
+            state.triple_quote_delim = b'"';
+            i += 3;
+            continue;
+        }
+        if allow_triple_single && bytes[i..].starts_with(b"'''") {
+            state.in_triple_quote = true;
+            state.triple_quote_delim = b'\'';
             i += 3;
             continue;
         }
@@ -538,7 +566,7 @@ fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
     (open, close)
 }
 
-fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
+pub(super) fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
     let mut state = BraceLexState::default();
     let mut depth = 0isize;
     let mut seen_open = false;

@@ -30,12 +30,14 @@ pub fn lang_has_angle_generics(lang: Option<FileLang>) -> bool {
                 | FileLang::JavaScript
                 | FileLang::Vue
                 | FileLang::Svelte
+                | FileLang::Astro
                 | FileLang::Rust
                 | FileLang::Cpp
                 | FileLang::Java
                 | FileLang::CSharp
                 | FileLang::Kotlin
                 | FileLang::Swift
+                | FileLang::Dart
         )
     )
 }

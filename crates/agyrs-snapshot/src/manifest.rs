@@ -29,6 +29,11 @@ const MANIFEST_SKIP_SUBDIRS: &[&str] = &[
     "docs", "doc", "assets", "scripts", "test", "tests", "fixtures", "examples",
 ];
 
+const PRIORITY_MANIFEST_SUBDIRS: &[&str] = &[
+    "apps", "packages", "crates", "services", "libs", "modules", "src", "app", "lib", "server",
+    "web", "client", "api", "frontend", "backend", "mobile", "cli",
+];
+
 /// Reads a bounded UTF-8 file, rejecting oversized files and stripping any leading UTF-8 BOM.
 fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
     let file = File::open(path).ok()?;
@@ -194,11 +199,18 @@ pub(crate) fn collect_manifest_subdir_names(scan: &WorkspaceDirScan) -> Vec<Stri
         .cloned()
         .collect();
     subdirs.sort_by(|a, b| {
-        a.to_ascii_lowercase()
-            .cmp(&b.to_ascii_lowercase())
+        let a_prio = PRIORITY_MANIFEST_SUBDIRS
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(a));
+        let b_prio = PRIORITY_MANIFEST_SUBDIRS
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(b));
+        b_prio
+            .cmp(&a_prio)
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
             .then_with(|| a.cmp(b))
     });
-    subdirs.truncate(8);
+    subdirs.truncate(12);
     subdirs
 }
 
@@ -223,7 +235,7 @@ pub(crate) fn build_manifest_summary_from_scan(
     );
     root_hints.sort();
 
-    let mut sub_hints = Vec::new();
+    let mut per_sub_hints: Vec<Vec<String>> = Vec::new();
     if Instant::now() < deadline && !scan.top_dirs.is_empty() {
         for sub in collect_manifest_subdir_names(scan) {
             if Instant::now() >= deadline {
@@ -242,12 +254,46 @@ pub(crate) fn build_manifest_summary_from_scan(
                 }
             }
             let prefix = format!("{sub}/");
-            let known_sub = scan.subdir_files.get(&sub);
-            let found = detect_manifests_in_dir(&workspace_dir.join(&sub), &prefix, known_sub);
-            sub_hints.extend(found);
+            let filtered_sub: Option<HashSet<String>> = scan.subdir_files.get(&sub).map(|files| {
+                if let Some(ref ig) = scan.agy_ignore {
+                    files
+                        .iter()
+                        .filter(|name| {
+                            let rel = format!("{sub}/{name}");
+                            !ig.is_ignored(Path::new(&rel), false)
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    files.clone()
+                }
+            });
+            let mut found =
+                detect_manifests_in_dir(&workspace_dir.join(&sub), &prefix, filtered_sub.as_ref());
+            if !found.is_empty() {
+                found.sort();
+                per_sub_hints.push(found);
+            }
         }
     }
-    sub_hints.sort();
+
+    let sub_hints: Vec<String> = if root_hints.is_empty() && per_sub_hints.len() >= 2 {
+        // Round-robin across sub-repos so one polyglot sub-dir cannot crowd out sibling repos.
+        let mut balanced = Vec::new();
+        let max_len = per_sub_hints.iter().map(Vec::len).max().unwrap_or(0);
+        for round in 0..max_len {
+            for bucket in &per_sub_hints {
+                if let Some(item) = bucket.get(round) {
+                    balanced.push(item.clone());
+                }
+            }
+        }
+        balanced
+    } else {
+        let mut flat: Vec<String> = per_sub_hints.into_iter().flatten().collect();
+        flat.sort();
+        flat
+    };
 
     let mut all_hints = root_hints;
     all_hints.extend(sub_hints);

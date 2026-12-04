@@ -11,11 +11,25 @@ mod workspace;
 use agyrs_core::budget::{slice_utf8_bytes, truncate_with_byte_marker, truncate_with_byte_notice};
 use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::Path;
 use std::time::Duration;
 
-const DEFAULT_SCAN_TIMEOUT_MS: u64 = 250;
+const DEFAULT_SCAN_TIMEOUT_MS: u64 = DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS;
+
+/// Options controlling SessionStart workspace snapshot generation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotOptions {
+    /// Omit volatile Git branch/status/log output so the prefix stays byte-identical across turns
+    /// and subagents (maximizing LLM KV-cache prefix reuse and avoiding git process spawns).
+    pub stable_prefix_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookProtocol {
+    Antigravity,
+    ClaudeCode { event_name: String },
+}
 
 #[derive(Serialize)]
 struct SessionStartResponse {
@@ -33,6 +47,145 @@ struct InjectStep {
 struct SystemMessagePayload {
     #[serde(rename = "systemMessage")]
     system_message: String,
+}
+
+#[derive(Serialize)]
+struct ClaudeHookResponse {
+    #[serde(rename = "hookSpecificOutput")]
+    hook_specific_output: ClaudeHookSpecificOutput,
+}
+
+#[derive(Serialize)]
+struct ClaudeHookSpecificOutput {
+    #[serde(rename = "hookEventName")]
+    hook_event_name: String,
+    #[serde(rename = "additionalContext")]
+    additional_context: String,
+}
+
+fn parse_env_bool(raw: Option<&str>) -> Option<bool> {
+    let val = raw?.trim();
+    if val.is_empty() {
+        return None;
+    }
+    if val.eq_ignore_ascii_case("1")
+        || val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("yes")
+    {
+        return Some(true);
+    }
+    if val.eq_ignore_ascii_case("0")
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("no")
+    {
+        return Some(false);
+    }
+    None
+}
+
+fn payload_is_subagent(payload: &Map<String, Value>) -> bool {
+    for key in ["isSubagent", "is_subagent"] {
+        if payload.get(key).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    for key in [
+        "parent_session_id",
+        "parentSessionId",
+        "agent_id",
+        "agentId",
+        "subagent_id",
+        "subagentId",
+    ] {
+        if payload
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    for key in ["hook_event_name", "event"] {
+        if payload
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("SubagentStart"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_snapshot_options(
+    payload: &Map<String, Value>,
+    stable_env: Option<&str>,
+    subagent_env: bool,
+) -> SnapshotOptions {
+    let stable_prefix_only = match parse_env_bool(stable_env) {
+        Some(explicit) => explicit,
+        None => subagent_env || payload_is_subagent(payload),
+    };
+    SnapshotOptions { stable_prefix_only }
+}
+
+fn detect_hook_protocol(payload: &Map<String, Value>, protocol_env: Option<&str>) -> HookProtocol {
+    let event_name = payload
+        .get("hook_event_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("SessionStart")
+        .to_string();
+
+    if let Some(raw) = protocol_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("claude") || raw.eq_ignore_ascii_case("claude-code") {
+            return HookProtocol::ClaudeCode { event_name };
+        }
+        if raw.eq_ignore_ascii_case("antigravity") || raw.eq_ignore_ascii_case("agy") {
+            return HookProtocol::Antigravity;
+        }
+    }
+
+    let has_agy_roots = [
+        "workspacePaths",
+        "workspace_paths",
+        "workspaceRoots",
+        "workspace_roots",
+    ]
+    .iter()
+    .any(|k| payload.contains_key(*k));
+
+    if payload.contains_key("hook_event_name")
+        || (payload.contains_key("session_id") && !has_agy_roots)
+    {
+        HookProtocol::ClaudeCode { event_name }
+    } else {
+        HookProtocol::Antigravity
+    }
+}
+
+fn format_hook_response(protocol: HookProtocol, snapshot: String) -> String {
+    match protocol {
+        HookProtocol::Antigravity => {
+            let response = SessionStartResponse {
+                inject_steps: vec![InjectStep {
+                    system_message: SystemMessagePayload {
+                        system_message: snapshot,
+                    },
+                }],
+            };
+            serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
+        }
+        HookProtocol::ClaudeCode { event_name } => {
+            let response = ClaudeHookResponse {
+                hook_specific_output: ClaudeHookSpecificOutput {
+                    hook_event_name: event_name,
+                    additional_context: snapshot,
+                },
+            };
+            serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
+        }
+    }
 }
 
 async fn collect_project_and_tree(
@@ -79,19 +232,37 @@ async fn collect_project_and_tree(
     }
 }
 
-/// Builds a bounded UTF-8 workspace snapshot by concurrently collecting Git summary,
-/// project manifests / key docs, oversized rule-file warnings, and a 2-level directory tree.
+/// Builds a bounded UTF-8 workspace snapshot by concurrently collecting project manifests /
+/// key docs, oversized rule-file warnings, a 2-level directory tree, and (unless omitted) Git
+/// summary. Static sections are always emitted before volatile Git state for KV-cache prefix reuse.
 pub async fn build_workspace_snapshot(
     workspace_dir: &Path,
     max_bytes: usize,
     git_timeout_ms: u64,
 ) -> Option<String> {
+    build_workspace_snapshot_with_options(
+        workspace_dir,
+        max_bytes,
+        git_timeout_ms,
+        SnapshotOptions::default(),
+    )
+    .await
+}
+
+/// Builds a bounded UTF-8 workspace snapshot with explicit [`SnapshotOptions`].
+pub async fn build_workspace_snapshot_with_options(
+    workspace_dir: &Path,
+    max_bytes: usize,
+    git_timeout_ms: u64,
+    options: SnapshotOptions,
+) -> Option<String> {
     if max_bytes == 0 {
         return None;
     }
 
+    let scan_timeout_ms = git_timeout_ms.max(DEFAULT_SCAN_TIMEOUT_MS);
     let meta = tokio::time::timeout(
-        Duration::from_millis(DEFAULT_SCAN_TIMEOUT_MS),
+        Duration::from_millis(scan_timeout_ms),
         tokio::fs::metadata(workspace_dir),
     )
     .await
@@ -101,10 +272,18 @@ pub async fn build_workspace_snapshot(
         return None;
     }
 
-    let (git_summary, (rule_warning, project_summary, tree_summary)) = tokio::join!(
-        git_summary::collect_git_summary(workspace_dir, git_timeout_ms),
-        collect_project_and_tree(workspace_dir, DEFAULT_SCAN_TIMEOUT_MS),
-    );
+    let (git_summary, (rule_warning, project_summary, tree_summary)) = if options.stable_prefix_only
+    {
+        (
+            None,
+            collect_project_and_tree(workspace_dir, scan_timeout_ms).await,
+        )
+    } else {
+        tokio::join!(
+            git_summary::collect_git_summary(workspace_dir, git_timeout_ms),
+            collect_project_and_tree(workspace_dir, scan_timeout_ms),
+        )
+    };
 
     if rule_warning.is_none()
         && git_summary.is_none()
@@ -117,18 +296,19 @@ pub async fn build_workspace_snapshot(
     let clean_ws = sanitize::sanitize_snapshot_text(&workspace_dir.to_string_lossy(), None);
     let header = format!("[agyrs startup snapshot] Workspace: {clean_ws}");
 
+    // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     let mut sections: Vec<&str> = vec![header.as_str()];
     if let Some(ref warn) = rule_warning {
         sections.push(warn.as_str());
-    }
-    if let Some(ref git) = git_summary {
-        sections.push(git.as_str());
     }
     if let Some(ref project) = project_summary {
         sections.push(project.as_str());
     }
     if let Some(ref layout) = tree_summary {
         sections.push(layout.as_str());
+    }
+    if let Some(ref git) = git_summary {
+        sections.push(git.as_str());
     }
 
     let full = sections.join("\n");
@@ -183,36 +363,39 @@ pub async fn build_workspace_snapshot(
         budget_left = budget_left.saturating_sub(project_part.len());
     }
 
-    if let Some(ref git) = git_summary
-        && budget_left > 0
-    {
-        let git_cap = if tree_summary.is_some() {
-            git.len().min(((budget_left * 48) / 100).max(100))
-        } else {
-            budget_left
-        };
-        git_part = truncate_with_byte_marker(git, budget_left.min(git_cap), "  ... [git capped]");
-        budget_left = budget_left.saturating_sub(git_part.len());
-    }
-
+    // Size static `Layout` BEFORE volatile `Git` using a deterministic cap independent of
+    // `git.len()`, so Git mutations never shift the static prefix truncation cutoff and any
+    // unused layout space flows naturally into the trailing Git section.
     if let Some(ref layout) = tree_summary
         && budget_left > 0
     {
-        tree_part = truncate_with_byte_marker(layout, budget_left, suffix);
+        let tree_cap = if git_summary.is_some() {
+            layout.len().min(((budget_left * 55) / 100).max(120))
+        } else {
+            budget_left
+        };
+        tree_part = truncate_with_byte_marker(layout, budget_left.min(tree_cap), suffix);
+        budget_left = budget_left.saturating_sub(tree_part.len());
+    }
+
+    if let Some(ref git) = git_summary
+        && budget_left > 0
+    {
+        git_part = truncate_with_byte_marker(git, budget_left, "  ... [git capped]");
     }
 
     let mut assembled_parts: Vec<&str> = vec![header.as_str()];
     if !warn_part.is_empty() {
         assembled_parts.push(warn_part.as_str());
     }
-    if !git_part.is_empty() {
-        assembled_parts.push(git_part.as_str());
-    }
     if !project_part.is_empty() {
         assembled_parts.push(project_part.as_str());
     }
     if !tree_part.is_empty() {
         assembled_parts.push(tree_part.as_str());
+    }
+    if !git_part.is_empty() {
+        assembled_parts.push(git_part.as_str());
     }
 
     let mut assembled = assembled_parts.join("\n");
@@ -225,8 +408,12 @@ pub async fn build_workspace_snapshot(
     Some(assembled)
 }
 
-/// Processes SessionStart hook stdin JSON and always returns valid fail-open JSON (`{}` on failure).
-pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
+async fn run_session_start_with_env(
+    raw_stdin: &str,
+    stable_env: Option<&str>,
+    subagent_env: bool,
+    protocol_env: Option<&str>,
+) -> String {
     let trimmed = raw_stdin.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return "{}".to_string();
@@ -240,10 +427,14 @@ pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
         return "{}".to_string();
     };
 
-    let Some(mut snapshot) = build_workspace_snapshot(
+    let options = resolve_snapshot_options(&payload, stable_env, subagent_env);
+    let protocol = detect_hook_protocol(&payload, protocol_env);
+
+    let Some(mut snapshot) = build_workspace_snapshot_with_options(
         &workspace_dir,
         MAX_SNAPSHOT_BYTES,
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
+        options,
     )
     .await
     else {
@@ -254,15 +445,24 @@ pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
         snapshot = truncate_with_byte_notice(&snapshot, MAX_SNAPSHOT_BYTES);
     }
 
-    let response = SessionStartResponse {
-        inject_steps: vec![InjectStep {
-            system_message: SystemMessagePayload {
-                system_message: snapshot,
-            },
-        }],
-    };
+    format_hook_response(protocol, snapshot)
+}
 
-    serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
+/// Processes SessionStart hook stdin JSON and always returns valid fail-open JSON (`{}` on failure).
+/// Supports both Antigravity (`injectSteps`) and Claude Code (`hookSpecificOutput`) protocols.
+pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
+    let stable_env = std::env::var("AGYRS_STABLE_PREFIX_ONLY").ok();
+    let subagent_env = ["AGY_SUBAGENT", "CLAUDE_SUBAGENT", "CODEX_SUBAGENT"]
+        .iter()
+        .any(|k| parse_env_bool(std::env::var(k).ok().as_deref()) == Some(true));
+    let protocol_env = std::env::var("AGYRS_HOOK_PROTOCOL").ok();
+    run_session_start_with_env(
+        raw_stdin,
+        stable_env.as_deref(),
+        subagent_env,
+        protocol_env.as_deref(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -621,6 +821,145 @@ mod tests {
                 "Warning: rule file exceeds 24,000 B Antigravity truncation cap: .gemini/rules/big.md (30,000 B), AGENTS.md (24,001 B)"
             ),
             "expected descending oversized rule-file warning: {over}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_orders_static_prefix_before_git_and_skips_git_for_subagents() {
+        let git_ok = Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+
+        let ws = TempDirGuard::new("prefix-order");
+        let root = ws.path();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
+            .expect("write Cargo.toml");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(root.join("src/lib.rs"), "pub fn hi() {}\n").expect("write lib.rs");
+
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "T"],
+            &["add", "."],
+            &["commit", "-q", "-m", "init"],
+        ] {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?} failed");
+        }
+
+        let full = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 2_000)
+            .await
+            .expect("full snapshot");
+        let proj_pos = full.find("Project:").expect("Project section");
+        let layout_pos = full.find("Layout (2 levels):").expect("Layout section");
+        let git_pos = full.find("Git: branch").expect("Git section");
+        assert!(
+            proj_pos < layout_pos && layout_pos < git_pos,
+            "static sections must precede volatile Git section:\n{full}"
+        );
+
+        let stable = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            2_000,
+            SnapshotOptions {
+                stable_prefix_only: true,
+            },
+        )
+        .await
+        .expect("stable snapshot");
+        assert!(
+            !stable.contains("Git: branch"),
+            "stable prefix must omit volatile Git:\n{stable}"
+        );
+        assert!(
+            full.starts_with(&stable),
+            "full snapshot must share byte-identical static prefix with stable snapshot"
+        );
+
+        let subagent_payload = json!({
+            "workspacePaths": [root],
+            "parent_session_id": "parent-123"
+        })
+        .to_string();
+        let sub_raw = run_session_start_with_env(&subagent_payload, None, false, None).await;
+        let sub_msg = extract_system_message(&sub_raw).expect("subagent snapshot");
+        assert!(
+            !sub_msg.contains("Git: branch"),
+            "subagent payload must skip volatile Git:\n{sub_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_supports_claude_code_protocol_antigravityignore_and_multi_subrepo_balance() {
+        let ws = TempDirGuard::new("multi-claude");
+        let root = ws.path();
+        std::fs::write(
+            root.join(".antigravityignore"),
+            "secret_dir/\n*.secret\nservices/Cargo.toml\n",
+        )
+        .expect("write .antigravityignore");
+        std::fs::create_dir_all(root.join("secret_dir")).expect("mkdir secret_dir");
+        std::fs::write(root.join("secret_dir/hidden.txt"), "x").expect("write hidden");
+        std::fs::write(root.join("token.secret"), "x").expect("write token.secret");
+
+        for sub in ["apps", "services", "web"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir sub");
+            std::fs::write(
+                root.join(sub).join("package.json"),
+                format!(r#"{{"name":"{sub}-pkg"}}"#),
+            )
+            .expect("write pkg");
+        }
+        // Extra manifests in `apps/` must not crowd out `services/` and `web/`
+        std::fs::write(root.join("apps/Cargo.toml"), "[package]\nname=\"a-rs\"\n").expect("cargo");
+        std::fs::write(root.join("apps/go.mod"), "module example.com/a\n").expect("go.mod");
+        // Ignored subdir manifest must not leak into `Project:` either.
+        std::fs::write(
+            root.join("services/Cargo.toml"),
+            "[package]\nname=\"hidden-svc\"\n",
+        )
+        .expect("write ignored subdir cargo");
+
+        let claude_in = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess-42",
+            "cwd": root
+        })
+        .to_string();
+        let claude_out = run_session_start_with_env(&claude_in, None, false, None).await;
+        let parsed: Value = serde_json::from_str(&claude_out).expect("valid json");
+        assert!(parsed.get("injectSteps").is_none());
+        let hso = parsed
+            .get("hookSpecificOutput")
+            .expect("hookSpecificOutput");
+        assert_eq!(
+            hso.get("hookEventName").and_then(Value::as_str),
+            Some("SessionStart")
+        );
+        let ctx = hso
+            .get("additionalContext")
+            .and_then(Value::as_str)
+            .expect("additionalContext");
+        assert!(ctx.contains("apps/"), "missing apps: {ctx}");
+        assert!(ctx.contains("services/"), "missing services: {ctx}");
+        assert!(ctx.contains("web/"), "missing web: {ctx}");
+        assert!(!ctx.contains("secret_dir"), "leaked secret_dir: {ctx}");
+        assert!(!ctx.contains("token.secret"), "leaked token.secret: {ctx}");
+        assert!(
+            !ctx.contains("hidden-svc"),
+            "leaked ignored subdir manifest: {ctx}"
         );
     }
 }

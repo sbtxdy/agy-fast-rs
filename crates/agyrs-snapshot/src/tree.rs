@@ -2,6 +2,7 @@
 
 use crate::sanitize::sanitize_snapshot_text;
 use agyrs_core::budget::slice_safe_chars;
+use agyrs_core::ignore_rules::{ANTIGRAVITY_IGNORE_FILENAME, AntigravityIgnore};
 use agyrs_core::paths::DEFAULT_IGNORE_DIRS;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -40,6 +41,7 @@ pub(crate) struct TopEntry {
 pub(crate) struct WorkspaceDirScan {
     pub(crate) read_ok: bool,
     pub(crate) timed_out_root: bool,
+    pub(crate) agy_ignore: Option<AntigravityIgnore>,
     pub(crate) top_files: Vec<String>,
     pub(crate) top_dirs: Vec<String>,
     pub(crate) top_rule_file_sizes: HashMap<String, u64>,
@@ -109,6 +111,8 @@ fn cmp_names_lex(a: &str, b: &str) -> Ordering {
 fn build_child_tree_entry(
     dir_name: &str,
     raw_entries: Option<&[TopEntry]>,
+    agy_ignore: Option<&AntigravityIgnore>,
+    max_sub_entries: usize,
     timed_out: bool,
 ) -> ScannedTreeEntry {
     let display_dir_name = format!("{}/", sanitize_snapshot_text(dir_name, None));
@@ -137,7 +141,16 @@ fn build_child_tree_entry(
     let mut valid: Vec<&TopEntry> = entries
         .iter()
         .filter(|e| {
-            !(is_skipped_metadata_file(&e.name) || (e.is_dir && is_ignored_subdir(&e.name)))
+            if is_skipped_metadata_file(&e.name) || (e.is_dir && is_ignored_subdir(&e.name)) {
+                return false;
+            }
+            if let Some(ig) = agy_ignore {
+                let rel = format!("{dir_name}/{}", e.name);
+                if ig.is_ignored(Path::new(&rel), e.is_dir) {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
 
@@ -169,7 +182,7 @@ fn build_child_tree_entry(
 
     let children: Vec<String> = valid
         .iter()
-        .take(MAX_SUB_ENTRIES)
+        .take(max_sub_entries)
         .filter_map(|child| {
             let base = short_entry_name(&child.name);
             if base.is_empty() {
@@ -188,7 +201,7 @@ fn build_child_tree_entry(
         is_dir: true,
         collapsed_count: None,
         children,
-        more: valid.len().saturating_sub(MAX_SUB_ENTRIES),
+        more: valid.len().saturating_sub(max_sub_entries),
         timed_out: false,
     }
 }
@@ -198,6 +211,7 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         return WorkspaceDirScan {
             read_ok: false,
             timed_out_root: true,
+            agy_ignore: None,
             top_files: Vec::new(),
             top_dirs: Vec::new(),
             top_rule_file_sizes: HashMap::new(),
@@ -211,6 +225,7 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         return WorkspaceDirScan {
             read_ok: false,
             timed_out_root: false,
+            agy_ignore: None,
             top_files: Vec::new(),
             top_dirs: Vec::new(),
             top_rule_file_sizes: HashMap::new(),
@@ -223,6 +238,7 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
     let mut top_files = Vec::new();
     let mut top_dirs = Vec::new();
     let mut top_rule_file_sizes = HashMap::new();
+    let mut has_agy_ignore_file = false;
     for entry in read_dir.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -234,6 +250,9 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_file {
+            if name == ANTIGRAVITY_IGNORE_FILENAME {
+                has_agy_ignore_file = true;
+            }
             if matches!(
                 name.to_ascii_lowercase().as_str(),
                 "agents.md" | "gemini.md" | "claude.md"
@@ -247,9 +266,22 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         }
     }
 
+    let agy_ignore = if has_agy_ignore_file {
+        let loaded = AntigravityIgnore::from_root(workspace_dir);
+        loaded.has_rules().then_some(loaded)
+    } else {
+        None
+    };
+
+    if let Some(ref ig) = agy_ignore {
+        top_files.retain(|name| !ig.is_ignored(Path::new(name), false));
+        top_dirs.retain(|name| !ig.is_ignored(Path::new(name), true));
+    }
+
     WorkspaceDirScan {
         read_ok: true,
         timed_out_root: false,
+        agy_ignore,
         top_files,
         top_dirs,
         top_rule_file_sizes,
@@ -455,6 +487,18 @@ pub(crate) fn format_two_level_tree_from_scan(
 
     let total_top = filtered_top.len();
     let shown_top = &filtered_top[..total_top.min(MAX_TOP_ENTRIES)];
+    let expanded_dir_count = shown_top
+        .iter()
+        .filter(|e| e.is_dir && !is_collapse_dir(&e.name))
+        .count();
+    let max_sub_entries = if expanded_dir_count > 16 {
+        4
+    } else if expanded_dir_count > 8 {
+        6
+    } else {
+        MAX_SUB_ENTRIES
+    };
+    let agy_ignore = scan.agy_ignore.as_ref();
 
     let mut lines = Vec::new();
     let mut timed_out_dirs = 0usize;
@@ -462,14 +506,26 @@ pub(crate) fn format_two_level_tree_from_scan(
     for entry in shown_top {
         let item = if entry.is_dir {
             if let Some(cached) = scan.subdir_entries.get(&entry.name) {
-                build_child_tree_entry(&entry.name, Some(cached.as_slice()), false)
+                build_child_tree_entry(
+                    &entry.name,
+                    Some(cached.as_slice()),
+                    agy_ignore,
+                    max_sub_entries,
+                    false,
+                )
             } else if scan.unreadable_subdirs.contains(&entry.name) {
-                build_child_tree_entry(&entry.name, None, false)
+                build_child_tree_entry(&entry.name, None, agy_ignore, max_sub_entries, false)
             } else if Instant::now() >= deadline {
-                build_child_tree_entry(&entry.name, None, true)
+                build_child_tree_entry(&entry.name, None, agy_ignore, max_sub_entries, true)
             } else {
                 let fresh = read_subdir_once(workspace_dir, &entry.name).map(|(e, _)| e);
-                build_child_tree_entry(&entry.name, fresh.as_deref(), false)
+                build_child_tree_entry(
+                    &entry.name,
+                    fresh.as_deref(),
+                    agy_ignore,
+                    max_sub_entries,
+                    false,
+                )
             }
         } else {
             ScannedTreeEntry {

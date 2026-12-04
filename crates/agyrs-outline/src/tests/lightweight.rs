@@ -226,3 +226,202 @@ class Outer {
         "function-local Swift fn leaked: {row:?}"
     );
 }
+
+#[test]
+fn extracts_dart_and_astro_lightweight_symbols() {
+    let dart_src = "\
+typedef JsonMap = Map<String, dynamic>;
+
+mixin Loggable {
+  void log(String msg) => print(msg);
+}
+
+abstract class AuthService with Loggable {
+  void Function(int)? onTap;
+  factory AuthService.create() => _AuthServiceImpl();
+  String get token => _token;
+  Future<int> get count async { // => comment should not confuse brace scan
+    return 1;
+  }
+  Map<String, dynamic> toJson() => {'ok': true};
+  (int, int) pos() => (1, 2);
+  Future<bool> verify(String input) async {
+    bool localCheck() => input.isNotEmpty;
+    return localCheck();
+  }
+  void _internalReset() {}
+}
+
+final docBlock = '''
+class FakeInsideTripleSingleQuote {}
+''';
+
+extension<T> on List<T> {
+  T? get firstOrNull => isEmpty ? null : first;
+}
+
+enum AuthState { idle, signedIn }
+
+extension StringExt on String {
+  bool get isBlank => trim().isEmpty;
+}
+
+void main() {
+  print('boot');
+}
+";
+    let dart = extract("lib/auth.dart", dart_src);
+    assert!(
+        dart.iter()
+            .any(|s| s.kind == "type" && s.name == "JsonMap" && s.exported),
+        "missing typedef JsonMap: {dart:?}"
+    );
+    assert!(
+        dart.iter()
+            .any(|s| s.kind == "mixin" && s.name == "Loggable"),
+        "missing mixin Loggable: {dart:?}"
+    );
+    let auth = dart
+        .iter()
+        .find(|s| s.kind == "class" && s.name == "AuthService")
+        .expect("AuthService class");
+    assert!(
+        auth.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "AuthService.create" && m.exported),
+        "missing factory constructor: {auth:?}"
+    );
+    assert!(
+        auth.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "token" && m.exported),
+        "missing getter token: {auth:?}"
+    );
+    assert!(
+        auth.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "count" && m.exported),
+        "missing async getter count: {auth:?}"
+    );
+    assert!(
+        auth.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "toJson" && m.exported),
+        "missing Map<String, dynamic> toJson: {auth:?}"
+    );
+    assert!(
+        auth.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "pos" && m.exported),
+        "missing record return pos: {auth:?}"
+    );
+    assert!(
+        !auth.children.iter().any(|m| m.name == "Function"),
+        "Function-typed field misclassified as method: {auth:?}"
+    );
+    assert!(
+        !dart.iter().any(|s| s.name == "FakeInsideTripleSingleQuote"),
+        "triple-single-quote string leaked fake class: {dart:?}"
+    );
+    assert!(
+        dart.iter()
+            .any(|s| s.kind == "extension" && s.name == "on List<T>"),
+        "missing generic anon extension: {dart:?}"
+    );
+    assert!(
+        auth.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "verify" && m.exported),
+        "missing verify method: {auth:?}"
+    );
+    assert!(
+        auth.children
+            .iter()
+            .any(|m| m.kind == "method" && m.name == "_internalReset" && !m.exported),
+        "expected private _internalReset with exported=false: {auth:?}"
+    );
+    assert!(
+        !auth.children.iter().any(|m| m.name == "localCheck"),
+        "local Dart fn leaked: {auth:?}"
+    );
+    assert!(
+        dart.iter()
+            .any(|s| s.kind == "enum" && s.name == "AuthState"),
+        "missing AuthState enum: {dart:?}"
+    );
+    assert!(
+        dart.iter()
+            .any(|s| s.kind == "extension" && s.name == "StringExt"),
+        "missing StringExt extension: {dart:?}"
+    );
+    assert!(
+        dart.iter()
+            .any(|s| s.kind == "function" && s.name == "main" && s.exported),
+        "missing main fn: {dart:?}"
+    );
+
+    let astro_src = "\
+---
+export interface Props {
+  title: string;
+}
+function formatTitle(t: string) {
+  return t.trim();
+}
+---
+<section class=\"hero\">
+  <h1>{formatTitle(Astro.props.title)}</h1>
+</section>
+<script>
+export function hydrateHero() {
+  return true;
+}
+</script>
+<style>
+.hero { color: navy; }
+</style>
+";
+    let astro = extract("src/pages/index.astro", astro_src);
+    assert_eq!(astro[0].kind, "frontmatter");
+    assert_eq!(astro[0].start_line, 1);
+    assert_eq!(astro[0].end_line, 8);
+    assert!(
+        astro[0]
+            .children
+            .iter()
+            .any(|s| s.name == "Props" && s.start_line == 2),
+        "missing Props in astro frontmatter: {:?}",
+        astro[0].children
+    );
+    assert!(
+        astro[0]
+            .children
+            .iter()
+            .any(|s| s.name == "formatTitle" && s.start_line == 5),
+        "missing formatTitle in astro frontmatter: {:?}",
+        astro[0].children
+    );
+    let script = astro
+        .iter()
+        .find(|s| s.kind == "script")
+        .expect("astro <script>");
+    assert_eq!(script.start_line, 12);
+    assert!(
+        script
+            .children
+            .iter()
+            .any(|s| s.name == "hydrateHero" && s.start_line == 13),
+        "missing hydrateHero in astro script: {:?}",
+        script.children
+    );
+    let style = astro
+        .iter()
+        .find(|s| s.kind == "style")
+        .expect("astro <style>");
+    assert_eq!(style.start_line, 17);
+    assert!(
+        style.children.iter().any(|s| s.start_line == 18),
+        "missing css rule in astro style: {:?}",
+        style.children
+    );
+}
