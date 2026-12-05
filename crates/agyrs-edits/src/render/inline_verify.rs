@@ -4,9 +4,9 @@ use crate::commit::RollbackFailure;
 use crate::commit::file_lock::{
     DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout, collect_plan_lock_paths,
 };
+use crate::commit::fs_ops::resolve_and_validate_verify_cwd;
 use crate::commit::transaction::{CommitReceipt, commit_mutex, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
-use crate::parse::validation::resolve_and_validate_verify_cwd;
 use crate::plan::sig_impact::{ExportedSigDelta, format_sig_impact_hint};
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;

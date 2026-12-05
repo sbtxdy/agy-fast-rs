@@ -3,7 +3,10 @@
 use crate::lock_diagnostics::LockConflicts;
 use crate::types::MAX_EDIT_FILE_BYTES;
 use agyrs_core::encoding::is_likely_binary_text_buffer;
-use agyrs_core::paths::{normalize_lexical, rel_posix_under, resolve_path, strip_windows_verbatim};
+use agyrs_core::paths::{
+    is_windows_unc_path, normalize_lexical, rel_posix_under, resolve_checked_path, resolve_path,
+    strip_windows_verbatim, to_posix_path, validate_existing_dir,
+};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -653,6 +656,58 @@ pub(crate) fn remove_dir_alias(link: &Path) {
     {
         let _ = fs::remove_dir(link);
     }
+}
+
+pub(crate) fn resolve_and_validate_verify_cwd(
+    raw_cwd: &str,
+    norm_base: &Path,
+    writable_roots: Option<&[(PathBuf, PathBuf)]>,
+    read_only_dirs: &[(PathBuf, PathBuf)],
+) -> Result<PathBuf, String> {
+    let resolved = resolve_checked_path(raw_cwd, norm_base)
+        .map_err(|err| err.replacen("Error: path ", "Error: 'verify.cwd' ", 1))?;
+    if let Some(roots) = writable_roots
+        && is_windows_unc_path(&resolved.to_string_lossy())
+        && !roots.iter().any(|(norm, canon)| {
+            is_path_within_dir(&resolved, norm) || is_path_within_dir(&resolved, canon)
+        })
+    {
+        let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+        return Err(format!(
+            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+        ));
+    }
+    let canon_verify = canonicalize_target_path(&resolved);
+    if let Some(roots) = writable_roots {
+        let mut allowed = false;
+        let mut via_symlink = "";
+        for (norm, canon) in roots {
+            let canon_ok = is_path_within_dir(&canon_verify, canon);
+            if is_within_boundary_root(&resolved, norm, canon, canon_ok) {
+                if canon_ok {
+                    allowed = true;
+                    break;
+                }
+                via_symlink = " (resolved target escapes writable boundary via symlink)";
+            }
+        }
+        if !allowed {
+            let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+            return Err(format!(
+                "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+            ));
+        }
+    }
+    if let Some(ro_dir) =
+        find_matching_read_only_dir(&resolved, &canon_verify, None, read_only_dirs)
+    {
+        let ro_display = to_posix_path(&ro_dir.to_string_lossy());
+        return Err(format!(
+            "Error: 'verify.cwd' cannot run inside read-only directory ({ro_display})."
+        ));
+    }
+    validate_existing_dir(&canon_verify, "verify.cwd")?;
+    Ok(canon_verify)
 }
 
 #[cfg(test)]

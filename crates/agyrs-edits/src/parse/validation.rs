@@ -4,8 +4,7 @@ pub(crate) use crate::commit::fs_ops::is_outside_cwd_write_allowed;
 #[cfg(test)]
 pub(crate) use crate::commit::fs_ops::parse_outside_cwd_env_value;
 use crate::commit::fs_ops::{
-    anchor_workspace_boundary, canonicalize_target_path, collect_read_only_dir_boundaries,
-    find_matching_read_only_dir, is_path_within_dir, is_within_boundary_root,
+    anchor_workspace_boundary, collect_read_only_dir_boundaries, resolve_and_validate_verify_cwd,
 };
 use crate::parse::batch_merge::merge_and_validate_entries;
 use crate::parse::diagnostics::{
@@ -23,12 +22,9 @@ use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
     compute_max_verify_chars_upper,
 };
-use agyrs_core::paths::{
-    is_windows_unc_path, resolve_checked_path, to_posix_path, validate_existing_dir,
-};
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const VALIDATION_FAILED_HEADING: &str = "Validation failed (0 files modified) [effects: none]:";
 
@@ -376,58 +372,6 @@ pub fn parse_apply_edits_from_json(
         verify_timeout_sec: opts.verify_timeout_sec,
         max_verify_chars: opts.max_verify_chars,
     })
-}
-
-pub(crate) fn resolve_and_validate_verify_cwd(
-    raw_cwd: &str,
-    norm_base: &Path,
-    writable_roots: Option<&[(PathBuf, PathBuf)]>,
-    read_only_dirs: &[(PathBuf, PathBuf)],
-) -> Result<PathBuf, String> {
-    let resolved = resolve_checked_path(raw_cwd, norm_base)
-        .map_err(|err| err.replacen("Error: path ", "Error: 'verify.cwd' ", 1))?;
-    if let Some(roots) = writable_roots
-        && is_windows_unc_path(&resolved.to_string_lossy())
-        && !roots.iter().any(|(norm, canon)| {
-            is_path_within_dir(&resolved, norm) || is_path_within_dir(&resolved, canon)
-        })
-    {
-        let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-        return Err(format!(
-            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-        ));
-    }
-    let canon_verify = canonicalize_target_path(&resolved);
-    if let Some(roots) = writable_roots {
-        let mut allowed = false;
-        let mut via_symlink = "";
-        for (norm, canon) in roots {
-            let canon_ok = is_path_within_dir(&canon_verify, canon);
-            if is_within_boundary_root(&resolved, norm, canon, canon_ok) {
-                if canon_ok {
-                    allowed = true;
-                    break;
-                }
-                via_symlink = " (resolved target escapes writable boundary via symlink)";
-            }
-        }
-        if !allowed {
-            let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-            return Err(format!(
-                "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-            ));
-        }
-    }
-    if let Some(ro_dir) =
-        find_matching_read_only_dir(&resolved, &canon_verify, None, read_only_dirs)
-    {
-        let ro_display = to_posix_path(&ro_dir.to_string_lossy());
-        return Err(format!(
-            "Error: 'verify.cwd' cannot run inside read-only directory ({ro_display})."
-        ));
-    }
-    validate_existing_dir(&canon_verify, "verify.cwd")?;
-    Ok(canon_verify)
 }
 
 pub(crate) fn prepare_request_batch(
