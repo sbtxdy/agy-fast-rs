@@ -1,4 +1,4 @@
-//! Compact-screen fitting (1024..=16384 B, plugin default 16384 B) for `exec_batch`: deferred log
+//! Compact-screen fitting (1024..=9800 B, plugin default 9216 B) for `exec_batch`: deferred log
 //! retention, single-item head/tail refit, passing-item compaction, and failure-priority tail shrinking.
 
 use crate::exec::ProcessHandle;
@@ -23,8 +23,8 @@ const INLINE_STREAM_KEYS: [&str; 5] = [
     "verify_summary",
 ];
 
-/// Fit a completed `exec_batch` outcome within `budget` (compact screen 1024..=16384 B,
-/// plugin default 16384 B) while retaining `log_id` handles, preserving
+/// Fit a completed `exec_batch` outcome within `budget` (compact screen 1024..=9800 B,
+/// plugin default 9216 B) while retaining `log_id` handles, preserving
 /// `failure_summary`/`success_log_summary`, and keeping failing `stderr` tails readable.
 pub(super) fn fit_batch_to_compact_screen(
     outcome: &mut BatchOutcome,
@@ -386,6 +386,7 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
         for item in &mut outcome.results {
             clear_inline_streams(item);
         }
+        shrink_skeleton_to_budget(outcome, budget);
         return;
     }
 
@@ -443,6 +444,125 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
             }
             obj.insert("truncated".to_string(), json!(true));
             drop_stale_log_read_hint(obj);
+        }
+    }
+    shrink_skeleton_to_budget(outcome, budget);
+}
+
+/// Phase 3d: When the streamless skeleton alone exceeds `budget` (e.g., 16 failing commands with
+/// long CJK names/hints under a 9.2 KiB compact screen), trim redundant per-item metadata while
+/// preserving `index`, `exit_code`, `log_id`, and `failure_summary`, then proportionally tighten
+/// `failure_summary[].diagnostic` as a final floor.
+fn shrink_skeleton_to_budget(outcome: &mut BatchOutcome, budget: usize) {
+    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
+        return;
+    }
+    for item in &mut outcome.results {
+        if let Some(obj) = item.as_object_mut()
+            && obj.get("log_id").and_then(Value::as_str).is_some()
+        {
+            obj.remove("read_hint");
+        }
+    }
+    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
+        return;
+    }
+    for item in &mut outcome.results {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("hint");
+        }
+    }
+    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
+        return;
+    }
+    let summarized: std::collections::HashSet<usize> = outcome
+        .failure_summary
+        .iter()
+        .filter_map(|row| row.index.and_then(|v| usize::try_from(v).ok()))
+        .chain(outcome.handoff_summary.iter().map(|row| row.index))
+        .chain(outcome.not_started_summary.iter().map(|row| row.index))
+        .collect();
+    for item in &mut outcome.results {
+        if let Some(obj) = item.as_object_mut() {
+            let idx = obj
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            if idx.is_some_and(|i| summarized.contains(&i)) {
+                obj.remove("name");
+            } else if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                let (clipped, did_clip) = clip_json_utf8_bytes(name, 48);
+                if did_clip {
+                    obj.insert("name".to_string(), json!(clipped));
+                }
+            }
+        }
+    }
+    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
+        return;
+    }
+    for _ in 0..4 {
+        let cur = compact_wire_len(&serialize_outcome(outcome), false);
+        if cur <= budget {
+            return;
+        }
+        let overshoot = cur - budget;
+        let active_rows = outcome
+            .failure_summary
+            .iter()
+            .filter(|r| r.diagnostic.is_some())
+            .count();
+        if active_rows == 0 {
+            break;
+        }
+        let total_diag: usize = outcome
+            .failure_summary
+            .iter()
+            .filter_map(|r| r.diagnostic.as_deref())
+            .map(json_content_len)
+            .sum();
+        let target_total = total_diag.saturating_sub(overshoot + active_rows * 8);
+        let per_row_cap = target_total / active_rows;
+        for row in &mut outcome.failure_summary {
+            if let Some(diag) = row.diagnostic.take()
+                && per_row_cap >= 16
+            {
+                let (clipped, _) = clip_json_utf8_bytes(&diag, per_row_cap);
+                row.diagnostic = Some(clipped);
+            }
+        }
+    }
+    // Step 5: Extreme low-budget floor (e.g., 16 long CJK names under 4 KiB): tighten
+    // `failure_summary[].name` while keeping `index`, `exit_code`, and `log_id` intact.
+    for _ in 0..4 {
+        let cur = compact_wire_len(&serialize_outcome(outcome), false);
+        if cur <= budget {
+            return;
+        }
+        let overshoot = cur - budget;
+        let active_names = outcome
+            .failure_summary
+            .iter()
+            .filter(|r| r.name.is_some())
+            .count();
+        if active_names == 0 {
+            break;
+        }
+        let total_name: usize = outcome
+            .failure_summary
+            .iter()
+            .filter_map(|r| r.name.as_deref())
+            .map(json_content_len)
+            .sum();
+        let target_total = total_name.saturating_sub(overshoot + active_names * 8);
+        let per_row_cap = target_total / active_names;
+        for row in &mut outcome.failure_summary {
+            if let Some(name) = row.name.take()
+                && per_row_cap >= 12
+            {
+                let (clipped, _) = clip_json_utf8_bytes(&name, per_row_cap);
+                row.name = Some(clipped);
+            }
         }
     }
 }
@@ -714,6 +834,68 @@ mod tests {
                 item.get("read_hint").is_none(),
                 "Phase 3c non-primary stream drop must drop stale read_hint: {item}"
             );
+        }
+    }
+
+    #[test]
+    fn shrink_phase3d_fits_16_maximal_cjk_failures_with_full_results_under_budgets() {
+        use crate::session::batch::summarize_failure_row;
+        use crate::shared::limits::{DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES, MAX_BATCH_COMMANDS};
+
+        let long_name = "测试命令名称".repeat(20);
+        let long_diag = format!(
+            "\x1b[31merror line 1\n\x07{}\x1b[0m",
+            "错误详情\"\\".repeat(30)
+        );
+        let stale_hint = r#"log_read {"log_id":"log-0123456789abcdef01234567","stream":"stderr","offset_bytes":0,"options":{"tail_bytes":4096}}"#;
+
+        let make_outcome = || {
+            let results: Vec<Value> = (0..MAX_BATCH_COMMANDS)
+                .map(|idx| {
+                    json!({
+                        "index": idx,
+                        "name": long_name,
+                        "exit_code": 1,
+                        "still_running": false,
+                        "log_id": format!("log-0123456789abcdef012345{idx:02x}"),
+                        "hint": "Command exited non-zero; inspect stderr or call log_read for full details.",
+                        "read_hint": stale_hint,
+                        "stderr": long_diag,
+                    })
+                })
+                .collect();
+            let failure_summary = results.iter().map(summarize_failure_row).collect();
+            BatchOutcome {
+                ok: false,
+                total: MAX_BATCH_COMMANDS,
+                succeeded: 0,
+                failed: MAX_BATCH_COMMANDS,
+                handed_off: 0,
+                not_started: 0,
+                duration_ms: 123,
+                handoff_summary: Vec::new(),
+                not_started_summary: Vec::new(),
+                failure_summary,
+                success_log_summary: Vec::new(),
+                results,
+            }
+        };
+
+        for budget in [DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES, COMPACT_SCREEN_BYTES] {
+            let mut outcome = make_outcome();
+            shrink_remaining_items_to_budget(&mut outcome, budget);
+            let wire = compact_wire_len(&serialize_outcome(&outcome), false);
+            assert!(
+                wire <= budget,
+                "full {MAX_BATCH_COMMANDS}-failure BatchOutcome exceeded {budget}B budget: got {wire}B"
+            );
+            assert_eq!(outcome.failure_summary.len(), MAX_BATCH_COMMANDS);
+            assert_eq!(outcome.results.len(), MAX_BATCH_COMMANDS);
+            for (idx, item) in outcome.results.iter().enumerate() {
+                assert_eq!(item["index"], json!(idx));
+                assert_eq!(item["exit_code"], json!(1));
+                assert!(item.get("log_id").and_then(Value::as_str).is_some());
+            }
         }
     }
 }

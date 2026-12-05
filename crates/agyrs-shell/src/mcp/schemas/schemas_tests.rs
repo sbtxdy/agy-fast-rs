@@ -329,7 +329,17 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
                 "{name}: explicit nested optional nulls must match omitted nested fields"
             );
 
-            // 3. Unknown top-level field must still be strictly rejected.
+            // 3. Host-injected `toolSummary` metadata must be tolerated and match baseline.
+            let mut with_host_meta = base.clone();
+            with_host_meta.insert("toolSummary".to_string(), json!("Run check"));
+            let parsed_with_host_meta = parse_tool_canonical(name, Value::Object(with_host_meta))
+                .unwrap_or_else(|e| panic!("{name} must tolerate toolSummary: {e}"));
+            assert_eq!(
+                parsed_with_host_meta, baseline,
+                "{name}: host toolSummary must not alter parsed arguments"
+            );
+
+            // 4. Unknown top-level field must still be strictly rejected.
             let mut with_unknown = base.clone();
             with_unknown.insert("__unexpected_schema_field__".to_string(), json!(true));
             assert!(

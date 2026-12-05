@@ -1,7 +1,7 @@
 //! Unified JSON presentation pipeline (Tier 0 SSOT): compact field trimming, healthy `doctor`
 //! projection, `previewOverlap` deduplication, unselected-stream cursor pruning, canonical
 //! outcome/batch/diagnostic key ordering, and exact serialized compact screen-budget sizing
-//! (1024..=16384 B, plugin default 16384 B).
+//! (1024..=9800 B, plugin default 9216 B).
 
 use crate::shared::limits::DEFAULT_TIMEOUT_MS;
 use serde_json::{Map, Value};

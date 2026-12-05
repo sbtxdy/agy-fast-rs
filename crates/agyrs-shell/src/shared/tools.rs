@@ -20,7 +20,7 @@ pub const READ_ONLY_TOOLS: [&str; 3] = ["log_read", "job_wait", "job_list"];
 pub const INSTRUCTIONS: &str = concat!(
     "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.\n",
     "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.\n",
-    "Chain dependent commands in exec, use exec_batch for 2-8 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
+    "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
     "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics."
 );
 
@@ -88,7 +88,7 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
         workflow_clauses.push("Chain dependent commands in exec".to_string());
     }
     if filter.is_enabled("exec_batch") {
-        workflow_clauses.push("exec_batch for 2-8 independent commands".to_string());
+        workflow_clauses.push("exec_batch for 2-16 independent commands".to_string());
     }
     let bg_tools: Vec<&str> = ["job_start", "job_wait", "job_list", "job_kill"]
         .into_iter()

@@ -145,43 +145,22 @@ fn parse_log_query(query: Option<&str>) -> Result<LogResourceQuery, RpcError> {
     Ok(parsed)
 }
 
-/// Build the MCP `resources/list` payload: static embedded `SKILL.md` plus live/retained session logs.
-pub(crate) fn list_resources(execution: &ExecutionService) -> Value {
-    let handles = execution.list_resource_log_handles();
-    let mut resources = Vec::with_capacity(1 + handles.len());
-
-    resources.push(json!({
-        "uri": SKILL_RESOURCE_URI,
-        "name": "agyrs-shell SKILL.md",
-        "description": "Usage rules and examples for agyrs-shell tools (exec, exec_batch, jobs, logs, diagnostics).",
-        "mimeType": "text/markdown",
-        "size": EMBEDDED_SKILL_MD.len(),
-        "_meta": {
-            "sha256": SKILL_SHA256.as_str(),
-        },
-    }));
-
-    for handle in handles {
-        let total_bytes = handle.stdout_bytes.saturating_add(handle.stderr_bytes);
-        let merged_tag = if handle.merged { " (merged)" } else { "" };
-        let desc = format!(
-            "{} [{}] stdout={}B stderr={}B{merged_tag} - {}",
-            handle.kind,
-            handle.status,
-            handle.stdout_bytes,
-            handle.stderr_bytes,
-            handle.command_preview
-        );
-        resources.push(json!({
-            "uri": format!("{LOG_URI_PREFIX}{}", handle.id),
-            "name": format!("{} {}", handle.kind, handle.id),
-            "description": desc,
-            "mimeType": "text/plain",
-            "size": total_bytes,
-        }));
-    }
-
-    json!({ "resources": resources })
+/// Build the MCP `resources/list` payload: static embedded `SKILL.md` only.
+/// Session logs remain readable by explicit handle via `resources/templates/list` + `resources/read`
+/// (`agyrs-shell://logs/{id}`) so a shared MCP process never leaks cross-workspace log history.
+pub(crate) fn list_resources() -> Value {
+    json!({
+        "resources": [{
+            "uri": SKILL_RESOURCE_URI,
+            "name": "agyrs-shell SKILL.md",
+            "description": "Usage rules and examples for agyrs-shell tools (exec, exec_batch, jobs, logs, diagnostics).",
+            "mimeType": "text/markdown",
+            "size": EMBEDDED_SKILL_MD.len(),
+            "_meta": {
+                "sha256": SKILL_SHA256.as_str(),
+            },
+        }]
+    })
 }
 
 /// Build the MCP `resources/templates/list` payload advertising bounded session log streams.

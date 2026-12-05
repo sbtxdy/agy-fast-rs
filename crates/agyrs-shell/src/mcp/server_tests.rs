@@ -1034,8 +1034,9 @@ async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_er
             let list1 = client.request("resources/list", json!({})).await;
             let res1 = list1["result"]["resources"].as_array().unwrap();
             assert!(
-                res1.iter().any(|r| r["uri"] == json!(job_uri)),
-                "expected {job_uri} in resources/list: {res1:?}"
+                res1.iter()
+                    .all(|r| r["uri"] == json!("skill://agyrs-shell/SKILL.md")),
+                "resources/list must not enumerate session log handles across workspaces: {res1:?}"
             );
 
             // Read default (both), stdout slice, and stderr stream.

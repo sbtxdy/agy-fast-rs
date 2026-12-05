@@ -1,6 +1,6 @@
 //! Parallel `exec_batch` orchestration engine: upfront multi-item validation, shared
 //! foreground budget, bounded worker pool, `fail_fast`, bounded compact summaries
-//! (1024..=16384 B, plugin default 16384 B), and screen-fit log retention.
+//! (1024..=9800 B, plugin default 9216 B), and screen-fit log retention.
 
 use crate::exec::{ExecOptions, Heartbeat, Runtime};
 use crate::output::strip_ansi;
@@ -166,7 +166,7 @@ fn sanitize_diagnostic_text(raw: &str) -> String {
     cleaned.trim_end().to_string()
 }
 
-/// Build a bounded `failure_summary` row ensuring 8 rows fit comfortably inside a compact screen.
+/// Build a bounded `failure_summary` row ensuring 16 rows fit comfortably inside a compact screen.
 pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
     let index = result.get("index").and_then(Value::as_u64);
     let name = result

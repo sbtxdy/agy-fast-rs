@@ -309,7 +309,7 @@ mod tests {
         let verify_bytes =
             INLINE_VERIFY_CONCURRENCY * (bytes_per_handle + 2 * MAX_INLINE_VERIFY_STREAM_BYTES);
         let total = DEFAULT_MAX_ENGINE_BYTES + ordinary_handles * bytes_per_handle + verify_bytes;
-        const DEFAULT_MANAGED_BUFFER_CEILING: usize = 372 * 1024 * 1024 + 32 * 1024;
+        const DEFAULT_MANAGED_BUFFER_CEILING: usize = 694 * 1024 * 1024 + 32 * 1024;
         assert!(
             total <= DEFAULT_MANAGED_BUFFER_CEILING,
             "managed index and output buffer capacities total {total} B (limit {DEFAULT_MANAGED_BUFFER_CEILING} B)"

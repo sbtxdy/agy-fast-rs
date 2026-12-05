@@ -336,7 +336,7 @@ impl McpHandler for McpSession {
     }
 
     fn list_resources(&self) -> Value {
-        list_resources(&self.execution)
+        list_resources()
     }
 
     fn list_resource_templates(&self) -> Value {

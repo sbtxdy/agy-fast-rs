@@ -347,7 +347,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-8 commands (default concurrency 4). For sequential gates set concurrency=1 and fail_fast=true. Failures set ok=false and populate failure_summary.",
+            "Run 1-16 commands (default concurrency 8). For sequential gates set concurrency=1 and fail_fast=true. Failures set ok=false and populate failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)

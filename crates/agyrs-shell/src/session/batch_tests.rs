@@ -79,7 +79,9 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
 }
 
 #[test]
-fn eight_maximal_failure_summaries_fit_inside_4kib_screen() {
+fn maximal_failure_summaries_fit_inside_compact_screen_budgets() {
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+
     let long_name = "测试命令名称".repeat(20);
     let long_diag = format!(
         "\x1b[31merror line 1\n\x07{}\x1b[0m",
@@ -108,7 +110,7 @@ fn eight_maximal_failure_summaries_fit_inside_4kib_screen() {
         assert!(!diag.contains('\x07'));
     }
 
-    let envelope = json!({
+    let envelope_8 = json!({
         "ok": false,
         "total": 8,
         "succeeded": 0,
@@ -116,12 +118,28 @@ fn eight_maximal_failure_summaries_fit_inside_4kib_screen() {
         "handed_off": 0,
         "not_started": 0,
         "duration_ms": 123,
+        "failure_summary": &summaries[..8],
+    });
+    let wire_bytes_8 = serde_json::to_string(&envelope_8).unwrap().len();
+    assert!(
+        wire_bytes_8 < COMPACT_SCREEN_BYTES,
+        "8 failure summaries should fit inside 4 KiB screen (got {wire_bytes_8} bytes)"
+    );
+
+    let envelope_max = json!({
+        "ok": false,
+        "total": MAX_BATCH_COMMANDS,
+        "succeeded": 0,
+        "failed": MAX_BATCH_COMMANDS,
+        "handed_off": 0,
+        "not_started": 0,
+        "duration_ms": 123,
         "failure_summary": summaries,
     });
-    let wire_bytes = serde_json::to_string(&envelope).unwrap().len();
+    let wire_bytes_max = serde_json::to_string(&envelope_max).unwrap().len();
     assert!(
-        wire_bytes < COMPACT_SCREEN_BYTES,
-        "8 failure summaries should fit inside 4 KiB screen (got {wire_bytes} bytes)"
+        wire_bytes_max < DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        "{MAX_BATCH_COMMANDS} failure summaries should fit inside {DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES}B plugin compact screen (got {wire_bytes_max} bytes)"
     );
 }
 

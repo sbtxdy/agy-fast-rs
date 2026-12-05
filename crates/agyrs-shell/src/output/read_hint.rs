@@ -518,27 +518,27 @@ mod tests {
     }
 
     #[test]
-    fn estimates_page_bytes_dynamically_for_16kib_compact_screen_budget() {
+    fn estimates_page_bytes_dynamically_for_9kib_compact_screen_budget() {
         use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
 
         let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
         assert_eq!(body_budget_cap(COMPACT_SCREEN_BYTES), 3_072);
-        assert_eq!(body_budget_cap(budget), 15_360);
+        assert_eq!(body_budget_cap(budget), 8_192);
 
         let plain = OutputChannel::new(StreamEncoding::Auto, true);
         plain.push(&vec![b'a'; 16 * 1024]);
         plain.finish();
         assert_eq!(
             screen_page_bytes_for_budget(&[&plain], true, 512, budget),
-            15_360
+            8_192
         );
         assert_eq!(
             screen_page_bytes_for_budget(&[&plain, &plain], true, 512, budget),
-            7_680
+            4_096
         );
         assert_eq!(
             screen_page_bytes_for_budget(&[&plain], false, 512, budget),
-            7_680
+            4_096
         );
 
         let multiline = OutputChannel::new(StreamEncoding::Auto, true);
@@ -547,8 +547,8 @@ mod tests {
         multiline.finish();
         let page = screen_page_bytes_for_budget(&[&multiline], true, 512, budget);
         assert!(
-            (12_000..=15_360).contains(&page),
-            "16 KiB plain log page should scale beyond 4 KiB cap, got {page}"
+            (6_500..=8_192).contains(&page),
+            "9 KiB plain log page should scale beyond 4 KiB cap, got {page}"
         );
         let raw_bytes = multiline.memory_head_range(0, page);
         let raw = std::str::from_utf8(&raw_bytes).unwrap();

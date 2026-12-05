@@ -19,12 +19,14 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::BufReader;
+use tokio::sync::watch;
 
 struct UnifiedSession {
     registry: Registry,
     tools_json_cache: OnceLock<(String, String)>,
     shell: Arc<McpSession>,
     code: Arc<CodeTools>,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
     workspace: Option<PathBuf>,
     plugin_root: Option<PathBuf>,
     worker_mode: bool,
@@ -63,9 +65,11 @@ impl UnifiedSession {
             allow,
         )
         .with_workspace_root_sync(true);
+        let roots_rx = shell.workspace().subscribe_roots();
         Self {
             shell,
             code: Arc::new(code),
+            roots_rx,
             registry,
             workspace,
             plugin_root,
@@ -273,11 +277,21 @@ impl McpHandler for UnifiedSession {
                     let Value::Object(args) = args else {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
                     };
+                    let needs_sibling_roots = matches!(entry.name, "apply_edits" | "checkpoint");
                     let root = self
-                        .workspace_for(&ctx, should_request_roots_for_args(&args))
+                        .workspace_for(
+                            &ctx,
+                            should_request_roots_for_args(&args) || needs_sibling_roots,
+                        )
                         .await;
+                    let client_workspace_roots = if needs_sibling_roots {
+                        self.roots_rx.borrow().clone()
+                    } else {
+                        Vec::new()
+                    };
                     let call = ToolCallOverrides {
                         entered_at: Some(ctx.entered_at),
+                        client_workspace_roots,
                         cancel: Some(ctx.cancel),
                         ..Default::default()
                     };

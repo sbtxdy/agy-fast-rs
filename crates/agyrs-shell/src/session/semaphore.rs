@@ -40,7 +40,7 @@ impl FifoPermit {
     }
 }
 
-/// FIFO bounded-concurrency gate (default capacity [`MAX_CONCURRENCY`] = 4).
+/// FIFO bounded-concurrency gate (default capacity [`MAX_CONCURRENCY`] = 8).
 #[derive(Clone)]
 pub struct FifoSemaphore {
     sem: Arc<Semaphore>,

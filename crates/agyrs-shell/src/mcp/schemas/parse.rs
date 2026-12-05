@@ -14,7 +14,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 
-fn parse_strict<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, String> {
+/// Host-injected top-level metadata keys tolerated by strict MCP argument parsers
+/// (e.g. Antigravity's `toolSummary` UI label).
+const HOST_TOP_LEVEL_EXTRA_KEYS: &[&str] = &["toolSummary"];
+
+fn parse_strict<T: for<'de> Deserialize<'de>>(mut args: Value) -> Result<T, String> {
+    if let Some(obj) = args.as_object_mut() {
+        for key in HOST_TOP_LEVEL_EXTRA_KEYS {
+            obj.remove(*key);
+        }
+    }
     serde_json::from_value::<T>(args).map_err(|err| err.to_string())
 }
 
@@ -264,12 +273,14 @@ pub fn parse_job_list_args(args: Value) -> Result<JobListRequest, String> {
     Ok(req)
 }
 
-const JOB_KILL_TARGET_ERR: &str = "Supply one job_id or up to eight distinct job_ids.";
+fn job_kill_target_err() -> String {
+    format!("Supply one job_id or up to {MAX_BATCH_COMMANDS} distinct job_ids.")
+}
 
 pub fn parse_job_kill_args(args: Value, include_command: bool) -> Result<ParsedJobKill, String> {
     let parsed: JobKillArgs = parse_strict(args)?;
     if parsed.job_id.is_some() == parsed.job_ids.is_some() {
-        return Err(JOB_KILL_TARGET_ERR.to_string());
+        return Err(job_kill_target_err());
     }
     let graceful_ms = parsed.graceful_ms.unwrap_or(0);
     if graceful_ms > MAX_GRACEFUL_MS {
@@ -299,7 +310,7 @@ pub fn parse_job_kill_args(args: Value, include_command: bool) -> Result<ParsedJ
             .iter()
             .any(|id| id.is_empty() || !seen.insert(id.as_str()))
     {
-        return Err(JOB_KILL_TARGET_ERR.to_string());
+        return Err(job_kill_target_err());
     }
     Ok(ParsedJobKill::Batch(StopJobsRequest {
         job_ids,
