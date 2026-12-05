@@ -1,4 +1,4 @@
-//! Cross-platform filesystem helpers, path safety guards, and Windows lock diagnostics.
+//! Cross-platform filesystem helpers and path safety guards.
 
 use crate::lock_diagnostics::LockConflicts;
 use crate::types::MAX_EDIT_FILE_BYTES;
@@ -72,7 +72,7 @@ pub(crate) fn collect_writable_roots(
     Ok(roots)
 }
 
-/// Check the private journal location against every configured workspace.
+/// Checks whether `path` falls inside `workspace` or any process-wide `PROCESS_WRITABLE_DIRS` grant.
 pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
     let canon_path = canonicalize_target_path(path);
     let (norm_ws, canon_ws) = anchor_workspace_boundary(workspace);

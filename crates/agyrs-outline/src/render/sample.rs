@@ -153,7 +153,6 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
         ));
     }
 
-    // Keep the line span of all remaining nested symbols for the omission footer.
     let mut suffix_min_start = vec![0usize; n];
     let mut suffix_max_end = vec![0usize; n];
     for pos in (0..n).rev() {

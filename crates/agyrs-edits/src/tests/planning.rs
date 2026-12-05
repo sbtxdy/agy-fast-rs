@@ -302,3 +302,58 @@ async fn end_target_and_insert_before_after_and_regex_work_accurately() {
             .contains("const fresh_V2 = 42;")
     );
 }
+
+#[tokio::test]
+async fn ignore_indentation_keeps_four_space_step_despite_two_space_continuation() {
+    let dir = TestDir::new("indent-mode-vote");
+    let py = dir.path().join("worker.py");
+    fs::write(
+        &py,
+        "def demo(flag):\n    header = call(\n      arg_one,\n    )\n    if flag:\n        old_a()\n        if nested:\n            old_b()\n    return header\n",
+    )
+    .expect("seed worker.py");
+
+    // 1. Replacing a 4-space nested block must keep 4-space steps rather than shrinking to 2-space.
+    let keep_four = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "worker.py",
+                "hunks": [{
+                    "target": "if flag:\n    old_a()\n    if nested:\n        old_b()",
+                    "replacement": "if flag:\n    new_a()\n    if nested:\n        new_b()",
+                    "ignoreIndentation": true
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!keep_four.is_error, "keep_four err: {}", keep_four.text);
+    assert_eq!(
+        fs::read_to_string(&py).expect("read keep_four"),
+        "def demo(flag):\n    header = call(\n      arg_one,\n    )\n    if flag:\n        new_a()\n        if nested:\n            new_b()\n    return header\n"
+    );
+
+    // 2. Supplying a 2-space replacement scales up cleanly to the file's 4-space step.
+    let scale_up = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "worker.py",
+                "hunks": [{
+                    "target": "if flag:\n  new_a()\n  if nested:\n    new_b()",
+                    "replacement": "if flag:\n  final_a()\n  if nested:\n    final_b()",
+                    "ignoreIndentation": true
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!scale_up.is_error, "scale_up err: {}", scale_up.text);
+    assert_eq!(
+        fs::read_to_string(&py).expect("read scale_up"),
+        "def demo(flag):\n    header = call(\n      arg_one,\n    )\n    if flag:\n        final_a()\n        if nested:\n            final_b()\n    return header\n"
+    );
+}

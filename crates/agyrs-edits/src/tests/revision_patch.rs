@@ -198,3 +198,84 @@ async fn stale_replace_all_requires_fresh_revision_even_for_one_hit() {
         );
     }
 }
+
+#[tokio::test]
+async fn patch_reports_unprefixed_blank_context_line_and_tolerates_empty_hunks_array() {
+    let dir = TestDir::new("patch-blank-and-empty-hunks");
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "old\n\nend\n").expect("write");
+
+    // 1. Unprefixed empty line inside a hunk produces an actionable leading-space hint.
+    let unprefixed = apply(
+        &dir,
+        json!({"path": "a.txt", "patch": "@@ -1,3 +1,3 @@\n-old\n+new\n\n end\n"}),
+    )
+    .await;
+    assert!(
+        unprefixed.is_error
+            && unprefixed.text.contains("[effects: none]")
+            && unprefixed.text.contains("unprefixed empty line")
+            && unprefixed.text.contains("leading space ' '"),
+        "unexpected blank context error: {}",
+        unprefixed.text
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("unchanged"),
+        "old\n\nend\n"
+    );
+
+    // 2. Properly prefixed blank context line succeeds alongside default empty `"hunks": []`.
+    let ok = apply(
+        &dir,
+        json!({
+            "path": "a.txt",
+            "patch": "@@ -1,3 +1,3 @@\n-old\n+new\n \n end\n",
+            "hunks": []
+        }),
+    )
+    .await;
+    assert!(
+        !ok.is_error,
+        "patch with empty hunks should succeed: {}",
+        ok.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("updated"), "new\n\nend\n");
+
+    // 3. Non-empty `hunks` array and non-array corrupted `hunks` remain rejected with `patch`.
+    let non_empty = apply(
+        &dir,
+        json!({
+            "path": "a.txt",
+            "patch": "@@ -1 +1 @@\n-new\n+again\n",
+            "hunks": [{"target": "new", "replacement": "other"}]
+        }),
+    )
+    .await;
+    assert!(
+        non_empty.is_error && non_empty.text.contains("'patch' is exclusive"),
+        "expected exclusivity error: {}",
+        non_empty.text
+    );
+
+    let corrupted = apply(
+        &dir,
+        json!({
+            "path": "a.txt",
+            "patch": "@@ -1 +1 @@\n-new\n+again\n",
+            "hunks": true
+        }),
+    )
+    .await;
+    assert!(
+        corrupted.is_error
+            && corrupted
+                .text
+                .contains("nested argument serialization corruption"),
+        "expected corruption error: {}",
+        corrupted.text
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("still new"),
+        "new\n\nend\n"
+    );
+}

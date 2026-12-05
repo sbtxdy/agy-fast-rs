@@ -1,4 +1,4 @@
-//! Hybrid Tree-sitter + lightweight symbol outline extractor.
+//! Hybrid Tree-sitter + lightweight symbol outline extractor and `read_slices` reader.
 
 mod bundle;
 mod dir_scan;

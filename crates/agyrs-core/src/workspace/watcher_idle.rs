@@ -115,4 +115,93 @@ mod tests {
         drop(engine);
         fs::remove_dir_all(root).expect("remove fixture root");
     }
+
+    #[test]
+    fn failed_watcher_restart_preserves_restart_flag_and_recovers_on_next_sync() {
+        struct CleanupGuard {
+            root: std::path::PathBuf,
+            moved: std::path::PathBuf,
+            repo: Option<Arc<crate::workspace::RepoHandle>>,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if let Some(ref repo) = self.repo {
+                    repo.stop_watcher();
+                }
+                for path in [&self.root, &self.moved] {
+                    for _ in 0..20 {
+                        if !path.exists() || fs::remove_dir_all(path).is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+
+        let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = target_dir.join(format!("agyrs-restart-fail-{}-{stamp}", std::process::id()));
+        let moved = target_dir.join(format!(
+            "agyrs-restart-moved-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut guard = CleanupGuard {
+            root: root.clone(),
+            moved: moved.clone(),
+            repo: None,
+        };
+
+        fs::create_dir_all(root.join(".git")).expect("create fixture root");
+        let file = root.join("alpha.rs");
+        fs::write(&file, "pub fn alpha_restart() -> u32 { 1 }\n").expect("write alpha.rs");
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&root);
+        guard.repo = Some(Arc::clone(&repo));
+
+        repo.sync_if_needed(true);
+        assert!(repo.read_state().watcher_active);
+
+        let released = repo
+            .take_idle_watcher(Duration::ZERO)
+            .expect("release idle watcher");
+        drop(released);
+        assert!(!repo.read_state().watcher_active);
+        assert!(repo.has_watcher_or_needs_restart());
+
+        let mut renamed = false;
+        for _ in 0..40 {
+            if fs::rename(&root, &moved).is_ok() {
+                renamed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(renamed, "failed to temporarily move root directory");
+
+        // While root is missing, watcher restart fails, so `restart_watcher` must be preserved.
+        let failed_sync = engine.sync_tracked_path(&file);
+        assert!(failed_sync.is_some());
+        assert!(!repo.read_state().watcher_active);
+        assert!(
+            repo.has_watcher_or_needs_restart(),
+            "failed start_watcher must preserve restart_watcher so future syncs can recover"
+        );
+
+        fs::rename(&moved, &root).expect("restore root directory");
+        let recovered = engine
+            .sync_tracked_path(&file)
+            .expect("repo must remain eligible for watcher restart after transient failure");
+        recovered.sync_if_needed(true);
+        let state = recovered.read_state();
+        assert!(
+            state.watcher_active,
+            "watcher must become active again after root directory is restored"
+        );
+        assert!(state.path_to_idx.contains_key("alpha.rs"));
+    }
 }

@@ -191,6 +191,7 @@ fn format_hook_response(protocol: HookProtocol, snapshot: String) -> String {
 async fn collect_project_and_tree(
     workspace_dir: &Path,
     timeout_ms: u64,
+    rule_cap_audience: rules_limit::RuleCapAudience,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let budget = Duration::from_millis(timeout_ms.max(1));
     let deadline = std::time::Instant::now() + budget;
@@ -214,6 +215,7 @@ async fn collect_project_and_tree(
             let rule_warning = rules_limit::format_rule_limit_notice(
                 &oversized,
                 rules_limit::ANTIGRAVITY_RULE_FILE_MAX_BYTES,
+                rule_cap_audience,
             );
             let project = manifest::build_manifest_summary_from_scan(&dir, &mut scan, deadline);
             let layout = tree::format_two_level_tree_from_scan(&dir, &scan, deadline);
@@ -256,6 +258,23 @@ pub async fn build_workspace_snapshot_with_options(
     git_timeout_ms: u64,
     options: SnapshotOptions,
 ) -> Option<String> {
+    build_workspace_snapshot_inner(
+        workspace_dir,
+        max_bytes,
+        git_timeout_ms,
+        options,
+        rules_limit::RuleCapAudience::Antigravity,
+    )
+    .await
+}
+
+async fn build_workspace_snapshot_inner(
+    workspace_dir: &Path,
+    max_bytes: usize,
+    git_timeout_ms: u64,
+    options: SnapshotOptions,
+    rule_cap_audience: rules_limit::RuleCapAudience,
+) -> Option<String> {
     if max_bytes == 0 {
         return None;
     }
@@ -276,12 +295,12 @@ pub async fn build_workspace_snapshot_with_options(
     {
         (
             None,
-            collect_project_and_tree(workspace_dir, scan_timeout_ms).await,
+            collect_project_and_tree(workspace_dir, scan_timeout_ms, rule_cap_audience).await,
         )
     } else {
         tokio::join!(
             git_summary::collect_git_summary(workspace_dir, git_timeout_ms),
-            collect_project_and_tree(workspace_dir, scan_timeout_ms),
+            collect_project_and_tree(workspace_dir, scan_timeout_ms, rule_cap_audience),
         )
     };
 
@@ -429,12 +448,17 @@ async fn run_session_start_with_env(
 
     let options = resolve_snapshot_options(&payload, stable_env, subagent_env);
     let protocol = detect_hook_protocol(&payload, protocol_env);
+    let rule_cap_audience = match protocol {
+        HookProtocol::Antigravity => rules_limit::RuleCapAudience::Antigravity,
+        HookProtocol::ClaudeCode { .. } => rules_limit::RuleCapAudience::ClaudeCode,
+    };
 
-    let Some(mut snapshot) = build_workspace_snapshot_with_options(
+    let Some(mut snapshot) = build_workspace_snapshot_inner(
         &workspace_dir,
         MAX_SNAPSHOT_BYTES,
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
         options,
+        rule_cap_audience,
     )
     .await
     else {
@@ -960,6 +984,55 @@ mod tests {
         assert!(
             !ctx.contains("hidden-svc"),
             "leaked ignored subdir manifest: {ctx}"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_code_protocol_and_claude_md_omit_antigravity_cap_label() {
+        let ws = TempDirGuard::new("claude-cap-label");
+        let root = ws.path();
+        std::fs::write(root.join("AGENTS.md"), "a".repeat(24_001)).expect("write AGENTS.md");
+
+        let claude_in = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess-cap",
+            "cwd": root,
+        })
+        .to_string();
+        let claude_out = run_session_start_with_env(&claude_in, None, false, None).await;
+        let parsed: Value = serde_json::from_str(&claude_out).expect("valid json");
+        let ctx = parsed
+            .get("hookSpecificOutput")
+            .and_then(|v| v.get("additionalContext"))
+            .and_then(Value::as_str)
+            .expect("additionalContext");
+        assert!(
+            ctx.contains(
+                "Warning: rule file exceeds 24,000 B rule truncation cap: AGENTS.md (24,001 B)"
+            ),
+            "expected protocol-neutral rule cap label for Claude Code: {ctx}"
+        );
+        assert!(
+            !ctx.contains("Antigravity truncation cap"),
+            "Claude Code output must not mention Antigravity truncation cap: {ctx}"
+        );
+
+        let ws_claude_md = TempDirGuard::new("claude-md-label");
+        let root_claude_md = ws_claude_md.path();
+        std::fs::write(root_claude_md.join("CLAUDE.md"), "c".repeat(24_001))
+            .expect("write CLAUDE.md");
+        let snap = build_workspace_snapshot(root_claude_md, MAX_SNAPSHOT_BYTES, 500)
+            .await
+            .expect("snapshot with oversized CLAUDE.md");
+        assert!(
+            snap.contains(
+                "Warning: rule file exceeds 24,000 B rule truncation cap: CLAUDE.md (24,001 B)"
+            ),
+            "expected neutral rule cap label when CLAUDE.md is oversized: {snap}"
+        );
+        assert!(
+            !snap.contains("Antigravity truncation cap"),
+            "CLAUDE.md warning must not mention Antigravity truncation cap: {snap}"
         );
     }
 }

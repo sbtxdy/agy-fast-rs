@@ -909,3 +909,85 @@ async fn flat_single_hunk_shorthand_and_conflict_guards() {
         before_err
     );
 }
+
+#[tokio::test]
+async fn verify_timeout_sec_conflicts_with_mismatched_legacy_verify_timeout_sec() {
+    let dir = TestDir::new("verify-timeout-conflict");
+    let file = dir.path().join("app.txt");
+    fs::write(&file, "v = 1\n").expect("seed app.txt");
+
+    // 1. Mismatched top-level `verifyTimeoutSec` and legacy `verify.timeoutSec` rejected with no writes.
+    let mismatch = run_apply_edits(
+        json!({
+            "verify": { "command": "echo ok", "timeoutSec": 20 },
+            "verifyTimeoutSec": 10,
+            "edits": [{ "path": "app.txt", "target": "v = 1", "replacement": "v = 2" }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        mismatch.is_error
+            && mismatch.text.contains("[effects: none]")
+            && mismatch
+                .text
+                .contains("Conflicting 'verifyTimeoutSec' and 'verify.timeoutSec'"),
+        "expected verifyTimeoutSec conflict error: {}",
+        mismatch.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 1\n");
+
+    // 2. Typed request also rejects mismatched timeout values.
+    let typed_mismatch = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "app.txt".to_string(),
+                hunks: vec![EditHunk {
+                    target: "v = 1".to_string(),
+                    replacement: "v = 2".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            verify: Some(VerifySpec {
+                command: "echo ok".to_string(),
+                cwd: None,
+                timeout_sec: Some(20),
+            }),
+            verify_timeout_sec: Some(10),
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        typed_mismatch.is_error
+            && typed_mismatch
+                .text
+                .contains("Conflicting 'verifyTimeoutSec' and 'verify.timeoutSec'"),
+        "expected typed verifyTimeoutSec conflict error: {}",
+        typed_mismatch.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 1\n");
+
+    // 3. Matching values are tolerated.
+    let matching = run_apply_edits(
+        json!({
+            "verify": { "command": "echo ok", "timeoutSec": 15 },
+            "verifyTimeoutSec": 15,
+            "edits": [{ "path": "app.txt", "target": "v = 1", "replacement": "v = 2" }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !matching.is_error && matching.text.contains("Verify [PASS in "),
+        "matching timeouts should succeed: {}",
+        matching.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("updated"), "v = 2\n");
+}

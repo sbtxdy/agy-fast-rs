@@ -207,7 +207,10 @@ impl<'a> AstBatchFilter<'a> {
     ) -> Self {
         let run_noise = query.exclude_comments || query.exclude_strings;
         let run_enclosing = (query.enclosing
-            && matches!(query.output_mode, OutputMode::Content | OutputMode::Count))
+            && matches!(
+                query.output_mode,
+                OutputMode::Content | OutputMode::Count | OutputMode::Summary
+            ))
             || query.enclosing_role != EnclosingRole::All;
         let scanner = run_noise.then(|| LineMatchScanner::from_query(query));
         let line_regex = run_enclosing
@@ -301,8 +304,11 @@ pub fn annotate_enclosing_postpass(
     analyzer: &dyn AstAnalyzer,
     caches: &AstCaches,
 ) -> AstPostprocessStats {
-    let run_enclosing =
-        query.enclosing && matches!(query.output_mode, OutputMode::Content | OutputMode::Count);
+    let run_enclosing = query.enclosing
+        && matches!(
+            query.output_mode,
+            OutputMode::Content | OutputMode::Count | OutputMode::Summary
+        );
     if res.files.is_empty() || !run_enclosing {
         return AstPostprocessStats::default();
     }

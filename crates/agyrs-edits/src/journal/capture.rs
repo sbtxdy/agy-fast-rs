@@ -80,7 +80,7 @@ impl<'a> Capture<'a> {
                     .or_insert_with(|| Change::new(original, img));
             }
         }
-        // Vacate sources as a group before publishing destinations. A -> B, B -> A is valid.
+        // Populate in-memory `after` images after all `before` states are recorded (deleted sources stay `Image::Absent`).
         for p in plans
             .iter()
             .filter(|p| !p.is_no_op && p.kind != PlanKind::Delete)

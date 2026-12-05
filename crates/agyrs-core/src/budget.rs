@@ -213,7 +213,7 @@ pub fn truncate_with_byte_marker(text: &str, max_bytes: usize, marker: &str) -> 
     let cutoff = max_bytes - marker.len() - 1;
     let mut trimmed = slice_utf8_bytes(text, cutoff);
     if let Some(last_nl) = trimmed.rfind('\n')
-        && last_nl > 0
+        && last_nl.saturating_mul(10) > cutoff.saturating_mul(6)
     {
         trimmed = &trimmed[..last_nl];
     }
@@ -490,7 +490,7 @@ pub const MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES: usize = 192;
 /// Computes the exact UTF-8 byte length of `serde_json::to_string(text)` (including outer quotes)
 /// without allocating.
 pub fn json_string_encoded_len(text: &str) -> usize {
-    let mut total = 2usize; // opening and closing quotes
+    let mut total = 2usize;
     for &b in text.as_bytes() {
         total += match b {
             b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
@@ -673,5 +673,36 @@ mod tests {
         let clamped_structured = clamp_tool_output_to_wire_bytes(with_huge_structured, 9_800);
         assert!(clamped_structured.structured_content.is_none());
         assert_eq!(clamped_structured.text, "primary error message");
+    }
+
+    #[test]
+    fn truncate_with_byte_marker_preserves_long_line_instead_of_collapsing_to_header() {
+        let long_second_line = "Project:\n  - package.json (demo) scripts: build, test, lint, format, typecheck, bench, release, publish";
+        let out = truncate_with_byte_marker(long_second_line, 90, "  ... [project capped]");
+        assert!(out.len() <= 90, "exceeded max_bytes: {}", out.len());
+        assert!(out.ends_with("\n  ... [project capped]"), "out={out:?}");
+        assert!(
+            out.contains("package.json (demo)"),
+            "single oversized line must not collapse to header only: {out:?}"
+        );
+
+        let multi = "line1: alpha\nline2: bravo\nline3: charlie\nline4: delta-overflow-tail";
+        assert_eq!(
+            truncate_with_byte_marker(multi, 56, "..."),
+            "line1: alpha\nline2: bravo\nline3: charlie\n..."
+        );
+
+        let cjk = format!(
+            "Git: branch `main`\nModified (1): {}",
+            "中文路径🚀/".repeat(20)
+        );
+        let capped_cjk = truncate_with_byte_marker(&cjk, 96, "  ... [git capped]");
+        assert!(capped_cjk.len() <= 96);
+        assert!(capped_cjk.contains("Modified (1): 中文路径🚀/"));
+        assert!(capped_cjk.ends_with("\n  ... [git capped]"));
+
+        assert_eq!(truncate_with_byte_marker("short", 20, "..."), "short");
+        assert_eq!(truncate_with_byte_marker("abcdef", 0, "..."), "");
+        assert_eq!(truncate_with_byte_marker("abcdef", 4, "..."), "abcd");
     }
 }

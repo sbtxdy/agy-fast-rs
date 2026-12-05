@@ -2,8 +2,8 @@
 
 use agyrs_core::paths::{
     canonicalize_best_effort, file_uri_to_path, get_home_dir, is_full_abs_path,
-    is_installed_plugin_path, is_windows_drive_relative_path, normalize_lexical,
-    normalize_msys_path, rel_posix_under, to_posix_path,
+    is_installed_plugin_path, is_windows_drive_relative_path, is_windows_system_dir,
+    normalize_lexical, normalize_msys_path, rel_posix_under, to_posix_path,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -114,8 +114,8 @@ fn is_plugin_install_dir(
     false
 }
 
-/// Validates `dir` once (single `canonicalize_best_effort` per candidate) and rejects filesystem
-/// roots, the user home directory, and installed plugin directories.
+/// Validates `dir` and rejects filesystem roots, Windows system directories, the user home
+/// directory, and installed plugin directories.
 fn validate_safe_workspace_dir(
     dir: PathBuf,
     canon_home: Option<&Path>,
@@ -123,6 +123,9 @@ fn validate_safe_workspace_dir(
 ) -> Option<ValidatedDir> {
     let canon = canonicalize_best_effort(&dir);
     canon.parent()?;
+    if is_windows_system_dir(&canon) {
+        return None;
+    }
     if let Some(home) = canon_home
         && canon_paths_same_dir(&canon, home)
     {
@@ -208,7 +211,8 @@ fn resolve_session_workspace_with(
 
 /// Resolves the target workspace directory from a parsed SessionStart hook payload.
 /// Priority: `workspacePaths` / `workspace_paths` / `workspaceRoots` / `workspace_roots` -> `cwd`.
-/// Skips/rejects non-existent paths, filesystem roots, home directory, and installed plugin dirs.
+/// Skips/rejects non-existent paths, filesystem roots, Windows system directories, home directory,
+/// and installed plugin dirs.
 pub(crate) fn resolve_session_workspace(payload: &Map<String, Value>) -> Option<PathBuf> {
     let home_dir = get_home_dir();
     let env_plugin_roots = collect_env_plugin_roots();
@@ -365,5 +369,51 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_system_directories_as_workspace() {
+        let sandbox = SandboxGuard::new("win-sys");
+        let valid_proj = sandbox.0.join("valid-proj");
+        std::fs::create_dir_all(&valid_proj).expect("mkdir valid-proj");
+
+        let sys_root = PathBuf::from(
+            std::env::var("SystemRoot")
+                .or_else(|_| std::env::var("WINDIR"))
+                .unwrap_or_else(|_| r"C:\Windows".to_string()),
+        );
+        let sys32 = sys_root.join("System32");
+
+        for blocked in [&sys_root, &sys32] {
+            if !blocked.is_dir() {
+                continue;
+            }
+            let cwd_payload = json!({ "cwd": blocked });
+            assert!(
+                resolve_session_workspace_with(cwd_payload.as_object().expect("obj"), None, &[])
+                    .is_none(),
+                "expected Windows system dir to be rejected: {}",
+                blocked.display()
+            );
+
+            let lower_posix = to_posix_path(&blocked.to_string_lossy()).to_ascii_lowercase();
+            let lower_payload = json!({ "cwd": lower_posix });
+            assert!(
+                resolve_session_workspace_with(lower_payload.as_object().expect("obj"), None, &[])
+                    .is_none(),
+                "expected lowercase POSIX Windows system dir to be rejected: {lower_posix}"
+            );
+
+            let mixed_payload = json!({
+                "cwd": blocked,
+                "workspacePaths": [blocked, valid_proj],
+            });
+            assert_eq!(
+                resolve_session_workspace_with(mixed_payload.as_object().expect("obj"), None, &[])
+                    .as_deref(),
+                Some(valid_proj.as_path())
+            );
+        }
     }
 }

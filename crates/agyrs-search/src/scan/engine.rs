@@ -117,8 +117,11 @@ impl<'a> ScanContext<'a> {
         let summary_like = query.output_mode.is_summary_like();
         let has_ast_filters = query.has_ast_filters();
         let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
-        let collect_lines =
-            query.output_mode == OutputMode::Content || has_ast_filters || needs_count_enclosing;
+        let needs_summary_enclosing = query.output_mode == OutputMode::Summary && query.enclosing;
+        let collect_lines = query.output_mode == OutputMode::Content
+            || has_ast_filters
+            || needs_count_enclosing
+            || needs_summary_enclosing;
         let max_file_bytes = if is_file_target {
             SINGLE_FILE_SEARCH_MAX_BYTES
         } else {
@@ -137,7 +140,7 @@ impl<'a> ScanContext<'a> {
             post_per_file_cap
         };
         let raw_multiline_limit = if query.output_mode == OutputMode::Content && !has_ast_filters {
-            query.max_results
+            post_per_file_cap
         } else {
             usize::MAX
         };
@@ -692,8 +695,11 @@ impl<'a> QueryAccumulator<'a> {
                         self.ast_stats.total_defs += m.kept_defs;
                         self.ast_stats.total_refs += m.kept_refs;
                     }
-                    let keep_lines = self.needs_count_enclosing
-                        && (self.has_ast_filters || self.files.len() < self.query.max_results);
+                    let keep_lines = (self.needs_count_enclosing
+                        && (self.has_ast_filters || self.files.len() < self.query.max_results))
+                        || (self.is_aggregate_summary
+                            && !self.has_ast_filters
+                            && self.query.enclosing);
                     self.files.push(FileMatches {
                         file: m.rel_file,
                         abs_path: m.abs_path,
@@ -740,7 +746,6 @@ impl<'a> QueryAccumulator<'a> {
 
                 let record_cap_file = file_hit_cap
                     && !self.is_file_target
-                    && !self.query.multiline
                     && self.post_per_file_cap == DIR_PER_FILE_CAP
                     && (!self.has_ast_filters || remaining >= self.post_per_file_cap)
                     && (self.has_ast_filters || m.count <= remaining);

@@ -36,7 +36,7 @@ pub(crate) struct RepoWalkResult {
     pub truncated: bool,
 }
 
-/// Simultaneous character + UTF-8 byte ceiling used by `diff_impact` and `dep_graph` renderers.
+/// Simultaneous character + UTF-8 byte ceiling shared by `diff_impact`, `dep_graph`, and `affected_tests`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DualBudget {
     pub chars: usize,
@@ -419,7 +419,7 @@ pub(crate) fn validate_checked_cwd(base_cwd: &Path) -> Result<PathBuf, ToolOutpu
         .map_err(ToolOutput::err)
 }
 
-/// Validates request `paths` shared by `dep_graph` and `diff_impact`.
+/// Validates request `paths` shared by `dep_graph`, `diff_impact`, and `affected_tests`.
 pub(crate) fn validate_request_paths(
     paths: &[String],
     max_items: usize,

@@ -241,3 +241,237 @@ async fn verified_warm_graph_answers_do_not_cross_with_tests_modes() {
         );
     }
 }
+
+#[tokio::test]
+async fn monorepo_js_subpackages_inherit_root_vitest_and_jest_runners() {
+    let ws_vitest = TempDirGuard::new("affected-mono-vitest");
+    ws_vitest.write(
+        "package.json",
+        r#"{"name":"mono-vitest","private":true,"devDependencies":{"vitest":"2.0.0"}}"#,
+    );
+    ws_vitest.write("packages/web/package.json", r#"{"name":"@acme/web"}"#);
+    ws_vitest.write(
+        "packages/web/src/calc.ts",
+        "export const calc = (x: number) => x + 1;\n",
+    );
+    ws_vitest.write(
+        "packages/web/test/calc.test.ts",
+        "import { calc } from '../src/calc';\n",
+    );
+    ws_vitest.write(
+        "packages/web/test/calc.test.js",
+        "export const ok = true;\n",
+    );
+    ws_vitest.write(
+        "packages/legacy/package.json",
+        r#"{"name":"@acme/legacy","scripts":{"test":"node --test"}}"#,
+    );
+    ws_vitest.write(
+        "packages/legacy/src/util.js",
+        "export const util = () => 1;\n",
+    );
+    ws_vitest.write(
+        "packages/legacy/test/util.test.js",
+        "export const ok = true;\n",
+    );
+    let out = run_affected_tests(
+        vec![
+            "packages/web/src/calc.ts".into(),
+            "packages/legacy/src/util.js".into(),
+        ],
+        None,
+        ws_vitest.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.lines().any(|line| {
+            line.contains("npx --no-install vitest run ./packages/web/test/calc.test.ts")
+                && line.contains("(package @acme/web)")
+                && !line.contains("cd ./packages/web")
+        }),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.lines().any(|line| {
+            line.contains("npx --no-install vitest run ./packages/web/test/calc.test.js")
+                && line.contains("(package @acme/web)")
+                && !line.contains("cd ./packages/web")
+        }),
+        "{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("node --test ./test/calc.test.js")
+            && !out
+                .text
+                .contains("node --test ./packages/web/test/calc.test.js"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.lines().any(|line| {
+            line.contains("cd ./packages/legacy && node --test ./test/util.test.js")
+                && line.contains("(package @acme/legacy)")
+        }),
+        "{}",
+        out.text
+    );
+
+    let ws_jest = TempDirGuard::new("affected-mono-jest");
+    ws_jest.write(
+        "package.json",
+        r#"{"name":"mono-jest","scripts":{"test":"jest"}}"#,
+    );
+    ws_jest.write("packages/ui/package.json", r#"{"name":"@acme/ui"}"#);
+    ws_jest.write("packages/ui/src/btn.ts", "export const btn = () => 'ok';\n");
+    ws_jest.write(
+        "packages/ui/test/btn.spec.ts",
+        "import { btn } from '../src/btn';\n",
+    );
+    ws_jest.write("packages/ui/test/btn.test.mjs", "export const ok = true;\n");
+    ws_jest.write(
+        "apps/portal/package.json",
+        r#"{"name":"portal","devDependencies":{"vitest":"2.0.0"}}"#,
+    );
+    ws_jest.write(
+        "apps/portal/packages/card/package.json",
+        r#"{"name":"@portal/card"}"#,
+    );
+    ws_jest.write(
+        "apps/portal/packages/card/src/card.ts",
+        "export const card = () => 'ok';\n",
+    );
+    ws_jest.write(
+        "apps/portal/packages/card/test/card.test.ts",
+        "import { card } from '../src/card';\n",
+    );
+    let out = run_affected_tests(
+        vec![
+            "packages/ui/src/btn.ts".into(),
+            "apps/portal/packages/card/src/card.ts".into(),
+        ],
+        None,
+        ws_jest.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.lines().any(|line| {
+            line.contains("npx --no-install jest --runTestsByPath ./packages/ui/test/btn.spec.ts")
+                && line.contains("(package @acme/ui)")
+                && !line.contains("cd ./packages/ui")
+        }),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.lines().any(|line| {
+            line.contains("npx --no-install jest --runTestsByPath ./packages/ui/test/btn.test.mjs")
+                && line.contains("(package @acme/ui)")
+                && !line.contains("cd ./packages/ui")
+        }),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.lines().any(|line| {
+            line.contains(
+                "cd ./apps/portal && npx --no-install vitest run ./packages/card/test/card.test.ts",
+            ) && line.contains("(package @portal/card)")
+        }),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("node --test"), "{}", out.text);
+
+    let ws_plain = TempDirGuard::new("affected-mono-plain");
+    ws_plain.write("package.json", r#"{"name":"plain-mono"}"#);
+    ws_plain.write("packages/core/package.json", r#"{"name":"@acme/core"}"#);
+    ws_plain.write(
+        "packages/core/src/math.js",
+        "export const add = (a, b) => a + b;\n",
+    );
+    ws_plain.write(
+        "packages/core/test/math.test.js",
+        "export const ok = true;\n",
+    );
+    ws_plain.write(
+        "packages/core/test/math.test.ts",
+        "export const ok = true;\n",
+    );
+    let out = run_affected_tests(
+        vec!["packages/core/src/math.js".into()],
+        None,
+        ws_plain.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.lines().any(|line| {
+            line.contains("cd ./packages/core && node --test ./test/math.test.js")
+                && line.contains("(package @acme/core)")
+        }),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("math.test.ts"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn clean_worktree_reports_no_changes_for_affected_tests_and_diff_impact_with_tests() {
+    let ws = TempDirGuard::new("affected-clean");
+    ws.write("src/alpha.py", "def alpha(): return 1\n");
+    ws.write("tests/test_alpha.py", "from src.alpha import alpha\n");
+    run_git_sync(ws.path(), &["init", "-q"]);
+    run_git_sync(ws.path(), &["add", "."]);
+    run_git_sync(ws.path(), &["commit", "-qm", "base"]);
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    for base in [None, Some("HEAD".to_string())] {
+        let affected = run_affected_tests(
+            Vec::new(),
+            base,
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer.clone(),
+        )
+        .await;
+        assert!(!affected.is_error, "{}", affected.text);
+        assert_eq!(
+            affected.text,
+            "No git diff changes detected; no affected tests to suggest."
+        );
+        assert!(
+            !affected.text.contains("No matching test command found"),
+            "{}",
+            affected.text
+        );
+    }
+
+    let diff = run_diff_impact_request(
+        DiffImpactRequest {
+            with_tests: true,
+            ..DiffImpactRequest::default()
+        },
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!diff.is_error, "{}", diff.text);
+    assert_eq!(diff.text, "No git diff changes detected.");
+    assert!(
+        !diff.text.contains("Suggested Checks")
+            && !diff.text.contains("No matching test command found"),
+        "{}",
+        diff.text
+    );
+}

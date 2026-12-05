@@ -31,7 +31,7 @@ fn collect_names_by_kind(
         if !keep {
             continue;
         }
-        let display_name = match (&sym.parent_name, sym.depth > 0) {
+        let display_name = match (sym.parent_name(), sym.depth > 0) {
             (Some(parent), true) => format!("{parent}.{}", sym.name),
             _ => sym.name.clone(),
         };

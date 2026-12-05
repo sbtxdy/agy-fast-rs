@@ -268,12 +268,6 @@ fn pack_outline_to_budget(
     let top_indices = by_depth.get(&top_depth).map(Vec::as_slice).unwrap_or(&[]);
     let nested_total_count = symbols.len().saturating_sub(top_indices.len());
 
-    // Progressive degradation ladder:
-    // 1) full signatures + compact field previews
-    // 2) full signatures without field previews (fold fields first)
-    // 3) compact single-line signatures
-    // 4) hybrid (exported compact, private bare)
-    // 5) bare outline + explicit `[signatures omitted due to budget]` notice
     let budget = TopPackBudget {
         chars: char_budget,
         bytes: byte_budget,
@@ -347,13 +341,11 @@ fn pack_outline_to_budget(
         byte_budget,
     };
 
-    // Branch B0: Prioritize exported top-level APIs over private helpers.
     if !is_filtered && let Some((picked, footer)) = try_pack_exported_priority_sample(&ctx) {
         let body = join_item_lines(&fallback_items, &picked);
         return format!("{effective_header}\n{body}{footer}");
     }
 
-    // Branch B1: Fit top-level prefix + exact L<min>-L<max> omission footer.
     let (suffix_min_start, suffix_max_end) = build_top_suffix_line_bounds(symbols, top_indices);
     let (picked_count, footer) = try_pack_top_prefix(&ctx, &suffix_min_start, &suffix_max_end);
     if picked_count > 0 {
@@ -361,7 +353,6 @@ fn pack_outline_to_budget(
         return format!("{effective_header}\n{body}{footer}");
     }
 
-    // Zero top-level symbols fit alongside a footer: emit richest footer that fits.
     if !top_indices.is_empty()
         && let Some(fallback_footer) = pick_top_level_omission_footer(
             top_indices.len(),

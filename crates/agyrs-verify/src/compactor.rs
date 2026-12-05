@@ -5,7 +5,10 @@ use crate::log_rules::{
     is_summary_line, normalize_and_fold_failure_lines, normalize_terminal_output,
     parse_cargo_test_result_line, strip_benign_zero_counts,
 };
-use crate::root_cause::{diagnostics, group_failure_lines, is_hint};
+use crate::root_cause::{
+    DiagnosticKind, diagnostics, group_failure_lines, is_hint, is_js_test_error_line,
+    is_js_test_frame_line, is_pytest_error_line, is_pytest_frame_line,
+};
 use crate::source_context::extract_top_error_contexts;
 use crate::template_fold::fold_repetitive_log_templates;
 use agyrs_core::budget::{
@@ -52,7 +55,6 @@ impl PreparedCommandOutput {
         }
     }
 
-    /// Attach source snippets using the normal inline budget.
     pub fn attach_source_context(&mut self, cwd: &Path) {
         self.attach_source_context_with_budget(cwd, agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES);
     }
@@ -288,18 +290,48 @@ fn pack_diagnostic_headers(
             }
         }
         core.insert(block.start);
-        if block.traceback {
-            if let Some(frame) = (block.start..block.end)
-                .rev()
-                .find(|&i| lines[i].trim_start().starts_with("File \""))
-            {
-                core.insert(frame);
+        match block.kind {
+            DiagnosticKind::Traceback => {
+                if let Some(frame) = (block.start..block.end)
+                    .rev()
+                    .find(|&i| lines[i].trim_start().starts_with("File \""))
+                {
+                    core.insert(frame);
+                }
+                core.insert(block.end - 1);
             }
-            core.insert(block.end - 1);
-        } else if let Some(arrow) =
-            (block.start + 1..block.end).find(|&i| lines[i].trim_start().starts_with("-->"))
-        {
-            core.insert(arrow);
+            DiagnosticKind::JsTest => {
+                if let Some(err) =
+                    (block.start + 1..block.end).find(|&i| is_js_test_error_line(&lines[i]))
+                {
+                    core.insert(err);
+                }
+                if let Some(frame) =
+                    (block.start + 1..block.end).find(|&i| is_js_test_frame_line(&lines[i]))
+                {
+                    core.insert(frame);
+                }
+            }
+            DiagnosticKind::Pytest => {
+                if let Some(err) =
+                    (block.start + 1..block.end).find(|&i| is_pytest_error_line(&lines[i]))
+                {
+                    core.insert(err);
+                }
+                if let Some(frame) = (block.start + 1..block.end)
+                    .rev()
+                    .find(|&i| is_pytest_frame_line(&lines[i]))
+                {
+                    core.insert(frame);
+                }
+            }
+            DiagnosticKind::Compiler => {
+                if let Some(arrow) =
+                    (block.start + 1..block.end).find(|&i| lines[i].trim_start().starts_with("-->"))
+                {
+                    core.insert(arrow);
+                }
+            }
         }
         core.extend(
             (block.start + 1..block.end)
@@ -381,10 +413,9 @@ fn compact_failure_lines(lines: &[String], max_chars: usize, max_bytes: usize) -
     // When the rich compiler windows cannot all fit, keep each independent diagnostic
     // with its primary location and suggested repairs before spending space on excerpts.
     let blocks = diagnostics(lines);
-    if blocks
-        .iter()
-        .any(|b| b.traceback || is_hint(&lines[b.start]) || b.end > b.start + 1)
-        && let Some(compact) = pack_diagnostic_headers(lines, &blocks, max_chars, max_bytes)
+    if blocks.iter().any(|b| {
+        b.kind == DiagnosticKind::Traceback || is_hint(&lines[b.start]) || b.end > b.start + 1
+    }) && let Some(compact) = pack_diagnostic_headers(lines, &blocks, max_chars, max_bytes)
     {
         return compact;
     }
@@ -1070,6 +1101,65 @@ mod tests {
         }
         for (a, b) in [(0, 1), (0, 2), (5, 16), (10, 100_000)] {
             assert_eq!(gap_sep_len(a, b), gap_sep(a, b).len());
+        }
+    }
+
+    #[test]
+    fn compact_long_failure_lines_packs_vitest_and_pytest_headers_under_tight_budget() {
+        let mut vitest = vec![
+            " FAIL  src/a.test.ts > alpha > fails first".to_string(),
+            "AssertionError: expected 1 to be 2".to_string(),
+            " ❯ src/a.test.ts:12:5".to_string(),
+        ];
+        for i in 1..=20 {
+            vitest.push(format!("     {i}|   const pad_a_{i} = {};", "x".repeat(40)));
+        }
+        vitest.push(" FAIL  src/b.test.ts > beta > fails second".to_string());
+        vitest.push("TypeError: bad input".to_string());
+        vitest.push(" ❯ src/b.test.ts:24:9".to_string());
+        for i in 1..=20 {
+            vitest.push(format!("     {i}|   const pad_b_{i} = {};", "y".repeat(40)));
+        }
+        vitest.push(" Tests  2 failed (2)".to_string());
+
+        let v_out = compact_long_failure_lines(&vitest, 500);
+        assert!(v_out.chars().count() <= 500, "{v_out}");
+        for needle in [
+            "FAIL  src/a.test.ts > alpha > fails first",
+            "AssertionError: expected 1 to be 2",
+            "src/a.test.ts:12:5",
+            "FAIL  src/b.test.ts > beta > fails second",
+            "TypeError: bad input",
+            "src/b.test.ts:24:9",
+        ] {
+            assert!(v_out.contains(needle), "missing {needle}:\n{v_out}");
+        }
+
+        let mut pytest = vec!["___ test_first ___".to_string()];
+        for i in 1..=20 {
+            pytest.push(format!("    step_a_{i}('{}')", "x".repeat(40)));
+        }
+        pytest.push("E   ValueError: first boom".to_string());
+        pytest.push("src/first.py:11: ValueError".to_string());
+        pytest.push("___ test_second ___".to_string());
+        for i in 1..=20 {
+            pytest.push(format!("    step_b_{i}('{}')", "y".repeat(40)));
+        }
+        pytest.push("E   KeyError: 'missing'".to_string());
+        pytest.push("src/second.py:22: KeyError".to_string());
+        pytest.push("2 failed in 0.10s".to_string());
+
+        let p_out = compact_long_failure_lines(&pytest, 500);
+        assert!(p_out.chars().count() <= 500, "{p_out}");
+        for needle in [
+            "___ test_first ___",
+            "E   ValueError: first boom",
+            "src/first.py:11: ValueError",
+            "___ test_second ___",
+            "E   KeyError: 'missing'",
+            "src/second.py:22: KeyError",
+        ] {
+            assert!(p_out.contains(needle), "missing {needle}:\n{p_out}");
         }
     }
 }

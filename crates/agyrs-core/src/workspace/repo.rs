@@ -417,7 +417,7 @@ impl RepoHandle {
 
     /// Synchronizes the repository catalog (and optionally RAM content + trigram index) with disk.
     ///
-    /// - Warm path with active OS watcher and no pending events: lock-free dirty check (~20ns), zero syscalls.
+    /// - Warm path with active OS watcher and no pending events: shared state read lock + `dirty` mutex + `Instant::now()` due-retry check, zero filesystem I/O.
     /// - Incremental dirty-file path: updates ONLY mutated files + trigrams + AST cache (<0.5ms per file).
     /// - Ephemeral temp dirs (no OS handle held so Windows `fs.rmSync` never hits `EBUSY`): fast parallel
     ///   catalog diff preserving unchanged `Arc<str>` + trigrams.
@@ -556,13 +556,17 @@ impl RepoHandle {
                     }
                 }
 
-                let watcher_active = watcher_active || (restart_watcher && self.start_watcher());
+                let watcher_restarted = !watcher_active && restart_watcher && self.start_watcher();
+                if !watcher_active && restart_watcher && !watcher_restarted {
+                    self.dirty.lock().restart_watcher = true;
+                }
+                let watcher_active = watcher_active || watcher_restarted;
                 if !watcher_active {
                     // A directory without a watcher uses a parallel diff walk on every access.
                     let load = want_content || content_loaded;
                     self.full_catalog_sync_with_retries(false, load, &due_unreadable_attempts);
                     load
-                } else if full_rescan {
+                } else if full_rescan || watcher_restarted {
                     let load = want_content || content_loaded;
                     self.full_catalog_sync_with_retries(true, load, &due_unreadable_attempts);
                     load

@@ -640,3 +640,276 @@ async fn aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_pat
     assert!(!rb_rel.is_error, "{}", rb_rel.text);
     assert_eq!(fs::read_to_string(&file_c).expect("c restored"), "c = 1\n");
 }
+
+#[tokio::test]
+async fn rollback_restores_file_replaced_by_different_case_directory() {
+    // 1. Direct rollback regression covering `before_path != after_path` + `Image::Directory`
+    //    across all platforms (avoids bogus `PlanKind::Rename` on a removed directory).
+    let dir = TestDir::new("checkpoint-case-dir-file");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
+    let mut seed_plan = PlannedWrite::new(
+        crate::types::PlanKind::Write,
+        canon_ws.join("Config"),
+        "Config".into(),
+    );
+    seed_plan.existed = false;
+    seed_plan.new_bytes = b"original\n".to_vec();
+    session
+        .record(&canon_ws, &[seed_plan], &[], &[])
+        .expect("seed blob");
+    let before_img = session.records[0].changes[0].after.clone();
+
+    let lower_dir = canon_ws.join("config");
+    fs::create_dir(&lower_dir).expect("mkdir config");
+    let change = Change {
+        before_path: canon_ws.join("Config"),
+        after_path: lower_dir.clone(),
+        before: before_img,
+        after: Image::Directory,
+    };
+    let restored = restore::rollback(
+        &mut session,
+        (&norm_ws, &canon_ws),
+        &[change],
+        false,
+        false,
+        cfg(),
+        false,
+    )
+    .expect("rollback must remove directory and write restored file");
+    assert!(
+        restored.contains("Restored") && restored.contains("Config"),
+        "{restored}"
+    );
+    assert_eq!(
+        fs::read(canon_ws.join("Config")).expect("restored file"),
+        b"original\n"
+    );
+    if cfg!(windows) {
+        assert_eq!(
+            crate::commit::fs_ops::resolve_actual_disk_path(&lower_dir),
+            Some(canon_ws.join("Config"))
+        );
+    } else {
+        assert!(!lower_dir.exists());
+    }
+
+    // 2. End-to-end two-transaction delete `Config` -> create `config/sub/file` -> rollback.
+    let e2e = dir.path().join("e2e");
+    fs::create_dir_all(&e2e).expect("mkdir e2e");
+    let (_, canon_e2e) = crate::commit::fs_ops::anchor_workspace_boundary(&e2e);
+    fs::write(e2e.join("Config"), "e2e-orig\n").expect("seed Config");
+    checkpoint(&e2e, json!({"action": "mark", "label": "start"})).await;
+    apply(&e2e, json!([{"path": "Config", "delete": true}])).await;
+    apply(
+        &e2e,
+        json!([{"path": "config/sub/file", "create": "child\n"}]),
+    )
+    .await;
+    checkpoint(&e2e, json!({"action": "rollback", "target": "start"})).await;
+    assert_eq!(
+        fs::read(e2e.join("Config")).expect("e2e restored"),
+        b"e2e-orig\n"
+    );
+    assert!(!e2e.join("config/sub/file").exists());
+    if cfg!(windows) {
+        assert_eq!(
+            crate::commit::fs_ops::resolve_actual_disk_path(&canon_e2e.join("config")),
+            Some(canon_e2e.join("Config"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_diff_filters_by_paths_and_rejects_invalid_action_flags() {
+    let dir = TestDir::new("checkpoint-diff-paths");
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "a1\n").expect("seed a");
+    fs::write(root.join("b.txt"), "b1\n").expect("seed b");
+    fs::write(root.join("c.txt"), "c1\n").expect("seed c");
+    checkpoint(root, json!({"action": "mark", "label": "start"})).await;
+    apply(
+        root,
+        json!([
+            {"path": "a.txt", "target": "a1", "replacement": "a2"},
+            {"path": "b.txt", "target": "b1", "replacement": "b2"}
+        ]),
+    )
+    .await;
+
+    let filtered = checkpoint(
+        root,
+        json!({"action": "diff", "target": "start", "paths": ["a.txt"]}),
+    )
+    .await;
+    assert!(
+        filtered.contains("a.txt") && filtered.contains("a2") && !filtered.contains("b.txt"),
+        "{filtered}"
+    );
+
+    let untouched = run_checkpoint(
+        json!({"action": "diff", "target": "start", "paths": ["c.txt"]}),
+        root,
+        cfg(),
+    )
+    .await;
+    assert!(
+        untouched.is_error
+            && untouched
+                .text
+                .contains("Path has no changes since this checkpoint"),
+        "{}",
+        untouched.text
+    );
+
+    for bad_diff in [
+        json!({"action": "diff", "target": "start", "dryRun": true}),
+        json!({"action": "diff", "target": "start", "force": true}),
+    ] {
+        let out = run_checkpoint(bad_diff, root, cfg()).await;
+        assert!(
+            out.is_error && out.text.contains("dryRun and force apply only to rollback"),
+            "{}",
+            out.text
+        );
+    }
+
+    for bad_paths in [
+        json!({"action": "list", "paths": ["a.txt"]}),
+        json!({"action": "mark", "label": "bad", "paths": ["a.txt"]}),
+    ] {
+        let out = run_checkpoint(bad_paths, root, cfg()).await;
+        assert!(
+            out.is_error && out.text.contains("paths applies only to diff or rollback"),
+            "{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_list_shows_t000_baseline_and_compact_path_summaries() {
+    let dir = TestDir::new("checkpoint-list-summary");
+    let root = dir.path();
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+
+    let initial = checkpoint(root, json!({"action": "list"})).await;
+    assert!(
+        initial.contains("t000") && initial.contains("session start baseline"),
+        "{initial}"
+    );
+
+    apply(
+        root,
+        json!([
+            {"path": "sub/a.txt", "create": "a\n"},
+            {"path": "sub/b.txt", "create": "b\n"},
+            {"path": "sub/c.txt", "create": "c\n"},
+            {"path": "sub/d.txt", "create": "d\n"}
+        ]),
+    )
+    .await;
+    let listed = checkpoint(root, json!({"action": "list"})).await;
+    assert!(
+        listed.contains("4 path(s)  [sub/a.txt, sub/b.txt, sub/c.txt (+1 more)]"),
+        "{listed}"
+    );
+
+    // Local session verifies rename path summary (`before -> after`) and hiding `t000` after expiry.
+    let ws = dir.path().join("local_ws");
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
+    session.records.push_back(Record {
+        id: 1,
+        root: ws.clone(),
+        time_ms: 123,
+        changes: vec![Change {
+            before_path: ws.join("Old.rs"),
+            after_path: ws.join("old.rs"),
+            before: Image::Absent,
+            after: Image::Absent,
+        }],
+        disk_bytes: 0,
+    });
+    let with_baseline = session.list(&ws);
+    assert!(
+        with_baseline.contains("t000") && with_baseline.contains("[Old.rs -> old.rs]"),
+        "{with_baseline}"
+    );
+    session.expire_through(1);
+    let after_expiry = session.list(&ws);
+    assert!(
+        !after_expiry.contains("t000") && after_expiry.contains("[Old.rs -> old.rs]"),
+        "{after_expiry}"
+    );
+}
+
+#[tokio::test]
+async fn exclusive_latest_target_returns_actionable_baseline_hint() {
+    let extract_tx = |text: &str| -> String {
+        text.split("[tx: ")
+            .nth(1)
+            .expect("tx badge")
+            .split(']')
+            .next()
+            .expect("tx id")
+            .to_owned()
+    };
+
+    let dir = TestDir::new("checkpoint-exclusive-hint");
+    let root = dir.path();
+    let file = root.join("a.txt");
+    fs::write(&file, "v0\n").expect("seed");
+
+    let tx1 = extract_tx(
+        &apply(
+            root,
+            json!([{"path": "a.txt", "target": "v0", "replacement": "v1"}]),
+        )
+        .await,
+    );
+    let diff1 = checkpoint(root, json!({"action": "diff", "target": tx1})).await;
+    assert!(
+        diff1.contains(&format!("No changes since {tx1}."))
+            && diff1.contains("exclusive baseline")
+            && diff1.contains("pass target \"t000\""),
+        "{diff1}"
+    );
+    let rb1 = checkpoint(
+        root,
+        json!({"action": "rollback", "target": tx1, "dryRun": true}),
+    )
+    .await;
+    assert!(
+        rb1.contains("No changes to restore.")
+            && rb1.contains("exclusive baseline")
+            && rb1.contains("pass target \"t000\""),
+        "{rb1}"
+    );
+
+    let tx2 = extract_tx(
+        &apply(
+            root,
+            json!([{"path": "a.txt", "target": "v1", "replacement": "v2"}]),
+        )
+        .await,
+    );
+    let diff2 = checkpoint(root, json!({"action": "diff", "target": tx2})).await;
+    assert!(
+        diff2.contains(&format!("No changes since {tx2}."))
+            && diff2.contains(&format!("pass target \"{tx1}\"")),
+        "{diff2}"
+    );
+    let rb2 = checkpoint(root, json!({"action": "rollback", "target": tx2})).await;
+    assert!(
+        rb2.contains("No changes to restore.") && rb2.contains(&format!("pass target \"{tx1}\"")),
+        "{rb2}"
+    );
+
+    checkpoint(root, json!({"action": "rollback", "target": tx1})).await;
+    assert_eq!(fs::read_to_string(&file).expect("after tx1"), "v1\n");
+    checkpoint(root, json!({"action": "rollback", "target": "t000"})).await;
+    assert_eq!(fs::read_to_string(&file).expect("after t000"), "v0\n");
+}

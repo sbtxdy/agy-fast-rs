@@ -377,7 +377,6 @@ fn parse_section_header(line: &str) -> Option<(String, Option<String>, &str)> {
     let inner = line.strip_prefix('[')?;
     let mut chars = inner.char_indices().peekable();
 
-    // Parse section name (alphanumeric, '-', or '.')
     let mut section = String::new();
     while let Some(&(_, ch)) = chars.peek() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {

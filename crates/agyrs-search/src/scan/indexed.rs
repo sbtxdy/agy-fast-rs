@@ -2,8 +2,9 @@
 //!
 //! Strictly conservative: any query using options outside the default workspace snapshot
 //! (`includeIgnored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
-//! repos, or repos exceeding the 256 MiB engine cap) returns `None` and transparently falls
-//! back to the parallel disk scanner with zero behavioral change.
+//! repos, or repos exceeding the 256 MiB / 50_000-file engine cap (`catalog_truncated`))
+//! returns `None` and transparently falls back to the parallel disk scanner with zero
+//! behavioral change.
 
 use super::discover::{TargetFile, map_walked_display_path, matches_text_file};
 use super::engine::{
@@ -455,7 +456,6 @@ pub(crate) fn try_run_indexed_text_or_regex(
             )
     };
 
-    // Prune candidate file indices using the sound 3-byte trigram inverted index.
     let tri_res = match query.query_type {
         SearchQueryType::Text => trigrams.query_literal(&query.pattern, query.case_sensitive),
         SearchQueryType::Regex => trigrams.query_regex(&query.pattern, query.case_sensitive),
@@ -545,7 +545,6 @@ pub(crate) fn try_run_indexed_text_or_regex(
     let total_targets = filtered_indices.len();
     if total_targets == 0 {
         let empty_hint = if query.glob.is_some() {
-            // Check whether any file in the repo under search_root exists before concluding glob mismatch.
             let any_file = state
                 .files
                 .iter()

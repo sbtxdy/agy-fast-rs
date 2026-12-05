@@ -113,22 +113,25 @@ pub(crate) fn suggest(
     budget: DualBudget,
 ) -> String {
     let paths: BTreeSet<_> = paths.into_iter().collect();
+    if paths.is_empty() {
+        return agyrs_core::budget::enforce_char_and_byte_budget(
+            "No changed files provided; no affected tests to suggest.",
+            budget.chars,
+            budget.bytes,
+        );
+    }
     let dirs: Vec<_> = paths.iter().filter(|p| root.join(p).is_dir()).collect();
     let mut changed: BTreeSet<_> = paths
         .iter()
         .filter(|p| !root.join(p).is_dir())
         .cloned()
         .collect();
-    let inventory = if paths.is_empty() {
-        Default::default()
-    } else {
-        walk_repo_files(root, root, 20_000, deadline, |_, rel| {
-            test_base(Path::new(rel)).is_some()
-                || dirs
-                    .iter()
-                    .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
-        })
-    };
+    let inventory = walk_repo_files(root, root, 20_000, deadline, |_, rel| {
+        test_base(Path::new(rel)).is_some()
+            || dirs
+                .iter()
+                .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
+    });
     for f in &inventory.files {
         if dirs
             .iter()

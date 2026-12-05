@@ -128,8 +128,8 @@ fn rust_candidates_include_attached_conditions_and_selectable_ranges() {
         out.is_error
             && out
                 .text
-                .contains("L1-L6  main  #[cfg(any(windows, target_os = \"linux\"))]")
-            && out.text.contains("L8-L9  main  #[cfg(not(windows))]"),
+                .contains("L1-L6  fn main  #[cfg(any(windows, target_os = \"linux\"))]")
+            && out.text.contains("L8-L9  fn main  #[cfg(not(windows))]"),
         "{}",
         out.text
     );
@@ -162,7 +162,7 @@ fn all_matching_methods_include_their_enclosing_impl_conditions() {
         let line = n * 4 - 1;
         assert!(
             out.text.contains(&format!(
-                "L{line}-L{line}  Client::new  #[cfg(feature = \"v{n}\")]"
+                "L{line}-L{line}  fn Client::new  #[cfg(feature = \"v{n}\")]"
             )),
             "{}",
             out.text
@@ -190,7 +190,9 @@ fn qualified_symbol_selects_body_and_context() {
     }
     let out = read(&ws, json!({"slices":[{"path":"x.ts","symbol":"foo"}]}));
     assert!(
-        out.is_error && out.text.contains("L2-L4  A::foo") && out.text.contains("L7-L9  B::foo"),
+        out.is_error
+            && out.text.contains("L2-L4  method A::foo")
+            && out.text.contains("L7-L9  method B::foo"),
         "{}",
         out.text
     );
@@ -365,4 +367,475 @@ fn invalid_selector_combinations_and_bounds_fail_clearly() {
             parse_read_slices_from_json(&json!({"slices":[item]})).expect_err("invalid selector");
         assert!(error.text.contains("slices[0]"), "{}", error.text);
     }
+}
+
+#[test]
+fn null_optional_fields_are_treated_as_omitted() {
+    let ws = TempWorkspace::new("read-null-fields");
+    ws.write("a.rs", "fn alpha() {\n    1\n}\nfn beta() {\n    2\n}\n");
+
+    let from_line = read(
+        &ws,
+        json!({
+            "slices": [{
+                "path": "a.rs",
+                "startLine": 4,
+                "endLine": null,
+                "line": null,
+                "radius": null,
+                "symbol": null,
+                "contextLines": null
+            }],
+            "encoding": null,
+            "maxChars": null
+        }),
+    );
+    assert!(
+        !from_line.is_error
+            && from_line.text.contains("4:fn beta() {")
+            && from_line.text.contains("6:}")
+            && !from_line.text.contains("alpha"),
+        "{}",
+        from_line.text
+    );
+
+    let by_symbol = read(
+        &ws,
+        json!({
+            "slices": [{
+                "path": "a.rs",
+                "symbol": "alpha",
+                "startLine": null,
+                "endLine": null,
+                "line": null,
+                "radius": null,
+                "contextLines": null
+            }],
+            "encoding": null,
+            "maxChars": null
+        }),
+    );
+    assert!(
+        !by_symbol.is_error
+            && by_symbol.text.contains("1:fn alpha() {")
+            && !by_symbol.text.contains("beta"),
+        "{}",
+        by_symbol.text
+    );
+
+    let around = read(
+        &ws,
+        json!({
+            "slices": [{
+                "path": "a.rs",
+                "line": 2,
+                "radius": null,
+                "startLine": null,
+                "endLine": null,
+                "symbol": null,
+                "contextLines": null
+            }]
+        }),
+    );
+    assert!(
+        !around.is_error && around.text.contains(">2 |     1"),
+        "{}",
+        around.text
+    );
+
+    let path_only = read(
+        &ws,
+        json!({
+            "slices": [{
+                "path": "a.rs",
+                "startLine": null,
+                "endLine": null,
+                "line": null,
+                "radius": null,
+                "symbol": null,
+                "contextLines": null
+            }]
+        }),
+    );
+    assert!(
+        !path_only.is_error
+            && path_only.text.contains("1:fn alpha() {")
+            && path_only.text.contains("6:}"),
+        "{}",
+        path_only.text
+    );
+
+    for invalid in [
+        json!({"slices":[{"path":"a.rs"}],"maxChars":"10"}),
+        json!({"slices":[{"path":"a.rs"}],"encoding":123}),
+        json!({"slices":[{"path":"a.rs","symbol":123}]}),
+    ] {
+        assert!(parse_read_slices_from_json(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
+    let ws = TempWorkspace::new("read-no-l0");
+    ws.write("a.rs", "a1\na2\na3\n");
+    let b_body: String = (1..=55).map(|n| format!("line-{n:02}\n")).collect();
+    ws.write("b.rs", &b_body);
+
+    let slices_l1 = json!([
+        {"path": "a.rs", "startLine": 1, "endLine": 3},
+        {"path": "b.rs", "startLine": 1, "endLine": 5}
+    ]);
+    let out_l1 = read(&ws, json!({"slices": slices_l1, "maxChars": 132}));
+    assert!(
+        !out_l1.is_error && out_l1.text.chars().count() <= 132,
+        "{}",
+        out_l1.text
+    );
+    assert!(
+        out_l1.text.contains("3:a3")
+            && out_l1
+                .text
+                .contains("[b.rs omitted for budget; continue from startLine=1]")
+            && !out_l1.text.contains("== b.rs")
+            && !out_l1.text.contains("--- L1-L5")
+            && !out_l1.text.contains("truncated at L0"),
+        "{}",
+        out_l1.text
+    );
+
+    let slices_l50 = json!([
+        {"path": "a.rs", "startLine": 1, "endLine": 3},
+        {"path": "b.rs", "startLine": 50, "endLine": 55}
+    ]);
+    let out_l50 = read(&ws, json!({"slices": slices_l50, "maxChars": 136}));
+    assert!(
+        !out_l50.is_error && out_l50.text.chars().count() <= 136,
+        "{}",
+        out_l50.text
+    );
+    assert!(
+        out_l50.text.contains("3:a3")
+            && out_l50
+                .text
+                .contains("[b.rs omitted for budget; continue from startLine=50]")
+            && !out_l50.text.contains("== b.rs")
+            && !out_l50.text.contains("--- L50-L55")
+            && !out_l50.text.contains("truncated at L49"),
+        "{}",
+        out_l50.text
+    );
+
+    for cap in (80..=210).step_by(5) {
+        let res_l1 = read(&ws, json!({"slices": slices_l1, "maxChars": cap}));
+        assert!(
+            !res_l1.is_error && res_l1.text.chars().count() <= cap,
+            "cap={cap}:\n{}",
+            res_l1.text
+        );
+        assert!(
+            !res_l1.text.contains("truncated at L0"),
+            "cap={cap}:\n{}",
+            res_l1.text
+        );
+        if res_l1.text.contains("== b.rs") {
+            assert!(
+                res_l1.text.contains("\n1:line-01"),
+                "dangling b.rs header at cap={cap}:\n{}",
+                res_l1.text
+            );
+        }
+
+        let res_l50 = read(&ws, json!({"slices": slices_l50, "maxChars": cap}));
+        assert!(
+            !res_l50.is_error && res_l50.text.chars().count() <= cap,
+            "cap={cap}:\n{}",
+            res_l50.text
+        );
+        assert!(
+            !res_l50.text.contains("truncated at L49"),
+            "cap={cap}:\n{}",
+            res_l50.text
+        );
+        if res_l50.text.contains("== b.rs") {
+            assert!(
+                res_l50.text.contains("\n50:line-50"),
+                "dangling b.rs header at cap={cap}:\n{}",
+                res_l50.text
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_slice_truncation_mentions_remaining_omitted_slices() {
+    let ws = TempWorkspace::new("read-remaining-slices");
+    let a_long: String = (1..=30)
+        .map(|n| format!("alpha-line-{n:02}-{}\n", "x".repeat(28)))
+        .collect();
+    ws.write("a.rs", &a_long);
+    ws.write("b.rs", "beta-1\nbeta-2\n");
+    ws.write("c.rs", "gamma-1\ngamma-2\n");
+
+    let slices = json!([
+        {"path": "a.rs", "startLine": 1, "endLine": 30},
+        {"path": "b.rs", "startLine": 1, "endLine": 2},
+        {"path": "c.rs", "startLine": 1, "endLine": 2}
+    ]);
+    let mid = read(&ws, json!({"slices": slices, "maxChars": 270}));
+    assert!(
+        !mid.is_error && mid.text.chars().count() <= 270,
+        "{}",
+        mid.text
+    );
+    assert!(
+        mid.text
+            .contains("[a.rs truncated at L3; continue from startLine=4; 2 more slices omitted]"),
+        "{}",
+        mid.text
+    );
+
+    let tight = read(&ws, json!({"slices": slices, "maxChars": 245}));
+    assert!(
+        !tight.is_error && tight.text.chars().count() <= 245,
+        "{}",
+        tight.text
+    );
+    assert!(
+        tight
+            .text
+            .contains("[slices[0]: continue from startLine=4; +2 more]"),
+        "{}",
+        tight.text
+    );
+
+    ws.write("a.rs", "a1\na2\n");
+    ws.write("b.rs", &format!("{}\n", "b".repeat(40)));
+    ws.write("c.rs", "c1\n");
+    let omit_mid = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "a.rs", "startLine": 1, "endLine": 2},
+                {"path": "b.rs", "startLine": 1, "endLine": 1},
+                {"path": "c.rs", "startLine": 1, "endLine": 1}
+            ],
+            "maxChars": 155
+        }),
+    );
+    assert!(
+        !omit_mid.is_error && omit_mid.text.chars().count() <= 155,
+        "{}",
+        omit_mid.text
+    );
+    assert!(
+        omit_mid.text.contains("2:a2")
+            && !omit_mid.text.contains("== b.rs")
+            && omit_mid.text.contains(
+                "[b.rs omitted for budget; continue from startLine=1; 1 more slice omitted]"
+            ),
+        "{}",
+        omit_mid.text
+    );
+}
+
+#[test]
+fn multi_slice_isolates_per_slice_errors_while_preserving_valid_slices() {
+    let ws = TempWorkspace::new("read-error-isolation");
+    ws.write("ok1.rs", "fn first() {}\nfn second() {}\n");
+    ws.write("ok2.rs", "fn third() {}\n");
+    ws.write_bytes("bin.dat", b"abc\0def");
+
+    let mixed = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "ok1.rs", "startLine": 1, "endLine": 2},
+                {"path": "missing.rs", "startLine": 1},
+                {"path": "bin.dat", "startLine": 1},
+                {"path": "ok2.rs", "startLine": 1, "endLine": 1}
+            ]
+        }),
+    );
+    assert!(!mixed.is_error, "{}", mixed.text);
+    assert!(
+        mixed.text.contains(&format!(
+            "== ok1.rs [rev:{}, 2L] ==",
+            content_rev("fn first() {}\nfn second() {}\n")
+        )) && mixed.text.contains(&format!(
+            "== ok2.rs [rev:{}, 1L] ==",
+            content_rev("fn third() {}\n")
+        )) && mixed.text.contains("== missing.rs ==\nERROR:")
+            && mixed
+                .text
+                .contains("== bin.dat ==\nERROR: binary file contains NUL"),
+        "{}",
+        mixed.text
+    );
+    let p_ok1 = mixed.text.find("== ok1.rs").expect("ok1");
+    let p_missing = mixed.text.find("== missing.rs ==").expect("missing");
+    let p_bin = mixed.text.find("== bin.dat ==").expect("bin");
+    let p_ok2 = mixed.text.find("== ok2.rs").expect("ok2");
+    assert!(p_ok1 < p_missing && p_missing < p_bin && p_bin < p_ok2);
+
+    ws.write("app.rs", "fn keep() {\n    1\n}\nfn tail() {}\n");
+    let same_file = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "app.rs", "symbol": "gone"},
+                {"path": "app.rs", "startLine": 1},
+                {"path": "app.rs", "line": 99, "radius": 0}
+            ]
+        }),
+    );
+    assert!(!same_file.is_error, "{}", same_file.text);
+    assert!(
+        same_file
+            .text
+            .contains("== app.rs ==\nERROR: symbol 'gone' was not found")
+            && same_file.text.contains(&format!(
+                "== app.rs [rev:{}, 4L] ==",
+                content_rev("fn keep() {\n    1\n}\nfn tail() {}\n")
+            ))
+            && same_file.text.contains("1:fn keep() {")
+            && same_file
+                .text
+                .contains("== app.rs ==\nERROR: line 99 is outside a 4-line file"),
+        "{}",
+        same_file.text
+    );
+
+    let all_failed = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "missing1.rs", "startLine": 1},
+                {"path": "missing2.rs", "startLine": 1}
+            ]
+        }),
+    );
+    assert!(
+        all_failed.is_error
+            && all_failed.text.contains("missing1.rs")
+            && all_failed.text.contains("missing2.rs"),
+        "{}",
+        all_failed.text
+    );
+
+    let tiny_err_first = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "missing.rs", "startLine": 1},
+                {"path": "ok2.rs", "startLine": 1, "endLine": 1}
+            ],
+            "maxChars": 25
+        }),
+    );
+    assert!(
+        !tiny_err_first.is_error && tiny_err_first.text.chars().count() <= 25,
+        "{}",
+        tiny_err_first.text
+    );
+}
+
+#[test]
+fn ambiguous_symbol_candidates_show_kind_and_full_ancestor_chain() {
+    let ws = TempWorkspace::new("read-ambiguous-kind-ancestors");
+    ws.write(
+        "cfg.rs",
+        "struct Config {\n    x: i32,\n}\n\nimpl Config {\n    fn get(&self) -> i32 { self.x }\n}\n",
+    );
+    let kind_out = read(&ws, json!({"slices":[{"path":"cfg.rs","symbol":"Config"}]}));
+    assert!(
+        kind_out.is_error
+            && kind_out.text.contains("L1-L3  struct Config")
+            && kind_out.text.contains("L5-L7  impl Config"),
+        "{}",
+        kind_out.text
+    );
+
+    ws.write(
+        "nested.rs",
+        "mod alpha {\n    impl Client {\n        fn run() {}\n    }\n}\n\nmod beta {\n    impl Client {\n        fn run() {}\n    }\n}\n",
+    );
+    let nested_out = read(
+        &ws,
+        json!({"slices":[{"path":"nested.rs","symbol":"Client::run"}]}),
+    );
+    assert!(
+        nested_out.is_error
+            && nested_out.text.contains("L3-L3  fn alpha::Client::run")
+            && nested_out.text.contains("L9-L9  fn beta::Client::run"),
+        "{}",
+        nested_out.text
+    );
+}
+
+#[test]
+fn out_of_range_around_never_starves_or_bridges_valid_slices_in_same_file() {
+    let ws = TempWorkspace::new("read-oob-around-rescan");
+    let huge_line = "x".repeat(40_000);
+    let mut lines = Vec::new();
+    for i in 1..=10 {
+        if i == 7 {
+            lines.push(huge_line.clone());
+        } else {
+            lines.push(format!("line_{i}_marker"));
+        }
+    }
+    ws.write("f.txt", &format!("{}\n", lines.join("\n")));
+
+    // 1. Out-of-range around (line 12, radius 5 -> start 7) merges with L10 and hits the 40 KiB
+    // line 7 byte cap during pass 1; rescan must still recover L10 cleanly and report L12 error.
+    let starved = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "f.txt", "startLine": 10, "endLine": 10},
+                {"path": "f.txt", "line": 12, "radius": 5}
+            ]
+        }),
+    );
+    assert!(
+        !starved.is_error
+            && starved.text.contains("10:line_10_marker")
+            && starved
+                .text
+                .contains("ERROR: line 12 is outside a 10-line file"),
+        "{}",
+        starved.text
+    );
+
+    // 2. Out-of-range around (7..=17) must not bridge non-adjacent valid slices 1..=3 and 10..=10.
+    ws.write(
+        "gap.txt",
+        &(1..=10)
+            .map(|i| format!("row_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let bridged = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "gap.txt", "startLine": 1, "endLine": 3},
+                {"path": "gap.txt", "line": 12, "radius": 5},
+                {"path": "gap.txt", "startLine": 10, "endLine": 10}
+            ]
+        }),
+    );
+    assert!(
+        !bridged.is_error
+            && bridged.text.contains("1:row_1")
+            && bridged.text.contains("3:row_3")
+            && bridged.text.contains("10:row_10")
+            && !bridged.text.contains("5:row_5")
+            && !bridged.text.contains("6:row_6")
+            && bridged
+                .text
+                .contains("ERROR: line 12 is outside a 10-line file"),
+        "{}",
+        bridged.text
+    );
 }

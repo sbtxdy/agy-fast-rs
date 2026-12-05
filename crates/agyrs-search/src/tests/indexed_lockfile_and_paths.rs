@@ -770,3 +770,76 @@ async fn indexed_ast_filter_with_selective_glob_and_brace_lockfile_parity() {
         secs[3]
     );
 }
+
+#[tokio::test]
+async fn multiline_directory_search_enforces_per_file_cap_hot_and_cold_parity() {
+    let ws = TempWorkspace::new("multiline-dir-cap-parity");
+    let mut heavy = String::new();
+    for _ in 0..5 {
+        heavy.push_str("// M_CAP\n");
+    }
+    for _ in 0..105 {
+        heavy.push_str("let v = M_CAP;\n");
+    }
+    ws.write_file("f_0000.rs", &heavy);
+    ws.write_file("f_0001.rs", "const NEXT: usize = M_CAP;\n");
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
+    let dir_payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "M_CAP", "multiline": true, "maxResults": 120 },
+            { "type": "text", "pattern": "M_CAP", "multiline": true, "maxResults": 120, "excludeComments": true }
+        ]
+    });
+
+    let cold = run_batch_search(
+        dir_payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(dir_payload, &ws.root, hot_config(), Arc::clone(&analyzer)).await;
+
+    assert!(!cold.is_error, "cold err: {}", cold.text);
+    assert!(!hot.is_error, "hot err: {}", hot.text);
+    assert_eq!(hot.text, cold.text, "hot vs cold mismatch");
+
+    let secs = split_sections(&cold.text, 2);
+    assert!(
+        secs[0].contains("f_0001.rs")
+            && secs[0].contains("truncated at 101 matches")
+            && secs[0].contains("per-file cap (100) reached in: f_0000.rs")
+            && !secs[0].contains("  101:"),
+        "q1 (multiline dir cap):\n{}",
+        secs[0]
+    );
+    assert!(
+        secs[1].contains("(filtered 5 noise)")
+            && secs[1].contains("f_0001.rs")
+            && secs[1].contains("truncated at 101 matches")
+            && secs[1].contains("per-file cap (100) reached in: f_0000.rs"),
+        "q2 (multiline dir cap + AST filter):\n{}",
+        secs[1]
+    );
+
+    let single = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "M_CAP", "path": "f_0000.rs", "multiline": true, "maxResults": 120 }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!single.is_error, "single err: {}", single.text);
+    assert!(
+        single.text.contains("  110: let v = M_CAP;")
+            && !single.text.contains("per-file cap")
+            && !single.text.contains("[truncated"),
+        "single-file multiline should not apply DIR_PER_FILE_CAP:\n{}",
+        single.text
+    );
+}

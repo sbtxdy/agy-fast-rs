@@ -8,7 +8,7 @@ mod tests;
 use crate::commit::transaction::commit_mutex;
 use crate::types::PlannedWrite;
 use agyrs_core::budget::clamp_output_to_bytes;
-use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path};
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -211,8 +211,53 @@ impl Session {
         Ok(id)
     }
 
+    fn previous_baseline_hint(&self, root: &Path, id: u64) -> Option<String> {
+        if id == 0 || !self.records.iter().any(|r| r.root == root && r.id == id) {
+            return None;
+        }
+        let prev = self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.root == root && r.id < id && r.id >= self.floor)
+            .map(|r| r.id);
+        let guidance = match prev {
+            Some(prev_id) => {
+                format!("to include t{id:03} itself, pass target \"t{prev_id:03}\"")
+            }
+            None if self.floor == 0 => {
+                format!("to include t{id:03} itself, pass target \"t000\"")
+            }
+            None => {
+                if let Some(label) = self
+                    .labels
+                    .iter()
+                    .rev()
+                    .find_map(|((dir, label), &anchor)| {
+                        (dir.as_path() == root && anchor < id && anchor >= self.floor)
+                            .then_some(label.as_str())
+                    })
+                {
+                    format!("to include t{id:03} itself, pass target \"{label}\"")
+                } else {
+                    format!(
+                        "earlier history before t{id:03} has expired, so t{id:03} itself cannot be rolled back"
+                    )
+                }
+            }
+        };
+        Some(format!(
+            "Target t{id:03} is an exclusive baseline (only transactions after t{id:03} are included); {guidance}."
+        ))
+    }
+
     fn list(&self, root: &Path) -> String {
         let mut out = String::from("Checkpoints:");
+        if self.floor == 0 {
+            out.push_str(
+                "\n  t000  (session start baseline; targets are exclusive — pass target \"t000\" to include the first transaction)",
+            );
+        }
         for ((dir, label), id) in &self.labels {
             if dir == root {
                 out.push_str(&format!("\n  {label} -> t{id:03}"));
@@ -226,14 +271,47 @@ impl Session {
             .filter(|r| r.root == root && r.id >= self.floor)
             .take(30)
         {
+            let paths_summary = summarize_tx_paths(root, &tx.changes);
             out.push_str(&format!(
-                "\n  t{:03}  {} ms since epoch  {} path(s)",
+                "\n  t{:03}  {} ms since epoch  {} path(s){paths_summary}",
                 tx.id,
                 tx.time_ms,
                 tx.changes.len()
             ));
         }
         out
+    }
+}
+
+fn format_change_rel_path(root: &Path, path: &Path) -> String {
+    rel_posix_under(root, path)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| to_posix_path(&path.to_string_lossy()))
+}
+
+fn summarize_tx_paths(root: &Path, changes: &[Change]) -> String {
+    const MAX_SHOWN: usize = 3;
+    let mut shown = Vec::with_capacity(MAX_SHOWN);
+    for c in changes.iter().take(MAX_SHOWN) {
+        let label = if c.before_path != c.after_path {
+            format!(
+                "{} -> {}",
+                format_change_rel_path(root, &c.before_path),
+                format_change_rel_path(root, &c.after_path)
+            )
+        } else {
+            format_change_rel_path(root, &c.after_path)
+        };
+        shown.push(label);
+    }
+    if shown.is_empty() {
+        return String::new();
+    }
+    let extra = changes.len().saturating_sub(shown.len());
+    if extra > 0 {
+        format!("  [{} (+{extra} more)]", shown.join(", "))
+    } else {
+        format!("  [{}]", shown.join(", "))
     }
 }
 
@@ -356,8 +434,11 @@ impl Request {
         config: ToolRuntimeConfig,
         allow_outside_cwd: bool,
     ) -> Result<String, String> {
-        if self.action != Action::Rollback && (self.paths.is_some() || self.force || self.dry_run) {
-            return Err("paths, dryRun and force apply only to rollback".into());
+        if self.action != Action::Rollback && (self.force || self.dry_run) {
+            return Err("dryRun and force apply only to rollback".into());
+        }
+        if !matches!(self.action, Action::Rollback | Action::Diff) && self.paths.is_some() {
+            return Err("paths applies only to diff or rollback".into());
         }
         if self.action != Action::Mark && self.label.is_some() {
             return Err("label applies only to mark".into());
@@ -411,6 +492,15 @@ impl Request {
                     self.action == Action::Rollback,
                     allow_outside_cwd,
                 )?;
+                if changes.is_empty()
+                    && let Some(hint) = s.previous_baseline_hint(canon_root, id)
+                {
+                    return Ok(if self.action == Action::Diff {
+                        format!("No changes since t{id:03}. {hint}")
+                    } else {
+                        format!("No changes to restore. {hint}")
+                    });
+                }
                 if self.action == Action::Diff {
                     restore::summarize(s, &changes, max_bytes)
                 } else {

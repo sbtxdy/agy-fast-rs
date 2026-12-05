@@ -671,7 +671,6 @@ pub(super) fn execute_cached(
                     .collect()
             };
 
-            // Parallel extraction runs with ZERO locks held.
             let fresh = extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), engine);
 
             scanned_files += batch_rels.len();
@@ -741,7 +740,6 @@ pub(super) fn execute_cached(
         return Some(ToolOutput::ok(output));
     }
 
-    // Direction::Rdeps | Direction::Both — keep whole-repo graph incrementally synced!
     let need_full_sync =
         !cache.full_graph_built || cache.synced_content_generation != snap_content_gen;
     let mut had_transient_read_error = false;
@@ -840,7 +838,6 @@ pub(super) fn execute_cached(
         return Some(ToolOutput::ok(""));
     }
 
-    // Zero-clone borrow straight out of `DepGraphCacheState` (pure single-threaded graph ops).
     let view = DepGraphView {
         forward_edges: &cache.forward_edges,
         cycle_forward_edges: &cache.cycle_forward_edges,

@@ -55,7 +55,6 @@ fn number_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\b\d+(?:\.\d+)*\b").expect("valid number regex"))
 }
 
-/// Canonicalizes volatile tokens in a single log line for structural similarity matching.
 pub(crate) fn normalize_log_template(line: &str) -> String {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -203,7 +202,6 @@ fn fold_repeating_single_lines(lines: &[String]) -> Vec<String> {
     out
 }
 
-/// Applies two-pass linear template folding to the non-protected prefix of `lines`.
 pub(crate) fn fold_repetitive_log_templates(lines: Vec<String>) -> Vec<String> {
     let foldable_end = lines.len().saturating_sub(PROTECTED_TAIL_LINES);
     if foldable_end < MIN_SINGLE_RUN {

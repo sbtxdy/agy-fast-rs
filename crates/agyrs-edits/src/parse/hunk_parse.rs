@@ -288,7 +288,12 @@ pub(crate) fn parse_and_normalize_input_edits(
         let has_other_op =
             patch.is_some() || create.is_some() || delete || rename_to.is_some() || has_flat_hunk;
         let has_non_null_hunks = entry_obj.get("hunks").is_some_and(|v| !v.is_null());
-        if patch.is_some() && (has_flat_hunk || has_non_null_hunks || create.is_some() || delete) {
+        let has_patch_conflicting_hunks = entry_obj
+            .get("hunks")
+            .is_some_and(|v| !v.is_null() && !matches!(v, Value::Array(arr) if arr.is_empty()));
+        if patch.is_some()
+            && (has_flat_hunk || has_patch_conflicting_hunks || create.is_some() || delete)
+        {
             entry_errors.push(
                 "'patch' is exclusive with flat hunk fields, 'hunks', 'create', and 'delete'"
                     .to_string(),

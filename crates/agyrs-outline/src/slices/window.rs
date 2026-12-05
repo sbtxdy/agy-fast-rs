@@ -4,6 +4,37 @@ use agyrs_core::OutlineSymbol;
 use std::fmt::Write;
 
 #[derive(Clone)]
+pub(super) struct SliceMember {
+    order: usize,
+    start: usize,
+    end: usize,
+    anchor: usize,
+    label: String,
+    hit: Option<usize>,
+}
+
+struct ResolvedRange {
+    start: usize,
+    end: usize,
+    anchor: usize,
+    hit: Option<usize>,
+    label: String,
+}
+
+pub(super) struct MergedSelectors {
+    pub windows: Vec<Window>,
+    pub errors: Vec<(usize, String)>,
+}
+
+pub(super) struct ScanOutput {
+    pub rev: String,
+    pub lines: usize,
+    pub windows: Vec<Window>,
+    pub errors: Vec<(usize, String)>,
+    pub rescan_members: Option<Vec<SliceMember>>,
+}
+
+#[derive(Clone)]
 pub(super) struct Window {
     pub order: usize,
     pub start: usize,
@@ -13,13 +44,17 @@ pub(super) struct Window {
     pub hits: Vec<usize>,
     pub rows: Vec<String>,
     pub clipped_first: bool,
+    members: Vec<SliceMember>,
     remaining: usize,
     stopped: bool,
 }
 
 impl Window {
-    // Called with successive pieces of the current decoded line. Never retain a
-    // unbounded line. Preserve the first prefix to guarantee paging progress.
+    pub(super) fn orders(&self) -> Vec<usize> {
+        self.members.iter().map(|m| m.order).collect()
+    }
+
+    // Bound retained line bytes while keeping a first-line prefix for paging progress.
     fn collect(&mut self, number: usize, fragment: &str) {
         if self.stopped {
             return;
@@ -61,73 +96,69 @@ fn ambiguous_symbol(name: &str, flat: &[FlatSymbol], byte_cap: usize) -> String 
             break;
         }
         let _ = write!(message, "\n  L{}-L{}  ", s.start_line, s.end_line);
-        if let Some(parent) = &s.parent_name {
-            let _ = write!(message, "{parent}::");
+        if !s.kind.is_empty() {
+            let _ = write!(message, "{} ", s.kind);
+        }
+        for ancestor in &s.ancestors {
+            let _ = write!(message, "{ancestor}::");
         }
         message.push_str(&s.name);
-        if let Some(detail) = &s.detail {
+        if let Some(detail) = s.detail.as_deref().filter(|d| !d.is_empty()) {
             let _ = write!(message, "  {detail}");
         }
     }
     message
 }
-pub(super) fn merge_selectors(
-    items: &[(usize, Selector)],
+
+fn resolve_symbol_selector(
+    name: &str,
+    context: usize,
     symbols: &[OutlineSymbol],
     rust_source: Option<&str>,
     byte_cap: usize,
-) -> Result<Vec<Window>, String> {
-    let mut ranges = Vec::new();
-    for (index, selector) in items {
-        let (start, end, anchor, hit, label) = match selector {
-            Selector::From(start) => (*start, usize::MAX, *start, None, format!("from L{start}")),
-            Selector::Range(start, end) => (*start, *end, *start, None, format!("L{start}-L{end}")),
-            Selector::Around { line, radius } => (
-                line.saturating_sub(*radius).max(1),
-                line.saturating_add(*radius),
-                *line,
-                Some(*line),
-                format!("around L{line}"),
-            ),
-            Selector::Symbol { name, context } => {
-                let (_, filter) =
-                    SymbolFilter::compile_request(None, Some(std::slice::from_ref(name)))?;
-                let flat = filter_and_flatten_symbols(symbols, false, filter.as_ref(), None);
-                let mut hits = flat.iter().filter(|s| s.is_match);
-                let sym = hits
-                    .next()
-                    .ok_or_else(|| format!("symbol '{name}' was not found"))?;
-                if hits.next().is_some() {
-                    let candidates = if let Some(source) = rust_source {
-                        let rich = crate::ts::extract::rust_symbols_with_conditions(source);
-                        filter_and_flatten_symbols(&rich, false, filter.as_ref(), None)
-                    } else {
-                        flat
-                    };
-                    return Err(ambiguous_symbol(name, &candidates, byte_cap));
-                }
-                (
-                    sym.start_line.saturating_sub(*context).max(1),
-                    sym.end_line.saturating_add(*context),
-                    sym.start_line,
-                    None,
-                    name.clone(),
-                )
-            }
+) -> Result<ResolvedRange, String> {
+    let names = [name.to_owned()];
+    let (_, filter) = SymbolFilter::compile_request(None, Some(names.as_slice()))?;
+    let flat = filter_and_flatten_symbols(symbols, false, filter.as_ref(), None);
+    let mut hits = flat.iter().filter(|s| s.is_match);
+    let sym = hits
+        .next()
+        .ok_or_else(|| format!("symbol '{name}' was not found"))?;
+    if hits.next().is_some() {
+        let candidates = if let Some(source) = rust_source {
+            let rich = crate::ts::extract::rust_symbols_with_conditions(source);
+            filter_and_flatten_symbols(&rich, false, filter.as_ref(), None)
+        } else {
+            flat
         };
-        ranges.push(Window {
-            order: *index,
-            start,
-            end,
-            anchor,
-            labels: vec![label],
-            hits: hit.into_iter().collect(),
+        return Err(ambiguous_symbol(name, &candidates, byte_cap));
+    }
+    Ok(ResolvedRange {
+        start: sym.start_line.saturating_sub(context).max(1),
+        end: sym.end_line.saturating_add(context),
+        anchor: sym.start_line,
+        hit: None,
+        label: name.to_owned(),
+    })
+}
+
+pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<Window> {
+    let mut ranges: Vec<Window> = members
+        .into_iter()
+        .map(|member| Window {
+            order: member.order,
+            start: member.start,
+            end: member.end,
+            anchor: member.anchor,
+            labels: vec![member.label.clone()],
+            hits: member.hit.into_iter().collect(),
             rows: Vec::new(),
             clipped_first: false,
+            members: vec![member],
             remaining: byte_cap,
             stopped: false,
-        });
-    }
+        })
+        .collect();
     ranges.sort_by_key(|r| r.start);
     let mut merged: Vec<Window> = Vec::new();
     for r in ranges {
@@ -139,11 +170,69 @@ pub(super) fn merge_selectors(
             last.anchor = last.anchor.max(r.anchor);
             last.labels.extend(r.labels);
             last.hits.extend(r.hits);
+            last.members.extend(r.members);
         } else {
             merged.push(r);
         }
     }
-    Ok(merged)
+    merged
+}
+
+pub(super) fn merge_selectors(
+    items: &[(usize, Selector)],
+    symbols: &[OutlineSymbol],
+    rust_source: Option<&str>,
+    byte_cap: usize,
+) -> MergedSelectors {
+    let mut members = Vec::new();
+    let mut errors = Vec::new();
+    for (index, selector) in items {
+        let resolved = match selector {
+            Selector::From(start) => Ok(ResolvedRange {
+                start: *start,
+                end: usize::MAX,
+                anchor: *start,
+                hit: None,
+                label: format!("from L{start}"),
+            }),
+            Selector::Range(start, end) => Ok(ResolvedRange {
+                start: *start,
+                end: *end,
+                anchor: *start,
+                hit: None,
+                label: format!("L{start}-L{end}"),
+            }),
+            Selector::Around { line, radius } => Ok(ResolvedRange {
+                start: line.saturating_sub(*radius).max(1),
+                end: line.saturating_add(*radius),
+                anchor: *line,
+                hit: Some(*line),
+                label: format!("around L{line}"),
+            }),
+            Selector::Symbol { name, context } => {
+                resolve_symbol_selector(name, *context, symbols, rust_source, byte_cap)
+            }
+        };
+        let range = match resolved {
+            Ok(range) => range,
+            Err(err) => {
+                errors.push((*index, err));
+                continue;
+            }
+        };
+        members.push(SliceMember {
+            order: *index,
+            start: range.start,
+            end: range.end,
+            anchor: range.anchor,
+            label: range.label,
+            hit: range.hit,
+        });
+    }
+    MergedSelectors {
+        windows: merge_members(members, byte_cap),
+        errors,
+    }
 }
 
 /// Collect a bounded prefix per window while hashing all text, including unselected tails.
@@ -183,17 +272,95 @@ impl Scan {
             }
         }
     }
-    pub fn finish(mut self) -> Result<(String, usize, Vec<Window>), String> {
+    pub fn finish(mut self) -> ScanOutput {
         self.lines += usize::from(self.open_line);
-        for w in &mut self.windows {
-            if w.anchor > self.lines.max(1) {
-                return Err(format!(
-                    "line {} is outside a {}-line file",
-                    w.anchor, self.lines
-                ));
+        let max_anchor = self.lines.max(1);
+        let mut valid = Vec::with_capacity(self.windows.len());
+        let mut errors = Vec::new();
+        let mut needs_rescan = false;
+        for mut w in self.windows {
+            if w.anchor <= max_anchor {
+                w.end = w.end.min(self.lines);
+                valid.push(w);
+                continue;
             }
-            w.end = w.end.min(self.lines);
+            let mut ok_members = Vec::new();
+            for m in std::mem::take(&mut w.members) {
+                if m.anchor > max_anchor {
+                    errors.push((
+                        m.order,
+                        format!("line {} is outside a {}-line file", m.anchor, self.lines),
+                    ));
+                } else {
+                    ok_members.push(m);
+                }
+            }
+            if ok_members.is_empty() {
+                continue;
+            }
+            ok_members.sort_by_key(|m| m.start);
+            let mut has_unbridged_gap = false;
+            if let Some(first) = ok_members.first() {
+                let mut prev_end = first.end;
+                for m in &ok_members[1..] {
+                    if m.start > prev_end.saturating_add(3) {
+                        has_unbridged_gap = true;
+                        break;
+                    }
+                    prev_end = prev_end.max(m.end);
+                }
+            }
+            if w.stopped || has_unbridged_gap {
+                needs_rescan = true;
+            }
+            let new_start = ok_members.iter().map(|m| m.start).min().unwrap_or(w.start);
+            let new_end = ok_members
+                .iter()
+                .map(|m| m.end)
+                .max()
+                .unwrap_or(w.end)
+                .min(self.lines);
+            let new_order = ok_members.iter().map(|m| m.order).min().unwrap_or(w.order);
+            let new_anchor = ok_members
+                .iter()
+                .map(|m| m.anchor)
+                .max()
+                .unwrap_or(w.anchor);
+            let drop_front = new_start.saturating_sub(w.start);
+            if drop_front > 0 {
+                let drain = drop_front.min(w.rows.len());
+                w.rows.drain(..drain);
+                w.clipped_first = false;
+            }
+            if self.lines == 0 {
+                w.rows.clear();
+            } else {
+                let max_rows = new_end.saturating_sub(new_start).saturating_add(1);
+                if w.rows.len() > max_rows {
+                    w.rows.truncate(max_rows);
+                }
+            }
+            w.order = new_order;
+            w.start = new_start;
+            w.end = new_end;
+            w.anchor = new_anchor;
+            w.labels = ok_members.iter().map(|m| m.label.clone()).collect();
+            w.hits = ok_members.iter().filter_map(|m| m.hit).collect();
+            w.members = ok_members;
+            valid.push(w);
         }
-        Ok((self.hash.finish(), self.lines, self.windows))
+        let rescan_members = needs_rescan.then(|| {
+            valid
+                .iter()
+                .flat_map(|w| w.members.iter().cloned())
+                .collect::<Vec<_>>()
+        });
+        ScanOutput {
+            rev: self.hash.finish(),
+            lines: self.lines,
+            windows: valid,
+            errors,
+            rescan_members,
+        }
     }
 }

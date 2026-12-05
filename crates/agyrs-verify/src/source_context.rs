@@ -1,6 +1,6 @@
 //! Workspace-bounded source context extraction for failed verify/build logs.
 
-use crate::root_cause::diagnostics;
+use crate::root_cause::{Diagnostic, DiagnosticKind, diagnostics};
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer};
 use agyrs_core::paths::{
@@ -19,6 +19,8 @@ const MAX_CONTEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const CONTEXT_RADIUS_LINES: usize = 3;
 const MAX_LINE_DISPLAY_CHARS: usize = 160;
 const MAX_SCAN_LINES: usize = 400;
+const FALLBACK_HEAD_LINES: usize = 800;
+const FALLBACK_TAIL_LINES: usize = 1_200;
 
 struct LocationPatterns {
     header_location: Regex,
@@ -183,7 +185,7 @@ fn preview(line: &str) -> String {
     }
 }
 
-/// Decode one stream per candidate file, retaining only lines in possible snippet windows.
+/// Lazily reads UTF-8/ASCII files line-by-line up to the highest wanted line, falling back to full bounded decoding for UTF-16 BOM files.
 fn read_source_lines(path: &Path, wanted: &BTreeSet<usize>) -> Option<BTreeMap<usize, String>> {
     let file = fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(MAX_CONTEXT_FILE_BYTES + 1));
@@ -271,18 +273,21 @@ impl Window {
     }
 }
 
-fn location_groups(text: &str) -> Vec<Vec<(String, usize)>> {
-    let lines: Vec<_> = text.lines().collect();
-    let blocks = diagnostics(&lines);
-    if blocks.is_empty() {
-        // Unknown compiler or a bare file:line. Keep the traditional workspace-bounded fallback.
-        return lines
-            .iter()
-            .take(MAX_SCAN_LINES)
-            .map(|line| extract_line_candidates(line))
-            .filter(|g| !g.is_empty())
-            .collect();
-    }
+type SourceCache = HashMap<PathBuf, Option<BTreeMap<usize, String>>>;
+
+fn fallback_location_groups(lines: &[&str]) -> Vec<Vec<(String, usize)>> {
+    let total = lines.len();
+    let head_end = total.min(FALLBACK_HEAD_LINES);
+    let tail_start = total.saturating_sub(FALLBACK_TAIL_LINES).max(head_end);
+    lines[..head_end]
+        .iter()
+        .chain(lines[tail_start..].iter())
+        .map(|line| extract_line_candidates(line))
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+fn block_location_groups(lines: &[&str], blocks: &[Diagnostic]) -> Vec<Vec<(String, usize)>> {
     let mut seen = HashSet::new();
     blocks
         .iter()
@@ -296,8 +301,11 @@ fn location_groups(text: &str) -> Vec<Vec<(String, usize)>> {
                 .iter()
                 .flat_map(|line| extract_line_candidates(line))
                 .collect();
-            if block.traceback {
-                // Python prints the innermost frame immediately before the exception.
+            if matches!(
+                block.kind,
+                DiagnosticKind::Traceback | DiagnosticKind::Pytest
+            ) {
+                // Python tracebacks and pytest sections print the innermost frame last.
                 candidates.reverse();
             }
             (!candidates.is_empty()).then_some(candidates)
@@ -306,24 +314,15 @@ fn location_groups(text: &str) -> Vec<Vec<(String, usize)>> {
         .collect()
 }
 
-/// Collect up to five independent workspace-local diagnostics in log order. Nearby targets
-/// share a displayed window. Both separators and complete windows count against the byte limit.
-pub fn extract_top_error_contexts(
-    text: &str,
+fn collect_windows(
+    raw_groups: Vec<Vec<(String, usize)>>,
     cwd: &Path,
-    max_snippets: usize,
-    budget_bytes: usize,
-) -> Vec<String> {
-    let limit = max_snippets.min(5);
-    if limit == 0 || budget_bytes == 0 {
-        return Vec::new();
-    }
-    let Ok(canon_cwd) = fs::canonicalize(cwd) else {
-        return Vec::new();
-    };
-    let mut paths = HashMap::new();
+    canon_cwd: &Path,
+    limit: usize,
+    paths: &mut HashMap<String, Option<PathBuf>>,
+) -> (Vec<Window>, SourceCache) {
     let mut wanted = HashMap::<PathBuf, BTreeSet<usize>>::new();
-    let groups: Vec<Vec<_>> = location_groups(text)
+    let groups: Vec<Vec<_>> = raw_groups
         .into_iter()
         .map(|group| {
             group
@@ -331,7 +330,7 @@ pub fn extract_top_error_contexts(
                 .filter_map(|(raw, n)| {
                     let path = paths
                         .entry(raw.clone())
-                        .or_insert_with(|| resolve_workspace_file(&raw, cwd, &canon_cwd))
+                        .or_insert_with(|| resolve_workspace_file(&raw, cwd, canon_cwd))
                         .as_ref()?;
                     let radius = CONTEXT_RADIUS_LINES;
                     wanted
@@ -390,6 +389,53 @@ pub fn extract_top_error_contexts(
         if seen_targets.len() == limit {
             break;
         }
+    }
+    (windows, sources)
+}
+
+/// Collect up to five independent workspace-local diagnostics in log order. Nearby targets
+/// share a displayed window. Both separators and complete windows count against the byte limit.
+pub fn extract_top_error_contexts(
+    text: &str,
+    cwd: &Path,
+    max_snippets: usize,
+    budget_bytes: usize,
+) -> Vec<String> {
+    let limit = max_snippets.min(5);
+    if limit == 0 || budget_bytes == 0 {
+        return Vec::new();
+    }
+    let Ok(canon_cwd) = fs::canonicalize(cwd) else {
+        return Vec::new();
+    };
+    let lines: Vec<_> = text.lines().collect();
+    let blocks = diagnostics(&lines);
+    let mut paths = HashMap::new();
+    let (mut windows, mut sources) = if blocks.is_empty() {
+        collect_windows(
+            fallback_location_groups(&lines),
+            cwd,
+            &canon_cwd,
+            limit,
+            &mut paths,
+        )
+    } else {
+        collect_windows(
+            block_location_groups(&lines, &blocks),
+            cwd,
+            &canon_cwd,
+            limit,
+            &mut paths,
+        )
+    };
+    if windows.is_empty() && !blocks.is_empty() {
+        (windows, sources) = collect_windows(
+            fallback_location_groups(&lines),
+            cwd,
+            &canon_cwd,
+            limit,
+            &mut paths,
+        );
     }
     let mut snippets = Vec::new();
     let mut remaining = budget_bytes;
@@ -624,5 +670,142 @@ mod tests {
         )
         .expect("msvc line-only context");
         assert!(msvc_ctx.contains("> 2 | #include <missing.h>"));
+    }
+
+    #[test]
+    fn falls_back_to_full_log_when_diagnostic_blocks_miss_workspace_files_and_scans_long_tail() {
+        let work = TempDir::new("fallback-tail");
+        fs::create_dir_all(work.path().join("src")).expect("mkdir src");
+        fs::write(
+            work.path().join("src/handler.rs"),
+            "fn a() {}\nfn b() {}\nfn trigger() { panic_helper(); }\n",
+        )
+        .expect("write handler.rs");
+        fs::write(
+            work.path().join("src/late.go"),
+            "package late\nfunc failHere() {}\n",
+        )
+        .expect("write late.go");
+
+        // 1. Non-empty diagnostic blocks contain only external crate / bare test FAILED lines;
+        //    workspace backtrace frame sits outside those blocks and must still be extracted.
+        let rust_external_panic = concat!(
+            "test api::fails ... FAILED\n",
+            "failures:\n",
+            "---- api::fails stdout ----\n",
+            "thread 'api::fails' panicked at /external/registry/dep-1.0/src/lib.rs:99:5:\n",
+            "boom\n",
+            "stack backtrace:\n",
+            "   0: std::panicking::begin_panic\n",
+            "   1: app::trigger\n",
+            "             at ./src/handler.rs:3:16\n",
+        );
+        let ctx = extract_top_error_contexts(rust_external_panic, work.path(), 3, 4096);
+        assert_eq!(ctx.len(), 1, "{ctx:?}");
+        assert!(
+            ctx[0].contains("Source context (src/handler.rs:3):")
+                && ctx[0].contains("> 3 | fn trigger() { panic_helper(); }"),
+            "{}",
+            ctx[0]
+        );
+
+        // 2. Unblocked log with >2000 preamble lines must still extract source context from tail.
+        let mut long_log = String::new();
+        for i in 0..2_200 {
+            let _ = writeln!(long_log, "INFO setup step {i} completed ok");
+        }
+        long_log.push_str("    late failure at src/late.go:2:1\n");
+        let tail_ctx = extract_top_error_contexts(&long_log, work.path(), 3, 4096);
+        assert_eq!(tail_ctx.len(), 1, "{tail_ctx:?}");
+        assert!(
+            tail_ctx[0].contains("Source context (src/late.go:2):")
+                && tail_ctx[0].contains("> 2 | func failHere() {}"),
+            "{}",
+            tail_ctx[0]
+        );
+    }
+
+    #[test]
+    fn extracts_innermost_workspace_context_for_vitest_jest_and_pytest_blocks() {
+        let work = TempDir::new("js-pytest-ctx");
+        fs::create_dir_all(work.path().join("src")).expect("mkdir src");
+        fs::create_dir_all(work.path().join("tests")).expect("mkdir tests");
+        fs::write(
+            work.path().join("src/auth.ts"),
+            "export function verify(tok: string) {\n  return tok.trim();\n}\n",
+        )
+        .expect("write auth.ts");
+        fs::write(
+            work.path().join("src/auth.test.ts"),
+            "import { verify } from './auth';\nit('works', () => {\n  verify('');\n});\n",
+        )
+        .expect("write auth.test.ts");
+        fs::write(
+            work.path().join("src/math.py"),
+            "def divide(a, b):\n    if b == 0:\n        return a / b\n",
+        )
+        .expect("write math.py");
+        fs::write(
+            work.path().join("tests/test_math.py"),
+            "from src.math import divide\ndef test_div():\n    assert divide(1, 0) == 0\n",
+        )
+        .expect("write test_math.py");
+
+        let vitest_log = concat!(
+            "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n",
+            " FAIL  src/auth.test.ts > auth > works\n",
+            "TypeError: Cannot read properties of undefined (reading 'trim')\n",
+            " ❯ verify src/auth.ts:2:10\n",
+            " ❯ src/auth.test.ts:3:3\n",
+            "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n",
+        );
+        let vitest_ctx = extract_top_error_contexts(vitest_log, work.path(), 3, 4096);
+        assert_eq!(vitest_ctx.len(), 1, "{vitest_ctx:?}");
+        assert!(
+            vitest_ctx[0].contains("Source context (src/auth.ts:2):")
+                && vitest_ctx[0].contains("> 2 |   return tok.trim();"),
+            "{}",
+            vitest_ctx[0]
+        );
+
+        let jest_log = concat!(
+            "FAIL src/auth.test.ts\n",
+            "  ● auth › case 1\n",
+            "    TypeError: Cannot read properties of undefined (reading 'trim')\n",
+            "      at verify (src/auth.ts:2:10)\n",
+            "      at Object.<anonymous> (src/auth.test.ts:3:3)\n",
+            "  ● auth › case 2\n",
+            "    TypeError: Cannot read properties of undefined (reading 'trim')\n",
+            "      at verify (src/auth.ts:2:10)\n",
+            "      at Object.<anonymous> (src/auth.test.ts:3:3)\n",
+        );
+        let jest_ctx = extract_top_error_contexts(jest_log, work.path(), 3, 4096);
+        assert_eq!(jest_ctx.len(), 1, "{jest_ctx:?}");
+        assert!(
+            jest_ctx[0].contains("Source context (src/auth.ts:2):"),
+            "{}",
+            jest_ctx[0]
+        );
+
+        let pytest_log = concat!(
+            "=================================== FAILURES ===================================\n",
+            "__________________________________ test_div ____________________________________\n",
+            "    def test_div():\n",
+            ">       assert divide(1, 0) == 0\n",
+            "tests/test_math.py:3:\n",
+            "_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\n",
+            "    def divide(a, b):\n",
+            ">       return a / b\n",
+            "E       ZeroDivisionError: division by zero\n",
+            "src/math.py:3: ZeroDivisionError\n",
+        );
+        let pytest_ctx = extract_top_error_contexts(pytest_log, work.path(), 3, 4096);
+        assert_eq!(pytest_ctx.len(), 1, "{pytest_ctx:?}");
+        assert!(
+            pytest_ctx[0].contains("Source context (src/math.py:3):")
+                && pytest_ctx[0].contains("> 3 |         return a / b"),
+            "{}",
+            pytest_ctx[0]
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! High-level static code analysis tools (`diff_impact` and `dep_graph`).
+//! High-level static code analysis tools (`diff_impact`, `dep_graph`, and `affected_tests`).
 
 mod affected_tests;
 mod dep_graph;

@@ -27,8 +27,9 @@ pub(crate) fn measure_indent_cols(ws: &str, tab_width: usize) -> usize {
 }
 
 fn detect_space_indent_step(lines: &[&str], base_cols: usize, fallback_step: usize) -> usize {
-    let mut min_positive_delta = usize::MAX;
+    let mut votes = [0usize; 9];
     let mut prev_cols = base_cols;
+    let mut sampled = 0usize;
     for &line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('*') {
@@ -39,23 +40,37 @@ fn detect_space_indent_step(lines: &[&str], base_cols: usize, fallback_step: usi
             continue;
         }
         let cols = ws.len();
+        if cols != base_cols {
+            sampled += 1;
+            if sampled > 120 {
+                break;
+            }
+        }
+        if cols == prev_cols {
+            continue;
+        }
         if let Some(d_base) = cols.checked_sub(base_cols)
-            && d_base >= 2
-            && d_base < min_positive_delta
+            && (2..=8).contains(&d_base)
         {
-            min_positive_delta = d_base;
+            votes[d_base] += 1;
         }
         let d_prev = cols.abs_diff(prev_cols);
-        if d_prev >= 2 && d_prev < min_positive_delta {
-            min_positive_delta = d_prev;
+        if (2..=8).contains(&d_prev) {
+            votes[d_prev] += 1;
         }
         prev_cols = cols;
     }
-    if (2..=8).contains(&min_positive_delta) {
-        min_positive_delta
-    } else {
-        fallback_step.max(1)
-    }
+    (2..=8)
+        .filter(|&step| votes[step] > 0)
+        .max_by_key(|&step| {
+            (
+                votes[step],
+                matches!(step, 2 | 4 | 8),
+                step == fallback_step,
+                std::cmp::Reverse(step),
+            )
+        })
+        .unwrap_or_else(|| fallback_step.max(1))
 }
 
 pub(crate) fn detect_file_indent_step(
@@ -72,7 +87,7 @@ pub(crate) fn detect_file_indent_step(
     let mut space_lines = 0usize;
     let mut sample_lines: Vec<&str> = Vec::new();
     for line in normalized_content.split('\n') {
-        if sample_lines.len() >= 120 {
+        if tab_lines + space_lines >= 120 {
             break;
         }
         if line.trim().is_empty() {
@@ -80,6 +95,14 @@ pub(crate) fn detect_file_indent_step(
         }
         let ws = get_leading_whitespace(line);
         if ws.is_empty() {
+            // Preserve zero-indent boundaries once indented lines start so separate top-level
+            // blocks reset `prev_cols` instead of collapsing `0 -> step` transitions.
+            if sample_lines
+                .last()
+                .is_some_and(|prev| !get_leading_whitespace(prev).is_empty())
+            {
+                sample_lines.push(line);
+            }
             continue;
         }
         if ws.contains('\t') {
@@ -231,4 +254,68 @@ pub(crate) fn reindent_replacement(
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_file_indent_step, detect_space_indent_step};
+
+    #[test]
+    fn space_indent_step_uses_mode_and_tie_breakers() {
+        // 4-space file with a single 2-space continuation line (4 -> 6) stays step = 4.
+        let rust_src = concat!(
+            "fn demo() {\n",
+            "    let a = 1;\n",
+            "    let b = call(\n",
+            "      arg_one,\n",
+            "    );\n",
+            "    if ok {\n",
+            "        work();\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(detect_file_indent_step(rust_src, "    ").step, 4);
+
+        // Multiple top-level 4-space functions with a 2-space continuation still detect step = 4.
+        let flat_fns = concat!(
+            "fn f1() {\n",
+            "    step1();\n",
+            "}\n",
+            "fn f2() {\n",
+            "    step2();\n",
+            "}\n",
+            "fn f3() {\n",
+            "    call(\n",
+            "      arg,\n",
+            "    );\n",
+            "}\n",
+        );
+        assert_eq!(detect_file_indent_step(flat_fns, "").step, 4);
+
+        // 2-space file with many lines at depth 2 (4 spaces) still detects step = 2.
+        let two_space = concat!(
+            "export function run(ok: boolean) {\n",
+            "  if (ok) {\n",
+            "    a1();\n",
+            "    a2();\n",
+            "    a3();\n",
+            "    a4();\n",
+            "    a5();\n",
+            "    a6();\n",
+            "  }\n",
+            "}\n",
+        );
+        assert_eq!(detect_file_indent_step(two_space, "  ").step, 2);
+
+        // Exact 3 vs 3 tie between common steps (2 and 4) prefers fallback_step, else smaller.
+        let tie_lines = ["  a", "b", "    c", "d"];
+        assert_eq!(detect_space_indent_step(&tie_lines, 0, 4), 4);
+        assert_eq!(detect_space_indent_step(&tie_lines, 0, 8), 2);
+
+        // Common step (2/4/8) beats uncommon step (3) on exact tie; dominant 3-space still wins.
+        let tie_uncommon = ["   a", "b", "  c", "d"];
+        assert_eq!(detect_space_indent_step(&tie_uncommon, 0, 3), 2);
+        let three_space = "def f():\n   if ok:\n      work()\n   return 1\n";
+        assert_eq!(detect_file_indent_step(three_space, "   ").step, 3);
+    }
 }

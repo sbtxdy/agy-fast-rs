@@ -286,20 +286,21 @@ pub(super) fn verify_committed_images(changes: &[Change]) -> Result<(), String> 
 }
 
 fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, String> {
-    let path = if matches!(disk.image, Image::Absent) {
-        &c.before_path
-    } else {
+    let has_entry = !matches!(disk.image, Image::Absent | Image::Directory);
+    let path = if has_entry {
         &c.after_path
+    } else {
+        &c.before_path
     };
     let kind = if matches!(c.before, Image::Absent | Image::Directory) {
         PlanKind::Delete
-    } else if c.before_path != c.after_path && !matches!(disk.image, Image::Absent) {
+    } else if c.before_path != c.after_path && has_entry {
         PlanKind::Rename
     } else {
         PlanKind::Write
     };
     let mut plan = PlannedWrite::new(kind, path.clone(), path.display().to_string());
-    plan.existed = !matches!(disk.image, Image::Absent | Image::Directory);
+    plan.existed = has_entry;
     plan.original_bytes = disk.bytes;
     plan.original_meta = disk.meta;
     if let Image::Link(link) = disk.image {

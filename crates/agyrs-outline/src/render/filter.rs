@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 pub(crate) struct FlatSymbol {
     pub kind: String,
     pub name: String,
-    pub parent_name: Option<String>,
+    pub ancestors: Vec<String>,
     pub start_line: usize,
     pub end_line: usize,
     pub decl_line: usize,
@@ -95,6 +95,10 @@ fn expand_kind_synonyms(token: &str, out: &mut HashSet<String>) {
 impl FlatSymbol {
     pub(crate) fn is_public_api(&self) -> bool {
         self.exported || self.has_exported_descendant
+    }
+
+    pub(crate) fn parent_name(&self) -> Option<&str> {
+        self.ancestors.last().map(String::as_str)
     }
 }
 
@@ -381,7 +385,7 @@ fn filter_flatten_into<'a>(
         out.push(FlatSymbol {
             kind: sym.kind.clone(),
             name: sym.name.clone(),
-            parent_name: ancestors.last().map(|s| (*s).to_string()),
+            ancestors: ancestors.iter().map(|&s| s.to_owned()).collect(),
             start_line: sym.start_line,
             end_line: sym_end,
             decl_line,

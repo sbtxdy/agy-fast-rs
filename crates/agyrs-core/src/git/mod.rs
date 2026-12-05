@@ -286,11 +286,17 @@ fn validate_worktree_args(rest: &[String]) -> Result<(), String> {
 
 pub fn validate_readonly_git_args(pattern: &str) -> Result<Vec<String>, String> {
     let raw_tokens = tokenize_args(pattern.trim())?;
-    let tokens: &[String] = if raw_tokens.first().map(String::as_str) == Some("git") {
+    let mut tokens: &[String] = if raw_tokens.first().map(String::as_str) == Some("git") {
         &raw_tokens[1..]
     } else {
         &raw_tokens
     };
+    while tokens
+        .first()
+        .is_some_and(|t| matches!(t.as_str(), "--no-pager" | "-P"))
+    {
+        tokens = &tokens[1..];
+    }
     let Some(subcmd) = tokens.first() else {
         return Err(
             "Empty git query. Example: 'status --short' or 'log -n 5 --oneline'".to_string(),
@@ -579,5 +585,46 @@ mod tests {
         ]);
         let dd_idx = shortlog.iter().position(|a| a == "--").expect("--");
         assert_eq!(shortlog.get(dd_idx - 1).map(String::as_str), Some("HEAD"));
+    }
+
+    #[test]
+    fn strips_leading_readonly_no_pager_flags_before_subcommand() {
+        assert_eq!(
+            validate_readonly_git_args("git --no-pager log -n 5").expect("git --no-pager log"),
+            vec!["log", "-n", "5"]
+        );
+        assert_eq!(
+            validate_readonly_git_args("--no-pager status --short").expect("--no-pager status"),
+            vec!["status", "--short"]
+        );
+        assert_eq!(
+            validate_readonly_git_args("git -P diff HEAD").expect("git -P diff"),
+            vec!["diff", "HEAD"]
+        );
+        assert_eq!(
+            validate_readonly_git_args("-P --no-pager log -n 3 --oneline")
+                .expect("repeated leading no-pager flags"),
+            vec!["log", "-n", "3", "--oneline"]
+        );
+        assert_eq!(
+            validate_readonly_git_args("git --no-pager -P status").expect("git --no-pager -P"),
+            vec!["status"]
+        );
+
+        for rejected in [
+            "git --no-pager",
+            "-P",
+            "--no-pager -P",
+            "git --no-pager -c core.pager=evil status",
+            "git --no-pager commit -m evil",
+            "--no-pager -C /tmp status",
+            "git -p log -n 3",
+            "git --no-pager=1 status",
+        ] {
+            assert!(
+                validate_readonly_git_args(rejected).is_err(),
+                "expected query to be rejected: {rejected}"
+            );
+        }
     }
 }

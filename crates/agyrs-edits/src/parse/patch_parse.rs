@@ -62,6 +62,12 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
                 Some(b' ') => (true, true),
                 Some(b'-') => (true, false),
                 Some(b'+') => (false, true),
+                None => {
+                    return Err(
+                        "patch hunk contains an unprefixed empty line (blank context lines must start with a single leading space ' ')"
+                            .into(),
+                    );
+                }
                 _ => return Err("patch hunk body or declared line counts are invalid".into()),
             };
             if use_old && use_new {

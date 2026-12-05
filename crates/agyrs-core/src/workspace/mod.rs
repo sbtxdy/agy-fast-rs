@@ -122,12 +122,10 @@ impl WorkspaceEngine {
         ENGINE.get_or_init(Self::new_default)
     }
 
-    /// Creates a `WorkspaceEngine` with the default 256 MiB total memory budget.
     pub fn new_default() -> Self {
         Self::with_max_memory_bytes(DEFAULT_MAX_ENGINE_BYTES)
     }
 
-    /// Creates a `WorkspaceEngine` with a custom total memory budget in bytes.
     pub fn with_max_memory_bytes(total_max_bytes: usize) -> Self {
         Self::with_watcher_idle_timeout(total_max_bytes, watcher_idle::configured_timeout())
     }

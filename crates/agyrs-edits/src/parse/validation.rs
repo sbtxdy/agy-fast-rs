@@ -280,6 +280,22 @@ fn parse_verify_spec_json(
     }
 }
 
+fn validate_verify_timeout_conflict(
+    top_timeout: Option<u64>,
+    nested_timeout: Option<u64>,
+    max_bytes: usize,
+) -> Result<(), ToolOutput> {
+    if let (Some(top), Some(nested)) = (top_timeout, nested_timeout)
+        && top != nested
+    {
+        return Err(validation_example_err(
+            "Conflicting 'verifyTimeoutSec' and 'verify.timeoutSec' values (omit legacy 'verify.timeoutSec' or pass matching seconds).",
+            max_bytes,
+        ));
+    }
+    Ok(())
+}
+
 /// Parses untyped JSON arguments into a strongly-typed [`ApplyEditsRequest`], detecting
 /// host serialization corruption and hunk alias conflicts while preserving exact diagnostics.
 pub fn parse_apply_edits_from_json(
@@ -305,6 +321,11 @@ pub fn parse_apply_edits_from_json(
     let parsed_edits = parse_and_normalize_input_edits(obj.get("edits"), max_bytes)?;
     let opts = validate_top_level_options(obj, max_bytes)?;
     let verify = parse_verify_spec_json(obj, max_bytes)?;
+    validate_verify_timeout_conflict(
+        opts.verify_timeout_sec,
+        verify.as_ref().and_then(|v| v.timeout_sec),
+        max_bytes,
+    )?;
 
     let mut entry_validation_errors = Vec::new();
     let mut edits = Vec::with_capacity(parsed_edits.len());
@@ -462,6 +483,11 @@ pub(crate) fn prepare_request_batch(
         }
     }
 
+    validate_verify_timeout_conflict(
+        request.verify_timeout_sec,
+        request.verify.as_ref().and_then(|v| v.timeout_sec),
+        max_bytes,
+    )?;
     let call_budget = config.call_timeout_secs.max(1);
     let verify_timeout_sec = request
         .verify

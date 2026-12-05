@@ -5,8 +5,9 @@ use crate::parse::types::{SearchQuery, SearchQueryType, TextSearchResult};
 use crate::render::format::format_text_or_regex_section;
 use crate::{SearchRuntimeConfig, run_batch_search};
 use agyrs_core::AstAnalyzer;
+use agyrs_core::workspace::WorkspaceEngine;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[tokio::test]
@@ -527,5 +528,97 @@ async fn multiline_ast_enclosing_and_role_count_summary_preserve_true_match_coun
             && sections[6].contains("Total: 1 matches across 1 files"),
         "q7:\n{}",
         sections[6]
+    );
+}
+
+#[tokio::test]
+async fn summary_mode_with_enclosing_reports_def_and_ref_counts() {
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+
+    let ws = TempWorkspace::new("summary-enclosing");
+    ws.write_file(
+        "src/alpha.rs",
+        concat!(
+            "fn target_sym() {\n",
+            "    // target_sym in comment\n",
+            "    target_sym();\n",
+            "}\n",
+        ),
+    );
+    ws.write_file(
+        "src/beta.rs",
+        concat!(
+            "fn caller() {\n",
+            "    target_sym(); target_sym();\n",
+            "}\n"
+        ),
+    );
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
+    let payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true },
+            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true, "excludeComments": true },
+            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true, "multiline": true },
+            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true, "excludeComments": true, "multiline": true }
+        ]
+    });
+
+    let cold = run_batch_search(
+        payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let hot = run_batch_search(
+        payload,
+        &ws.root,
+        SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        analyzer,
+    )
+    .await;
+
+    assert!(!cold.is_error, "cold err: {}", cold.text);
+    assert!(!hot.is_error, "hot err: {}", hot.text);
+    assert_eq!(hot.text, cold.text, "hot vs cold mismatch");
+
+    let mut sections = Vec::with_capacity(4);
+    for idx in 1..=4 {
+        let start = cold
+            .text
+            .find(&format!("## Query {idx} "))
+            .unwrap_or_else(|| panic!("missing Query {idx}:\n{}", cold.text));
+        let end = cold
+            .text
+            .find(&format!("## Query {} ", idx + 1))
+            .unwrap_or(cold.text.len());
+        sections.push(&cold.text[start..end]);
+    }
+
+    assert!(
+        sections[0].contains("## Query 1 [text] target_sym (1 def, 3 ref)")
+            && sections[0].contains("Total: 4 matches across 2 files"),
+        "q1:\n{}",
+        sections[0]
+    );
+    assert!(
+        sections[1].contains("## Query 2 [text] target_sym (1 def, 2 ref; filtered 1 noise)")
+            && sections[1].contains("Total: 3 matches across 2 files"),
+        "q2:\n{}",
+        sections[1]
+    );
+    assert!(
+        sections[2].contains("## Query 3 [text] target_sym (1 def, 4 ref)")
+            && sections[2].contains("Total: 5 matches across 2 files"),
+        "q3:\n{}",
+        sections[2]
+    );
+    assert!(
+        sections[3].contains("## Query 4 [text] target_sym (1 def, 3 ref; filtered 1 noise)")
+            && sections[3].contains("Total: 4 matches across 2 files"),
+        "q4:\n{}",
+        sections[3]
     );
 }

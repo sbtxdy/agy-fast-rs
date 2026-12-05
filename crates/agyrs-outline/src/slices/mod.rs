@@ -15,7 +15,7 @@ use agyrs_core::paths::{
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
-use render::FileResult;
+use render::{FileResult, SliceError};
 use request::Selector;
 use serde_json::Value;
 use std::{
@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use window::{Scan, merge_selectors};
+use window::{Scan, Window, merge_members, merge_selectors};
 
 pub use request::{ReadSlice, ReadSlicesRequest, parse_read_slices_from_json};
 
@@ -51,15 +51,53 @@ fn normalized_arc(text: Arc<str>) -> Arc<str> {
     }
 }
 
-fn read_group(
-    group: &Group,
-    encoding: RequestedEncoding,
-    cfg: ToolRuntimeConfig,
-) -> Result<FileResult, String> {
+struct GroupOutcome {
+    file: Option<FileResult>,
+    errors: Vec<SliceError>,
+}
+
+fn group_errors(display: &str, items: &[(usize, Selector)], message: &str) -> Vec<SliceError> {
+    items
+        .iter()
+        .map(|(order, _)| SliceError {
+            order: *order,
+            display: display.to_owned(),
+            message: message.to_owned(),
+        })
+        .collect()
+}
+
+fn push_window_errors(
+    errors: &mut Vec<SliceError>,
+    display: &str,
+    windows: &[Window],
+    message: &str,
+) {
+    for order in windows.iter().flat_map(Window::orders) {
+        errors.push(SliceError {
+            order,
+            display: display.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+}
+
+fn read_group(group: &Group, encoding: RequestedEncoding, cfg: ToolRuntimeConfig) -> GroupOutcome {
     let path = &group.path;
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            return GroupOutcome {
+                file: None,
+                errors: group_errors(&group.display, &group.items, &e.to_string()),
+            };
+        }
+    };
     if !meta.is_file() {
-        return Err("expected a regular file".into());
+        return GroupOutcome {
+            file: None,
+            errors: group_errors(&group.display, &group.items, "expected a regular file"),
+        };
     }
     let fp = FileFingerprint::from_metadata(&meta);
     let auto_engine = cfg
@@ -85,27 +123,55 @@ fn read_group(
         text = None;
         symbols = None;
     }
+
+    let mut symbol_load_error: Option<String> = None;
     if wants_symbols && symbols.is_none() {
         if text.is_none() {
             // The shared AST analyzer takes contiguous UTF-8. Line reads have no such limit.
             if fp.len > MAX_OUTLINE_FILE_BYTES {
-                return Err(
+                symbol_load_error = Some(
                     "symbol exceeds the 10 MiB outline limit; request a line range instead".into(),
                 );
-            }
-            let file = File::open(path).map_err(|e| e.to_string())?;
-            let source = decode::read_normalized(file, encoding, String::new, |buf, chunk| {
-                if (buf.len() + chunk.len()) as u64 > MAX_OUTLINE_FILE_BYTES {
-                    return Err("decoded symbol source exceeds the 10 MiB outline limit; request a line range instead".into());
+            } else {
+                let file = match File::open(path) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        return GroupOutcome {
+                            file: None,
+                            errors: group_errors(&group.display, &group.items, &e.to_string()),
+                        };
+                    }
+                };
+                match decode::read_normalized(file, encoding, String::new, |buf, chunk| {
+                    if (buf.len() + chunk.len()) as u64 > MAX_OUTLINE_FILE_BYTES {
+                        return Err("decoded symbol source exceeds the 10 MiB outline limit; request a line range instead".into());
+                    }
+                    buf.push_str(chunk);
+                    Ok(())
+                }) {
+                    Ok(source) => {
+                        text = Some(Arc::from(source));
+                    }
+                    Err(e) if e.contains("outline limit") => {
+                        symbol_load_error = Some(e);
+                    }
+                    Err(e) => {
+                        return GroupOutcome {
+                            file: None,
+                            errors: group_errors(&group.display, &group.items, &e),
+                        };
+                    }
                 }
-                buf.push_str(chunk);
-                Ok(())
-            })?;
-            text = Some(Arc::from(source));
+            }
         }
-        if let Some(source) = &text {
+        if symbol_load_error.is_none()
+            && let Some(source) = &text
+        {
             if source.contains('\0') {
-                return Err("binary file contains NUL".into());
+                return GroupOutcome {
+                    file: None,
+                    errors: group_errors(&group.display, &group.items, "binary file contains NUL"),
+                };
             }
             let found = Arc::new(TreeSitterAstAnalyzer.extract_symbols_from_str(path, source));
             if let Some(engine) = auto_engine
@@ -119,42 +185,107 @@ fn read_group(
         }
     }
 
-    let windows = merge_selectors(
-        &group.items,
+    let mut errors = Vec::new();
+    let mut active_items = Vec::with_capacity(group.items.len());
+    for (order, selector) in &group.items {
+        if matches!(selector, Selector::Symbol { .. })
+            && let Some(err) = &symbol_load_error
+        {
+            errors.push(SliceError {
+                order: *order,
+                display: group.display.clone(),
+                message: err.clone(),
+            });
+        } else {
+            active_items.push((*order, selector.clone()));
+        }
+    }
+    if active_items.is_empty() {
+        return GroupOutcome { file: None, errors };
+    }
+
+    let merged = merge_selectors(
+        &active_items,
         symbols.as_deref().map(Vec::as_slice).unwrap_or_default(),
         text.as_deref().filter(|_| {
-            wants_symbols
+            symbol_load_error.is_none()
+                && wants_symbols
                 && agyrs_core::lang::detect_file_lang(path)
                     == Some(agyrs_core::lang::FileLang::Rust)
         }),
         cfg.inline_max_bytes,
-    )?;
-    let scan = if let Some(source) = text {
-        if source.contains('\0') {
-            return Err("binary file contains NUL".into());
+    );
+    for (order, message) in merged.errors {
+        errors.push(SliceError {
+            order,
+            display: group.display.clone(),
+            message,
+        });
+    }
+    let windows = merged.windows;
+    if windows.is_empty() {
+        return GroupOutcome { file: None, errors };
+    }
+
+    let run_scan = |windows: Vec<Window>| -> Result<Scan, String> {
+        if let Some(source) = text.as_deref() {
+            if source.contains('\0') {
+                return Err("binary file contains NUL".into());
+            }
+            let mut scan = Scan::new(windows);
+            scan.push(source);
+            Ok(scan)
+        } else {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            decode::read_normalized(
+                file,
+                encoding,
+                || Scan::new(windows.clone()),
+                |scan, chunk| {
+                    scan.push(chunk);
+                    Ok(())
+                },
+            )
         }
-        let mut scan = Scan::new(windows);
-        scan.push(&source);
-        scan
-    } else {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        decode::read_normalized(
-            file,
-            encoding,
-            || Scan::new(windows.clone()),
-            |scan, chunk| {
-                scan.push(chunk);
-                Ok(())
-            },
-        )?
     };
-    let (rev, lines, windows) = scan.finish()?;
-    Ok(FileResult {
+
+    let scan = match run_scan(windows.clone()) {
+        Ok(scan) => scan,
+        Err(e) => {
+            push_window_errors(&mut errors, &group.display, &windows, &e);
+            return GroupOutcome { file: None, errors };
+        }
+    };
+    let mut finished = scan.finish();
+    for (order, message) in std::mem::take(&mut finished.errors) {
+        errors.push(SliceError {
+            order,
+            display: group.display.clone(),
+            message,
+        });
+    }
+    if let Some(members) = finished.rescan_members.take() {
+        let clean_windows = merge_members(members, cfg.inline_max_bytes);
+        match run_scan(clean_windows.clone()) {
+            Ok(rescan) => {
+                let rerun = rescan.finish();
+                finished.rev = rerun.rev;
+                finished.lines = rerun.lines;
+                finished.windows = rerun.windows;
+            }
+            Err(e) => {
+                push_window_errors(&mut errors, &group.display, &clean_windows, &e);
+                return GroupOutcome { file: None, errors };
+            }
+        }
+    }
+    let file = (!finished.windows.is_empty()).then_some(FileResult {
         display: group.display.clone(),
-        rev,
-        lines,
-        windows,
-    })
+        rev: finished.rev,
+        lines: finished.lines,
+        windows: finished.windows,
+    });
+    GroupOutcome { file, errors }
 }
 
 fn execute(
@@ -166,8 +297,21 @@ fn execute(
     validate_existing_dir(cwd, "cwd")?;
     let cwd = canonicalize_best_effort(cwd);
     let mut groups = BTreeMap::new();
+    let mut errors = Vec::new();
     for (index, slice) in request.slices.into_iter().enumerate() {
-        let path = canonicalize_best_effort(&resolve_checked_path(&slice.path, &cwd)?);
+        let resolved = match resolve_checked_path(&slice.path, &cwd) {
+            Ok(path) => path,
+            Err(message) => {
+                let cleaned = message.strip_prefix("Error: ").unwrap_or(&message);
+                errors.push(SliceError {
+                    order: index,
+                    display: to_posix_path(slice.path.trim()),
+                    message: cleaned.to_owned(),
+                });
+                continue;
+            }
+        };
+        let path = canonicalize_best_effort(&resolved);
         let group = groups
             .entry(dedup_key_from_canonical(&path))
             .or_insert_with(|| Group {
@@ -180,12 +324,27 @@ fn execute(
     }
     let mut files = Vec::with_capacity(groups.len());
     for group in groups.values() {
-        files.push(
-            read_group(group, request.encoding, cfg)
-                .map_err(|e| format!("{}: {e}", group.display))?,
-        );
+        let outcome = read_group(group, request.encoding, cfg);
+        if let Some(file) = outcome.file {
+            files.push(file);
+        }
+        errors.extend(outcome.errors);
     }
-    Ok(render::render(&files, max_chars, cfg.inline_max_bytes))
+    if files.is_empty() {
+        errors.sort_by_key(|e| e.order);
+        let combined = errors
+            .into_iter()
+            .map(|e| format!("{}: {}", e.display, e.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(combined);
+    }
+    Ok(render::render(
+        &files,
+        &errors,
+        max_chars,
+        cfg.inline_max_bytes,
+    ))
 }
 
 pub async fn run_read_slices_request(

@@ -519,31 +519,46 @@ pub(crate) async fn run_diff_analysis(
             .filter(|s| !s.is_empty())
             .cloned()
             .collect();
-        let root = repo_root.clone();
-        let analyzer = Arc::clone(&ast_analyzer);
-        let check_budget = if checks_only {
-            budget
+        if paths.is_empty() {
+            if checks_only {
+                let budgeted = enforce_char_and_byte_budget(
+                    "No git diff changes detected; no affected tests to suggest.",
+                    budget.chars,
+                    budget.bytes,
+                );
+                if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
+                    engine.put_diff_cache(key, budgeted.clone());
+                }
+                return ToolOutput::ok(budgeted);
+            }
+            None
         } else {
-            crate::workspace_io::DualBudget::new(budget.chars / 3, budget.bytes / 3)
-        };
-        let Some(text) = spawn_rayon(move || {
-            crate::affected_tests::suggest(
-                &root,
-                paths,
-                analyzer.as_ref(),
-                workspace_engine,
-                deadline,
-                check_budget,
-            )
-        })
-        .await
-        else {
-            return ToolOutput::err("Test discovery worker failed.");
-        };
-        if checks_only {
-            return ToolOutput::ok(text);
+            let root = repo_root.clone();
+            let analyzer = Arc::clone(&ast_analyzer);
+            let check_budget = if checks_only {
+                budget
+            } else {
+                crate::workspace_io::DualBudget::new(budget.chars / 3, budget.bytes / 3)
+            };
+            let Some(text) = spawn_rayon(move || {
+                crate::affected_tests::suggest(
+                    &root,
+                    paths,
+                    analyzer.as_ref(),
+                    workspace_engine,
+                    deadline,
+                    check_budget,
+                )
+            })
+            .await
+            else {
+                return ToolOutput::err("Test discovery worker failed.");
+            };
+            if checks_only {
+                return ToolOutput::ok(text);
+            }
+            Some(text)
         }
-        Some(text)
     } else {
         None
     };

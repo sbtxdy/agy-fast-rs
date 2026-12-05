@@ -2,6 +2,7 @@ use crate::workspace_io::read_bounded_text;
 use agyrs_core::toml::{CargoManifestInfo, parse_cargo_toml_str};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 
 const MAX_MANIFEST: u64 = 512 * 1024;
@@ -47,6 +48,42 @@ pub(super) fn nearest_manifest(root: &Path, path: &Path, name: &str) -> Option<P
 struct JsPackage {
     name: Option<String>,
     runner: Option<&'static str>,
+}
+
+fn parse_js_package(manifest: &Path) -> Option<JsPackage> {
+    let doc: Value = serde_json::from_str(&read_bounded_text(manifest, MAX_MANIFEST)?).ok()?;
+    let script = doc
+        .pointer("/scripts/test")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let declares = |name: &str| {
+        ["dependencies", "devDependencies"]
+            .iter()
+            .any(|key| doc[key].get(name).is_some())
+    };
+    let runner = if script.contains("vitest") {
+        Some("npx --no-install vitest run")
+    } else if script.contains("jest") {
+        Some("npx --no-install jest --runTestsByPath")
+    } else if script.contains("node --test") {
+        Some("node --test")
+    } else if declares("vitest") {
+        Some("npx --no-install vitest run")
+    } else if declares("jest") {
+        Some("npx --no-install jest --runTestsByPath")
+    } else {
+        None
+    };
+    let name = doc
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            s.len() <= 100
+                && s.chars()
+                    .all(|c| c.is_alphanumeric() || "@/_-.".contains(c))
+        })
+        .map(str::to_owned);
+    Some(JsPackage { name, runner })
 }
 
 pub(super) struct Packages<'a> {
@@ -110,65 +147,53 @@ impl<'a> Packages<'a> {
     }
 
     pub(super) fn js(&mut self, rel: &str) -> Option<(String, Option<String>)> {
-        let path = self.root.join(rel);
-        let manifest = nearest_manifest(self.root, &path, "package.json");
-        let dir = manifest
-            .as_ref()
-            .and_then(|p| p.parent())
-            .unwrap_or(self.root);
-        let package = match manifest.as_ref() {
-            Some(m) => self
-                .js
-                .entry(m.clone())
-                .or_insert_with(|| {
-                    let doc: Value =
-                        serde_json::from_str(&read_bounded_text(m, MAX_MANIFEST)?).ok()?;
-                    let script = doc
-                        .pointer("/scripts/test")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let declares = |name: &str| {
-                        ["dependencies", "devDependencies"]
-                            .iter()
-                            .any(|key| doc[key].get(name).is_some())
-                    };
-                    let runner = if script.contains("vitest") {
-                        Some("npx --no-install vitest run")
-                    } else if script.contains("jest") {
-                        Some("npx --no-install jest --runTestsByPath")
-                    } else if script.contains("node --test") {
-                        Some("node --test")
-                    } else if declares("vitest") {
-                        Some("npx --no-install vitest run")
-                    } else if declares("jest") {
-                        Some("npx --no-install jest --runTestsByPath")
-                    } else {
-                        None
-                    };
-                    let name = doc
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| {
-                            s.len() <= 100
-                                && s.chars()
-                                    .all(|c| c.is_alphanumeric() || "@/_-.".contains(c))
-                        })
-                        .map(str::to_owned);
-                    Some(JsPackage { name, runner })
-                })
-                .as_ref(),
-            None => None,
-        };
-        let runner = package.and_then(|p| p.runner).or_else(|| {
-            matches!(path.extension()?.to_str()?, "js" | "mjs" | "cjs").then_some("node --test")
+        let root = self.root;
+        let path = root.join(rel);
+        let mut nearest_dir: Option<&Path> = None;
+        let mut package_name: Option<String> = None;
+        let mut resolved: Option<(&Path, &'static str)> = None;
+
+        for ancestor in path
+            .parent()?
+            .ancestors()
+            .take_while(|p| p.starts_with(root))
+        {
+            let manifest = ancestor.join("package.json");
+            if !manifest.is_file() {
+                continue;
+            }
+            if nearest_dir.is_none() {
+                nearest_dir = Some(ancestor);
+            }
+            let package = match self.js.entry(manifest) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let parsed = parse_js_package(entry.key());
+                    entry.insert(parsed)
+                }
+            };
+            if let Some(pkg) = package.as_ref() {
+                if package_name.is_none() {
+                    package_name = pkg.name.clone();
+                }
+                if let Some(runner) = pkg.runner {
+                    resolved = Some((ancestor, runner));
+                    break;
+                }
+            }
+        }
+
+        let (dir, runner) = resolved.or_else(|| {
+            matches!(path.extension()?.to_str()?, "js" | "mjs" | "cjs")
+                .then_some((nearest_dir.unwrap_or(root), "node --test"))
         })?;
         let subpath = path.strip_prefix(dir).ok()?.to_str()?.replace('\\', "/");
         let cmd = from_directory(
-            self.root,
+            root,
             dir,
             format!("{runner} {}", argument(&format!("./{subpath}"))?),
         )?;
-        Some((cmd, package.and_then(|p| p.name.clone())))
+        Some((cmd, package_name))
     }
 
     pub(super) fn go(&self, rel: &str) -> Option<String> {

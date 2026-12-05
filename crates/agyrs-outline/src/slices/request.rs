@@ -25,14 +25,14 @@ pub struct ReadSlicesRequest {
 }
 
 fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
-    obj.get(key)
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| format!("{key} must be a non-negative integer"))
-        })
-        .transpose()
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-negative integer")),
+    }
 }
 
 fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
@@ -66,20 +66,36 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
     let line = number(obj, "line")?;
     let radius = number(obj, "radius")?;
     let context = number(obj, "contextLines")?;
-    let selector = match (start, end, line, radius, obj.get("symbol"), context) {
+    let symbol = obj.get("symbol").filter(|v| !v.is_null());
+    let selector = match (start, end, line, radius, symbol, context) {
         (start, None, None, None, None, None) if start != Some(0) => {
             Selector::From(start.unwrap_or(1))
         }
         (Some(start), Some(end), None, None, None, None) if start > 0 && end >= start => {
             Selector::Range(start, end)
         }
-        (None, None, Some(line), radius, None, None) if line > 0 && radius.is_none_or(|r| r <= 100) => {
-            Selector::Around { line, radius: radius.unwrap_or(8) }
+        (None, None, Some(line), radius, None, None)
+            if line > 0 && radius.is_none_or(|r| r <= 100) =>
+        {
+            Selector::Around {
+                line,
+                radius: radius.unwrap_or(8),
+            }
         }
-        (None, None, None, None, Some(Value::String(name)), context) if !name.trim().is_empty() && context.is_none_or(|n| n <= 100) => {
-            Selector::Symbol { name: name.trim().to_owned(), context: context.unwrap_or(0) }
+        (None, None, None, None, Some(Value::String(name)), context)
+            if !name.trim().is_empty() && context.is_none_or(|n| n <= 100) =>
+        {
+            Selector::Symbol {
+                name: name.trim().to_owned(),
+                context: context.unwrap_or(0),
+            }
         }
-        _ => return Err("use path alone, startLine >= 1 with optional endLine >= startLine, line >= 1 with radius <= 100, or symbol with contextLines <= 100".into()),
+        _ => {
+            return Err(
+                "use path alone, startLine >= 1 with optional endLine >= startLine, line >= 1 with radius <= 100, or symbol with contextLines <= 100"
+                    .into(),
+            );
+        }
     };
     Ok(ReadSlice {
         path: path.to_owned(),
@@ -114,7 +130,7 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
         })
         .collect::<Result<Vec<_>, _>>()?;
     let encoding = match obj.get("encoding") {
-        None => RequestedEncoding::Auto,
+        None | Some(Value::Null) => RequestedEncoding::Auto,
         Some(v) => v
             .as_str()
             .and_then(normalize_requested_encoding)

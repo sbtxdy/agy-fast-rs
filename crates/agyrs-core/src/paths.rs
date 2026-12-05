@@ -571,6 +571,61 @@ pub fn is_filesystem_root(dir: &Path) -> bool {
     canon.parent().is_none()
 }
 
+fn windows_system_dirs_from(
+    system_root_env: Option<&str>,
+    windir_env: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for raw in [system_root_env, windir_env].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        let norm = normalize_msys_path(trimmed);
+        if is_full_abs_path(&norm) {
+            let p = normalize_lexical(Path::new(norm.as_ref()));
+            if !roots.iter().any(|existing| is_same_dir(existing, &p)) {
+                roots.push(p);
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from(r"C:\Windows"));
+    }
+
+    let mut blocked = Vec::with_capacity(roots.len() * 2);
+    for root in roots {
+        blocked.push(root.join("System32"));
+        blocked.push(root);
+    }
+    blocked
+}
+
+fn is_windows_system_dir_with(
+    dir: &Path,
+    system_root_env: Option<&str>,
+    windir_env: Option<&str>,
+) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let canon = canonicalize_best_effort(dir);
+    windows_system_dirs_from(system_root_env, windir_env)
+        .iter()
+        .any(|sys_dir| is_same_dir(&canon, sys_dir))
+}
+
+/// Returns true on Windows when `dir` resolves to `%SystemRoot%` (e.g. `C:\Windows`) or
+/// `%SystemRoot%\System32` (e.g. `C:\Windows\System32`).
+pub fn is_windows_system_dir(dir: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let system_root = std::env::var("SystemRoot").ok();
+    let windir = std::env::var("WINDIR").ok();
+    is_windows_system_dir_with(dir, system_root.as_deref(), windir.as_deref())
+}
+
 pub fn detect_unsafe_fallback_cwd(
     current_cwd: &Path,
     plugin_root: Option<&Path>,
@@ -585,6 +640,12 @@ pub fn detect_unsafe_fallback_cwd(
     if is_filesystem_root(&canon) {
         return Some(format!(
             "the MCP server started in the filesystem root ({}), which is not a workspace",
+            canon.display()
+        ));
+    }
+    if is_windows_system_dir(&canon) {
+        return Some(format!(
+            "the MCP server started in a Windows system directory ({}), which is not a workspace",
             canon.display()
         ));
     }
@@ -972,6 +1033,83 @@ mod tests {
                 resolve_checked_path("/abs/path/lib.rs", base).expect("unix absolute path"),
                 PathBuf::from("/abs/path/lib.rs")
             );
+        }
+    }
+
+    #[test]
+    fn windows_system_dirs_are_rejected_as_unsafe_fallback_cwd() {
+        if cfg!(windows) {
+            assert!(is_windows_system_dir_with(
+                Path::new(r"D:\WinSys"),
+                Some(r"D:\WinSys"),
+                None,
+            ));
+            assert!(is_windows_system_dir_with(
+                Path::new("d:/winsys/"),
+                Some(r"D:\WinSys"),
+                None,
+            ));
+            assert!(is_windows_system_dir_with(
+                Path::new(r"D:\WinSys\System32"),
+                Some(r"D:\WinSys"),
+                None,
+            ));
+            assert!(is_windows_system_dir_with(
+                Path::new("d:/winsys/system32/"),
+                Some(r"D:\WinSys"),
+                None,
+            ));
+            assert!(is_windows_system_dir_with(
+                Path::new(r"D:\WinSys\Temp\..\System32"),
+                Some(r"D:\WinSys"),
+                None,
+            ));
+            assert!(!is_windows_system_dir_with(
+                Path::new(r"D:\WinSys\Temp"),
+                Some(r"D:\WinSys"),
+                None,
+            ));
+            assert!(!is_windows_system_dir_with(
+                Path::new(r"D:\Projects\WinSys"),
+                Some(r"D:\WinSys"),
+                None,
+            ));
+            assert!(is_windows_system_dir_with(
+                Path::new(r"C:\Windows\System32"),
+                None,
+                None,
+            ));
+            assert!(is_windows_system_dir_with(
+                Path::new(r"c:\windows"),
+                None,
+                None,
+            ));
+            assert!(is_windows_system_dir_with(
+                Path::new(r"E:\CustomWin\System32"),
+                None,
+                Some(r"E:\CustomWin"),
+            ));
+
+            let sys_root = std::env::var("SystemRoot")
+                .or_else(|_| std::env::var("WINDIR"))
+                .unwrap_or_else(|_| r"C:\Windows".to_string());
+            let sys_root_path = PathBuf::from(&sys_root);
+            let sys32_path = sys_root_path.join("System32");
+            for blocked in [&sys_root_path, &sys32_path] {
+                let reason = detect_unsafe_fallback_cwd(blocked, None)
+                    .expect("Windows system dir must be rejected as fallback cwd");
+                assert!(
+                    reason.contains("Windows system directory"),
+                    "unexpected reason for {}: {reason}",
+                    blocked.display()
+                );
+            }
+        } else {
+            assert!(!is_windows_system_dir_with(
+                Path::new("/Windows"),
+                Some("/Windows"),
+                None,
+            ));
         }
     }
 }

@@ -34,7 +34,7 @@ pub enum TrigramQueryResult {
 pub struct TrigramIndex {
     shards: Vec<FastU32Map<Vec<u32>>>,
     file_trigrams: FastU32Map<Vec<u32>>,
-    /// Files skipped from posting lists due to high trigram cardinality or partial indexing.
+    /// Files skipped from posting lists due to high trigram cardinality or special case-folding codepoints.
     overflow_files: Vec<u32>,
     cached_approx_bytes: usize,
 }

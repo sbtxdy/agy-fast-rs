@@ -526,7 +526,6 @@ pub(crate) fn verify_plans_boundaries_under_lock(
         }
     }
 
-    // Drop borrowed parent references before consuming `plans`.
     drop(parent_canon_map);
     drop(unique_parents);
     drop(seen_parents);
