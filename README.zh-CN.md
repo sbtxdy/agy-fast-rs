@@ -24,7 +24,7 @@
 
 | 热态全文搜索（p50） | 36 文件变更影响面瘦身 | 跨文件故障注入容错 | 常驻 MCP 冷启与开销 |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>落盘前 Tree-sitter 严格拦截 + 编译失败自动回滚</sub> | **`9.7 ms`**<br><sub>3 个常驻工具 · 默认内联预算 `16 KiB`</sub> |
+| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>落盘前 Tree-sitter 严格拦截 + 编译失败自动回滚</sub> | **`9.7 ms`**<br><sub>3 个常驻工具 · 默认内联预算 `9.8 KB`</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-zh.gif" alt="原生工具 vs agy-fast v0.3.4 vs agyrs v2.0.0 实测对比：响应速度、上下文压缩、故障注入容错与双引擎能力" width="100%" />
@@ -87,7 +87,7 @@ bash scripts/install-plugin.sh
 }
 ```
 
-- 可选 `SessionStart` + `PostToolUse` 钩子模板：[`plugin/hooks.template.json`](plugin/hooks.template.json)
+- 可选 `SessionStart` 钩子模板：[`plugin/hooks.template.json`](plugin/hooks.template.json)
 - 同步脚本全部参数（`-SkipShell`、`-SkipChecks`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
 - 本地独立对账已装插件与源码指纹：
 
@@ -195,7 +195,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>14 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
-默认常驻 `batch_search`、`apply_edits` 和 `exec`，其余 11 个工具按需加载。Turn-0 门禁要求常驻工具 Schema 合计不超过 11,500 字节，初始前缀不超过 22,000 字节。代码工具内联输出和 Shell 预览默认均为 16 KiB。
+默认常驻 `batch_search`、`apply_edits` 和 `exec`，其余 11 个工具按需加载。Turn-0 门禁要求常驻工具 Schema 合计不超过 11,500 字节，初始前缀不超过 22,000 字节。代码工具内联输出默认 9,800 字节、Shell 紧凑首屏默认 9,216 字节（避免触发反重力 ~10 KB 截断线）。
 
 </details>
 

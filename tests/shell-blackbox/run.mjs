@@ -872,6 +872,12 @@ test('17. MCP resources/list, resources/templates/list, and bounded resources/re
       command: 'python -c "print(\'RES_HEADER_\' + \'Z\'*4500)"',
     })
     assert.ok(longOut.json.log_id, 'expected retained log_id')
+    const listedAfter = await session.client.request('resources/list', {})
+    assert.equal(
+      listedAfter.resources?.some(r => r.uri.startsWith('agyrs-shell://logs/')),
+      false,
+      `resources/list must not expose session logs across workspaces: ${JSON.stringify(listedAfter)}`,
+    )
     const logSlice = await session.client.request('resources/read', {
       uri: `agyrs-shell://logs/${longOut.json.log_id}?stream=stdout&offset=0&limit=64`,
     })

@@ -359,7 +359,7 @@ export async function s11PluginPackagingAndSync({
     assert.equal(mcpJson.mcpServers.shell, undefined);
     if (process.platform === "win32") {
       const codeOnlyEnv = mcpJson.mcpServers[serviceName].env || {};
-      assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "16384");
+      assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "9800");
       assert.deepEqual(
         Object.keys(codeOnlyEnv).filter((k) => k.startsWith("AGYRS_SHELL_")),
         [],
@@ -375,12 +375,11 @@ export async function s11PluginPackagingAndSync({
       "Spaced binary path must be quoted inside hooks.json command",
     );
 
-    const post = hooksJson["agyrs-snapshot"].PostToolUse[0];
-    assert.equal(post.hooks[0].command, `"${targetBin}" hook-post-tool`);
-    assert.equal(post.hooks[0].timeout, 2);
-    assert.ok(new RegExp(post.matcher).test("write_file"));
-    assert.ok(new RegExp(post.matcher).test("edit_file"));
-    assert.equal(new RegExp(post.matcher).test("read_file"), false);
+    assert.equal(
+      hooksJson["agyrs-snapshot"].PostToolUse,
+      undefined,
+      "Default hooks.json must omit synchronous PostToolUse hook",
+    );
 
     // 3. Upgrade preserves custom user configs & customized rules, removes stale skills/rules,
     //    and on Windows hot-swaps the binary even while an old MCP process locks it.
@@ -709,11 +708,11 @@ export async function s11PluginPackagingAndSync({
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
-        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "16384");
+        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "9800");
         assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
         assert.equal(server.env.AGYRS_SHELL_STRUCTURED_CONTENT, "0");
         assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
-        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "16384");
+        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
 
         // Verify unified dual-fingerprint manifest, sync-plugin -Verify, and tamper detection.
         const unifiedManifestPath = path.join(unifiedDir, ".install-manifest.json");
@@ -818,21 +817,47 @@ export async function s11PluginPackagingAndSync({
           `Stale agyrs-shell.exe.old.* should be cleaned on subsequent sync, saw: ${unifiedBinAfter.join(", ")}`,
         );
 
-        // A previously unified install can also have CLI-only diagnostics in either CSV form.
+        // A previously unified install can also have CLI-only diagnostics in either CSV form,
+        // and unmodified 16384 defaults + legacy default PostToolUse hooks auto-migrate cleanly.
         merged.args = ["--tools=batch_search,apply_edits,log_read,doctor", "--eager-tools", "batch_search,doctor", "--ipc"];
         merged.tools.doctor = { eager: true };
-        merged.env.AGYRS_MAX_INLINE_BYTES = "9800";
-        merged.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = "9216";
+        merged.env.AGYRS_MAX_INLINE_BYTES = "16384";
+        merged.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = "16384";
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(migrated));
+        const unifiedHooksPath = path.join(unifiedDir, "hooks.json");
+        const legacyHooksCmd = unifiedCodeBin.includes(" ") ? `"${unifiedCodeBin}"` : unifiedCodeBin;
+        fs.writeFileSync(
+          unifiedHooksPath,
+          JSON.stringify(
+            {
+              "agyrs-snapshot": {
+                SessionStart: [{ type: "command", command: `${legacyHooksCmd} session-start`, timeout: 5 }],
+                PostToolUse: [
+                  {
+                    matcher: "^(edit_file|write_file)$",
+                    hooks: [{ type: "command", command: `${legacyHooksCmd} hook-post-tool`, timeout: 2 }],
+                  },
+                ],
+              },
+            },
+            null,
+            2,
+          ) + "\n",
+        );
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
         const updatedUnified = readJsonNoBom(unifiedMcpPath).parsed;
         assert.deepEqual(updatedUnified.mcpServers.agyrs.args, [
           "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--hot-reload", "--ipc",
         ]);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
-        assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "16384");
-        assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "16384");
+        assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "9800");
+        assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
         assert.equal(updatedUnified.mcpServers.unrelated.command, process.execPath);
+        assert.equal(
+          readJsonNoBom(unifiedHooksPath).parsed["agyrs-snapshot"].PostToolUse,
+          undefined,
+          "Unmodified previous default hooks.json with PostToolUse must auto-upgrade to SessionStart-only",
+        );
 
         // Unknown or blank -ShellTools fails fast before mutating disk.
         for (const badTools of ["exec,totally_unknown_tool", " , "]) {
@@ -872,13 +897,13 @@ export async function s11PluginPackagingAndSync({
         // Legacy code-only install (without mcpServers.shell) upgrades cleanly without injecting shell env vars.
         fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: {
           code: { command: unifiedCodeBin, args: ["--tools", "batch_search,apply_edits,quick_outline"],
-                  env: { AGYRS_MAX_INLINE_BYTES: "9800" } }
+                  env: { AGYRS_MAX_INLINE_BYTES: "16384" } }
         }}));
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
         const { parsed: legacyCodeOnly } = readJsonNoBom(unifiedMcpPath);
         assert.deepEqual(Object.keys(legacyCodeOnly.mcpServers), ["agyrs"]);
         assert.equal(legacyCodeOnly.mcpServers.agyrs.args[legacyCodeOnly.mcpServers.agyrs.args.indexOf("--profile") + 1], "code");
-        assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "16384");
+        assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "9800");
         assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_SHELL_COMPACT_DEFAULT, undefined);
         assert.equal(legacyCodeOnly.mcpServers.agyrs.env.AGYRS_BASH, undefined);
         assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
@@ -989,7 +1014,7 @@ export async function s11PluginPackagingAndSync({
           staleNoticeOut.includes("NOTICE:") &&
             staleNoticeOut.includes("--ipc") &&
             staleNoticeOut.includes("4096") &&
-            staleNoticeOut.includes("16384") &&
+            staleNoticeOut.includes("9216") &&
             staleNoticeOut.includes("-ForceTemplates"),
           `Expected non-destructive upgrade NOTICE for missing --ipc and 4096 preview bytes, got:\n${staleNoticeOut}`,
         );
@@ -1005,7 +1030,7 @@ export async function s11PluginPackagingAndSync({
                   env: {
                     ...preHotReloadUnified.mcpServers.agyrs.env,
                     AGYRS_HOT_RELOAD: "0",
-                    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "16384",
+                    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "9216",
                   },
                 },
               },

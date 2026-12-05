@@ -24,7 +24,7 @@
 
 | Warm Full-Text Search (p50) | 36-File Diff Impact Shrink | Fault-Injection Safety Net | MCP Cold Start & Footprint |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Pre-commit Tree-sitter syntax gate + auto rollback on verify fail</sub> | **`9.7 ms`**<br><sub>3 eager tools · `16 KiB` default inline budget</sub> |
+| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Pre-commit Tree-sitter syntax gate + auto rollback on verify fail</sub> | **`9.7 ms`**<br><sub>3 eager tools · `9.8 KB` default inline budget</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-en.gif" alt="Native Tools vs agy-fast v0.3.4 vs agyrs v2.0.0 Benchmark: Latency, Context Compression, Fault Safety Net & Dual-Engine Extras" width="100%" />
@@ -87,7 +87,7 @@ Full templates and default budget env vars live in [`plugin/mcp_config.template.
 }
 ```
 
-- Optional `SessionStart` + `PostToolUse` hook template: [`plugin/hooks.template.json`](plugin/hooks.template.json)
+- Optional `SessionStart` hook template: [`plugin/hooks.template.json`](plugin/hooks.template.json)
 - All installer flags (`-SkipShell`, `-SkipChecks`, `-ShellBashPath`, `-Verify`): [`plugin/README.md`](plugin/README.md)
 - Standalone installed-bundle & source-drift verification:
 
@@ -195,7 +195,7 @@ Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhea
 <details>
 <summary><b>Do 14 MCP tools bloat the model's context window?</b></summary>
 
-The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the other 11 tools on demand. The Turn-0 check caps eager schemas at 11,500 bytes and the initial prefix at 22,000 bytes. Code-tool inline output and shell previews default to 16 KiB.
+The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the other 11 tools on demand. The Turn-0 check caps eager schemas at 11,500 bytes and the initial prefix at 22,000 bytes. Code-tool inline output defaults to 9,800 bytes and shell compact previews default to 9,216 bytes (safely below Antigravity's ~10 KB inline truncation cutoff).
 
 </details>
 

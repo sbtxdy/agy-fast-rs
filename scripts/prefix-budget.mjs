@@ -98,7 +98,7 @@ function coldMcpToolsList(binPath) {
     input: requests,
     encoding: "utf8",
     timeout: 15_000,
-    env: { ...process.env, AGYRS_MAX_INLINE_BYTES: "16384", AGYRS_SESSION_IPC: "0" },
+    env: { ...process.env, AGYRS_MAX_INLINE_BYTES: "9800", AGYRS_SESSION_IPC: "0" },
   });
   if (res.error) {
     throw new Error(`failed to spawn ${binPath}: ${res.error.message}`);

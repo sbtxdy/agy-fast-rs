@@ -102,5 +102,5 @@ agyrs schema batch_search --pretty                                     # inspect
 
 - **Never pass multiline source code through shell flags**: Always feed `apply` via `--json-file` or a **single-quoted** heredoc (`<<'EOF'`) so the shell never expands `$vars`, backticks, or backslashes.
 - **Always use `--` before patterns or git flags starting with `-`**: e.g. `agyrs search -t git -- diff --stat` or `agyrs search -- "--dry-run"`.
-- **Keep `--max-bytes` bounded in agent turns**: Default `16384 B` protects context windows; only raise `--max-bytes` when redirecting output to a file or filtering via pipe.
+- **Keep `--max-bytes` bounded in agent turns**: Default `9800 B` protects context windows; only raise `--max-bytes` when redirecting output to a file or filtering via pipe.
 - **Never use `sed`/`perl`/`python` regex one-liners to patch source files** when `agyrs apply` is available.

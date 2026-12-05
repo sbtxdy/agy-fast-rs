@@ -171,8 +171,8 @@ class McpClient {
     const text = res.result.content?.[0]?.text ?? "";
     const isError = Boolean(res.result.isError);
     assert.ok(
-      Buffer.byteLength(text, "utf8") <= 16_384,
-      `${name} exceeded 16384B ceiling: ${Buffer.byteLength(text, "utf8")}B`,
+      Buffer.byteLength(text, "utf8") <= 9_800,
+      `${name} exceeded 9800B ceiling: ${Buffer.byteLength(text, "utf8")}B`,
     );
     return { text, isError };
   }
@@ -793,12 +793,15 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(schemaUnknown.status, 2);
     assert.ok(schemaUnknown.stderr.includes("batch_search"));
 
-    // Only the Windows shell contributes MCP resources.
+    // Only the Windows shell contributes MCP resources, and session logs must not be enumerated in resources/list.
     const resList = await client.request("resources/list", {});
     const resources = resList.result?.resources || [];
-    // Completed verifies in this same session can contribute additional log resources.
-    const stableResources = resources.filter((r) => !r.uri.startsWith("agyrs-shell://logs/"));
-    assert.equal(stableResources.length, process.platform === "win32" ? 1 : 0, JSON.stringify(resources));
+    assert.equal(
+      resources.some((r) => r.uri.startsWith("agyrs-shell://logs/")),
+      false,
+      `resources/list must not enumerate session log handles: ${JSON.stringify(resources)}`,
+    );
+    assert.equal(resources.length, process.platform === "win32" ? 1 : 0, JSON.stringify(resources));
     const resTpls = await client.request("resources/templates/list", {});
     const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
     assert.deepEqual(templates, process.platform === "win32" ? ["agyrs-shell://logs/{id}"] : []);

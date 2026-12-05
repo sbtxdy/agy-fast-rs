@@ -15,7 +15,7 @@ Use the single `agyrs` MCP service (`mcpServers.agyrs`; Antigravity namespaces p
 ## Core Guardrails
 
 1. **Snapshot & cwd**: Read the `SessionStart` snapshot before `ls`/`git status`. Pass explicit Windows absolute `cwd` to code tools (omittable when all targets are absolute). Never claim exhaustive coverage if `[incomplete scan: ...]` appears.
-2. **`apply_edits` safety**: Never call `apply_edits` in read-only Plan Mode; writes stay inside `cwd` (`AGYRS_ALLOW_OUTSIDE_CWD=1` opt-out). Check `[effects: ...]` before retrying (never re-apply `[effects: applied]`; on CAS conflict, `read_file` first). On nested-arg serialization corruption, fall back to parallel `edit_file`/`write_file`.
+2. **`apply_edits` safety**: Never call `apply_edits` in read-only Plan Mode; writes stay inside `cwd` (`AGYRS_WRITABLE_DIRS` for scoped dirs, `AGYRS_ALLOW_OUTSIDE_CWD=1` opt-out). Check `[effects: ...]` before retrying (never re-apply `[effects: applied]`; on CAS conflict, `read_file` first). On nested-arg serialization corruption, fall back to parallel `edit_file`/`write_file`.
 3. **Code-only execution boundary**: This Windows `-SkipShell` profile intentionally disables inline `verify`/`verifyCwd` on `apply_edits` and the standalone CLI `verify` subcommand. Run all builds, tests, and git writes in the host shell, and never pipe builds/tests through `| head`/`| tail` (swallows non-zero exit codes).
 4. **Failure handoff**: Fix `file:line` build/test errors via `read_file` + `apply_edits` (never patch code via `sed`/`perl`/`python`). On `EBUSY`/`EPERM`/`EACCES`, check holding processes before retrying.
 5. **Detailed playbooks**: Load on-demand skills (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`) for advanced flags and multi-step workflows.

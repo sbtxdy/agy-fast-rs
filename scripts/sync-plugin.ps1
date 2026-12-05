@@ -582,7 +582,7 @@ function Render-McpConfigJson {
     $updatedDefaults = $false
     foreach ($entry in @($unified, $code, $shell)) {
         $envSettings = Get-ConfigField $entry env
-        foreach ($oldDefault in @{ AGYRS_MAX_INLINE_BYTES = "9800"; AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = "9216" }.GetEnumerator()) {
+        foreach ($oldDefault in @{ AGYRS_MAX_INLINE_BYTES = "16384"; AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = "16384" }.GetEnumerator()) {
             if ((Get-ConfigField $envSettings $oldDefault.Key) -eq $oldDefault.Value) {
                 $envSettings.PSObject.Properties[$oldDefault.Key].Value = Get-ConfigField $base.env $oldDefault.Key
                 $updatedDefaults = $true
@@ -705,7 +705,7 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
-        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "16384"
+        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "9216"
     }
     if ($null -ne (Get-ConfigField $base env)) {
         foreach ($property in $base.env.PSObject.Properties) {
@@ -794,9 +794,9 @@ function Get-PreservedMcpUpgradeHints {
     if ($ShellEnabled) {
         $previewBytes = Get-ConfigField $existingEnv AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
         if ($null -eq $previewBytes -or [string]::IsNullOrWhiteSpace([string]$previewBytes)) {
-            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=16384"
+            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216"
         } elseif (([string]$previewBytes).Trim() -eq "4096") {
-            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096 (default is now 16384)"
+            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096 (default is now 9216)"
         }
     }
     return $hints
@@ -869,10 +869,18 @@ try {
     $upgradeDefaultHook = $false
     if (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
         $previousDefault = [ordered]@{
-            "agyrs-snapshot" = [ordered]@{ SessionStart = @([ordered]@{
-                type = "command"; command = "$hookCmdBin session-start"; timeout = 5
-            }) }
-        } | ConvertTo-Json -Depth 8 -Compress
+            "agyrs-snapshot" = [ordered]@{
+                SessionStart = @([ordered]@{
+                    type = "command"; command = "$hookCmdBin session-start"; timeout = 5
+                })
+                PostToolUse = @([ordered]@{
+                    matcher = "^(edit_file|write_file)$"
+                    hooks = @([ordered]@{
+                        type = "command"; command = "$hookCmdBin hook-post-tool"; timeout = 2
+                    })
+                })
+            }
+        } | ConvertTo-Json -Depth 16 -Compress
         try {
             $existingHook = Get-Content -LiteralPath $TargetHooksConfig -Raw -Encoding UTF8 | ConvertFrom-Json
             $upgradeDefaultHook = ($existingHook | ConvertTo-Json -Depth 64 -Compress) -ceq $previousDefault

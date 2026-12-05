@@ -363,7 +363,36 @@ render_legacy_mcp_v30() {
 EOF
 }
 
-render_legacy_hooks_v30() {
+render_legacy_mcp_v31() {
+  local dst="$1"
+  cat > "${dst}" <<EOF
+{
+  "mcpServers": {
+    "code": {
+      "command": "${JSON_BIN}",
+      "args": [
+        "--tools",
+        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint",
+        "--ipc"
+      ],
+      "env": {
+        "AGYRS_MAX_INLINE_BYTES": "16384"
+      },
+      "tools": {
+        "batch_search": {
+          "eager": true
+        },
+        "apply_edits": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
+EOF
+}
+
+render_legacy_hooks_v31() {
   local dst="$1"
   cat > "${dst}" <<EOF
 {
@@ -373,6 +402,18 @@ render_legacy_hooks_v30() {
         "type": "command",
         "command": "${JSON_HOOK_BIN} session-start",
         "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(edit_file|write_file)\$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${JSON_HOOK_BIN} hook-post-tool",
+            "timeout": 2
+          }
+        ]
       }
     ]
   }
@@ -393,6 +434,11 @@ matches_legacy_mcp_default() {
       fi
     done
   done
+  render_legacy_mcp_v31 "${tmp}"
+  if cmp -s "${target}" "${tmp}"; then
+    rm -f "${tmp}"
+    return 0
+  fi
   rm -f "${tmp}"
   return 1
 }
@@ -400,7 +446,7 @@ matches_legacy_mcp_default() {
 matches_legacy_hooks_default() {
   local target="$1"
   local tmp="${target}.legacy.$$"
-  render_legacy_hooks_v30 "${tmp}"
+  render_legacy_hooks_v31 "${tmp}"
   if cmp -s "${target}" "${tmp}"; then
     rm -f "${tmp}"
     return 0
@@ -421,8 +467,8 @@ if [[ -f "${SOURCE_MCP_TEMPLATE}" ]]; then
     grep -Fq 'read_slices' "${TARGET_MCP}" || missing_mcp+=("read_slices")
     grep -Fq 'checkpoint' "${TARGET_MCP}" || missing_mcp+=("checkpoint")
     grep -Fq '"--ipc"' "${TARGET_MCP}" || missing_mcp+=("--ipc")
-    if grep -Fq '"9800"' "${TARGET_MCP}"; then
-      missing_mcp+=("AGYRS_MAX_INLINE_BYTES=16384")
+    if grep -Fq '"16384"' "${TARGET_MCP}"; then
+      missing_mcp+=("AGYRS_MAX_INLINE_BYTES=9800")
     fi
     if [[ "${#missing_mcp[@]}" -gt 0 ]]; then
       echo "NOTICE: preserved customized ${TARGET_MCP}, which omits newer defaults (${missing_mcp[*]}). Pass --force-templates or update it manually."
@@ -437,8 +483,6 @@ if [[ -f "${SOURCE_HOOKS_TEMPLATE}" ]]; then
   elif matches_legacy_hooks_default "${TARGET_HOOKS}"; then
     echo "==> Upgrading unmodified default hooks.json -> ${TARGET_HOOKS}"
     render_template "${SOURCE_HOOKS_TEMPLATE}" "${TARGET_HOOKS}" "__AGYRS_BIN_CMD__" "${JSON_HOOK_BIN}"
-  elif ! grep -Fq 'hook-post-tool' "${TARGET_HOOKS}"; then
-    echo "NOTICE: preserved customized ${TARGET_HOOKS}, which omits PostToolUse (hook-post-tool). Pass --force-templates or update it manually."
   fi
 fi
 
