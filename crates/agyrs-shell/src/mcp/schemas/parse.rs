@@ -103,6 +103,8 @@ struct JobWaitArgs {
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     wait_for_output: bool,
     include_output: Option<bool>,
+    #[serde(default)]
+    verify_compact: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,7 +246,10 @@ pub fn parse_job_wait_args(args: Value) -> Result<ReadJobRequest, String> {
         include_output: parsed.include_output,
         include_command: None,
         compact: None,
-        options: ReadOptions::default(),
+        options: ReadOptions {
+            verify_compact: parsed.verify_compact,
+            ..ReadOptions::default()
+        },
     };
     Ok(req)
 }

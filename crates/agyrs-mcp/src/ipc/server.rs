@@ -1,4 +1,4 @@
-//! Local IPC listener (Windows Named Pipe / Unix Domain Socket) attached to a resident `McpServer`.
+//! Local IPC listener (Windows Named Pipe / Unix Domain Socket) attached to a resident `McpServer` or `UnifiedSession` via `CodeTools`.
 
 use super::{
     FrameReadError, IPC_PROTOCOL_VERSION, IPC_SERVER_READ_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS,
@@ -31,8 +31,8 @@ pub struct IpcServerOptions {
     pub plugin_root: Option<PathBuf>,
 }
 
-/// Active IPC listener handle. Call `shutdown().await` before `std::process::exit` so the
-/// discovery file and Unix socket are deterministically cleaned up.
+/// Active IPC listener handle. Call `shutdown().await` before `std::process::exit` to stop
+/// accepting connections, clean up discovery/socket files, and drain in-flight IPC calls.
 pub struct IpcServerHandle {
     #[cfg(test)]
     endpoint: String,
@@ -938,7 +938,7 @@ where
             let _ = write_ndjson_value(&mut write_half, &err_val).await;
             return;
         }
-        // v1 clients retry locally after *any* unsuccessful hello. A policy denial for a
+        // Legacy v1 clients retry locally after *any* unsuccessful hello. A policy denial for a
         // write must reach the call response, where those clients honor fallback=false.
         if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)
             && tool_name != "apply_edits"

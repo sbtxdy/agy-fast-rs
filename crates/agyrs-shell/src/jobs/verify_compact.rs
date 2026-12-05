@@ -60,7 +60,7 @@ fn build_verify_payload(base: &Value, read_hint: Option<&str>, summary: Option<&
     Value::Object(obj)
 }
 
-/// Apply `verify_compact` to `body.payload` when explicitly requested on `log_read`
+/// Apply `verify_compact` to `body.payload` when explicitly requested on `log_read` / `job_wait`
 /// or inherited from a foreground handoff once that job finishes.
 ///
 /// Returns `true` when `verify_summary` replaced raw `stdout`/`stderr` previews (and attached

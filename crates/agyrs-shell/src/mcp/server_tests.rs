@@ -1602,3 +1602,104 @@ async fn modern_2026_enforces_require_cwd_and_never_emits_roots_list_across_stat
     let _ = std::fs::remove_dir_all(&dir_def);
     let _ = std::fs::remove_dir_all(&dir_exp);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn job_wait_verify_compact_compacts_exited_job_and_skips_running_job_via_mcp() {
+    use crate::session::CompactCommandInput;
+
+    struct JobWaitTestCompactor;
+    impl BuildOutputCompactor for JobWaitTestCompactor {
+        fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
+            let line = input
+                .stderr
+                .lines()
+                .find(|l| l.contains("ERR_ROOT"))
+                .unwrap_or("OK");
+            Some(format!("COMPACT(code={:?}): {line}", input.exit_code))
+        }
+    }
+
+    let cfg = McpSessionConfig {
+        output_compactor: Some(Arc::new(JobWaitTestCompactor)),
+        ..McpSessionConfig::default()
+    };
+    run_in_memory_session(cfg, |mut client, _session| async move {
+        let _ = client
+            .request(
+                "initialize",
+                json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+            )
+            .await;
+
+        // 1. Exited job with `job_wait(verify_compact: true)` returns compacted verify_summary.
+        let started = client
+            .call_tool_json(
+                "job_start",
+                json!({
+                    "command": "printf 'NOISE_LINE\\n'; printf 'ERR_ROOT: job_wait_mcp\\n' >&2; exit 2",
+                }),
+            )
+            .await;
+        let done_id = started["job_id"].as_str().unwrap().to_string();
+        let waited = client
+            .call_tool_json(
+                "job_wait",
+                json!({
+                    "job_id": done_id,
+                    "wait_ms": 10_000,
+                    "verify_compact": true,
+                }),
+            )
+            .await;
+        assert_eq!(waited["status"], json!("exited"));
+        assert!(waited.get("still_running").is_none() || waited["still_running"] == json!(false));
+        assert_eq!(waited["exit_code"], json!(2));
+        assert_eq!(
+            waited["verify_summary"],
+            json!("COMPACT(code=Some(2)): ERR_ROOT: job_wait_mcp")
+        );
+        assert!(waited.get("stdout").is_none());
+        assert!(waited.get("stderr").is_none());
+        assert!(waited["read_hint"].as_str().is_some());
+
+        // 2. Running job with `job_wait(verify_compact: true)` skips compaction and keeps live output.
+        let live_start = client
+            .call_tool_json(
+                "job_start",
+                json!({
+                    "command": "printf 'LIVE_WAIT_READY\\n'; sleep 10",
+                    "ready": { "text": "LIVE_WAIT_READY", "wait_ms": 10_000 },
+                }),
+            )
+            .await;
+        assert_eq!(live_start["wait_reason"], json!("matched"));
+        let live_id = live_start["job_id"].as_str().unwrap().to_string();
+
+        let live_wait = client
+            .call_tool_json(
+                "job_wait",
+                json!({
+                    "job_id": live_id,
+                    "wait_ms": 50,
+                    "verify_compact": true,
+                }),
+            )
+            .await;
+        assert_eq!(live_wait["still_running"], json!(true));
+        assert!(live_wait.get("verify_summary").is_none());
+        assert!(
+            live_wait["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("LIVE_WAIT_READY"),
+            "running job must preserve live stdout: {live_wait}"
+        );
+
+        let _ = client
+            .call_tool_json("job_kill", json!({ "job_id": live_id, "discard": true }))
+            .await;
+        drop(client);
+    })
+    .await;
+}

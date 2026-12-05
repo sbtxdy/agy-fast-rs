@@ -325,7 +325,7 @@ impl<'a> AdmissionAuditCtx<'a> {
     fn reject_wsl_timeout(&self) -> AdmissionOutcome {
         let hint = format!(
             "WSL startup exceeded the request budget. Run {} or allow a longer timeout.",
-            Runtime::Wsl.doctor_command_for(self.req.reachable_exits)
+            Runtime::Wsl.doctor_command()
         );
         let mut out = ExecOutcome::failure(ErrorCode::WslDetectionTimeout, hint)
             .with_audit_id(&self.req.audit_id)
@@ -376,7 +376,7 @@ impl<'a> AdmissionAuditCtx<'a> {
                 if self.req.runtime == Runtime::Bash {
                     hint.push_str(&format!(
                         "\n3. Run {} for detailed diagnostics.",
-                        Runtime::Bash.doctor_command_for(self.req.reachable_exits)
+                        Runtime::Bash.doctor_command()
                     ));
                 }
                 let out =

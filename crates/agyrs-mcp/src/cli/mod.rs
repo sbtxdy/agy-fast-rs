@@ -1,8 +1,10 @@
 //! Thin zero-dependency CLI shell over `agyrs` core crates.
 //!
-//! Subcommands reuse the exact same async core entrypoints as MCP (`run_batch_search_request`,
-//! `run_quick_outline_request`, `run_apply_edits_request`, `run_diff_impact_request`,
-//! `run_dep_graph_request`, `run_standalone_verify`, `build_workspace_snapshot`)
+//! Subcommands reuse the same async core entrypoints as MCP (`run_batch_search` /
+//! `run_batch_search_request`, `run_quick_outline_request`, `run_read_slices`,
+//! `EditServices::apply_request`, `run_diff_impact_request`, `run_dep_graph_request`,
+//! `run_affected_tests`, `EditServices::standalone_verify`,
+//! `build_workspace_snapshot_with_options`, plus resident session IPC for `checkpoint`)
 //! while adapting `cwd`, stdout/stderr separation, exit codes, and optional JSON stdin/file input
 //! for terminal, script, and Skills+CLI usage.
 

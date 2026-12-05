@@ -2075,3 +2075,181 @@ fn reload_cli_warns_when_hot_reload_resets_checkpoints() {
     let status_parsed: Value = serde_json::from_str(&status_json.stdout).unwrap();
     assert!(status_parsed.get("checkpoints_reset").is_none());
 }
+
+struct MockDiskState {
+    stamp: (u64, u128),
+    sha256: String,
+}
+
+struct DriftMockSpawner {
+    inner: MockSpawner,
+    disk: Mutex<Option<MockDiskState>>,
+}
+
+impl DriftMockSpawner {
+    fn set_disk(&self, stamp: (u64, u128), sha256: impl Into<String>) {
+        *self.disk.lock().unwrap_or_else(|e| e.into_inner()) = Some(MockDiskState {
+            stamp,
+            sha256: sha256.into(),
+        });
+    }
+}
+
+impl WorkerSpawner for DriftMockSpawner {
+    fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
+        self.inner.spawn_worker()
+    }
+
+    fn disk_stamp(&self) -> Option<(u64, u128)> {
+        self.disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|d| d.stamp)
+    }
+
+    fn disk_sha256(&self) -> Option<String> {
+        self.disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|d| d.sha256.clone())
+    }
+}
+
+#[tokio::test]
+async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call() {
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(DriftMockSpawner {
+        inner: MockSpawner::new(vec![
+            Ok((
+                510,
+                Some("sha_v1".into()),
+                scripted_worker(vec![json!({"name": "tool_a"})], Arc::clone(&jobs), "normal"),
+            )),
+            Ok((
+                520,
+                Some("sha_v2".into()),
+                scripted_worker(
+                    vec![json!({"name": "tool_a"}), json!({"name": "tool_b"})],
+                    Arc::clone(&jobs),
+                    "normal",
+                ),
+            )),
+        ]),
+        disk: Mutex::new(Some(MockDiskState {
+            stamp: (100, 510),
+            sha256: "sha_v1".into(),
+        })),
+    });
+    let w1 = spawner.spawn_worker().await.expect("w1");
+    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut host_write) = tokio::io::split(host_side);
+    let (sup_read, sup_write) = tokio::io::split(sup_side);
+    let mut host_reader = BufReader::new(host_read);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let spawner_dyn: Arc<dyn WorkerSpawner> = spawner.clone();
+    let proxy = tokio::spawn(run_proxy(
+        BufReader::new(sup_read),
+        sup_write,
+        spawner_dyn,
+        w1,
+        None,
+        cmd_rx,
+    ));
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    )
+    .await
+    .unwrap();
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let list_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(list_reply["result"]["tools"].as_array().unwrap().len(), 1);
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "tool_a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        510
+    );
+
+    // Simulate external binary replacement on disk without any Named Pipe Reload command
+    // or idle notification; only a regular tools/call round-trip follows after the interval.
+    spawner.set_disk((100, 520), "sha_v2");
+    tokio::time::sleep(super::traffic::DRIFT_STAT_INTERVAL + Duration::from_millis(30)).await;
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "tool_a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let call4 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(call4["id"], 4);
+    assert_eq!(call4["result"]["pid"], 510);
+
+    // Completing id=4 returns the supervisor to idle, triggering passive drift check and
+    // automatic blue-green handover to W2 (which advertises tool_b).
+    let notif = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(notif["method"], "notifications/tools/list_changed");
+
+    write_framed(
+        &mut host_write,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "tool_b"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let call5 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    assert_eq!(call5["id"], 5);
+    assert_eq!(call5["result"]["pid"], 520);
+
+    let (stx, srx) = oneshot::channel();
+    cmd_tx
+        .send(ControlCommand::Status(StatusRequest { reply: stx }))
+        .await
+        .unwrap();
+    let st = timeout(Duration::from_secs(3), srx).await.unwrap().unwrap();
+    assert_eq!(st.state, "running");
+    assert_eq!(st.worker_pid, 520);
+    assert_eq!(st.worker_sha256.as_deref(), Some("sha_v2"));
+
+    let _ = host_write.shutdown().await;
+    drop(host_write);
+    drop(host_reader);
+    timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

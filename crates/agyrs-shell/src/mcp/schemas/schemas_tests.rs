@@ -361,3 +361,54 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
         .is_err()
     );
 }
+
+#[test]
+fn job_wait_accepts_verify_compact_and_forwards_to_read_options() {
+    let wait_def = tool_definition_by_name("job_wait").expect("job_wait schema");
+    let vc_schema = &wait_def["inputSchema"]["properties"]["verify_compact"];
+    assert_eq!(vc_schema["type"], json!("boolean"));
+    assert!(
+        vc_schema["description"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty())
+    );
+
+    let req_true = parse_job_wait_args(json!({
+        "job_id": "job-vc",
+        "verify_compact": true,
+    }))
+    .expect("job_wait verify_compact: true must parse");
+    assert_eq!(req_true.options.verify_compact, Some(true));
+
+    let req_false = parse_job_wait_args(json!({
+        "job_id": "job-vc",
+        "verify_compact": false,
+    }))
+    .expect("job_wait verify_compact: false must parse");
+    assert_eq!(req_false.options.verify_compact, Some(false));
+
+    let req_null = parse_job_wait_args(json!({
+        "job_id": "job-vc",
+        "verify_compact": null,
+    }))
+    .expect("job_wait verify_compact: null must parse as None");
+    assert_eq!(req_null.options.verify_compact, None);
+
+    assert!(
+        parse_job_wait_args(json!({
+            "job_id": "job-vc",
+            "verify_compact": "true",
+        }))
+        .is_err()
+    );
+
+    let log_read_def = tool_definition_by_name("log_read").expect("log_read schema");
+    let filter_desc = log_read_def["inputSchema"]["properties"]["options"]["properties"]
+        ["filter_regex"]["description"]
+        .as_str()
+        .expect("log_read filter_regex description");
+    assert!(
+        filter_desc.contains("forward") && filter_desc.contains("tail_"),
+        "expected forward/tail_* clarification in log_read filter_regex desc, got: {filter_desc}"
+    );
+}

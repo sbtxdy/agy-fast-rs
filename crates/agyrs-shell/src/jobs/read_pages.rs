@@ -1,10 +1,10 @@
 //! Selected page rendering and compact default-snapshot screen fitting (1024..=16384 B,
 //! plugin default 16384 B) for `log_read` / `job_wait`.
 
-use crate::jobs::read::{PreparedRead, ReadJobRequest};
+use crate::jobs::read::{PreparedRead, ReadBody, ReadJobRequest};
 use crate::jobs::service::{
     PayloadRenderOptions, ReadTarget, SelectedPages, SelectedStreamPage, StreamSelection,
-    build_target_payload,
+    build_target_payload, suggested_log_page_bytes,
 };
 use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, TailSelectionSnapshot,
@@ -140,17 +140,330 @@ pub(crate) fn select_pages_with_snapshot(
     (Some(pages), out_snap)
 }
 
-pub(crate) struct SnapshotFitCtx<'a> {
-    pub(crate) target: &'a ReadTarget,
-    pub(crate) req: &'a ReadJobRequest,
-    pub(crate) prepared: &'a PreparedRead,
-    pub(crate) render_opts: &'a PayloadRenderOptions,
-    pub(crate) observation: &'a Map<String, Value>,
-    pub(crate) pages_snapshot: Option<&'a SelectedPagesSnapshot>,
-    pub(crate) handle: &'a ReadHintHandle,
-    pub(crate) streams: &'a [&'static str],
-    pub(crate) effective_page: usize,
-    pub(crate) screen_budget: usize,
+struct SnapshotFitCtx<'a> {
+    target: &'a ReadTarget,
+    req: &'a ReadJobRequest,
+    prepared: &'a PreparedRead,
+    render_opts: &'a PayloadRenderOptions,
+    observation: &'a Map<String, Value>,
+    pages_snapshot: Option<&'a SelectedPagesSnapshot>,
+    handle: &'a ReadHintHandle,
+    streams: &'a [&'static str],
+    effective_page: usize,
+    screen_budget: usize,
+    forward_filter: bool,
+}
+
+fn is_forward_default_filter(req: &ReadJobRequest, diagnostic_tail: bool) -> bool {
+    !diagnostic_tail
+        && !req.wait_for_output
+        && req.options.filter_regex.is_some()
+        && req.options.tail_lines.is_none()
+        && req.options.tail_bytes.is_none()
+        && req.offset_bytes.is_none()
+        && req.stderr_offset_bytes.is_none()
+}
+
+fn forward_filter_next_offset(map: &Map<String, Value>, stream: &str) -> Option<u64> {
+    let (next_key, readable_key) = if stream == "stdout" {
+        ("next_offset", "stdout_readable_bytes")
+    } else {
+        ("next_stderr_offset", "stderr_readable_bytes")
+    };
+    let next_off = map.get(next_key).and_then(Value::as_u64)?;
+    let readable = map.get(readable_key).and_then(Value::as_u64).unwrap_or(0);
+    let sel_trunc = map
+        .get("selection_truncated")
+        .and_then(|v| v.get(stream))
+        .and_then(Value::as_bool)
+        == Some(true);
+    (next_off < readable && (sel_trunc || next_off > 0)).then_some(next_off)
+}
+
+struct TruncatedFilterHint {
+    streams: Vec<&'static str>,
+    stdout_offset: Option<u64>,
+    stderr_offset: Option<u64>,
+}
+
+fn detect_truncated_filter_hint(
+    result: &Value,
+    clipped_stdout: Option<u64>,
+    clipped_stderr: Option<u64>,
+) -> Option<TruncatedFilterHint> {
+    let map = result.as_object()?;
+    let sel_trunc = map.get("selection_truncated")?.as_object()?;
+    let mut streams = Vec::with_capacity(2);
+    let mut stdout_offset = None;
+    let mut stderr_offset = None;
+    for (stream, next_key, readable_key, clipped) in [
+        (
+            "stdout",
+            "next_offset",
+            "stdout_readable_bytes",
+            clipped_stdout,
+        ),
+        (
+            "stderr",
+            "next_stderr_offset",
+            "stderr_readable_bytes",
+            clipped_stderr,
+        ),
+    ] {
+        let next_off = map.get(next_key).and_then(Value::as_u64);
+        let readable = map.get(readable_key).and_then(Value::as_u64).unwrap_or(0);
+        let has_more = sel_trunc.get(stream).and_then(Value::as_bool) == Some(true)
+            && next_off.is_some_and(|off| off < readable);
+        if has_more {
+            streams.push(stream);
+            if stream == "stdout" {
+                stdout_offset = next_off;
+            } else {
+                stderr_offset = next_off;
+            }
+        } else if clipped.is_some() {
+            streams.push(stream);
+        }
+    }
+    (stdout_offset.is_some() || stderr_offset.is_some()).then_some(TruncatedFilterHint {
+        streams,
+        stdout_offset,
+        stderr_offset,
+    })
+}
+
+pub(super) fn attach_job_read_hint(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    prepared: &PreparedRead,
+    body: &mut ReadBody,
+    compact_screen_budget: Option<usize>,
+) {
+    let clipped = &body.clipped_starts;
+    let result = &mut body.payload;
+    let handle = match target {
+        ReadTarget::Job(job) => ReadHintHandle::JobId(job.job_id.clone()),
+        ReadTarget::Log(log) => ReadHintHandle::LogId(log.log_id.clone()),
+        ReadTarget::Missing => return,
+    };
+    let strip_ansi = req.options.effective_strip_ansi();
+    let emit_hint = |result: &mut Value,
+                     include_stdout: bool,
+                     include_stderr: bool,
+                     stdout_offset: Option<u64>,
+                     stderr_offset: Option<u64>,
+                     page_bytes: Option<usize>| {
+        let hint = build_read_hint(
+            &ReadHintArgs::for_streams(
+                handle.clone(),
+                (include_stdout, include_stderr),
+                (stdout_offset, stderr_offset),
+                (clipped.stdout, clipped.stderr),
+                page_bytes,
+                strip_ansi,
+            )
+            .with_filter(
+                req.options.filter_regex.as_deref(),
+                req.options.case_insensitive,
+                req.options.context_lines,
+                req.options.max_matches,
+            ),
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("read_hint".to_string(), json!(hint));
+        }
+    };
+
+    let mut cached_page_bytes: Option<(Vec<&'static str>, usize)> = None;
+    if !clipped.is_empty() {
+        let mut clipped_streams = Vec::new();
+        if clipped.stdout.is_some() {
+            clipped_streams.push("stdout");
+        }
+        if clipped.stderr.is_some() {
+            clipped_streams.push("stderr");
+        }
+        let page_bytes = compact_screen_budget.map(|screen_budget| {
+            let suggested = suggested_log_page_bytes(target, &clipped_streams, screen_budget);
+            cached_page_bytes = Some((clipped_streams.clone(), suggested));
+            suggested
+        });
+        emit_hint(
+            result,
+            clipped.stdout.is_some(),
+            clipped.stderr.is_some(),
+            None,
+            None,
+            page_bytes,
+        );
+    }
+
+    if req.options.filter_regex.is_some()
+        && let Some(trunc) = detect_truncated_filter_hint(result, clipped.stdout, clipped.stderr)
+    {
+        let page_bytes = match compact_screen_budget {
+            Some(screen_budget) => {
+                let suggested = match cached_page_bytes {
+                    Some((ref cached_streams, cached)) if *cached_streams == trunc.streams => {
+                        cached
+                    }
+                    _ => {
+                        let s = suggested_log_page_bytes(target, &trunc.streams, screen_budget);
+                        cached_page_bytes = Some((trunc.streams.clone(), s));
+                        s
+                    }
+                };
+                Some(
+                    req.options
+                        .tail_bytes
+                        .map_or(suggested, |tb| suggested.min(tb)),
+                )
+            }
+            None => req.options.tail_bytes,
+        };
+        emit_hint(
+            result,
+            trunc.streams.contains(&"stdout"),
+            trunc.streams.contains(&"stderr"),
+            trunc.stdout_offset,
+            trunc.stderr_offset,
+            page_bytes,
+        );
+    }
+
+    let Some(screen_budget) = compact_screen_budget else {
+        return;
+    };
+
+    let diagnostic_tail = req.ready.is_some()
+        && req.include_output.is_none()
+        && result
+            .get("wait_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| matches!(r, "exited" | "aborted_on_text" | "aborted_on_error"));
+    let paging = !diagnostic_tail
+        && (req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some());
+    let forward_filter = is_forward_default_filter(req, diagnostic_tail);
+
+    let actual_len = compact_wire_len(result, !paging);
+    if actual_len <= screen_budget {
+        return;
+    }
+
+    let mut streams = Vec::new();
+    if let Some((stdout_ch, stderr_ch)) = target.channels() {
+        for (stream, ch, offset_key) in [
+            ("stdout", stdout_ch, "stdout_offset"),
+            ("stderr", stderr_ch, "stderr_offset"),
+        ] {
+            let readable = result
+                .get(format!("{stream}_readable_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let Some(offset) = result.get(offset_key).and_then(Value::as_u64) else {
+                continue;
+            };
+            if readable > 0 && !(paging && ch.is_finished() && offset >= readable) {
+                streams.push(stream);
+            }
+        }
+    }
+    if streams.is_empty() {
+        return;
+    }
+
+    let page_bytes = match cached_page_bytes {
+        Some((ref cached_streams, cached)) if *cached_streams == streams => cached,
+        _ => suggested_log_page_bytes(target, &streams, screen_budget),
+    };
+    let scalable_page = req.ready.is_none()
+        && !req.wait_for_output
+        && req.options.tail_lines.is_none()
+        && result.get("command").is_none();
+    let caller_budget = req
+        .options
+        .tail_bytes
+        .unwrap_or_else(configured_preview_bytes);
+    let effective_page = if paging && scalable_page && page_bytes >= caller_budget {
+        if caller_budget <= 64 {
+            return;
+        }
+        let scaled = ((caller_budget as u128 * screen_budget as u128)
+            / (actual_len.max(screen_budget + 1) as u128)) as usize;
+        (scaled * 9 / 10).clamp(64, caller_budget - 1)
+    } else if paging {
+        page_bytes.min(caller_budget)
+    } else {
+        page_bytes
+    };
+
+    let include_stdout = streams.contains(&"stdout");
+    let include_stderr = streams.contains(&"stderr");
+    if forward_filter {
+        let stdout_offset = include_stdout
+            .then(|| {
+                result
+                    .as_object()
+                    .and_then(|map| forward_filter_next_offset(map, "stdout"))
+            })
+            .flatten();
+        let stderr_offset = include_stderr
+            .then(|| {
+                result
+                    .as_object()
+                    .and_then(|map| forward_filter_next_offset(map, "stderr"))
+            })
+            .flatten();
+        let hint_stdout = include_stdout && (stdout_offset.is_some() || clipped.stdout.is_some());
+        let hint_stderr = include_stderr && (stderr_offset.is_some() || clipped.stderr.is_some());
+        if hint_stdout || hint_stderr {
+            emit_hint(
+                result,
+                hint_stdout,
+                hint_stderr,
+                stdout_offset,
+                stderr_offset,
+                Some(effective_page),
+            );
+        }
+    } else {
+        let stream_offset = |included: bool, key: &str| -> Option<u64> {
+            if !included {
+                None
+            } else if paging {
+                result.get(key).and_then(Value::as_u64)
+            } else {
+                Some(0)
+            }
+        };
+        let stdout_offset = stream_offset(include_stdout, "stdout_offset");
+        let stderr_offset = stream_offset(include_stderr, "stderr_offset");
+        emit_hint(
+            result,
+            include_stdout,
+            include_stderr,
+            stdout_offset,
+            stderr_offset,
+            Some(effective_page),
+        );
+    }
+
+    if !paging && !body.render_opts.summary && req.compact != Some(false) {
+        let fit_ctx = SnapshotFitCtx {
+            target,
+            req,
+            prepared,
+            render_opts: &body.render_opts,
+            observation: &body.observation,
+            pages_snapshot: body.pages_snapshot.as_ref(),
+            handle: &handle,
+            streams: &streams,
+            effective_page,
+            screen_budget,
+            forward_filter,
+        };
+        fit_default_snapshot_in_place(&fit_ctx, result);
+    }
 }
 
 fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
@@ -183,33 +496,50 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
     for (k, v) in ctx.observation {
         map.insert(k.clone(), v.clone());
     }
-    let hint = build_read_hint(
-        &ReadHintArgs::for_streams(
-            ctx.handle.clone(),
-            (
-                ctx.streams.contains(&"stdout"),
-                ctx.streams.contains(&"stderr"),
-            ),
-            (Some(0), Some(0)),
-            (stdout_clipped, stderr_clipped),
-            Some(ctx.effective_page),
-            opts.strip_ansi,
+    let include_stdout = ctx.streams.contains(&"stdout");
+    let include_stderr = ctx.streams.contains(&"stderr");
+    let (hint_stdout, hint_stderr, stdout_offset, stderr_offset) = if ctx.forward_filter {
+        let stdout_next = include_stdout
+            .then(|| forward_filter_next_offset(&map, "stdout"))
+            .flatten();
+        let stderr_next = include_stderr
+            .then(|| forward_filter_next_offset(&map, "stderr"))
+            .flatten();
+        (
+            include_stdout && (stdout_next.is_some() || stdout_clipped.is_some()),
+            include_stderr && (stderr_next.is_some() || stderr_clipped.is_some()),
+            stdout_next,
+            stderr_next,
         )
-        .with_filter(
-            ctx.req.options.filter_regex.as_deref(),
-            ctx.req.options.case_insensitive,
-            ctx.req.options.context_lines,
-            ctx.req.options.max_matches,
-        ),
-    );
-    map.insert("read_hint".to_string(), json!(hint));
+    } else {
+        (include_stdout, include_stderr, Some(0), Some(0))
+    };
+    if hint_stdout || hint_stderr {
+        let hint = build_read_hint(
+            &ReadHintArgs::for_streams(
+                ctx.handle.clone(),
+                (hint_stdout, hint_stderr),
+                (stdout_offset, stderr_offset),
+                (stdout_clipped, stderr_clipped),
+                Some(ctx.effective_page),
+                opts.strip_ansi,
+            )
+            .with_filter(
+                ctx.req.options.filter_regex.as_deref(),
+                ctx.req.options.case_insensitive,
+                ctx.req.options.context_lines,
+                ctx.req.options.max_matches,
+            ),
+        );
+        map.insert("read_hint".to_string(), json!(hint));
+    }
     Value::Object(map)
 }
 
 /// Re-read and shrink a default-snapshot (`offset_bytes == None && stderr_offset_bytes == None`)
 /// `log_read` / `job_wait` response in place so the rendered payload (including `read_hint`)
 /// fits within `ctx.screen_budget` (1024..=16384 B, plugin default 16384 B).
-pub(crate) fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
+fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
     let max_readable = ctx
         .streams
         .iter()

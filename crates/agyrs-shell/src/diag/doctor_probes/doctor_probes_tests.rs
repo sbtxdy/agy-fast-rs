@@ -117,3 +117,32 @@ async fn available_tool_names_strips_exe_and_filters_system32_find_sort() {
         .unwrap();
     assert_eq!(available, vec!["git", "pwsh", "powershell", "sort", "rg"]);
 }
+
+#[test]
+fn same_git_install_matches_all_git_for_windows_and_msys2_subdirs() {
+    let cmd_git = Path::new(r"C:\Program Files\Git\cmd\git.exe");
+    for sibling in [
+        "C:/Program Files/Git/ucrt64/bin/git.exe",
+        "C:/Program Files/Git/mingw64/bin/git.exe",
+        "C:/Program Files/Git/clang64/bin/git.exe",
+        "C:/Program Files/Git/clangarm64/bin/git.exe",
+        "C:/Program Files/Git/mingw32/bin/git.exe",
+        "C:/Program Files/Git/bin/git.exe",
+        r"c:\program files\git\UCRT64\bin\git.exe",
+    ] {
+        assert!(
+            same_git_install(cmd_git, sibling),
+            "expected same install for {sibling}"
+        );
+    }
+
+    assert!(same_git_install(
+        Path::new(r"C:\Program Files\Git\ucrt64\bin\git.exe"),
+        "C:/Program Files/Git/mingw64/bin/git.exe",
+    ));
+    assert!(!same_git_install(cmd_git, "D:/OtherGit/ucrt64/bin/git.exe"));
+    assert!(!same_git_install(
+        Path::new(r"C:\msys64\ucrt64\bin\git.exe"),
+        "C:/Program Files/Git/cmd/git.exe",
+    ));
+}

@@ -172,7 +172,7 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
             "action":s_enum(&["mark","list","diff","rollback"],"Checkpoint operation."),
             "label":s_str("Name for mark."),
             "target":s_str("Transaction ID or label for diff/rollback (exclusive baseline)."),
-            "paths":s_str_array(Some(1),500,"Optional path selection for rollback."),
+            "paths":s_str_array(Some(1),500,"Optional path selection for diff or rollback."),
             "dryRun":s_bool("Preview rollback; default false."),
             "force":s_bool("Overwrite manual changes on rollback; default false.")
         }}

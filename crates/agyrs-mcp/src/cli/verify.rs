@@ -3,8 +3,8 @@
 use super::CliOutcome;
 use super::help::subcommand_help_text;
 use super::options::{
-    CLI_MAX_BYTES_CEILING, join_shell_tokens, resolve_cli_cwd, split_flag, take_int_flag,
-    take_value,
+    CLI_MAX_BYTES_CEILING, join_shell_tokens, mcp_camel_flag_hint, resolve_cli_cwd, split_flag,
+    take_int_flag, take_value,
 };
 use crate::edit_services::EditServices;
 use agyrs_core::limits::{
@@ -65,6 +65,11 @@ pub(super) async fn run_verify_cli_with_services(
                 max_bytes_explicit = true;
             }
             other if other.starts_with('-') => {
+                if let Some(hint) = mcp_camel_flag_hint("verify", other) {
+                    return Err(CliOutcome::usage_err(format!(
+                        "Error: unknown option '{other}' for `verify`. {hint} Run `agyrs verify --help`."
+                    )));
+                }
                 return Err(CliOutcome::usage_err(format!(
                     "Error: unknown option '{other}' for `verify`. Pass `--` before commands starting with `-`."
                 )));
@@ -105,4 +110,40 @@ pub(super) async fn run_verify_cli_with_services(
         )
         .await;
     Ok(CliOutcome::from_tool_output(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_verify_cli;
+
+    #[tokio::test]
+    async fn verify_cli_emits_camel_case_hint_for_max_chars_and_preserves_unknown_flag_guidance() {
+        let args: Vec<String> = ["--maxChars", "500", "echo", "ok"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let err = run_verify_cli(&args)
+            .await
+            .expect_err("--maxChars must fail with usage error");
+        assert_eq!(err.exit_code, 2);
+        assert!(
+            err.stderr.contains("Hint:") && err.stderr.contains("'--max-chars'"),
+            "stderr: {}",
+            err.stderr
+        );
+
+        let unknown_args: Vec<String> = ["--bogus", "echo", "ok"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let unknown_err = run_verify_cli(&unknown_args)
+            .await
+            .expect_err("unknown flag must fail with usage error");
+        assert_eq!(unknown_err.exit_code, 2);
+        assert!(
+            unknown_err.stderr.contains("Pass `--`"),
+            "stderr: {}",
+            unknown_err.stderr
+        );
+    }
 }

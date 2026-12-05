@@ -403,11 +403,18 @@ fn same_git_install(detected: &Path, resolved: &str) -> bool {
     if a == b {
         return true;
     }
-    // Git for Windows maps `.../Git/cmd/git.exe` <-> `.../Git/mingw64/bin/git.exe`.
+    // Git for Windows / MSYS2 maps `.../cmd/git.exe` <-> `.../{ucrt64,mingw64,clang64,clangarm64,mingw32}/bin/git.exe` or `.../bin/git.exe`.
     fn root(p: &str) -> Option<&str> {
-        p.strip_suffix("/cmd/git.exe")
-            .or_else(|| p.strip_suffix("/mingw64/bin/git.exe"))
-            .or_else(|| p.strip_suffix("/bin/git.exe"))
+        const SUFFIXES: [&str; 7] = [
+            "/cmd/git.exe",
+            "/ucrt64/bin/git.exe",
+            "/mingw64/bin/git.exe",
+            "/clang64/bin/git.exe",
+            "/clangarm64/bin/git.exe",
+            "/mingw32/bin/git.exe",
+            "/bin/git.exe",
+        ];
+        SUFFIXES.iter().find_map(|suffix| p.strip_suffix(suffix))
     }
     root(&a).is_some() && root(&a) == root(&b)
 }

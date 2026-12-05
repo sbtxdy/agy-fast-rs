@@ -162,7 +162,6 @@ fn prop_arr(min: usize, max: usize, items: Value, desc: &str) -> Value {
     })
 }
 
-/// Inline JSON schema for shared execution options.
 fn exec_options_schema() -> Value {
     Obj::new()
         .int(
@@ -222,7 +221,12 @@ fn log_options_schema() -> Value {
     Obj::new()
         .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, "Tail/page bytes.")
         .int("tail_lines", 1, MAX_TAIL_LINES as u64, DESC_TAIL_LINES)
-        .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, DESC_FILTER_REGEX)
+        .str_len(
+            "filter_regex",
+            1,
+            MAX_PATTERN_LENGTH,
+            "RE2 filter (forward from 0 unless tail_* set).",
+        )
         .int(
             "context_lines",
             0,
@@ -411,6 +415,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 )
                 .bool("wait_for_output", "Wait for output written after this call begins.")
                 .bool("include_output", "Include output (default !ready).")
+                .bool(
+                    "verify_compact",
+                    "Compact exited build/test logs + first-error context.",
+                )
                 .build_req(&["job_id"]),
         ),
         tool_entry(

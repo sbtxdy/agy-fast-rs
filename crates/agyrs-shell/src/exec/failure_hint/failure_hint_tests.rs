@@ -428,3 +428,64 @@ fn handles_pwsh_store_python_timestamps_in_ports_and_ssh_publickey_exclusions() 
     let fs_hint = diagnose_failure_hint(&fs_ctx).expect("filesystem permission denied hint");
     assert!(fs_hint.contains("icacls"));
 }
+
+#[test]
+fn port_conflict_ignores_file_line_columns_and_bracket_error_codes() {
+    // File:line:col alongside real host:port must extract only the real port.
+    let rust_stack = base_ctx(
+        "cargo run",
+        "src/main.rs:42:5: Error: listen EADDRINUSE: address already in use 127.0.0.1:8080\n",
+    );
+    let rust_hint = diagnose_failure_hint(&rust_stack).expect("port conflict hint");
+    assert!(rust_hint.contains("(port 8080)"), "hint={rust_hint}");
+    assert!(
+        rust_hint.contains("agyrs port-listeners 8080 --json"),
+        "hint={rust_hint}"
+    );
+
+    // File:line:col without a real endpoint must fall back to generic PORT (never :120 or :10).
+    let ts_stack = base_ctx(
+        "node app.ts",
+        "app.ts:120:10 Error: listen EADDRINUSE: address already in use\n",
+    );
+    let ts_hint = diagnose_failure_hint(&ts_stack).expect("port conflict hint");
+    assert!(!ts_hint.contains("(port"), "hint={ts_hint}");
+    assert!(
+        ts_hint.contains("agyrs port-listeners PORT --json"),
+        "hint={ts_hint}"
+    );
+
+    // Bracketed error codes `[err:10048]` and hex-like `[bad:10048]` must not be treated as ports.
+    for msg in [
+        "Error [err:10048] address already in use\n",
+        "Error [bad:10048] EADDRINUSE at C:\\repo\\server.rs:99\n",
+        "Error: bind ::1: address already in use\n",
+    ] {
+        let ctx = base_ctx("app.exe", msg);
+        let hint = diagnose_failure_hint(&ctx).expect("port conflict hint");
+        assert!(!hint.contains("(port"), "msg={msg:?}, hint={hint}");
+        assert!(
+            hint.contains("agyrs port-listeners PORT --json"),
+            "msg={msg:?}, hint={hint}"
+        );
+    }
+
+    // Valid endpoints (`localhost:`, `*:`, `0.0.0.0:`, `port N`, quoted bare `":8080"`) still match.
+    for (msg, expected_port) in [
+        (
+            "src/main.rs:42:5: listen tcp localhost:5173: bind: address already in use\n",
+            5173,
+        ),
+        ("src/main.rs:42:5: bind *:8080 EADDRINUSE\n", 8080),
+        ("EADDRINUSE on port 8080 (at server.ts:12:4)\n", 8080),
+        ("listen tcp \":8080\": address already in use\n", 8080),
+        ("listen tcp 0.0.0.0:3000: address already in use\n", 3000),
+    ] {
+        let ctx = base_ctx("srv.exe", msg);
+        let hint = diagnose_failure_hint(&ctx).expect("port conflict hint");
+        assert!(
+            hint.contains(&format!("(port {expected_port})")),
+            "msg={msg:?}, hint={hint}"
+        );
+    }
+}

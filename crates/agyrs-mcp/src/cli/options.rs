@@ -57,7 +57,6 @@ impl CliOutcome {
     }
 }
 
-/// Common CLI options shared across JSON-capable tool subcommands.
 pub(crate) struct CommonCliFlags {
     pub cwd: Option<String>,
     pub max_chars: Option<usize>,
@@ -272,9 +271,14 @@ pub(crate) fn unknown_option_error(subcmd: &str, flag: &str) -> CliOutcome {
     CliOutcome::usage_err(msg)
 }
 
-fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
+pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
     match flag {
-        "--maxChars" if matches!(subcmd, "search" | "outline" | "diff-impact" | "dep-graph") => {
+        "--maxChars"
+            if matches!(
+                subcmd,
+                "search" | "outline" | "read" | "verify" | "diff-impact" | "dep-graph"
+            ) =>
+        {
             Some("Hint: MCP field 'maxChars' maps to CLI flag '--max-chars'.")
         }
         "--maxChars" if subcmd == "apply" => {
@@ -325,6 +329,7 @@ fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
         "--verifyCwd" if subcmd == "apply" => Some("Hint: use '--verify-cwd <DIR>'."),
         "--verifyTimeoutSec" if subcmd == "apply" => Some("Hint: use '--verify-timeout <SEC>'."),
         "--maxVerifyChars" if subcmd == "apply" => Some("Hint: use '--max-verify-chars <N>'."),
+        "--withTests" if subcmd == "diff-impact" => Some("Hint: use '--with-tests'."),
         "--withCallers" if subcmd == "diff-impact" => {
             Some("Hint: use '--with-callers' or '--no-callers'.")
         }
@@ -621,7 +626,7 @@ pub(crate) fn join_git_tokens(parts: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{join_git_tokens, join_shell_tokens};
+    use super::{join_git_tokens, join_shell_tokens, unknown_option_error};
     use agyrs_core::git::tokenize_args;
 
     fn vec_s(items: &[&str]) -> Vec<String> {
@@ -805,6 +810,23 @@ mod tests {
             bad_payload.insert("maxChars".to_string(), bad);
             flags.raise_default_max_bytes_for_json_max_chars(&bad_payload);
             assert_eq!(flags.runtime_config().inline_max_bytes, baseline);
+        }
+    }
+
+    #[test]
+    fn camel_case_flag_hints_cover_read_verify_and_diff_impact() {
+        for (subcmd, flag, expected) in [
+            ("read", "--maxChars", "'--max-chars'"),
+            ("verify", "--maxChars", "'--max-chars'"),
+            ("diff-impact", "--withTests", "'--with-tests'"),
+        ] {
+            let outcome = unknown_option_error(subcmd, flag);
+            assert_eq!(outcome.exit_code, 2, "subcmd={subcmd}, flag={flag}");
+            assert!(
+                outcome.stderr.contains("Hint:") && outcome.stderr.contains(expected),
+                "subcmd={subcmd}, flag={flag}, stderr={}",
+                outcome.stderr
+            );
         }
     }
 }

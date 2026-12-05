@@ -215,11 +215,11 @@ impl McpWorkspaceResolver {
         }
     }
 
-    /// Configured shared deadline for `roots/list` and root directory verification.
     pub fn subscribe_roots(&self) -> watch::Receiver<Vec<PathBuf>> {
         self.inner.published_roots.subscribe()
     }
 
+    /// Configured shared deadline for `roots/list` and root directory verification.
     pub fn roots_timeout(&self) -> Duration {
         self.inner.roots_timeout
     }

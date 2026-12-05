@@ -13,7 +13,6 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-/// Boxed future returned by [`WorkspaceProvider::resolve_default`].
 pub type WorkspaceFuture<'a> =
     Pin<Box<dyn Future<Output = Result<WorkspaceDefault, WorkspaceError>> + Send + 'a>>;
 

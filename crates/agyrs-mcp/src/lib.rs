@@ -1,4 +1,4 @@
-//! Single-binary dual-shell entrypoint for `agyrs` (MCP stdio server, CLI subcommands, and `session-start` hook).
+//! Cross-platform code-engine entrypoint for `agyrs` (MCP stdio server, CLI subcommands, and `session-start` / `hook-post-tool` hooks).
 
 pub mod cli;
 #[cfg(test)]
@@ -384,7 +384,6 @@ pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
     None
 }
 
-/// Returns the git SHA compiled into this binary (`AGYRS_BUILD_GIT_SHA`).
 pub fn build_git_sha() -> &'static str {
     env!("AGYRS_BUILD_GIT_SHA")
 }

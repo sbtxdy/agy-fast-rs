@@ -79,8 +79,10 @@ static PORT_CONFLICT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static PORT_ENDPOINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\bport\s+|(?:\[[a-f\d:.]+\]|localhost|\d+(?:\.\d+){3}|::)?\s*:)(\d{1,5})\b")
-        .expect("valid port endpoint regex")
+    Regex::new(
+        r"(?i)(?:(\bport\s+|(?:\[[a-f\d.]*:[a-f\d:.]*\]|\blocalhost|\b\d{1,3}(?:\.\d{1,3}){3}|::|\*)\s*:)|:)(\d{1,5})\b",
+    )
+    .expect("valid port endpoint regex")
 });
 
 static TIMESTAMP_HMS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -152,7 +154,7 @@ pub(super) fn match_windows_crash_hint(
     detail: &str,
 ) -> Option<String> {
     if ctx.exit_code == STATUS_DLL_INIT_FAILED || MSYS_SHM_CONFLICT_RE.is_match(detail) {
-        let doctor = ctx.runtime.doctor_command_for(ctx.exits);
+        let doctor = ctx.runtime.doctor_command();
         return Some(format!(
             "Windows DLL or MSYS shared-section initialization failed (0xC0000142 / Win32 error 5). Check for lingering external MSYS/Bash processes and run {doctor}. Prior side effects may exist; inspect state before retrying and do not switch shells to blindly replay."
         ));
@@ -259,7 +261,7 @@ pub(super) fn match_port_conflict_hint(detail: &str) -> Option<String> {
         conflict = true;
         let ts_ranges = hms_timestamp_ranges(line);
         for caps in PORT_ENDPOINT_RE.captures_iter(line) {
-            let Some(port_match) = caps.get(1) else {
+            let (Some(full), Some(port_match)) = (caps.get(0), caps.get(2)) else {
                 continue;
             };
             if ts_ranges
@@ -267,6 +269,44 @@ pub(super) fn match_port_conflict_hint(detail: &str) -> Option<String> {
                 .any(|&(start, end)| port_match.start() >= start && port_match.end() <= end)
             {
                 continue;
+            }
+            if line[port_match.end()..]
+                .strip_prefix(':')
+                .and_then(|rest| rest.as_bytes().first())
+                .is_some_and(u8::is_ascii_digit)
+            {
+                continue;
+            }
+            let before = line[..full.start()].bytes().next_back();
+            match caps.get(1) {
+                None => {
+                    if !before.is_none_or(|b| {
+                        matches!(
+                            b,
+                            b' ' | b'\t'
+                                | b'"'
+                                | b'\''
+                                | b'`'
+                                | b'('
+                                | b'['
+                                | b'{'
+                                | b'='
+                                | b','
+                                | b';'
+                        )
+                    }) {
+                        continue;
+                    }
+                }
+                Some(prefix)
+                    if prefix.as_str().starts_with("::") || prefix.as_str().starts_with('*') =>
+                {
+                    if !before.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b':')
+                    {
+                        continue;
+                    }
+                }
+                Some(_) => {}
             }
             if let Ok(port) = port_match.as_str().parse::<u32>()
                 && (1..=u32::from(MAX_PORT)).contains(&port)

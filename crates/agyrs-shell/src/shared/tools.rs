@@ -456,7 +456,7 @@ mod tests {
         assert!(!partial_text.contains("job_start"));
         assert!(!partial_text.contains("log_read"));
 
-        // --read-only keeps MCP diagnostics but must not advertise hidden mutating tools.
+        // --read-only keeps read-only job/log tools and must not advertise hidden mutating tools.
         let ro = ToolFilter::parse_with_read_only(None, None, true).unwrap();
         let ro_exits = ReachableExits::from_tool_filter(&ro);
         assert!(ro_exits.log_read && ro_exits.job_wait);

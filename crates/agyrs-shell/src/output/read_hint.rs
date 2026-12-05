@@ -53,7 +53,6 @@ pub struct ReadHintArgs {
 }
 
 impl ReadHintArgs {
-    /// Construct hint arguments for the given `(include_stdout, include_stderr)` selection.
     pub(crate) fn for_streams(
         handle: ReadHintHandle,
         (include_stdout, include_stderr): (bool, bool),

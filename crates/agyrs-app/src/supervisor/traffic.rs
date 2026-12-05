@@ -15,7 +15,10 @@ use tokio::io::AsyncWrite;
 use tokio::time::{Duration, Instant};
 
 const MAX_PENDING_HOST_QUEUE: usize = 128;
+#[cfg(not(test))]
 const DRIFT_STAT_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+pub(super) const DRIFT_STAT_INTERVAL: Duration = Duration::from_millis(50);
 
 impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
     pub(super) async fn handle_host_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -224,6 +227,12 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         self.send_to_host(outbound_json).await?;
 
         self.maybe_advance_idle_reload().await?;
+        if matches!(self.state, ProxyState::Running)
+            && self.in_flight_client_reqs.is_empty()
+            && self.pending_host_queue.is_empty()
+        {
+            self.maybe_passive_drift_check().await?;
+        }
         Ok(())
     }
 

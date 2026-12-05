@@ -681,6 +681,32 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
             "outline help missing '{token}': {outline_help}"
         );
     }
+
+    let checkpoint_schema = registered_schema_by_name("checkpoint");
+    let checkpoint_paths_desc = checkpoint_schema["properties"]["paths"]["description"]
+        .as_str()
+        .expect("checkpoint paths description");
+    assert!(
+        checkpoint_paths_desc.contains("diff") && checkpoint_paths_desc.contains("rollback"),
+        "checkpoint paths description should advertise diff and rollback: {checkpoint_paths_desc}"
+    );
+    let checkpoint_help = subcommand_help_text("checkpoint").expect("checkpoint help");
+    assert!(
+        checkpoint_help.contains("diff TARGET [--path FILE]..."),
+        "checkpoint help missing diff --path usage: {checkpoint_help}"
+    );
+    let affected_help = subcommand_help_text("affected-tests").expect("affected-tests help");
+    for token in ["--cwd", "--max-bytes", "--timeout"] {
+        assert!(
+            affected_help.contains(token),
+            "affected-tests help missing '{token}': {affected_help}"
+        );
+    }
+    let read_help = subcommand_help_text("read").expect("read help");
+    assert!(
+        read_help.contains("path:42"),
+        "read help missing path:42 example: {read_help}"
+    );
 }
 
 #[test]

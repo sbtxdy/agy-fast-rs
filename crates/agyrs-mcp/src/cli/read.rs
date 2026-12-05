@@ -34,6 +34,16 @@ fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
                 return Ok(json!({"path":path, "line":line, "radius":radius}));
             }
         }
+        let is_drive_prefix = path.len() == 1 && path.as_bytes()[0].is_ascii_alphabetic();
+        if !is_drive_prefix
+            && !path.trim().is_empty()
+            && !range.is_empty()
+            && range.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(line) = range.parse::<usize>()
+            && line >= 1
+        {
+            return Ok(json!({"path": path, "line": line}));
+        }
     }
     // A drive colon is valid in both absolute and drive-relative Windows paths.
     let drive = raw.as_bytes().get(1) == Some(&b':') && raw.as_bytes()[0].is_ascii_alphabetic();
@@ -48,7 +58,7 @@ fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
         return Ok(json!({"path":raw}));
     }
     Err(CliOutcome::usage_err(format!(
-        "Invalid slice '{raw}'. Use path, path:10-, path:10-40, path:42~8 or path::Symbol."
+        "Invalid slice '{raw}'. Use path, path:42, path:10-, path:10-40, path:42~8 or path::Symbol."
     )))
 }
 
@@ -97,6 +107,11 @@ pub(super) async fn run_read_cli(
             )
             .await?
     } else {
+        if slices.is_empty() {
+            return Err(CliOutcome::usage_err(
+                "Error: read requires at least one slice locator or --json-stdin/--json-file. Run `agyrs read --help`.",
+            ));
+        }
         (Map::from_iter([("slices".into(), json!(slices))]), None)
     };
     common.raise_default_max_bytes_for_json_max_chars(&payload);
@@ -149,5 +164,60 @@ mod tests {
             json!({"path":"a.rs","startLine":12})
         );
         assert!(parse_locator("a.rs:bad~").is_err());
+    }
+
+    #[test]
+    fn locators_parse_single_line_and_guard_windows_drive_paths() {
+        assert_eq!(
+            parse_locator("src/main.rs:42").expect("single line"),
+            json!({"path": "src/main.rs", "line": 42})
+        );
+        assert_eq!(
+            parse_locator(r"D:\repo\src\main.rs:42").expect("windows abs single line"),
+            json!({"path": r"D:\repo\src\main.rs", "line": 42})
+        );
+        assert_eq!(
+            parse_locator("./a.rs:1").expect("dot-relative single line"),
+            json!({"path": "./a.rs", "line": 1})
+        );
+        assert_eq!(
+            parse_locator("C:file.rs:7").expect("drive-relative single line"),
+            json!({"path": "C:file.rs", "line": 7})
+        );
+        assert_eq!(
+            parse_locator(r"\\?\C:\src\file.rs:12").expect("verbatim single line"),
+            json!({"path": r"\\?\C:\src\file.rs", "line": 12})
+        );
+        for drive_path in [r"C:\foo", "D:foo", "C:", "C:123"] {
+            assert_eq!(
+                parse_locator(drive_path).expect("drive path preserved"),
+                json!({"path": drive_path})
+            );
+        }
+        for invalid in ["a.rs:0", "a.rs:+42", "a.rs:"] {
+            let err = parse_locator(invalid).expect_err("invalid single-line locator");
+            assert_eq!(err.exit_code, 2, "raw={invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_read_cli_rejects_empty_args_with_usage_exit_code() {
+        let empty = run_read_cli(&[], None)
+            .await
+            .expect_err("empty read args must fail with usage error");
+        assert_eq!(empty.exit_code, 2);
+        assert!(empty.stdout.is_empty());
+        assert!(
+            empty.stderr.contains("at least one slice locator")
+                && empty.stderr.contains("agyrs read --help"),
+            "stderr: {}",
+            empty.stderr
+        );
+
+        let flags_only = run_read_cli(&["--no-ipc".to_string()], None)
+            .await
+            .expect_err("flags-only read args must fail with usage error");
+        assert_eq!(flags_only.exit_code, 2);
+        assert!(flags_only.stderr.contains("at least one slice locator"));
     }
 }

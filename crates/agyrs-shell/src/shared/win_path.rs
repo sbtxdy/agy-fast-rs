@@ -245,7 +245,7 @@ where
 }
 
 /// Removes a file, treating `NotFound` as success and retrying transient Windows sharing/AV locks
-/// with bounded exponential backoff (`5ms -> 10ms -> 20ms`).
+/// with bounded exponential backoff (`5ms -> 10ms -> 20ms -> 40ms`).
 pub fn remove_file_with_retry(path: &std::path::Path) -> std::io::Result<()> {
     retry_sharing(5, 5, || match std::fs::remove_file(path) {
         Ok(()) => Ok(()),

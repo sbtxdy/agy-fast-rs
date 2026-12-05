@@ -28,7 +28,6 @@ pub struct SpawnFailureDescription {
     pub hint: String,
 }
 
-/// Inputs required by [`diagnose_failure_hint`].
 #[derive(Debug, Clone)]
 pub struct FailureHintContext<'a> {
     pub exit_code: i32,
@@ -87,7 +86,7 @@ pub async fn describe_spawn_failure(
     working_directory: &Path,
     executable: &Path,
     runtime: Runtime,
-    exits: ReachableExits,
+    _exits: ReachableExits,
 ) -> SpawnFailureDescription {
     let raw_msg = err.to_string();
     if let Some(script_detail) = raw_msg.strip_prefix("SCRIPT_UNAVAILABLE: ") {
@@ -134,7 +133,7 @@ pub async fn describe_spawn_failure(
             invalidate_runtime_by_path(executable);
         }
 
-        let doctor = runtime.doctor_command_for(exits);
+        let doctor = runtime.doctor_command();
         let label = runtime.label();
         let setting = runtime.setting_name();
         let cwd_disp = cwd_path.display();

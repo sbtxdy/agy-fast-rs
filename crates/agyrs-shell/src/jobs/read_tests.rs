@@ -2,6 +2,7 @@ use super::*;
 use crate::jobs::registry::RetainedLogRegistration;
 use crate::jobs::service::test_support::test_registry;
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding};
+use crate::shared::present::compact_wire_len;
 
 #[test]
 fn prepare_read_enforces_merged_stream_cursor_and_mutex_validation() {
@@ -1346,9 +1347,218 @@ async fn filter_regex_without_offsets_overflowing_screen_budget_preserves_earlie
         "filter_regex overflow must not flip to latest tail matches: {shown}"
     );
     assert!(out["match_count"]["stdout"].as_u64().unwrap() < 200);
+    let next_off = out["next_offset"].as_u64().expect("next_offset present");
+    assert!(next_off > 0 && next_off < text.len() as u64);
     let hint = parse_read_hint_json(out["read_hint"].as_str().unwrap());
-    assert_eq!(hint["offset_bytes"].as_u64(), Some(0));
+    assert_eq!(hint["offset_bytes"].as_u64(), Some(next_off));
     assert_eq!(hint["options"]["filter_regex"].as_str(), Some("ERR_TAG"));
+}
+
+#[tokio::test]
+async fn forward_filter_regex_read_hint_advances_without_looping_across_pages() {
+    let reg = test_registry();
+    let mut text = String::new();
+    for i in 0..200 {
+        text.push_str(&format!(
+            "ERR_TAG_{i:04}: cascading error 0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    text.push_str("ERR_TAG_LATEST_TAIL_MARKER\n");
+
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(text.as_bytes());
+    ch.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-filter-forward-loop".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let mut page = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            compact: Some(true),
+            options: ReadOptions {
+                filter_regex: Some("ERR_TAG".to_string()),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+
+    let mut collected = String::new();
+    let mut prev_offset = 0u64;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 20, "forward filter paging did not terminate");
+        assert!(compact_wire_len(&page, false) <= COMPACT_SCREEN_BYTES);
+        collected.push_str(page["stdout"].as_str().unwrap_or(""));
+        let Some(hint_str) = page["read_hint"].as_str() else {
+            break;
+        };
+        let hint = parse_read_hint_json(hint_str);
+        let next_offset = hint["offset_bytes"].as_u64().expect("hint offset_bytes");
+        assert!(
+            next_offset > prev_offset,
+            "read_hint must strictly advance past {prev_offset}, got {next_offset}: {hint}"
+        );
+        assert_eq!(hint["options"]["filter_regex"].as_str(), Some("ERR_TAG"));
+        let tail_bytes = hint["options"]["tail_bytes"]
+            .as_u64()
+            .expect("hint tail_bytes") as usize;
+        prev_offset = next_offset;
+        page = read_job(
+            &ReadJobRequest {
+                log_id: Some(log.log_id.clone()),
+                stream: Some(StreamSelection::Stdout),
+                offset_bytes: Some(next_offset),
+                compact: Some(true),
+                options: ReadOptions {
+                    filter_regex: Some("ERR_TAG".to_string()),
+                    tail_bytes: Some(tail_bytes),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    }
+
+    assert!(pages >= 2, "expected multiple forward filter pages");
+    assert_eq!(collected, text);
+}
+
+#[tokio::test]
+async fn filter_regex_max_matches_under_screen_budget_emits_next_offset_read_hint() {
+    let reg = test_registry();
+    let text = "noise-0\nMATCH_01\nnoise-1\nMATCH_02\nMATCH_03\nnoise-2\nMATCH_04\nMATCH_05\n";
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(text.as_bytes());
+    ch.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-max-matches-hint".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let p1 = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            compact: Some(true),
+            options: ReadOptions {
+                filter_regex: Some("match_".to_string()),
+                case_insensitive: Some(true),
+                context_lines: Some(0),
+                max_matches: Some(2),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    assert!(compact_wire_len(&p1, false) <= COMPACT_SCREEN_BYTES);
+    assert_eq!(p1["stdout"], "MATCH_01\nMATCH_02\n");
+    assert_eq!(p1["match_count"]["stdout"], 2);
+    assert_eq!(p1["selection_truncated"]["stdout"], true);
+    let next1 = p1["next_offset"].as_u64().unwrap();
+    assert!(next1 > 0 && next1 < text.len() as u64);
+    let hint1 = parse_read_hint_json(
+        p1["read_hint"]
+            .as_str()
+            .expect("max_matches truncation under budget must emit read_hint"),
+    );
+    assert_eq!(hint1["offset_bytes"].as_u64(), Some(next1));
+    assert_eq!(hint1["options"]["filter_regex"].as_str(), Some("match_"));
+    assert_eq!(hint1["options"]["case_insensitive"].as_bool(), Some(true));
+    assert_eq!(hint1["options"]["context_lines"].as_u64(), Some(0));
+    assert_eq!(hint1["options"]["max_matches"].as_u64(), Some(2));
+
+    let p2 = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            offset_bytes: Some(next1),
+            compact: Some(true),
+            options: ReadOptions {
+                filter_regex: Some("match_".to_string()),
+                case_insensitive: Some(true),
+                context_lines: Some(0),
+                max_matches: Some(2),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p2["stdout"], "MATCH_03\nMATCH_04\n");
+    assert_eq!(p2["selection_truncated"]["stdout"], true);
+    let next2 = p2["next_offset"].as_u64().unwrap();
+    assert!(next2 > next1);
+    let hint2 = parse_read_hint_json(p2["read_hint"].as_str().expect("page 2 read_hint"));
+    assert_eq!(hint2["offset_bytes"].as_u64(), Some(next2));
+
+    let p3 = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            offset_bytes: Some(next2),
+            compact: Some(true),
+            options: ReadOptions {
+                filter_regex: Some("match_".to_string()),
+                case_insensitive: Some(true),
+                context_lines: Some(0),
+                max_matches: Some(2),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p3["stdout"], "MATCH_05\n");
+    assert!(p3.get("selection_truncated").is_none());
+    assert!(p3.get("read_hint").is_none());
 }
 
 #[tokio::test]
@@ -1525,4 +1735,70 @@ async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_outpu
         "expected read_hint: {resp}"
     );
     reg.kill_all_jobs().await;
+}
+
+#[tokio::test]
+async fn forward_filter_regex_omits_completed_companion_stream_from_read_hint() {
+    let reg = test_registry();
+    let stdout = OutputChannel::new(StreamEncoding::Auto, true);
+    stdout.push(b"MATCH stdout_only_once\n");
+    stdout.finish();
+    let stderr = OutputChannel::new(StreamEncoding::Auto, true);
+    let mut err_buf = String::new();
+    for i in 0..160 {
+        err_buf.push_str(&format!(
+            "MATCH stderr_item_{i:03} padding_to_overflow_screen_budget_1234567890\n"
+        ));
+    }
+    stderr.push(err_buf.as_bytes());
+    stderr.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-fwd-companion".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout,
+        stderr,
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let out = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            compact: Some(true),
+            options: ReadOptions {
+                filter_regex: Some("MATCH".to_string()),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+
+    let hint = out["read_hint"]
+        .as_str()
+        .expect("overflowing stderr must emit read_hint");
+    assert!(
+        hint.contains(r#""stream":"stderr""#),
+        "completed stdout must not be re-queried at offset 0: {hint}"
+    );
+    assert!(
+        !hint.contains(r#""offset_bytes":0"#),
+        "completed stdout must not reset to offset 0: {hint}"
+    );
+    let next_err = out["next_stderr_offset"]
+        .as_u64()
+        .expect("stderr next offset");
+    assert!(
+        next_err > 0 && hint.contains(&format!(r#""stderr_offset_bytes":{next_err}"#)),
+        "stderr continuation must advance to next_stderr_offset={next_err}: {hint}"
+    );
 }

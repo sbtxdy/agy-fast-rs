@@ -107,7 +107,6 @@ fn slice_is_empty(v: &&[String]) -> bool {
     v.is_empty()
 }
 
-/// Serialize a typed struct directly into a JSON object map.
 pub(crate) fn to_json_map<T: Serialize>(value: &T) -> Map<String, Value> {
     match serde_json::to_value(value).expect("typed job outcome serialization is infallible") {
         Value::Object(map) => map,

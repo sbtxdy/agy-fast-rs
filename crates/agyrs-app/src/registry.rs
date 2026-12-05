@@ -242,7 +242,10 @@ impl Registry {
                 "--" if !literal => literal = true,
                 "--pretty" if !literal => pretty = true,
                 "-h" | "--help" if !literal => {
-                    return CliOutcome::ok("Usage: agyrs schema [TOOL] [--pretty]");
+                    return CliOutcome::ok(
+                        agyrs_mcp::cli::subcommand_help_text("schema")
+                            .unwrap_or("Usage: agyrs schema [TOOL] [--pretty]"),
+                    );
                 }
                 s if !literal && s.starts_with('-') => {
                     return CliOutcome::usage_err(format!("Unknown schema option '{s}'."));
@@ -437,5 +440,20 @@ mod tests {
             all_bytes <= MAX_UNIFIED_ALL_SCHEMA_BYTES,
             "unified default 14-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
         );
+    }
+
+    #[test]
+    fn schema_help_reuses_full_subcommand_help_with_examples() {
+        let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
+        let expected =
+            agyrs_mcp::cli::subcommand_help_text("schema").expect("schema subcommand help");
+        for flag in ["-h", "--help"] {
+            let out = defaults.schema(&[flag.to_string()]);
+            assert_eq!(out.exit_code, 0, "flag={flag}, stderr={}", out.stderr);
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.stdout, expected);
+            assert!(out.stdout.contains("Examples:"));
+            assert!(out.stdout.contains("--pretty"));
+        }
     }
 }

@@ -90,14 +90,14 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "checkpoint" => Some(
-            "Usage: agyrs checkpoint [--cwd DIR] mark LABEL | list | diff TARGET | rollback TARGET [--path FILE]... [--dry-run] [--force]\nAccepts --json-stdin / --json-file. Connect to the same resident agyrs mcp --ipc session as the edits; rollback restores changes after TARGET.",
+            "Usage: agyrs checkpoint [--cwd DIR] mark LABEL | list | diff TARGET [--path FILE]... | rollback TARGET [--path FILE]... [--dry-run] [--force]\nAccepts --json-stdin / --json-file. Connect to the same resident agyrs mcp --ipc session as the edits; rollback restores changes after TARGET.",
         ),
         "affected-tests" => Some(
-            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [PATHS...]\nExplicit paths work without Git. With --base, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
+            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [--max-bytes N] [--timeout SEC] [PATHS...]\nExplicit paths work without Git. With --base, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
         ),
         "read" => Some(
             "Usage: agyrs read [--cwd DIR] [--encoding ENC] [--max-chars N] [--max-bytes N] [--no-ipc] <SLICES...>\n\
-             Use path to read from line 1, path:10- to resume, path:10-40, path:42~8 or path::Parent::member. For structured slices, pass --json-stdin or --json-file FILE.",
+             Use path to read from line 1, path:42 (default radius 8), path:10- to resume, path:10-40, path:42~8 or path::Parent::member. For structured slices, pass --json-stdin or --json-file FILE.",
         ),
         "search" => Some(
             "Usage: agyrs search [OPTIONS] <PATTERN>\n\

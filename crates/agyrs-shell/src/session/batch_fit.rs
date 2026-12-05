@@ -332,6 +332,7 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
         }
         if changed {
             obj.insert("truncated".to_string(), json!(true));
+            drop_stale_log_read_hint(obj);
         }
     }
     if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
@@ -358,6 +359,7 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
             obj.remove("stdout_tail");
             drop_overlap_stream(obj, "stdout");
             obj.insert("truncated".to_string(), json!(true));
+            drop_stale_log_read_hint(obj);
         }
         if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
             return;
@@ -391,21 +393,29 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
     let slot_budgets = water_fill_budgets(&active_slots, usable);
     for ((idx, key, _), slot_cap) in active_slots.iter().zip(slot_budgets) {
         if let Some(obj) = outcome.results[*idx].as_object_mut() {
+            let mut dropped_other = false;
             for other in INLINE_STREAM_KEYS {
-                if other != *key {
-                    obj.remove(other);
+                if other != *key
+                    && obj
+                        .remove(other)
+                        .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+                        .unwrap_or(false)
+                {
+                    dropped_other = true;
                 }
             }
             obj.remove("previewOverlap");
+            let mut invalidated = dropped_other;
             if let Some(text) = obj.get(*key).and_then(Value::as_str) {
                 let (clipped, did_clip) = clip_batch_slot_text(key, text, slot_cap);
                 if did_clip {
                     obj.insert((*key).to_string(), json!(clipped));
-                    obj.insert("truncated".to_string(), json!(true));
-                    if obj.get("log_id").and_then(Value::as_str).is_some() {
-                        obj.remove("read_hint");
-                    }
+                    invalidated = true;
                 }
+            }
+            if invalidated {
+                obj.insert("truncated".to_string(), json!(true));
+                drop_stale_log_read_hint(obj);
             }
         }
     }
@@ -432,7 +442,14 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
                 obj.insert(key.to_string(), json!(clipped));
             }
             obj.insert("truncated".to_string(), json!(true));
+            drop_stale_log_read_hint(obj);
         }
+    }
+}
+
+fn drop_stale_log_read_hint(obj: &mut Map<String, Value>) {
+    if obj.get("log_id").and_then(Value::as_str).is_some() {
+        obj.remove("read_hint");
     }
 }
 
@@ -466,6 +483,7 @@ fn clear_inline_streams(item: &mut Value) {
     obj.remove("previewOverlap");
     if cleared {
         obj.insert("truncated".to_string(), json!(true));
+        drop_stale_log_read_hint(obj);
     }
 }
 
@@ -576,5 +594,126 @@ mod tests {
             Some("error: test failed, to rerun pass `--lib`\n")
         );
         assert!(compact_wire_len(&serialize_outcome(&outcome), false) <= COMPACT_SCREEN_BYTES);
+    }
+
+    #[test]
+    fn shrink_phase3_drops_stale_read_hint_across_head_drop_stdout_drop_and_slot_drop() {
+        let stale_hint = r#"log_read {"log_id":"log-a","stream":"stdout","offset_bytes":2048,"options":{"tail_bytes":1536}}"#;
+
+        // Phase 3a: dropping head (`stdout`/`stderr`) while retaining tail invalidates offset read_hint.
+        let mut p3a = BatchOutcome {
+            ok: false,
+            total: 1,
+            succeeded: 0,
+            failed: 1,
+            handed_off: 0,
+            not_started: 0,
+            duration_ms: 10,
+            handoff_summary: Vec::new(),
+            not_started_summary: Vec::new(),
+            failure_summary: Vec::new(),
+            success_log_summary: Vec::new(),
+            results: vec![json!({
+                "index": 0,
+                "exit_code": 1,
+                "still_running": false,
+                "log_id": "log-p3a",
+                "read_hint": stale_hint,
+                "stdout": "head line\n".repeat(450),
+                "stdout_tail": "FAILED: final assertion\n",
+            })],
+        };
+        shrink_remaining_items_to_budget(&mut p3a, COMPACT_SCREEN_BYTES);
+        assert!(p3a.results[0].get("stdout").is_none());
+        assert_eq!(
+            p3a.results[0]["stdout_tail"],
+            json!("FAILED: final assertion\n")
+        );
+        assert_eq!(p3a.results[0]["log_id"], json!("log-p3a"));
+        assert!(
+            p3a.results[0].get("read_hint").is_none(),
+            "Phase 3a head removal must drop stale read_hint: {}",
+            p3a.results[0]
+        );
+
+        // Phase 3b: dropping stdout when stderr is present invalidates stale read_hint.
+        let mut p3b = BatchOutcome {
+            ok: false,
+            total: 1,
+            succeeded: 0,
+            failed: 1,
+            handed_off: 0,
+            not_started: 0,
+            duration_ms: 10,
+            handoff_summary: Vec::new(),
+            not_started_summary: Vec::new(),
+            failure_summary: Vec::new(),
+            success_log_summary: Vec::new(),
+            results: vec![json!({
+                "index": 0,
+                "exit_code": 1,
+                "still_running": false,
+                "log_id": "log-p3b",
+                "read_hint": stale_hint,
+                "stdout": "verbose stdout line\n".repeat(250),
+                "stderr": "fatal error on stderr\n",
+            })],
+        };
+        shrink_remaining_items_to_budget(&mut p3b, COMPACT_SCREEN_BYTES);
+        assert!(p3b.results[0].get("stdout").is_none());
+        assert_eq!(p3b.results[0]["stderr"], json!("fatal error on stderr\n"));
+        assert_eq!(p3b.results[0]["log_id"], json!("log-p3b"));
+        assert!(
+            p3b.results[0].get("read_hint").is_none(),
+            "Phase 3b stdout removal must drop stale read_hint: {}",
+            p3b.results[0]
+        );
+
+        // Phase 3c: dropping a non-primary stream (`stderr`) even without clipping primary `verify_summary`
+        // must still drop stale read_hint.
+        let summary_text = "FAIL src/lib.rs:12 - expected 1, got 2\n";
+        let mut p3c = BatchOutcome {
+            ok: false,
+            total: 2,
+            succeeded: 0,
+            failed: 2,
+            handed_off: 0,
+            not_started: 0,
+            duration_ms: 10,
+            handoff_summary: Vec::new(),
+            not_started_summary: Vec::new(),
+            failure_summary: Vec::new(),
+            success_log_summary: Vec::new(),
+            results: vec![
+                json!({
+                    "index": 0,
+                    "exit_code": 1,
+                    "still_running": false,
+                    "log_id": "log-p3c-0",
+                    "read_hint": stale_hint,
+                    "verify_summary": summary_text,
+                    "stderr": "secondary stderr payload\n".repeat(45),
+                }),
+                json!({
+                    "index": 1,
+                    "exit_code": 1,
+                    "still_running": false,
+                    "log_id": "log-p3c-1",
+                    "read_hint": stale_hint,
+                    "verify_summary": summary_text,
+                    "stderr": "secondary stderr payload\n".repeat(45),
+                }),
+            ],
+        };
+        shrink_remaining_items_to_budget(&mut p3c, 2_000);
+        for item in &p3c.results {
+            assert_eq!(item["verify_summary"], json!(summary_text));
+            assert!(item.get("stderr").is_none());
+            assert_eq!(item["truncated"], json!(true));
+            assert!(
+                item.get("read_hint").is_none(),
+                "Phase 3c non-primary stream drop must drop stale read_hint: {item}"
+            );
+        }
     }
 }
