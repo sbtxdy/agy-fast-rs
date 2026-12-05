@@ -144,6 +144,24 @@ fn append_truncation_notice(text: &mut String, budget: usize, notice: &str) {
     text.push_str(notice);
 }
 
+fn format_single_truncation_notice(
+    stream_label: &str,
+    start_offset: u64,
+    slice: &ChannelSlice,
+) -> String {
+    if slice.next_offset == start_offset && slice.text.is_empty() {
+        format!(
+            "\n[truncated at byte {} of {}; increase limit or use log_read]",
+            slice.next_offset, slice.total_bytes
+        )
+    } else {
+        format!(
+            "\n[truncated at byte {} of {}; continue with ?stream={stream_label}&offset={} or log_read]",
+            slice.next_offset, slice.total_bytes, slice.next_offset
+        )
+    }
+}
+
 fn read_single_stream_result(
     channel: &OutputChannel,
     stream_label: &str,
@@ -152,8 +170,9 @@ fn read_single_stream_result(
     append_notice_on_cap: bool,
 ) -> ResourceLogReadResult {
     let readable = channel.readable_bytes();
-    let reserve_for_notice =
-        append_notice_on_cap && readable.saturating_sub(start_offset) > effective_limit as u64;
+    let reserve_for_notice = append_notice_on_cap
+        && (readable.saturating_sub(start_offset) > effective_limit as u64
+            || channel.log_truncated());
     let body_budget = if reserve_for_notice {
         effective_limit.saturating_sub(NOTICE_RESERVE_BYTES)
     } else {
@@ -162,17 +181,17 @@ fn read_single_stream_result(
 
     let mut slice = read_channel_bounded(channel, start_offset, body_budget);
     if slice.truncated && append_notice_on_cap {
-        let notice = if slice.next_offset == start_offset && slice.text.is_empty() {
-            format!(
-                "\n[truncated at byte {} of {}; increase limit or use log_read]",
-                slice.next_offset, slice.total_bytes
-            )
-        } else {
-            format!(
-                "\n[truncated at byte {} of {}; continue with ?stream={stream_label}&offset={} or log_read]",
-                slice.next_offset, slice.total_bytes, slice.next_offset
-            )
-        };
+        let mut notice = format_single_truncation_notice(stream_label, start_offset, &slice);
+        if !reserve_for_notice
+            && effective_limit > NOTICE_RESERVE_BYTES
+            && slice.text.len().saturating_add(notice.len()) > effective_limit
+        {
+            // UTF-8 expansion (e.g. GB18030 -> UTF-8) overflowed effective_limit despite small raw
+            // byte count; re-read with notice headroom so next_offset matches the returned text end.
+            let shrunk_budget = effective_limit.saturating_sub(NOTICE_RESERVE_BYTES);
+            slice = read_channel_bounded(channel, start_offset, shrunk_budget);
+            notice = format_single_truncation_notice(stream_label, start_offset, &slice);
+        }
         append_truncation_notice(&mut slice.text, effective_limit, &notice);
     } else if slice.text.len() > effective_limit {
         let cut = floor_char_boundary(&slice.text, effective_limit);
@@ -186,6 +205,50 @@ fn read_single_stream_result(
         next_offset: Some(slice.next_offset),
         total_bytes: slice.total_bytes,
     }
+}
+
+fn collect_both_streams(
+    stdout: &OutputChannel,
+    stderr: &OutputChannel,
+    start_offset: u64,
+    body_budget: usize,
+) -> (String, bool, &'static str, u64) {
+    let mut out = String::new();
+    let mut truncated = false;
+    let (next_stream, next_stream_offset) = if body_budget > STDOUT_HEADER.len() {
+        out.push_str(STDOUT_HEADER);
+        let stdout_budget = body_budget - out.len();
+        let out_slice = read_channel_bounded(stdout, start_offset, stdout_budget);
+        out.push_str(&out_slice.text);
+
+        if out_slice.truncated {
+            truncated = true;
+            ("stdout", out_slice.next_offset)
+        } else {
+            let sep = if out.ends_with('\n') { "" } else { "\n" };
+            let header_need = sep.len() + STDERR_HEADER.len();
+            if out.len().saturating_add(header_need) < body_budget {
+                out.push_str(sep);
+                out.push_str(STDERR_HEADER);
+                let stderr_budget = body_budget - out.len();
+                let err_slice = read_channel_bounded(stderr, 0, stderr_budget);
+                out.push_str(&err_slice.text);
+                if err_slice.truncated {
+                    truncated = true;
+                }
+                ("stderr", err_slice.next_offset)
+            } else {
+                truncated = true;
+                ("stderr", 0)
+            }
+        }
+    } else {
+        let out_slice = read_channel_bounded(stdout, start_offset, body_budget);
+        out.push_str(&out_slice.text);
+        truncated = true;
+        ("stdout", out_slice.next_offset)
+    };
+    (out, truncated, next_stream, next_stream_offset)
 }
 
 fn read_both_streams_result(
@@ -252,53 +315,35 @@ fn read_both_streams_result(
         .saturating_sub(start_offset)
         .saturating_add(stderr_readable)
         .saturating_add((STDOUT_HEADER.len() + STDERR_HEADER.len() + 1) as u64);
-    let reserve = if append_notice_on_cap && estimated_remaining > effective_limit as u64 {
+    let reserve = if append_notice_on_cap
+        && (estimated_remaining > effective_limit as u64
+            || stdout.log_truncated()
+            || stderr.log_truncated())
+    {
         NOTICE_RESERVE_BYTES
     } else {
         0
     };
     let body_budget = effective_limit.saturating_sub(reserve);
 
-    let mut out = String::new();
-    let mut truncated = false;
-    let (next_stream, next_stream_offset) = if body_budget > STDOUT_HEADER.len() {
-        out.push_str(STDOUT_HEADER);
-        let stdout_budget = body_budget - out.len();
-        let out_slice = read_channel_bounded(stdout, start_offset, stdout_budget);
-        out.push_str(&out_slice.text);
-
-        if out_slice.truncated {
-            truncated = true;
-            ("stdout", out_slice.next_offset)
-        } else {
-            let sep = if out.ends_with('\n') { "" } else { "\n" };
-            let header_need = sep.len() + STDERR_HEADER.len();
-            if out.len().saturating_add(header_need) < body_budget {
-                out.push_str(sep);
-                out.push_str(STDERR_HEADER);
-                let stderr_budget = body_budget - out.len();
-                let err_slice = read_channel_bounded(stderr, 0, stderr_budget);
-                out.push_str(&err_slice.text);
-                if err_slice.truncated {
-                    truncated = true;
-                }
-                ("stderr", err_slice.next_offset)
-            } else {
-                truncated = true;
-                ("stderr", 0)
-            }
-        }
-    } else {
-        let out_slice = read_channel_bounded(stdout, start_offset, body_budget);
-        out.push_str(&out_slice.text);
-        truncated = true;
-        ("stdout", out_slice.next_offset)
-    };
+    let (mut out, mut truncated, mut next_stream, mut next_stream_offset) =
+        collect_both_streams(stdout, stderr, start_offset, body_budget);
 
     if truncated && append_notice_on_cap {
-        let notice = format!(
+        let mut notice = format!(
             "\n[truncated; continue with ?stream={next_stream}&offset={next_stream_offset} or log_read]"
         );
+        if reserve == 0
+            && effective_limit > NOTICE_RESERVE_BYTES
+            && out.len().saturating_add(notice.len()) > effective_limit
+        {
+            let shrunk_budget = effective_limit.saturating_sub(NOTICE_RESERVE_BYTES);
+            (out, truncated, next_stream, next_stream_offset) =
+                collect_both_streams(stdout, stderr, start_offset, shrunk_budget);
+            notice = format!(
+                "\n[truncated; continue with ?stream={next_stream}&offset={next_stream_offset} or log_read]"
+            );
+        }
         append_truncation_notice(&mut out, effective_limit, &notice);
     } else if out.len() > effective_limit {
         let cut = floor_char_boundary(&out, effective_limit);
@@ -599,5 +644,43 @@ mod tests {
         assert!(capped.text.len() <= MAX_RESOURCE_LOG_BYTES);
         assert!(capped.text.contains("truncated"));
         assert!(capped.text.contains("log_read"));
+    }
+
+    #[test]
+    fn utf8_expansion_truncation_notice_keeps_next_offset_lossless() {
+        let reg = test_registry();
+        // 300 GB18030 CJK chars = 600 raw bytes, decoding to 900 UTF-8 bytes (> 800 B limit).
+        let text = "中".repeat(300);
+        let (encoded, _, _) = encoding_rs::GB18030.encode(&text);
+        assert_eq!(encoded.len(), 600);
+        let out_ch = OutputChannel::new(StreamEncoding::Gb18030, true);
+        out_ch.push(&encoded);
+        out_ch.finish();
+        let log = reg.register_log(RetainedLogRegistration {
+            audit_id: None,
+            runtime: Runtime::Bash,
+            cwd: r"D:\agyrs".to_string(),
+            merge_stderr: true,
+            stdout: out_ch,
+            stderr: OutputChannel::new(StreamEncoding::Auto, true),
+            exit_code: 0,
+            failed: false,
+            timed_out: false,
+            killed_by: None,
+        });
+
+        let p1 = reg
+            .read_resource_log_with_notice(&log.log_id, StreamSelection::Stdout, 0, 800, true)
+            .unwrap();
+        assert!(p1.truncated);
+        assert!(p1.text.len() <= 800);
+        assert!(p1.text.contains("truncated"));
+        let body1 = p1.text.split("\n[truncated").next().unwrap();
+        let next = p1.next_offset.unwrap() as usize;
+        let p2 = reg
+            .read_resource_log_with_notice(&log.log_id, StreamSelection::Stdout, next, 800, true)
+            .unwrap();
+        assert!(!p2.truncated, "second page should finish cleanly: {p2:?}");
+        assert_eq!(format!("{body1}{}", p2.text), text);
     }
 }

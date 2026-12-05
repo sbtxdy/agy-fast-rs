@@ -6,6 +6,7 @@ use crate::commit::file_lock::{
 };
 use crate::commit::transaction::{CommitReceipt, commit_mutex, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
+use crate::parse::validation::resolve_and_validate_verify_cwd;
 use crate::plan::sig_impact::{ExportedSigDelta, format_sig_impact_hint};
 use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::render::diff::build_plans_diff_section;
@@ -17,14 +18,16 @@ use crate::types::{PlannedWrite, VerifySpec};
 use crate::{VerifyRequest, VerifyResult, VerifyRunner};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
-use agyrs_core::paths::resolve_path;
-use agyrs_verify::{ExecutedVerify, render_prepared_to_bytes};
+use agyrs_core::process::ExecOutput;
+use agyrs_verify::{ExecutedVerify, prepare_executed_verify, render_prepared_to_bytes};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) spec: &'a VerifySpec,
-    pub(crate) base_cwd: &'a Path,
+    pub(crate) norm_base: &'a Path,
+    pub(crate) writable_roots: Option<&'a [(PathBuf, PathBuf)]>,
+    pub(crate) read_only_dirs: &'a [(PathBuf, PathBuf)],
     pub(crate) deadline: Instant,
     pub(crate) runner: &'a dyn VerifyRunner,
     pub(crate) log_read_enabled: bool,
@@ -70,20 +73,45 @@ fn format_incomplete_verify_rollback_header(
 }
 
 pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> InlineVerifyOutcome {
-    let verify_cwd = ctx.spec.cwd.as_deref().map_or_else(
-        || ctx.base_cwd.to_path_buf(),
-        |c| resolve_path(c, ctx.base_cwd),
-    );
-    let mut result = ctx
-        .runner
-        .run(VerifyRequest {
-            command: &ctx.spec.command,
-            cwd: &verify_cwd,
-            deadline: ctx.deadline,
-            max_bytes: ctx.max_bytes,
-            retain_log: ctx.log_read_enabled,
-        })
-        .await;
+    let verify_cwd_result = match ctx.spec.cwd.as_deref() {
+        Some(raw_cwd) => resolve_and_validate_verify_cwd(
+            raw_cwd,
+            ctx.norm_base,
+            ctx.writable_roots,
+            ctx.read_only_dirs,
+        ),
+        None => Ok(ctx.norm_base.to_path_buf()),
+    };
+    let mut result = match verify_cwd_result {
+        Ok(verify_cwd) => {
+            ctx.runner
+                .run(VerifyRequest {
+                    command: &ctx.spec.command,
+                    cwd: &verify_cwd,
+                    deadline: ctx.deadline,
+                    max_bytes: ctx.max_bytes,
+                    retain_log: ctx.log_read_enabled,
+                })
+                .await
+        }
+        Err(boundary_err) => VerifyResult {
+            executed: prepare_executed_verify(
+                &ctx.spec.command,
+                ExecOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: None,
+                    error: Some(format!("{boundary_err} (TOCTOU boundary guard)")),
+                    timed_out: false,
+                },
+                0,
+                ctx.max_bytes,
+            ),
+            log_id: None,
+            pending_log: None,
+            capture_truncated: false,
+        },
+    };
     let passed = result.executed.passed;
     let failed = !passed;
     let verify_prefix = if failed && !ctx.rollback_on_verify_fail {

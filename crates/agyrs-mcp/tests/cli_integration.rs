@@ -1045,8 +1045,10 @@ fn cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries() {
             "external"
         );
     }
-    let verify_allowed = apply(json!({"edits":[{"path":"allowed-verify.txt","create":"ok"}],
-        "verify":{"command":"echo checked","cwd":"../lib"}}));
+    let verify_allowed = apply(
+        json!({"edits":[{"path":"allowed-verify.txt","create":"ok"}],
+        "verify":{"command":"echo checked","cwd":"../lib"}}),
+    );
     assert!(
         verify_allowed.status.success() && stdout_str(&verify_allowed).contains("Verify [PASS"),
         "expected verify.cwd inside --writable-dir to succeed: stdout={} stderr={}",

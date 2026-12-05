@@ -5,7 +5,7 @@ pub(crate) use crate::commit::fs_ops::is_outside_cwd_write_allowed;
 pub(crate) use crate::commit::fs_ops::parse_outside_cwd_env_value;
 use crate::commit::fs_ops::{
     anchor_workspace_boundary, canonicalize_target_path, collect_read_only_dir_boundaries,
-    is_path_within_dir, is_within_boundary_root,
+    find_matching_read_only_dir, is_path_within_dir, is_within_boundary_root,
 };
 use crate::parse::batch_merge::merge_and_validate_entries;
 use crate::parse::diagnostics::{
@@ -378,6 +378,58 @@ pub fn parse_apply_edits_from_json(
     })
 }
 
+pub(crate) fn resolve_and_validate_verify_cwd(
+    raw_cwd: &str,
+    norm_base: &Path,
+    writable_roots: Option<&[(PathBuf, PathBuf)]>,
+    read_only_dirs: &[(PathBuf, PathBuf)],
+) -> Result<PathBuf, String> {
+    let resolved = resolve_checked_path(raw_cwd, norm_base)
+        .map_err(|err| err.replacen("Error: path ", "Error: 'verify.cwd' ", 1))?;
+    if let Some(roots) = writable_roots
+        && is_windows_unc_path(&resolved.to_string_lossy())
+        && !roots.iter().any(|(norm, canon)| {
+            is_path_within_dir(&resolved, norm) || is_path_within_dir(&resolved, canon)
+        })
+    {
+        let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+        return Err(format!(
+            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+        ));
+    }
+    let canon_verify = canonicalize_target_path(&resolved);
+    if let Some(roots) = writable_roots {
+        let mut allowed = false;
+        let mut via_symlink = "";
+        for (norm, canon) in roots {
+            let canon_ok = is_path_within_dir(&canon_verify, canon);
+            if is_within_boundary_root(&resolved, norm, canon, canon_ok) {
+                if canon_ok {
+                    allowed = true;
+                    break;
+                }
+                via_symlink = " (resolved target escapes writable boundary via symlink)";
+            }
+        }
+        if !allowed {
+            let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+            return Err(format!(
+                "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+            ));
+        }
+    }
+    if let Some(ro_dir) =
+        find_matching_read_only_dir(&resolved, &canon_verify, None, read_only_dirs)
+    {
+        let ro_display = to_posix_path(&ro_dir.to_string_lossy());
+        return Err(format!(
+            "Error: 'verify.cwd' cannot run inside read-only directory ({ro_display})."
+        ));
+    }
+    validate_existing_dir(&canon_verify, "verify.cwd")?;
+    Ok(canon_verify)
+}
+
 pub(crate) fn prepare_request_batch(
     request: ApplyEditsRequest,
     base_cwd: &Path,
@@ -411,6 +463,7 @@ pub(crate) fn prepare_request_batch(
         extra_writable_dirs,
     )
     .map_err(|err| validation_plain_err(&err, max_bytes))?;
+    let read_only_dirs = collect_read_only_dir_boundaries(&norm_base, extra_read_only_dirs);
 
     if let Some(ref v) = request.verify {
         if v.command.trim().is_empty() {
@@ -430,50 +483,13 @@ pub(crate) fn prepare_request_batch(
         if !request.dry_run
             && let Some(ref raw_cwd) = v.cwd
         {
-            let resolved = resolve_checked_path(raw_cwd, &norm_base).map_err(|err| {
-                let scoped = err.replacen("Error: path ", "Error: 'verify.cwd' ", 1);
-                validation_plain_err(&scoped, max_bytes)
-            })?;
-            if !allow_outside_cwd {
-                if is_windows_unc_path(&resolved.to_string_lossy())
-                    && !writable_roots.iter().any(|(norm, canon)| {
-                        is_path_within_dir(&resolved, norm) || is_path_within_dir(&resolved, canon)
-                    })
-                {
-                    let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-                    return Err(validation_plain_err(
-                        &format!(
-                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-                        ),
-                        max_bytes,
-                    ));
-                }
-                let canon_verify = canonicalize_target_path(&resolved);
-                let mut allowed = false;
-                let mut via_symlink = "";
-                for (norm, canon) in &writable_roots {
-                    let canon_ok = is_path_within_dir(&canon_verify, canon);
-                    if is_within_boundary_root(&resolved, norm, canon, canon_ok) {
-                        if canon_ok {
-                            allowed = true;
-                            break;
-                        }
-                        via_symlink = " (resolved target escapes cwd via symlink)";
-                    }
-                }
-                if !allowed {
-                    let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-                    return Err(validation_plain_err(
-                        &format!(
-                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-                        ),
-                        max_bytes,
-                    ));
-                }
-            }
-            if let Err(err) = validate_existing_dir(&resolved, "verify.cwd") {
-                return Err(validation_plain_err(&err, max_bytes));
-            }
+            resolve_and_validate_verify_cwd(
+                raw_cwd,
+                &norm_base,
+                (!allow_outside_cwd).then_some(writable_roots.as_slice()),
+                &read_only_dirs,
+            )
+            .map_err(|err| validation_plain_err(&err, max_bytes))?;
         }
     }
 
@@ -515,7 +531,6 @@ pub(crate) fn prepare_request_batch(
             verify_chars_upper,
         );
 
-    let read_only_dirs = collect_read_only_dir_boundaries(&norm_base, extra_read_only_dirs);
     let (all_entries, errors) = merge_and_validate_entries(
         request.edits,
         &norm_base,
@@ -536,6 +551,7 @@ pub(crate) fn prepare_request_batch(
         verify_timeout_sec,
         max_verify_chars,
         writable_roots,
+        norm_base,
         canon_base,
         read_only_dirs,
         all_entries,

@@ -12,9 +12,14 @@ pub const DEFAULT_CHECKPOINT_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024 * 1024;
 
 pub(crate) fn parse_checkpoint_max_bytes(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(MIN_CHECKPOINT_MAX_BYTES, MAX_CHECKPOINT_MAX_BYTES))
-        .unwrap_or(DEFAULT_CHECKPOINT_MAX_BYTES)
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_CHECKPOINT_MAX_BYTES;
+    };
+    match trimmed.parse::<usize>() {
+        Ok(n) => n.clamp(MIN_CHECKPOINT_MAX_BYTES, MAX_CHECKPOINT_MAX_BYTES),
+        Err(err) if *err.kind() == std::num::IntErrorKind::PosOverflow => MAX_CHECKPOINT_MAX_BYTES,
+        Err(_) => DEFAULT_CHECKPOINT_MAX_BYTES,
+    }
 }
 
 fn configured_checkpoint_max_bytes() -> usize {
@@ -276,7 +281,10 @@ mod limit_tests {
 
     #[test]
     fn parses_clamps_and_formats_checkpoint_byte_limits() {
-        assert_eq!(parse_checkpoint_max_bytes(None), DEFAULT_CHECKPOINT_MAX_BYTES);
+        assert_eq!(
+            parse_checkpoint_max_bytes(None),
+            DEFAULT_CHECKPOINT_MAX_BYTES
+        );
         assert_eq!(
             parse_checkpoint_max_bytes(Some("invalid")),
             DEFAULT_CHECKPOINT_MAX_BYTES
@@ -291,6 +299,10 @@ mod limit_tests {
         );
         assert_eq!(
             parse_checkpoint_max_bytes(Some("999999999999")),
+            MAX_CHECKPOINT_MAX_BYTES
+        );
+        assert_eq!(
+            parse_checkpoint_max_bytes(Some("999999999999999999999999999999")),
             MAX_CHECKPOINT_MAX_BYTES
         );
         assert_eq!(format_byte_limit(128 * 1024 * 1024), "128 MiB");

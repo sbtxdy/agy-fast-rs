@@ -750,9 +750,20 @@ function Render-McpConfigJson {
     elseif ($profile -ne "code" -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
         $envMap["AGYRS_BASH"] = $DefaultGitBash
     }
-    if ($profile -ne "code") {
+    if ($profile -eq "code") {
+        if ($ExplicitScrubEnv -or $ExplicitPreserveEnv) {
+            throw "-ScrubEnv and -PreserveEnv require shell tools (active config uses --profile code; pass -ShellTools or -ForceTemplates to enable shell tools)."
+        }
+    } else {
         if ($ScrubEnv) {
             $envMap["AGYRS_SHELL_SCRUB_ENV"] = "1"
+        } elseif ($ExplicitScrubEnv) {
+            if ($envMap.Contains("AGYRS_SHELL_SCRUB_ENV")) {
+                $envMap.Remove("AGYRS_SHELL_SCRUB_ENV")
+            }
+            if (-not $ExplicitPreserveEnv -and $envMap.Contains("AGYRS_SHELL_PRESERVE_ENV")) {
+                $envMap.Remove("AGYRS_SHELL_PRESERVE_ENV")
+            }
         }
         if ($ExplicitPreserveEnv) {
             $scrubActive = $ScrubEnv -or ($envMap.Contains("AGYRS_SHELL_SCRUB_ENV") -and (([string]$envMap["AGYRS_SHELL_SCRUB_ENV"]).Trim().ToLowerInvariant() -in @("1", "true")))

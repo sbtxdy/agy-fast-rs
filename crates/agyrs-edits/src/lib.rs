@@ -323,9 +323,9 @@ async fn run_transaction(
         let pending_verify =
             batch.verify.is_some() && batch.rollback_on_verify_fail && errors.is_empty();
         let best_effort = batch.best_effort;
-        let writable_roots = batch.writable_roots;
-        let canon_base = batch.canon_base;
-        let read_only_dirs = batch.read_only_dirs;
+        let writable_roots = batch.writable_roots.clone();
+        let canon_base = batch.canon_base.clone();
+        let read_only_dirs = batch.read_only_dirs.clone();
         let conflicts_bg = conflicts.clone();
         let phase2_outcome = tokio::task::spawn_blocking(move || {
             let _guard = commit_mutex().blocking_lock();
@@ -524,7 +524,9 @@ async fn run_transaction(
             + std::time::Duration::from_secs(batch.verify_timeout_sec.min(safe_budget_cap));
         let verify_outcome = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
-            base_cwd,
+            norm_base: &batch.norm_base,
+            writable_roots: (!allow_outside_cwd).then_some(batch.writable_roots.as_slice()),
+            read_only_dirs: &batch.read_only_dirs,
             deadline,
             runner: services
                 .verify_runner

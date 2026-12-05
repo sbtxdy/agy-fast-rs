@@ -28,7 +28,7 @@ function runSyncScript({
   shellTools = "",
   shellEagerTools = "",
   shellBashPath = "",
-  scrubEnv = false,
+  scrubEnv = undefined,
   preserveEnv = "",
   skipShell = false,
   skipChecks = true,
@@ -60,7 +60,11 @@ function runSyncScript({
     if (shellBashPath) {
       args.push("-ShellBashPath", shellBashPath);
     }
-    if (scrubEnv) args.push("-ScrubEnv");
+    if (scrubEnv === true) {
+      args.push("-ScrubEnv");
+    } else if (scrubEnv === false) {
+      args.push("-ScrubEnv:$false");
+    }
     if (preserveEnv) {
       args.push("-PreserveEnv", preserveEnv);
     }
@@ -1080,6 +1084,24 @@ export async function s11PluginPackagingAndSync({
         assert.equal(scrubbedMcp.env.AGYRS_SHELL_SCRUB_ENV, "1");
         assert.equal(scrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, "GH_TOKEN,OPENAI_API_KEY");
         assert.equal(scrubbedMcp.args.includes("--tools"), false);
+
+        // -ScrubEnv:$false removes AGYRS_SHELL_SCRUB_ENV and AGYRS_SHELL_PRESERVE_ENV cleanly.
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, scrubEnv: false });
+        const unscrubbedMcp = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
+        assert.equal(unscrubbedMcp.env.AGYRS_SHELL_SCRUB_ENV, undefined);
+        assert.equal(unscrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, undefined);
+
+        // Existing code-only profile rejects -ScrubEnv / -PreserveEnv instead of silently ignoring them.
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
+        for (const badOpts of [{ scrubEnv: true }, { preserveEnv: "GH_TOKEN" }]) {
+          let codeOnlyScrubErr = null;
+          try {
+            runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, ...badOpts });
+          } catch (err) {
+            codeOnlyScrubErr = err;
+          }
+          assert.ok(codeOnlyScrubErr, `Existing code-only profile should reject ${JSON.stringify(badOpts)}`);
+        }
 
         windowsUnifiedTested = true;
       } finally {

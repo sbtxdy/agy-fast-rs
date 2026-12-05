@@ -112,6 +112,7 @@ pub(crate) struct PreparedBatch {
     pub(crate) verify_timeout_sec: u64,
     pub(crate) max_verify_chars: usize,
     pub(crate) writable_roots: Vec<(PathBuf, PathBuf)>,
+    pub(crate) norm_base: PathBuf,
     pub(crate) canon_base: PathBuf,
     pub(crate) read_only_dirs: Vec<(PathBuf, PathBuf)>,
     pub(crate) all_entries: Vec<MergedEditEntry>,

@@ -126,12 +126,18 @@ pub(crate) fn suggest(
         .filter(|p| !root.join(p).is_dir())
         .cloned()
         .collect();
-    let inventory = walk_repo_files(root, root, 20_000, deadline, |_, rel| {
-        test_base(Path::new(rel)).is_some()
-            || dirs
-                .iter()
-                .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
-    });
+    let inventory = walk_repo_files(
+        root,
+        root,
+        crate::dep_graph::MAX_SCAN_FILES,
+        deadline,
+        |_, rel| {
+            test_base(Path::new(rel)).is_some()
+                || dirs
+                    .iter()
+                    .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
+        },
+    );
     for f in &inventory.files {
         if dirs
             .iter()

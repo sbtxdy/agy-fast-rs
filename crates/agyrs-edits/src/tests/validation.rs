@@ -999,9 +999,10 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
     let dir = TestDir::new("verify-cwd-writable-roots");
     let primary = dir.path().join("primary");
     let sibling = dir.path().join("sibling");
+    let sibling_locked = sibling.join("locked");
     let outsider = dir.path().join("outsider");
     fs::create_dir_all(&primary).expect("mkdir primary");
-    fs::create_dir_all(&sibling).expect("mkdir sibling");
+    fs::create_dir_all(&sibling_locked).expect("mkdir sibling/locked");
     fs::create_dir_all(&outsider).expect("mkdir outsider");
 
     let file = primary.join("app.txt");
@@ -1009,6 +1010,7 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
 
     // 1. Authorized sibling root in extra_writable_dirs allows verifyCwd.
     let extra = [sibling.clone()];
+    let ro = [sibling_locked.clone()];
     let allowed = run_apply_edits_with_services(
         json!({
             "verify": "echo sibling-ok",
@@ -1019,6 +1021,7 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
         default_cfg(),
         None,
         EditServices {
+            extra_read_only_dirs: &ro,
             extra_writable_dirs: &extra,
             ..Default::default()
         },
@@ -1031,7 +1034,33 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
     );
     assert_eq!(fs::read_to_string(&file).expect("updated"), "v = 2\n");
 
-    // 2. Unlisted outsider directory is still rejected with zero side effects.
+    // 2. Read-only directory takes precedence over writable roots for explicit verifyCwd.
+    let ro_blocked = run_apply_edits_with_services(
+        json!({
+            "verify": "echo locked",
+            "verifyCwd": sibling_locked,
+            "edits": [{ "path": "app.txt", "target": "v = 2", "replacement": "v = 3" }]
+        }),
+        &primary,
+        default_cfg(),
+        None,
+        EditServices {
+            extra_read_only_dirs: &ro,
+            extra_writable_dirs: &extra,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        ro_blocked.is_error
+            && ro_blocked.text.contains("[effects: none]")
+            && ro_blocked.text.contains("read-only directory"),
+        "expected verifyCwd inside read-only directory to be rejected: {}",
+        ro_blocked.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 2\n");
+
+    // 3. Unlisted outsider directory is still rejected with zero side effects.
     let blocked = run_apply_edits_with_services(
         json!({
             "verify": "echo outsider",
@@ -1050,7 +1079,9 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
     assert!(
         blocked.is_error
             && blocked.text.contains("[effects: none]")
-            && blocked.text.contains("'verify.cwd' cannot escape workspace cwd")
+            && blocked
+                .text
+                .contains("'verify.cwd' cannot escape workspace cwd")
             && blocked.text.contains("AGYRS_WRITABLE_DIRS"),
         "expected unlisted verifyCwd escape rejection: {}",
         blocked.text
