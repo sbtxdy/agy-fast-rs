@@ -406,6 +406,11 @@ pub(crate) fn prepare_request_batch(
         return Err(clamp_output_to_bytes(ToolOutput::err(err), max_bytes));
     }
     let (norm_base, canon_base) = anchor_workspace_boundary(base_cwd);
+    let writable_roots = crate::commit::fs_ops::collect_writable_roots(
+        (&norm_base, &canon_base),
+        extra_writable_dirs,
+    )
+    .map_err(|err| validation_plain_err(&err, max_bytes))?;
 
     if let Some(ref v) = request.verify {
         if v.command.trim().is_empty() {
@@ -431,31 +436,36 @@ pub(crate) fn prepare_request_batch(
             })?;
             if !allow_outside_cwd {
                 if is_windows_unc_path(&resolved.to_string_lossy())
-                    && !is_path_within_dir(&resolved, &norm_base)
-                    && !is_path_within_dir(&resolved, &canon_base)
+                    && !writable_roots.iter().any(|(norm, canon)| {
+                        is_path_within_dir(&resolved, norm) || is_path_within_dir(&resolved, canon)
+                    })
                 {
                     let cwd_display = to_posix_path(&norm_base.to_string_lossy());
                     return Err(validation_plain_err(
                         &format!(
-                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}). Pass a directory inside 'cwd', or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
                         ),
                         max_bytes,
                     ));
                 }
                 let canon_verify = canonicalize_target_path(&resolved);
-                let canon_ok = is_path_within_dir(&canon_verify, &canon_base);
-                let lexical_ok =
-                    is_within_boundary_root(&resolved, &norm_base, &canon_base, canon_ok);
-                if !lexical_ok || !canon_ok {
-                    let via_symlink = if lexical_ok && !canon_ok {
-                        " (resolved target escapes cwd via symlink)"
-                    } else {
-                        ""
-                    };
+                let mut allowed = false;
+                let mut via_symlink = "";
+                for (norm, canon) in &writable_roots {
+                    let canon_ok = is_path_within_dir(&canon_verify, canon);
+                    if is_within_boundary_root(&resolved, norm, canon, canon_ok) {
+                        if canon_ok {
+                            allowed = true;
+                            break;
+                        }
+                        via_symlink = " (resolved target escapes cwd via symlink)";
+                    }
+                }
+                if !allowed {
                     let cwd_display = to_posix_path(&norm_base.to_string_lossy());
                     return Err(validation_plain_err(
                         &format!(
-                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}){via_symlink}. Pass a directory inside 'cwd', or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+                            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
                         ),
                         max_bytes,
                     ));
@@ -505,11 +515,6 @@ pub(crate) fn prepare_request_batch(
             verify_chars_upper,
         );
 
-    let writable_roots = crate::commit::fs_ops::collect_writable_roots(
-        (&norm_base, &canon_base),
-        extra_writable_dirs,
-    )
-    .map_err(|err| validation_plain_err(&err, max_bytes))?;
     let read_only_dirs = collect_read_only_dir_boundaries(&norm_base, extra_read_only_dirs);
     let (all_entries, errors) = merge_and_validate_entries(
         request.edits,

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 /// Maximum single file size loaded into the in-memory content/trigram store (8 MiB, matching `agyrs-search`).
 pub const MAX_INDEXED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum number of files tracked in a single workspace snapshot.
-pub const MAX_INDEXED_FILES: usize = 50_000;
+pub const MAX_INDEXED_FILES: usize = 100_000;
 /// If dirty paths exceed this threshold between syncs, switch to an incremental catalog diff.
 const DIRTY_PATH_PROMOTE_THRESHOLD: usize = 256;
 

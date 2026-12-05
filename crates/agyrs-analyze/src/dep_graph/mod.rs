@@ -37,8 +37,8 @@ pub const MAX_DEP_GRAPH_DEPTH: usize = 5;
 pub const DEFAULT_DEP_GRAPH_DEPTH: usize = 1;
 
 const MAX_FOCUS_FILES: usize = 60;
-pub(super) const MAX_SCAN_FILES: usize = 25_000;
-const MAX_KNOWN_FILES: usize = 20_000;
+pub(super) const MAX_SCAN_FILES: usize = 100_000;
+const MAX_KNOWN_FILES: usize = 100_000;
 const MAX_ROOT_PROBE_BYTES: u64 = 512 * 1024;
 const MAX_ROOT_PROBE_STEPS: usize = 16;
 const MAX_JS_WORKSPACE_PROBE_STEPS: usize = 8;

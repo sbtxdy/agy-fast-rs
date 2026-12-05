@@ -1045,12 +1045,21 @@ fn cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries() {
             "external"
         );
     }
-    let verify = apply(json!({"edits":[{"path":"new.txt","create":"new"}],
+    let verify_allowed = apply(json!({"edits":[{"path":"allowed-verify.txt","create":"ok"}],
         "verify":{"command":"echo checked","cwd":"../lib"}}));
     assert!(
-        stderr_str(&verify).contains("verify.cwd"),
+        verify_allowed.status.success() && stdout_str(&verify_allowed).contains("Verify [PASS"),
+        "expected verify.cwd inside --writable-dir to succeed: stdout={} stderr={}",
+        stdout_str(&verify_allowed),
+        stderr_str(&verify_allowed)
+    );
+    assert!(ws.join("allowed-verify.txt").exists());
+    let verify_blocked = apply(json!({"edits":[{"path":"new.txt","create":"new"}],
+        "verify":{"command":"echo checked","cwd":"../deny"}}));
+    assert!(
+        stderr_str(&verify_blocked).contains("verify.cwd"),
         "{}",
-        stderr_str(&verify)
+        stderr_str(&verify_blocked)
     );
     assert!(!ws.join("new.txt").exists());
     #[cfg(windows)]

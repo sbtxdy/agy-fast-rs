@@ -991,3 +991,69 @@ async fn verify_timeout_sec_conflicts_with_mismatched_legacy_verify_timeout_sec(
     );
     assert_eq!(fs::read_to_string(&file).expect("updated"), "v = 2\n");
 }
+
+#[tokio::test]
+async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
+    use crate::{EditServices, run_apply_edits_with_services};
+
+    let dir = TestDir::new("verify-cwd-writable-roots");
+    let primary = dir.path().join("primary");
+    let sibling = dir.path().join("sibling");
+    let outsider = dir.path().join("outsider");
+    fs::create_dir_all(&primary).expect("mkdir primary");
+    fs::create_dir_all(&sibling).expect("mkdir sibling");
+    fs::create_dir_all(&outsider).expect("mkdir outsider");
+
+    let file = primary.join("app.txt");
+    fs::write(&file, "v = 1\n").expect("seed app.txt");
+
+    // 1. Authorized sibling root in extra_writable_dirs allows verifyCwd.
+    let extra = [sibling.clone()];
+    let allowed = run_apply_edits_with_services(
+        json!({
+            "verify": "echo sibling-ok",
+            "verifyCwd": sibling,
+            "edits": [{ "path": "app.txt", "target": "v = 1", "replacement": "v = 2" }]
+        }),
+        &primary,
+        default_cfg(),
+        None,
+        EditServices {
+            extra_writable_dirs: &extra,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        !allowed.is_error && allowed.text.contains("Verify [PASS in "),
+        "expected verifyCwd inside extra_writable_dirs to pass: {}",
+        allowed.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("updated"), "v = 2\n");
+
+    // 2. Unlisted outsider directory is still rejected with zero side effects.
+    let blocked = run_apply_edits_with_services(
+        json!({
+            "verify": "echo outsider",
+            "verifyCwd": outsider,
+            "edits": [{ "path": "app.txt", "target": "v = 2", "replacement": "v = 3" }]
+        }),
+        &primary,
+        default_cfg(),
+        None,
+        EditServices {
+            extra_writable_dirs: &extra,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        blocked.is_error
+            && blocked.text.contains("[effects: none]")
+            && blocked.text.contains("'verify.cwd' cannot escape workspace cwd")
+            && blocked.text.contains("AGYRS_WRITABLE_DIRS"),
+        "expected unlisted verifyCwd escape rejection: {}",
+        blocked.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 2\n");
+}

@@ -2,7 +2,7 @@
 //!
 //! Strictly conservative: any query using options outside the default workspace snapshot
 //! (`includeIgnored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
-//! repos, or repos exceeding the 512 MiB / 50_000-file engine cap (`catalog_truncated`))
+//! repos, or repos exceeding the 512 MiB / 100_000-file engine cap (`catalog_truncated`))
 //! returns `None` and transparently falls back to the parallel disk scanner with zero
 //! behavioral change.
 

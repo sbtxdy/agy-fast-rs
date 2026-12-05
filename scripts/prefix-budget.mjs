@@ -26,7 +26,7 @@ const LIMITS = {
   skillFrontmattersTotalBytes: 3_500,
   eagerToolsSchemaBytes: 11_500,
   allToolsSchemaBytes: 28_000,
-  snapshotPayloadBytes: 3_200,
+  snapshotPayloadBytes: 4_000,
   turn0TotalBytes: 22_000,
 };
 

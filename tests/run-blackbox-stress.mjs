@@ -537,7 +537,7 @@ function s7SessionStartHook() {
       const parsed = JSON.parse(out.stdout);
       const text = parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
       assert.ok(text.includes("bb-snap"), text);
-      assert.ok(Buffer.byteLength(text, "utf8") <= 2_800, `snapshot exceeded 2800B`);
+      assert.ok(Buffer.byteLength(text, "utf8") <= 3_600, `snapshot exceeded 3600B`);
     }
 
     // Malformed stdin must fail-open cleanly with exit 0.

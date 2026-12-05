@@ -6,6 +6,34 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub const ENV_CHECKPOINT_MAX_BYTES: &str = "AGYRS_CHECKPOINT_MAX_BYTES";
+pub const MIN_CHECKPOINT_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_CHECKPOINT_MAX_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024 * 1024;
+
+pub(crate) fn parse_checkpoint_max_bytes(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(MIN_CHECKPOINT_MAX_BYTES, MAX_CHECKPOINT_MAX_BYTES))
+        .unwrap_or(DEFAULT_CHECKPOINT_MAX_BYTES)
+}
+
+fn configured_checkpoint_max_bytes() -> usize {
+    let raw = std::env::var(ENV_CHECKPOINT_MAX_BYTES).ok();
+    parse_checkpoint_max_bytes(raw.as_deref())
+}
+
+fn format_byte_limit(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    const KIB: usize = 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(recursive);
@@ -101,7 +129,7 @@ impl Session {
                 "private checkpoint storage would fall inside the workspace",
             ));
         }
-        Self::open_in(&store, 64 * 1024 * 1024)
+        Self::open_in(&store, configured_checkpoint_max_bytes())
     }
 
     pub fn open_in(base: &Path, limit: usize) -> io::Result<Self> {
@@ -182,7 +210,10 @@ impl Session {
                     .map(|h| cap.blobs[*h].len())
                     .sum::<usize>();
             if needed > self.limit {
-                return Err(io::Error::other("transaction exceeds 64 MiB journal limit"));
+                return Err(io::Error::other(format!(
+                    "transaction exceeds {} journal limit",
+                    format_byte_limit(self.limit)
+                )));
             }
             if needed + self.pending_deletions.values().sum::<usize>() > self.limit
                 || hashes
@@ -236,5 +267,34 @@ impl Session {
         }
         self.records.push_back(cap.record);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn parses_clamps_and_formats_checkpoint_byte_limits() {
+        assert_eq!(parse_checkpoint_max_bytes(None), DEFAULT_CHECKPOINT_MAX_BYTES);
+        assert_eq!(
+            parse_checkpoint_max_bytes(Some("invalid")),
+            DEFAULT_CHECKPOINT_MAX_BYTES
+        );
+        assert_eq!(
+            parse_checkpoint_max_bytes(Some("1024")),
+            MIN_CHECKPOINT_MAX_BYTES
+        );
+        assert_eq!(
+            parse_checkpoint_max_bytes(Some("268435456")),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_checkpoint_max_bytes(Some("999999999999")),
+            MAX_CHECKPOINT_MAX_BYTES
+        );
+        assert_eq!(format_byte_limit(128 * 1024 * 1024), "128 MiB");
+        assert_eq!(format_byte_limit(64 * 1024), "64 KiB");
+        assert_eq!(format_byte_limit(1500), "1500 B");
     }
 }

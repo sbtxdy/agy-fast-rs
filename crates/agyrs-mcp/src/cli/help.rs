@@ -60,7 +60,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Options:\n\
                --cwd <DIR>              Target directory (alias for positional [DIR], default: current dir)\n\
-               --max-bytes <N>          UTF-8 byte ceiling (128..=65536, default: 2800)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (128..=65536, default: 3600)\n\
                --git-timeout-ms <MS>    Git command timeout in ms (50..=30000, default: 1500)\n\
                --stable-prefix          Omit volatile Git section for byte-identical KV-cache prefixes\n\
                -h, --help               Show this help",
@@ -151,7 +151,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: endTarget replaces a whole-line range; insert=before|after inserts whole lines.\n\
-             Writes and verify.cwd default to the workspace. --writable-dir extends file edits only.\n\
+             Writes and verify.cwd default to the workspace and configured writable directories.\n\
              \n\
              Options:\n\
                --json-file <FILE>       Read edit payload JSON from file\n\
@@ -164,7 +164,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-syntax-check        Shorthand for --syntax-check off\n\
                --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\
                --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
-               --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd)\n\
+               --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd / writable dirs)\n\
                --verify-timeout <SEC>   Inline verify timeout in seconds (1..=150)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --read-only-dir <DIR>    Forbid edits under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
@@ -183,7 +183,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options (must appear before <COMMAND>):\n\
                --cwd <DIR>              Working directory (default: current dir)\n\
                -t, --timeout <SEC>      Timeout in seconds (1..=3600, default: 60)\n\
-               --max-chars <N>          Max compacted output chars (300..=1048576, default: 4000)\n\
+               --max-chars <N>          Max compacted output chars (300..=1048576, default: 6000)\n\
                --max-bytes <N>          UTF-8 byte ceiling (256..=1048576, default: 9800 / env)\n\
                -h, --help               Show this help",
         ),
