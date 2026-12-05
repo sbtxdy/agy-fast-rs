@@ -22,9 +22,10 @@ use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
     compute_max_verify_chars_upper,
 };
+use agyrs_core::paths::validate_existing_dir;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const VALIDATION_FAILED_HEADING: &str = "Validation failed (0 files modified) [effects: none]:";
 
