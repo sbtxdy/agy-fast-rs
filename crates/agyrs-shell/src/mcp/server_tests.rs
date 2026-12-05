@@ -1067,7 +1067,8 @@ async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_er
                 json!("ERR-LINE\n")
             );
 
-            // 5. > 1 MiB retained log is capped at MAX_RESOURCE_LOG_BYTES with continuation hint.
+            // 5. Default read caps to configured preview budget (safe for inline context),
+            //    while explicit `?limit=` can still request up to MAX_RESOURCE_LOG_BYTES.
             let big_out = OutputChannel::with_config(ChannelConfig {
                 encoding: StreamEncoding::Auto,
                 strip_ansi: true,
@@ -1096,17 +1097,39 @@ async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_er
                     killed_by: None,
                 });
             let big_uri = format!("agyrs-shell://logs/{}", big_log.log_id);
+            let expected_default_cap = crate::shared::settings::configured_preview_bytes();
             let read_big = client
                 .request("resources/read", json!({ "uri": big_uri }))
                 .await;
             let big_text = read_big["result"]["contents"][0]["text"].as_str().unwrap();
             assert!(
-                big_text.len() <= MAX_RESOURCE_LOG_BYTES,
-                "expected <= {MAX_RESOURCE_LOG_BYTES} bytes, got {}",
+                big_text.len() <= expected_default_cap,
+                "expected default read <= {expected_default_cap} bytes, got {}",
                 big_text.len()
             );
             assert!(big_text.contains("truncated"), "missing truncation notice");
             assert!(big_text.contains("log_read"), "missing log_read hint");
+
+            let explicit_max_uri = format!(
+                "agyrs-shell://logs/{}?limit={MAX_RESOURCE_LOG_BYTES}",
+                big_log.log_id
+            );
+            let read_explicit = client
+                .request("resources/read", json!({ "uri": explicit_max_uri }))
+                .await;
+            let explicit_text = read_explicit["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(
+                explicit_text.len() > expected_default_cap
+                    && explicit_text.len() <= MAX_RESOURCE_LOG_BYTES,
+                "expected explicit max read in ({expected_default_cap}, {MAX_RESOURCE_LOG_BYTES}], got {}",
+                explicit_text.len()
+            );
+            assert!(
+                explicit_text.contains("truncated") && explicit_text.contains("log_read"),
+                "missing truncation notice on explicit max read"
+            );
 
             // 6. Invalid params (-32602): missing uri, invalid query values / unknown keys.
             let missing_uri = client.request("resources/read", json!({})).await;

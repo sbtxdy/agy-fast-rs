@@ -378,8 +378,26 @@ pub(super) fn read_resource_log(
     offset: usize,
     limit: usize,
 ) -> Option<ResourceLogReadResult> {
+    read_resource_log_with_notice(
+        registry,
+        id,
+        stream,
+        offset,
+        limit,
+        limit >= MAX_RESOURCE_LOG_BYTES,
+    )
+}
+
+pub(super) fn read_resource_log_with_notice(
+    registry: &JobRegistry,
+    id: &str,
+    stream: StreamSelection,
+    offset: usize,
+    limit: usize,
+    append_notice_on_cap: bool,
+) -> Option<ResourceLogReadResult> {
     let effective_limit = limit.clamp(1, MAX_RESOURCE_LOG_BYTES);
-    let append_notice_on_cap = limit >= MAX_RESOURCE_LOG_BYTES;
+    let append_notice_on_cap = append_notice_on_cap || limit >= MAX_RESOURCE_LOG_BYTES;
     let start_offset = offset as u64;
 
     if let Some(job) = registry.get_job(id) {

@@ -418,6 +418,26 @@ impl JobRegistry {
         resources::read_resource_log(self, id, stream, offset, limit)
     }
 
+    /// Read a bounded UTF-8 slice from a registered job or retained log handle,
+    /// optionally appending a truncation/continuation notice when capped.
+    pub fn read_resource_log_with_notice(
+        &self,
+        id: &str,
+        stream: StreamSelection,
+        offset: usize,
+        limit: usize,
+        append_notice_on_cap: bool,
+    ) -> Option<ResourceLogReadResult> {
+        resources::read_resource_log_with_notice(
+            self,
+            id,
+            stream,
+            offset,
+            limit,
+            append_notice_on_cap,
+        )
+    }
+
     /// Stop all running jobs, finished history jobs with live managed descendants, and all
     /// evicted control trees in parallel during session shutdown.
     pub async fn kill_all_jobs(&self) {

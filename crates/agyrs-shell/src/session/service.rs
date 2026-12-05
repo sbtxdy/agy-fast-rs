@@ -308,6 +308,20 @@ impl ExecutionService {
         self.jobs.read_resource_log(id, stream, offset, limit)
     }
 
+    /// Read a bounded UTF-8 slice from a registered session job or retained log handle,
+    /// controlling whether truncation appends a continuation notice.
+    pub fn read_resource_log_with_notice(
+        &self,
+        id: &str,
+        stream: StreamSelection,
+        offset: usize,
+        limit: usize,
+        append_notice_on_cap: bool,
+    ) -> Option<ResourceLogReadResult> {
+        self.jobs
+            .read_resource_log_with_notice(id, stream, offset, limit, append_notice_on_cap)
+    }
+
     /// Stop one job's owned process tree in this session.
     pub async fn stop_job(&self, req: &StopJobRequest) -> Value {
         stop_job(req, &self.jobs).await

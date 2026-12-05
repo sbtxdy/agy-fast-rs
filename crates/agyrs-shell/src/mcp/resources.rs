@@ -3,6 +3,7 @@
 
 use crate::session::{ExecutionService, StreamSelection};
 use crate::shared::limits::MAX_RESOURCE_LOG_BYTES;
+use crate::shared::settings::configured_preview_bytes;
 use crate::shared::tools::EMBEDDED_SKILL_MD;
 use agyrs_core::mcp_proto::RpcError;
 use serde_json::{Value, json};
@@ -28,6 +29,11 @@ struct LogResourceQuery {
     stream: StreamSelection,
     offset: usize,
     limit: usize,
+    explicit_limit: bool,
+}
+
+fn default_resource_log_limit() -> usize {
+    configured_preview_bytes().min(MAX_RESOURCE_LOG_BYTES)
 }
 
 impl Default for LogResourceQuery {
@@ -35,7 +41,8 @@ impl Default for LogResourceQuery {
         Self {
             stream: StreamSelection::Both,
             offset: 0,
-            limit: MAX_RESOURCE_LOG_BYTES,
+            limit: default_resource_log_limit(),
+            explicit_limit: false,
         }
     }
 }
@@ -133,6 +140,7 @@ fn parse_log_query(query: Option<&str>) -> Result<LogResourceQuery, RpcError> {
                     )));
                 }
                 parsed.limit = n.min(MAX_RESOURCE_LOG_BYTES);
+                parsed.explicit_limit = true;
             }
             other => {
                 return Err(RpcError::invalid_params(format!(
@@ -170,7 +178,7 @@ pub(crate) fn list_resource_templates() -> Value {
             "uriTemplate": LOG_URI_TEMPLATE,
             "name": "Session Log Stream",
             "description": format!(
-                "Bounded output for a session job_id or log_id. Supports optional query `?stream=stdout|stderr|both&offset=<N>&limit=<N>` (capped at {MAX_RESOURCE_LOG_BYTES} bytes)."
+                "Bounded output for a session job_id or log_id. Supports optional query `?stream=stdout|stderr|both&offset=<N>&limit=<N>` (defaults to configured preview budget; explicit limit capped at {MAX_RESOURCE_LOG_BYTES} bytes)."
             ),
             "mimeType": "text/plain",
         }]
@@ -200,9 +208,14 @@ pub(crate) fn read_resource(execution: &ExecutionService, uri: &str) -> Result<V
             )));
         }
         let query = parse_log_query(query_part)?;
-        let Some(res) =
-            execution.read_resource_log(id_part, query.stream, query.offset, query.limit)
-        else {
+        let append_notice = !query.explicit_limit || query.limit >= MAX_RESOURCE_LOG_BYTES;
+        let Some(res) = execution.read_resource_log_with_notice(
+            id_part,
+            query.stream,
+            query.offset,
+            query.limit,
+            append_notice,
+        ) else {
             return Err(RpcError::resource_not_found(format!(
                 "Resource not found: {uri}"
             )));
@@ -230,11 +243,17 @@ mod tests {
     fn parses_valid_and_invalid_log_queries_and_validates_ids() {
         assert_eq!(parse_log_query(None).unwrap(), LogResourceQuery::default());
         assert_eq!(
+            parse_log_query(None).unwrap().limit,
+            default_resource_log_limit()
+        );
+        assert!(!parse_log_query(None).unwrap().explicit_limit);
+        assert_eq!(
             parse_log_query(Some("stream=stdout&offset=12&limit=64")).unwrap(),
             LogResourceQuery {
                 stream: StreamSelection::Stdout,
                 offset: 12,
                 limit: 64,
+                explicit_limit: true,
             }
         );
         // Oversized limit clamps to MAX_RESOURCE_LOG_BYTES.
