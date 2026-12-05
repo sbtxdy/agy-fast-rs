@@ -1,6 +1,6 @@
 ---
 name: agyrs-cli
-description: Use the standalone `agyrs` CLI (`snapshot`, `search`, `outline`, `apply`, `verify`, `diff-impact`, `dep-graph`) in environments without `agyrs` MCP tools, in subagents or shell sandboxes, or in Unix pipelines for fast codebase search, AST outlines/signatures/bodies, atomic multi-file CAS edits, git diff impact analysis, static dependency graphs, and noise-compacted verification.
+description: Use the standalone `agyrs` CLI (`snapshot`, `search`, `outline`, `read`, `apply`, `checkpoint`, `verify`, `diff-impact`, `dep-graph`, `affected-tests`) without MCP tools, in subagents, shell sandboxes, or Unix pipelines for search, AST outlines/slices, atomic CAS edits with checkpoints, diff impact, dependency graphs, and compact verification.
 ---
 
 # `agyrs` CLI Playbook (No-MCP / Shell Fallback)
@@ -13,9 +13,12 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 | :--- | :--- | :--- |
 | Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + docs + 2-level tree, then Git status/commits (`2800 B` cap; `--stable-prefix` omits Git) |
 | Map symbols / dirs / signatures | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--signatures` skeleton (+ compact type fields), `-f` filter or exact `-s/--symbol Parent::member` |
+| Read exact slices / symbols + `rev` | `agyrs read <LOCATORS...>` | Read exact line ranges (`file:10-40`), single-line windows (`file:42` / `file:42~8`), or symbol bodies (`file::Sym`) with `rev` hashes for `apply` |
 | Fast search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query via flags (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 parallel queries via JSON |
 | Atomic multi-file edits (1–100 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | Two-phase CAS + reverse rollback + flat single-hunk shorthand or `hunks[]` + whole-line `endTarget`/`insert` + `--syntax-check strict\|warn` + `--rollback-on-verify-fail` + `[api-impact]` hint |
-| AST git diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | Symbol-level `+`/`-`/`[SIG CHANGED]` diff summary + cross-file caller scan (`--base ref\|a..b\|a...b\|main...WORKTREE`) |
+| Session checkpoint / diff / rollback | `agyrs checkpoint <mark\|list\|diff\|rollback>` | Manage resident IPC session edit checkpoints (`diff TARGET [--path FILE]...` and selective `rollback TARGET --path FILE --dry-run`) |
+| AST git diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | Symbol-level `+`/`-`/`[SIG CHANGED]` diff summary + cross-file caller scan (`--base ref\|a..b\|a...b\|main...WORKTREE`, `--with-tests`) |
+| Suggest affected test commands | `agyrs affected-tests [FLAGS] [PATHS...]` | Suggest narrow Cargo/JS/Python/Go test commands for git diff or explicit paths (`--base`, `--cwd`, `--max-bytes`, `--timeout`) |
 | Static module dependency graph | `agyrs dep-graph [FLAGS] <PATHS...>` | Zero-LSP deps/rdeps & focus-scoped cycles (TS/JS workspaces + tsconfig refs/extends, Rust, Py, Go, C/C++, Vue/Svelte; `-d deps` parses reachable subgraph only) |
 | Noise-compacted build/test check | `agyrs verify [FLAGS] [--] <COMMAND...>` | Captures up to 8 MiB, folds green noise, extracts failure lines (`CI=1 NO_COLOR=1`) |
 | Inspect MCP tool JSON schemas | `agyrs schema [TOOL] [--pretty]` | Sync zero-Tokio single-source JSON schema dump (accepts MCP tool name or CLI alias like `search`) |

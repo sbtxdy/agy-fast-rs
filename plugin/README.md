@@ -10,7 +10,7 @@ Run the platform installer from the repository root to compile and install into 
   ```powershell
   pwsh -File scripts/sync-plugin.ps1
   ```
-  Optional flags: `-BinaryPath <exe>`, `-SkipShell` (code-only install), `-ShellTools <csv>` (default `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`; diagnostics run via `agyrs` CLI by default and can be re-enabled on MCP here), `-ShellEagerTools <csv|none>` (default `exec`), `-ShellBashPath <bash.exe>`, `-SkipChecks`, `-SkipSkills`, `-SkipRules`, `-ForceTemplates`, `-ForceRules`, `-NoReload` (skip signalling active `--hot-reload` supervisors), `-DryRun`, `-Verify`.
+  Optional flags: `-BinaryPath <exe>`, `-SkipShell` (code-only install), `-ShellTools <csv>` (subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`; diagnostics run via `agyrs` CLI only), `-ShellEagerTools <csv|none>` (default `exec`), `-ShellBashPath <bash.exe>`, `-SkipChecks`, `-SkipSkills`, `-SkipRules`, `-ForceTemplates`, `-ForceRules`, `-NoReload` (skip signalling active `--hot-reload` supervisors), `-DryRun`, `-Verify`.
 
   Windows MCP registrations enable `--hot-reload` by default (opt out via `AGYRS_HOT_RELOAD=0` in `mcp_config.json` `env`). You can inspect or trigger a live swap manually with `agyrs reload --status` or `agyrs reload`.
 

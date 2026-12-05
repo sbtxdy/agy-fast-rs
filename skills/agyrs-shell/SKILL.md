@@ -25,7 +25,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 
 - Inspect `exit_code`, plus optional `error_code`, `hint`, and `read_hint`. On truncated failures, check `stderr_tail` / `stdout_tail`.
 - Set `AGYRS_SHELL_COMPACT_DEFAULT=1` to default to compact replies (add `AGYRS_SHELL_STRUCTURED_CONTENT=0` and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=16384`—set by default in the unified plugin, or any value in `1024..=16384` such as `4096`—to activate compact text-only screen fitting); set `AGYRS_SHELL_COMPACT_DEFAULT=0` for full fields.
-- Put preview/decoding/filtering flags under `options`: `output_encoding` (`auto`, `utf-16le`, `gb18030`), `merge_stderr`, `strip_ansi`, `max_output_bytes`, `tail_bytes`, `tail_lines`, `filter_regex`, `context_lines`, `case_insensitive`, plus `verify_compact` (on `exec`/`exec_batch`/`log_read`).
+- Put preview/decoding/filtering flags under `options`: `output_encoding` (`auto`, `utf-16le`, `gb18030`), `merge_stderr`, `strip_ansi`, `max_output_bytes`, `tail_bytes`, `tail_lines`, `filter_regex`, `context_lines`, `case_insensitive`, plus `verify_compact` (under `options` on `exec`/`exec_batch`/`log_read`, or top-level `verify_compact: true` on `job_wait`).
 
 | Goal | Exact `options` shape | Notes |
 | :--- | :--- | :--- |
@@ -40,7 +40,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 | Combine 2–8 independent commands (up to 4 concurrent) or sequential gates | `exec_batch` (1–8 `commands[]`) with `omit_passing_output: true` (suppress clean stdout while keeping `log_id`) and `fail_fast`. For sequential gates, pass `concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`. Check `failure_summary`, `success_log_summary`, `not_started_summary` (`{ index, error_code }`), and `handoff_summary` by 0-based `index`. |
 | Chain dependent short steps or control foreground handoff | `exec` chaining dependent steps with `&&` or multi-line scripts in one call; set `foreground_wait_ms` (`0`–`90000`) before background handoff. On handoff, call `job_wait` `{"job_id":"..."}` instead of rerunning. |
 | Explicit background service (up to 16 concurrent) | `job_start` with optional `ready.text`, Windows `ready.port`, and early-abort guards (`ready.abort_on_text` / `ready.abort_on_error: true`). |
-| Observe running job | `job_wait` with `wait_for_output: true` (incremental bytes), `ready` (wait for a marker or owned port), or pure abort-only wait (`ready: {"abort_on_error": true}` or `abort_on_text` to wait for exit while waking immediately on first error). |
+| Observe running job | `job_wait` with `wait_for_output: true` (incremental bytes), `ready` (wait for a marker or owned port), pure abort-only wait (`ready: {"abort_on_error": true}` or `abort_on_text`), or `verify_compact: true` to compact build/test logs immediately on exit. |
 | Inspect or stop owned process trees | `job_list` (includes `active_total` for live descendants) and `job_kill` (`job_id` or `job_ids`, optional `graceful_ms`, `discard`). |
 
 ## Diagnostics & One-Shot CLI

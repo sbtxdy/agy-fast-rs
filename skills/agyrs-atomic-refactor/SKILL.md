@@ -22,6 +22,7 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 - Confirm: zero hunk match failures, zero newly introduced Tree-sitter syntax errors (`syntaxCheck` defaults to `"warn"` with delta filtering against preexisting file errors; use `"strict"` to block writes on broken syntax), and clean rename/collision checks.
 
 ### 3. Atomic CAS Commit (+ Narrow Fast Check & Optional Auto-Rollback)
+- Before a large multi-step refactor in an MCP/IPC session, optionally call `checkpoint({ action: "mark", label: "before-refactor" })` so you can later inspect (`action: "diff"`, with optional `paths`) or selectively undo (`action: "rollback"`) only this session's edits without touching `git`.
 - Commit all coordinated files in **one** transaction so two-phase CAS + reverse rollback prevents half-applied states:
   - Default (`bestEffort: false`): all-or-nothing atomicity for tightly coupled edits.
   - Set `bestEffort: true` only when editing `>=3` largely independent files where preserving valid progress outweighs all-or-nothing rollback.

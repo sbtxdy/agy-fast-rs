@@ -1173,6 +1173,10 @@ function checkDocDriftAndOrphans() {
       re: /(?<![A-Za-z0-9_/-])`src\/win32\/`/,
       fix: "Win32 FFI lives in `crates/agyrs-win32/src/win32/`, not `src/win32/`.",
     },
+    {
+      re: /diagnostics.*re-enabled on MCP/i,
+      fix: "Diagnostics are CLI-only (`agyrs doctor|wsl-doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
+    },
   ];
 
   for (const targetFile of staleDocTargets) {
@@ -1192,6 +1196,7 @@ function checkDocDriftAndOrphans() {
   // 6d. Source-driven sync guard for high-value MCP/CLI features in skills/*/SKILL.md.
   const shellSchemasPath = path.join(ROOT, "crates", "agyrs-shell", "src", "shared", "schemas.rs");
   const codeToolsPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs");
+  const sigImpactPath = path.join(ROOT, "crates", "agyrs-edits", "src", "plan", "sig_impact.rs");
   const skillCache = new Map();
   const readSkill = (rel) => {
     if (!skillCache.has(rel)) {
@@ -1201,7 +1206,15 @@ function checkDocDriftAndOrphans() {
     return skillCache.get(rel);
   };
   const requireSkillFeature = (sourceText, sourceMarker, skillRel, skillToken) => {
-    if (sourceText.includes(sourceMarker) && !readSkill(skillRel).includes(skillToken)) {
+    if (!sourceText.includes(sourceMarker)) {
+      addError(
+        "SKILL_FEATURE_GUARD_STALE",
+        `Guard marker \`${sourceMarker}\` no longer exists in source (checked for ${skillRel})`,
+        "Update the sourceMarker in scripts/check-hygiene.mjs so this sync guard stays active."
+      );
+      return;
+    }
+    if (!readSkill(skillRel).includes(skillToken)) {
       addError(
         "SKILL_FEATURE_DRIFT",
         `${skillRel} omits active feature \`${skillToken}\` (present in source as \`${sourceMarker}\`)`,
@@ -1219,8 +1232,15 @@ function checkDocDriftAndOrphans() {
     const codeTools = readUtf8(codeToolsPath);
     requireSkillFeature(codeTools, '"symbols"', "skills/agyrs-recon/SKILL.md", "symbols");
     requireSkillFeature(codeTools, '"symbols"', "skills/agyrs-cli/SKILL.md", "--symbol");
-    requireSkillFeature(codeTools, "[api-impact:", "skills/agyrs-atomic-refactor/SKILL.md", "api-impact");
-    requireSkillFeature(codeTools, "Single-hunk shorthand", "skills/agyrs-atomic-refactor/SKILL.md", "shorthand");
+    requireSkillFeature(codeTools, "flat target+replacement", "skills/agyrs-atomic-refactor/SKILL.md", "shorthand");
+    requireSkillFeature(codeTools, '"read_slices"', "skills/agyrs-cli/SKILL.md", "agyrs read");
+    requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-cli/SKILL.md", "agyrs checkpoint");
+    requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-atomic-refactor/SKILL.md", "checkpoint");
+    requireSkillFeature(codeTools, '"withTests"', "skills/agyrs-cli/SKILL.md", "agyrs affected-tests");
+  }
+  if (fs.existsSync(sigImpactPath)) {
+    const sigImpact = readUtf8(sigImpactPath);
+    requireSkillFeature(sigImpact, "[api-impact:", "skills/agyrs-atomic-refactor/SKILL.md", "api-impact");
   }
 }
 

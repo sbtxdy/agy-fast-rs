@@ -329,14 +329,117 @@ else
   JSON_HOOK_BIN="${JSON_BIN}"
 fi
 
-if [[ -f "${SOURCE_MCP_TEMPLATE}" && ( "${FORCE_TEMPLATES}" -eq 1 || ! -f "${TARGET_MCP}" ) ]]; then
-  echo "==> Rendering mcp_config.json -> ${TARGET_MCP}"
-  render_template "${SOURCE_MCP_TEMPLATE}" "${TARGET_MCP}" "__AGYRS_BIN__" "${JSON_BIN}"
+render_legacy_mcp_v30() {
+  local dst="$1"
+  local inline_bytes="$2"
+  local with_ipc="$3"
+  local ipc_line=""
+  if [[ "${with_ipc}" -eq 1 ]]; then
+    ipc_line=$',\n        "--ipc"'
+  fi
+  cat > "${dst}" <<EOF
+{
+  "mcpServers": {
+    "code": {
+      "command": "${JSON_BIN}",
+      "args": [
+        "--tools",
+        "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"${ipc_line}
+      ],
+      "env": {
+        "AGYRS_MAX_INLINE_BYTES": "${inline_bytes}"
+      },
+      "tools": {
+        "batch_search": {
+          "eager": true
+        },
+        "apply_edits": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
+EOF
+}
+
+render_legacy_hooks_v30() {
+  local dst="$1"
+  cat > "${dst}" <<EOF
+{
+  "agyrs-snapshot": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "${JSON_HOOK_BIN} session-start",
+        "timeout": 5
+      }
+    ]
+  }
+}
+EOF
+}
+
+matches_legacy_mcp_default() {
+  local target="$1"
+  local tmp="${target}.legacy.$$"
+  local b i
+  for b in 9800 16384; do
+    for i in 0 1; do
+      render_legacy_mcp_v30 "${tmp}" "${b}" "${i}"
+      if cmp -s "${target}" "${tmp}"; then
+        rm -f "${tmp}"
+        return 0
+      fi
+    done
+  done
+  rm -f "${tmp}"
+  return 1
+}
+
+matches_legacy_hooks_default() {
+  local target="$1"
+  local tmp="${target}.legacy.$$"
+  render_legacy_hooks_v30 "${tmp}"
+  if cmp -s "${target}" "${tmp}"; then
+    rm -f "${tmp}"
+    return 0
+  fi
+  rm -f "${tmp}"
+  return 1
+}
+
+if [[ -f "${SOURCE_MCP_TEMPLATE}" ]]; then
+  if [[ "${FORCE_TEMPLATES}" -eq 1 || ! -f "${TARGET_MCP}" ]]; then
+    echo "==> Rendering mcp_config.json -> ${TARGET_MCP}"
+    render_template "${SOURCE_MCP_TEMPLATE}" "${TARGET_MCP}" "__AGYRS_BIN__" "${JSON_BIN}"
+  elif matches_legacy_mcp_default "${TARGET_MCP}"; then
+    echo "==> Upgrading unmodified default mcp_config.json -> ${TARGET_MCP}"
+    render_template "${SOURCE_MCP_TEMPLATE}" "${TARGET_MCP}" "__AGYRS_BIN__" "${JSON_BIN}"
+  else
+    missing_mcp=()
+    grep -Fq 'read_slices' "${TARGET_MCP}" || missing_mcp+=("read_slices")
+    grep -Fq 'checkpoint' "${TARGET_MCP}" || missing_mcp+=("checkpoint")
+    grep -Fq '"--ipc"' "${TARGET_MCP}" || missing_mcp+=("--ipc")
+    if grep -Fq '"9800"' "${TARGET_MCP}"; then
+      missing_mcp+=("AGYRS_MAX_INLINE_BYTES=16384")
+    fi
+    if [[ "${#missing_mcp[@]}" -gt 0 ]]; then
+      echo "NOTICE: preserved customized ${TARGET_MCP}, which omits newer defaults (${missing_mcp[*]}). Pass --force-templates or update it manually."
+    fi
+  fi
 fi
 
-if [[ -f "${SOURCE_HOOKS_TEMPLATE}" && ( "${FORCE_TEMPLATES}" -eq 1 || ! -f "${TARGET_HOOKS}" ) ]]; then
-  echo "==> Rendering hooks.json -> ${TARGET_HOOKS}"
-  render_template "${SOURCE_HOOKS_TEMPLATE}" "${TARGET_HOOKS}" "__AGYRS_BIN_CMD__" "${JSON_HOOK_BIN}"
+if [[ -f "${SOURCE_HOOKS_TEMPLATE}" ]]; then
+  if [[ "${FORCE_TEMPLATES}" -eq 1 || ! -f "${TARGET_HOOKS}" ]]; then
+    echo "==> Rendering hooks.json -> ${TARGET_HOOKS}"
+    render_template "${SOURCE_HOOKS_TEMPLATE}" "${TARGET_HOOKS}" "__AGYRS_BIN_CMD__" "${JSON_HOOK_BIN}"
+  elif matches_legacy_hooks_default "${TARGET_HOOKS}"; then
+    echo "==> Upgrading unmodified default hooks.json -> ${TARGET_HOOKS}"
+    render_template "${SOURCE_HOOKS_TEMPLATE}" "${TARGET_HOOKS}" "__AGYRS_BIN_CMD__" "${JSON_HOOK_BIN}"
+  elif ! grep -Fq 'hook-post-tool' "${TARGET_HOOKS}"; then
+    echo "NOTICE: preserved customized ${TARGET_HOOKS}, which omits PostToolUse (hook-post-tool). Pass --force-templates or update it manually."
+  fi
 fi
 
 if [[ "${SKIP_SKILLS}" -eq 0 && -d "${SOURCE_SKILLS}" ]]; then

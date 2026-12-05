@@ -87,7 +87,7 @@ Full templates and default budget env vars live in [`plugin/mcp_config.template.
 }
 ```
 
-- Optional `SessionStart` hook template: [`plugin/hooks.template.json`](plugin/hooks.template.json)
+- Optional `SessionStart` + `PostToolUse` hook template: [`plugin/hooks.template.json`](plugin/hooks.template.json)
 - All installer flags (`-SkipShell`, `-SkipChecks`, `-ShellBashPath`, `-Verify`): [`plugin/README.md`](plugin/README.md)
 - Standalone installed-bundle & source-drift verification:
 
