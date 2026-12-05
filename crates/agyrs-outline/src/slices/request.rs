@@ -3,6 +3,9 @@ use agyrs_core::args::{HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors};
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::{Map, Value};
 
+pub const MAX_SLICE_RADIUS: usize = 200;
+pub const MAX_SLICE_CONTEXT_LINES: usize = 200;
+
 #[derive(Debug, Clone)]
 pub(super) enum Selector {
     From(usize),
@@ -75,7 +78,7 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
             Selector::Range(start, end)
         }
         (None, None, Some(line), radius, None, None)
-            if line > 0 && radius.is_none_or(|r| r <= 100) =>
+            if line > 0 && radius.is_none_or(|r| r <= MAX_SLICE_RADIUS) =>
         {
             Selector::Around {
                 line,
@@ -83,7 +86,7 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
             }
         }
         (None, None, None, None, Some(Value::String(name)), context)
-            if !name.trim().is_empty() && context.is_none_or(|n| n <= 100) =>
+            if !name.trim().is_empty() && context.is_none_or(|n| n <= MAX_SLICE_CONTEXT_LINES) =>
         {
             Selector::Symbol {
                 name: name.trim().to_owned(),
@@ -91,10 +94,9 @@ fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
             }
         }
         _ => {
-            return Err(
-                "use path alone, startLine >= 1 with optional endLine >= startLine, line >= 1 with radius <= 100, or symbol with contextLines <= 100"
-                    .into(),
-            );
+            return Err(format!(
+                "use path alone, startLine >= 1 with optional endLine >= startLine, line >= 1 with radius <= {MAX_SLICE_RADIUS}, or symbol with contextLines <= {MAX_SLICE_CONTEXT_LINES}"
+            ));
         }
     };
     Ok(ReadSlice {

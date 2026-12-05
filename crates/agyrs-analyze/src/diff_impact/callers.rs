@@ -24,7 +24,7 @@ use std::time::Instant;
 
 const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_CALLER_SCAN_FILES: usize = 10_000;
-pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 12;
+pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 24;
 const MAX_SNIPPET_CHARS: usize = 120;
 
 const NOISE_SYMBOL_NAMES: &[&str] = &[

@@ -2,7 +2,10 @@
 
 mod commit;
 mod journal;
-pub use journal::{close_checkpoint_session, has_active_checkpoints, run_checkpoint};
+pub use journal::{
+    close_checkpoint_session, has_active_checkpoints, run_checkpoint,
+    run_checkpoint_with_writable_dirs,
+};
 mod lock_diagnostics;
 mod parse;
 mod plan;
@@ -40,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use crate::commit::fs_ops::{
-    ENV_READ_ONLY_DIRS, set_process_read_only_dirs, set_process_writable_dirs,
+    ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, set_process_read_only_dirs, set_process_writable_dirs,
 };
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;

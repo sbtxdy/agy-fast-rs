@@ -12,7 +12,7 @@ use agyrs_core::budget::{slice_utf8_bytes, truncate_with_byte_marker, truncate_w
 use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DEFAULT_SCAN_TIMEOUT_MS: u64 = DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS;
@@ -260,6 +260,7 @@ pub async fn build_workspace_snapshot_with_options(
 ) -> Option<String> {
     build_workspace_snapshot_inner(
         workspace_dir,
+        &[],
         max_bytes,
         git_timeout_ms,
         options,
@@ -270,6 +271,7 @@ pub async fn build_workspace_snapshot_with_options(
 
 async fn build_workspace_snapshot_inner(
     workspace_dir: &Path,
+    additional_workspaces: &[PathBuf],
     max_bytes: usize,
     git_timeout_ms: u64,
     options: SnapshotOptions,
@@ -313,7 +315,22 @@ async fn build_workspace_snapshot_inner(
     }
 
     let clean_ws = sanitize::sanitize_snapshot_text(&workspace_dir.to_string_lossy(), None);
-    let header = format!("[agyrs startup snapshot] Workspace: {clean_ws}");
+    let header = if additional_workspaces.is_empty() {
+        format!("[agyrs startup snapshot] Workspace: {clean_ws}")
+    } else {
+        let mut extras: Vec<String> = additional_workspaces
+            .iter()
+            .take(4)
+            .map(|p| sanitize::sanitize_snapshot_text(&p.to_string_lossy(), None))
+            .collect();
+        if additional_workspaces.len() > 4 {
+            extras.push(format!("+{}", additional_workspaces.len() - 4));
+        }
+        format!(
+            "[agyrs startup snapshot] Workspace: {clean_ws}\nOther workspaces: {}",
+            extras.join(", ")
+        )
+    };
 
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     let mut sections: Vec<&str> = vec![header.as_str()];
@@ -442,7 +459,7 @@ async fn run_session_start_with_env(
         return "{}".to_string();
     };
 
-    let Some(workspace_dir) = workspace::resolve_session_workspace(&payload) else {
+    let Some(resolved) = workspace::resolve_session_workspaces(&payload) else {
         return "{}".to_string();
     };
 
@@ -454,7 +471,8 @@ async fn run_session_start_with_env(
     };
 
     let Some(mut snapshot) = build_workspace_snapshot_inner(
-        &workspace_dir,
+        &resolved.primary,
+        &resolved.additional,
         MAX_SNAPSHOT_BYTES,
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
         options,
@@ -1033,6 +1051,43 @@ mod tests {
         assert!(
             !snap.contains("Antigravity truncation cap"),
             "CLAUDE.md warning must not mention Antigravity truncation cap: {snap}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_root_session_start_lists_other_workspaces_in_static_header() {
+        let ws = TempDirGuard::new("multi-root-header");
+        let root_a = ws.path().join("repo-a");
+        let root_b = ws.path().join("repo-b");
+        std::fs::create_dir_all(&root_a).expect("mkdir a");
+        std::fs::create_dir_all(&root_b).expect("mkdir b");
+        std::fs::write(root_a.join("README.md"), "# A\n").expect("write readme a");
+        std::fs::write(root_b.join("README.md"), "# B\n").expect("write readme b");
+
+        let single_in = json!({ "workspacePaths": [root_a] }).to_string();
+        let single_msg = extract_system_message(&run_session_start_from_stdin(&single_in).await)
+            .expect("single-root snapshot");
+        assert!(
+            !single_msg.contains("Other workspaces:"),
+            "single-root snapshot should omit Other workspaces: {single_msg}"
+        );
+
+        let multi_in = json!({ "workspacePaths": [root_a, root_b] }).to_string();
+        let multi_msg = extract_system_message(&run_session_start_from_stdin(&multi_in).await)
+            .expect("multi-root snapshot");
+        let other_idx = multi_msg
+            .find("Other workspaces:")
+            .expect("multi-root snapshot should list Other workspaces");
+        let layout_idx = multi_msg
+            .find("Layout (2 levels):")
+            .expect("layout present");
+        assert!(
+            other_idx < layout_idx,
+            "Other workspaces must precede Layout: {multi_msg}"
+        );
+        assert!(
+            multi_msg.contains("repo-b"),
+            "Other workspaces should include sibling root: {multi_msg}"
         );
     }
 }

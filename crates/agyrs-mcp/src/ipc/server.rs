@@ -843,6 +843,7 @@ async fn dispatch_call_frame(
                 inline_max_bytes: max_bytes,
                 call_timeout_secs: timeout_secs,
                 entered_at: Some(std::time::Instant::now()),
+                client_workspace_roots: Vec::new(),
                 #[cfg(windows)]
                 cancel: None,
             },

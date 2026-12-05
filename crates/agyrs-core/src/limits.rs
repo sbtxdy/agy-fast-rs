@@ -1,8 +1,8 @@
 //! Hard budget ceilings and runtime limits (SSOT).
 
 /// Inline UTF-8 byte ceiling for MCP tool responses.
-/// Default Antigravity inline preview budget.
-pub const DEFAULT_INLINE_MAX_BYTES: usize = 16_384;
+/// Keeps responses safely below Antigravity's ~10 KB inline truncation cutoff.
+pub const DEFAULT_INLINE_MAX_BYTES: usize = 9_800;
 pub const MIN_INLINE_MAX_BYTES: usize = 1_024;
 pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
 
@@ -10,7 +10,7 @@ pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
 pub const MAX_SNAPSHOT_BYTES: usize = 2_800;
 
 /// Default timeout (ms) for read-only Git inspection during workspace snapshots.
-pub const DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS: u64 = 800;
+pub const DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS: u64 = 1_500;
 
 /// Total MCP tool call execution budget in seconds (host aborts at 180 s).
 pub const MCP_CALL_BUDGET_SEC: u64 = 150;
@@ -18,7 +18,7 @@ pub const MCP_CALL_BUDGET_SEC: u64 = 150;
 /// Default timeout (s) and compacted character budget for `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SEC: u64 = 60;
 pub const MIN_VERIFY_MAX_CHARS: usize = 300;
-pub const DEFAULT_VERIFY_MAX_CHARS: usize = 8_000;
+pub const DEFAULT_VERIFY_MAX_CHARS: usize = 4_000;
 
 /// Minimum `maxChars` floors for `batch_search`, `quick_outline`, and `agyrs-analyze` tools.
 pub const DEFAULT_SEARCH_MIN_MAX_CHARS: usize = 500;

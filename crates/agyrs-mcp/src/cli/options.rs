@@ -785,7 +785,8 @@ mod tests {
         assert_eq!(explicit_bytes.runtime_config().inline_max_bytes, 9_800);
 
         let mut explicit_chars = super::CommonCliFlags::new();
-        let chars_args = vec_s(&["--max-chars", "12000"]);
+        let baseline_chars = explicit_chars.runtime_config().inline_max_bytes;
+        let chars_args = vec_s(&["--max-chars", "4000"]);
         let mut idx2 = 0;
         assert!(
             explicit_chars
@@ -795,7 +796,7 @@ mod tests {
         explicit_chars.raise_default_max_bytes_for_json_max_chars(&payload);
         assert_eq!(
             explicit_chars.runtime_config().inline_max_bytes,
-            agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES
+            baseline_chars
         );
 
         for bad in [

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
+pub const ENV_WRITABLE_DIRS: &str = "AGYRS_WRITABLE_DIRS";
 pub(crate) fn parse_outside_cwd_env_value(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -56,6 +57,32 @@ pub fn set_process_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<(), St
     Ok(())
 }
 
+fn parse_writable_dirs_os(env_val: &std::ffi::OsStr, base: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut roots = Vec::new();
+    for raw in std::env::split_paths(env_val) {
+        let trimmed = raw.to_string_lossy().trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(norm) = agyrs_core::paths::resolve_checked_path(&trimmed, base) else {
+            continue;
+        };
+        if let Ok(canon) = fs::canonicalize(&norm)
+            && canon.is_dir()
+        {
+            roots.push((strip_windows_verbatim(norm), strip_windows_verbatim(canon)));
+        }
+    }
+    roots
+}
+
+fn collect_env_writable_dirs(base: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Some(env_val) = std::env::var_os(ENV_WRITABLE_DIRS) else {
+        return Vec::new();
+    };
+    parse_writable_dirs_os(&env_val, base)
+}
+
 pub(crate) fn collect_writable_roots(
     base: (&Path, &Path),
     extra_dirs: &[PathBuf],
@@ -68,11 +95,12 @@ pub(crate) fn collect_writable_roots(
             .iter()
             .cloned(),
     );
+    roots.extend(collect_env_writable_dirs(base.0));
     roots.extend(anchor_writable_dirs(base.0, extra_dirs)?);
     Ok(roots)
 }
 
-/// Checks whether `path` falls inside `workspace` or any process-wide `PROCESS_WRITABLE_DIRS` grant.
+/// Checks whether `path` falls inside `workspace`, `PROCESS_WRITABLE_DIRS`, or `AGYRS_WRITABLE_DIRS`.
 pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
     let canon_path = canonicalize_target_path(path);
     let (norm_ws, canon_ws) = anchor_workspace_boundary(workspace);
@@ -83,6 +111,9 @@ pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
         || PROCESS_WRITABLE_DIRS
             .read()
             .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|(norm, canon)| matches(norm) || matches(canon))
+        || collect_env_writable_dirs(&norm_ws)
             .iter()
             .any(|(norm, canon)| matches(norm) || matches(canon))
 }
@@ -621,5 +652,33 @@ pub(crate) fn remove_dir_alias(link: &Path) {
     #[cfg(windows)]
     {
         let _ = fs::remove_dir(link);
+    }
+}
+
+#[cfg(test)]
+mod writable_env_tests {
+    use super::*;
+
+    #[test]
+    fn parse_writable_dirs_os_accepts_existing_dirs_and_skips_missing_or_files() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-writable-env-test-{}", std::process::id()));
+        let dir_a = base.join("dir-a");
+        let dir_b = base.join("dir-b");
+        let file_c = base.join("file-c.txt");
+        let missing = base.join("missing-dir");
+        fs::create_dir_all(&dir_a).expect("mkdir a");
+        fs::create_dir_all(&dir_b).expect("mkdir b");
+        fs::write(&file_c, "x").expect("write c");
+
+        let joined = std::env::join_paths([&dir_a, &missing, &file_c, &dir_b]).expect("join_paths");
+        let parsed = parse_writable_dirs_os(&joined, &base);
+        assert_eq!(
+            parsed.len(),
+            2,
+            "only existing directories should be parsed"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

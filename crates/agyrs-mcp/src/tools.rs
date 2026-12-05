@@ -16,8 +16,8 @@ use agyrs_core::paths::resolve_tool_cwd;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::MAX_EDITS_PER_CALL;
 use agyrs_outline::{
-    MAX_DIR_OUTLINE_FILES, MAX_OUTLINES, MAX_SYMBOLS_FILTER, TreeSitterAstAnalyzer,
-    run_quick_outline,
+    MAX_DIR_OUTLINE_FILES, MAX_OUTLINES, MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS,
+    MAX_SYMBOLS_FILTER, TreeSitterAstAnalyzer, run_quick_outline,
 };
 use agyrs_search::{
     DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS,
@@ -101,7 +101,11 @@ async fn dispatch_tool(
                 .apply(args, &cwd, cfg, ctx.analyzer, ctx.call)
                 .await
         }
-        "checkpoint" => agyrs_edits::run_checkpoint(args, &cwd, cfg).await,
+        "checkpoint" => {
+            let writable_dirs =
+                crate::protocol::sibling_workspace_roots(&cwd, &ctx.call.client_workspace_roots);
+            agyrs_edits::run_checkpoint_with_writable_dirs(args, &cwd, cfg, &writable_dirs).await
+        }
         "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
         "quick_outline" => run_quick_outline(args, &cwd, cfg).await,
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
@@ -158,7 +162,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         cli_subcommand: "checkpoint",
         read_only: false,
         build_definition: build_checkpoint_definition,
-        extract_absolute_targets: |_| None,
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("checkpoint", a),
     },
 ];
 
@@ -200,9 +204,9 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                             "startLine":{"type":"integer","minimum":1},
                             "endLine":{"type":"integer","minimum":1},
                             "line":{"type":"integer","minimum":1},
-                            "radius":{"type":"integer","minimum":0,"maximum":100,"default":8},
+                            "radius":{"type":"integer","minimum":0,"maximum":MAX_SLICE_RADIUS,"default":8},
                             "symbol":s_str("Exact name, Parent::member or Parent.member."),
-                            "contextLines":{"type":"integer","minimum":0,"maximum":100}
+                            "contextLines":{"type":"integer","minimum":0,"maximum":MAX_SLICE_CONTEXT_LINES}
                         }
                     }
                 }
@@ -732,6 +736,54 @@ mod tests {
             extract_apply(abs_obj.as_object().expect("obj")),
             Some(vec![file_a, pkg_b])
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_infers_cwd_from_abs_paths_and_sibling_roots_preserve_sub_cwd_confinement() {
+        use crate::protocol::sibling_workspace_roots;
+
+        let base = normalize_lexical(
+            &std::env::temp_dir().join(format!("agyrs-sibling-roots-{}", std::process::id())),
+        );
+        let root_a = base.join("repo-a");
+        let sub_a = root_a.join("crates").join("sub");
+        let root_b = base.join("repo-b");
+        let unrelated = base.join("unrelated");
+        let plugin_dir = base.join("plugin");
+        for d in [&sub_a, &root_b, &unrelated, &plugin_dir] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let file_a = root_a.join("a.rs");
+        std::fs::write(&file_a, "fn a() {}\n").expect("write a.rs");
+
+        // 1. checkpoint infers cwd from absolute paths when cwd is omitted.
+        let extract_cp = |a: &Map<String, Value>| extract_abs_targets_for_tool("checkpoint", a);
+        let cp_args = json!({ "action": "diff", "target": "t001", "paths": [file_a] });
+        let inferred = resolve_tool_cwd(
+            cp_args.as_object().expect("obj"),
+            None,
+            &plugin_dir,
+            Some(&plugin_dir),
+            extract_cp,
+        )
+        .expect("checkpoint should infer cwd from absolute paths");
+        assert_eq!(inferred, root_a);
+
+        // 2. Single-root workspace grants nothing extra.
+        assert!(sibling_workspace_roots(&root_a, std::slice::from_ref(&root_a)).is_empty());
+
+        // 3. Multi-root with cwd inside root_a/crates/sub grants disjoint root_b, NEVER ancestor root_a.
+        let roots = vec![root_a.clone(), root_b.clone()];
+        assert_eq!(
+            sibling_workspace_roots(&sub_a, &roots),
+            vec![root_b.clone()]
+        );
+        assert_eq!(sibling_workspace_roots(&root_a, &roots), vec![root_b]);
+
+        // 4. Unrelated explicit cwd outside all client roots gets nothing extra.
+        assert!(sibling_workspace_roots(&unrelated, &roots).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1,5 +1,5 @@
 //! Persistent MCP workspace engine: OS-watched repository snapshots, trigram index,
-//! fingerprint-verified AST cache, and bounded verified-result cache (256 MiB ceiling).
+//! fingerprint-verified AST cache, and bounded verified-result cache (512 MiB default ceiling).
 
 pub mod ast_cache;
 mod catalog;
@@ -26,10 +26,30 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// Default total memory cap across all tracked workspaces + AST cache (256 MiB).
-pub const DEFAULT_MAX_ENGINE_BYTES: usize = 256 * 1024 * 1024;
-/// Portion of total memory cap reserved for per-file AST/outline cache (64 MiB).
-const AST_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Default total memory cap across all tracked workspaces + AST cache (512 MiB).
+pub const DEFAULT_MAX_ENGINE_BYTES: usize = 512 * 1024 * 1024;
+/// Minimum configurable total engine memory cap (16 MiB).
+pub const MIN_MAX_ENGINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum configurable total engine memory cap (4 GiB on 64-bit, `usize::MAX` clamped on 32-bit).
+pub const MAX_ENGINE_BYTES_U64: u64 = 4 * 1024 * 1024 * 1024;
+/// Environment variable overriding [`DEFAULT_MAX_ENGINE_BYTES`] in bytes.
+pub const ENV_MAX_ENGINE_BYTES: &str = "AGYRS_MAX_ENGINE_BYTES";
+/// Portion of total memory cap reserved for per-file AST/outline cache (128 MiB).
+const AST_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) fn clamp_max_engine_bytes(raw: u64) -> usize {
+    let max_bytes = usize::try_from(MAX_ENGINE_BYTES_U64).unwrap_or(usize::MAX);
+    let clamped = usize::try_from(raw).unwrap_or(max_bytes);
+    clamped.clamp(MIN_MAX_ENGINE_BYTES, max_bytes)
+}
+
+pub fn resolve_max_engine_bytes() -> usize {
+    std::env::vars()
+        .find(|(k, _)| k.eq_ignore_ascii_case(ENV_MAX_ENGINE_BYTES))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(clamp_max_engine_bytes)
+        .unwrap_or(DEFAULT_MAX_ENGINE_BYTES)
+}
 /// Maximum cached verified `diff_impact` outputs.
 const MAX_DIFF_CACHE_ENTRIES: usize = 32;
 
@@ -115,15 +135,16 @@ pub struct WorkspaceEngine {
 }
 
 impl WorkspaceEngine {
-    /// Returns the shared process-lifetime `WorkspaceEngine` instance (256 MiB ceiling),
-    /// initialized lazily on first access by persistent MCP tool handlers.
+    /// Returns the shared process-lifetime `WorkspaceEngine` instance (512 MiB default ceiling,
+    /// overridable via `AGYRS_MAX_ENGINE_BYTES`), initialized lazily on first access by persistent
+    /// MCP tool handlers.
     pub fn global() -> &'static Self {
         static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
         ENGINE.get_or_init(Self::new_default)
     }
 
     pub fn new_default() -> Self {
-        Self::with_max_memory_bytes(DEFAULT_MAX_ENGINE_BYTES)
+        Self::with_max_memory_bytes(resolve_max_engine_bytes())
     }
 
     pub fn with_max_memory_bytes(total_max_bytes: usize) -> Self {
@@ -1534,5 +1555,17 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_memory_cap_defaults_to_512_mib_and_clamps_configured_values() {
+        assert_eq!(DEFAULT_MAX_ENGINE_BYTES, 512 * 1024 * 1024);
+        assert_eq!(clamp_max_engine_bytes(0), MIN_MAX_ENGINE_BYTES);
+        assert_eq!(clamp_max_engine_bytes(1024), MIN_MAX_ENGINE_BYTES);
+        assert_eq!(clamp_max_engine_bytes(768 * 1024 * 1024), 768 * 1024 * 1024);
+        assert_eq!(
+            clamp_max_engine_bytes(u64::MAX),
+            usize::try_from(MAX_ENGINE_BYTES_U64).unwrap_or(usize::MAX)
+        );
     }
 }

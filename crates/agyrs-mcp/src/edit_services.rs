@@ -138,12 +138,18 @@ impl EditServices {
         };
         #[cfg(not(windows))]
         let services = self;
+        let writable_dirs =
+            crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
         agyrs_edits::run_apply_edits_with_services(
             args,
             cwd,
             config,
             Some(analyzer),
-            services.bindings(call.entered_at.unwrap_or_else(Instant::now), &[], &[]),
+            services.bindings(
+                call.entered_at.unwrap_or_else(Instant::now),
+                &[],
+                &writable_dirs,
+            ),
         )
         .await
     }

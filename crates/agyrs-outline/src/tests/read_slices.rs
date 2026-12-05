@@ -345,20 +345,24 @@ fn cached_lossy_text_cannot_supply_an_edit_revision() {
 fn invalid_selector_combinations_and_bounds_fail_clearly() {
     assert!(
         parse_read_slices_from_json(
-            &json!({"slices":[{"path":"a","symbol":"f","contextLines":100}]})
+            &json!({"slices":[{"path":"a","symbol":"f","contextLines":200}]})
         )
         .is_ok()
     );
+    assert!(
+        parse_read_slices_from_json(&json!({"slices":[{"path":"a","line":1,"radius":200}]}))
+            .is_ok()
+    );
     for item in [
         json!({"line":1,"symbol":"f"}),
-        json!({"line":1,"radius":101}),
+        json!({"line":1,"radius":201}),
         json!({"startLine":0}),
         json!({"endLine":2}),
         json!({"radius":1}),
         json!({"startLine":2,"symbol":"f"}),
         json!({"line":0}),
         json!({"line":2,"contextLines":3}),
-        json!({"symbol":"f","contextLines":101}),
+        json!({"symbol":"f","contextLines":201}),
         json!({"startLine":2,"endLine":1}),
     ] {
         let mut item = item;

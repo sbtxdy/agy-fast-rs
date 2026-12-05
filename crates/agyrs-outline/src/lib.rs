@@ -23,8 +23,8 @@ use std::path::Path;
 
 pub use dir_scan::MAX_DIR_OUTLINE_FILES;
 pub use slices::{
-    ReadSlice, ReadSlicesRequest, parse_read_slices_from_json, run_read_slices,
-    run_read_slices_request,
+    MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, ReadSlice, ReadSlicesRequest,
+    parse_read_slices_from_json, run_read_slices, run_read_slices_request,
 };
 pub use tool::{
     EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode,

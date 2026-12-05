@@ -99,7 +99,7 @@ fn check_outside_cwd_boundary(
         }
     }
     Err(format!(
-        "{rel_path}: refusing to {verb} outside workspace cwd and configured writable directories{via_symlink}. Use --writable-dir DIR for a specific directory or AGYRS_ALLOW_OUTSIDE_CWD=1 for unrestricted writes."
+        "{rel_path}: refusing to {verb} outside workspace cwd and configured writable directories{via_symlink}. Use --writable-dir DIR, AGYRS_WRITABLE_DIRS, or AGYRS_ALLOW_OUTSIDE_CWD=1."
     ))
 }
 
@@ -128,7 +128,7 @@ fn resolve_safe_paths(
     {
         let verb = if is_rename { "rename into" } else { "modify" };
         return Err(format!(
-            "{rel_path}: refusing to {verb} outside workspace cwd and configured writable directories. Use --writable-dir DIR or AGYRS_ALLOW_OUTSIDE_CWD=1."
+            "{rel_path}: refusing to {verb} outside workspace cwd and configured writable directories. Use --writable-dir DIR, AGYRS_WRITABLE_DIRS, or AGYRS_ALLOW_OUTSIDE_CWD=1."
         ));
     }
     let is_leaf_symlink = fs::symlink_metadata(abs_path).is_ok_and(|m| m.file_type().is_symlink());

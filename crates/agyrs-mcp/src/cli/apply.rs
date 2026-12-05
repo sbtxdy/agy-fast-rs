@@ -354,11 +354,14 @@ async fn run_apply_cli_with_services_and_ipc_dir(
         PrepareApplyOutcome::Ready(p) => *p,
     };
 
+    let env_writable_raw = std::env::var_os(agyrs_edits::ENV_WRITABLE_DIRS);
+    let has_env_writable_dirs = env_writable_raw.as_ref().is_some_and(|v| !v.is_empty());
     let has_env_ro_dirs =
         std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
     let bypassed_ipc_for_dir_policy = !prepared.read_only_dirs.is_empty()
         || !prepared.writable_dirs.is_empty()
-        || has_env_ro_dirs;
+        || has_env_ro_dirs
+        || has_env_writable_dirs;
     if !bypassed_ipc_for_dir_policy
         && let Some(out) = try_forward_cli_ipc(
             "apply_edits",
@@ -374,11 +377,12 @@ async fn run_apply_cli_with_services_and_ipc_dir(
 
     let dry_run = prepared.request.dry_run;
     let mutated_groups = if !prepared.no_ipc && bypassed_ipc_for_dir_policy && !dry_run {
-        collect_mutated_path_groups(
-            &prepared.request,
-            &prepared.base_cwd,
-            &prepared.writable_dirs,
-        )
+        let mut notify_writable_dirs = prepared.writable_dirs.clone();
+        if let Some(raw) = env_writable_raw.as_deref() {
+            notify_writable_dirs
+                .extend(std::env::split_paths(raw).filter(|p| !p.as_os_str().is_empty()));
+        }
+        collect_mutated_path_groups(&prepared.request, &prepared.base_cwd, &notify_writable_dirs)
     } else {
         Vec::new()
     };

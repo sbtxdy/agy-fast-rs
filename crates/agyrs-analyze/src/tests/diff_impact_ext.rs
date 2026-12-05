@@ -268,7 +268,7 @@ fn format_diff_impact_emits_4mib_truncation_warning() {
 }
 
 #[tokio::test]
-async fn diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_warning() {
+async fn diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_24_symbols_warning() {
     let dir = TempDirGuard::new("diff-impact-b9");
     run_git_sync(dir.path(), &["init"]);
     // Enable mnemonicPrefix in local repo config to simulate user's ~/.gitconfig.
@@ -276,7 +276,7 @@ async fn diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_
 
     let mut initial_api = String::new();
     let mut updated_api = String::new();
-    for i in 0..15 {
+    for i in 0..27 {
         initial_api.push_str(&format!(
             "pub fn breaking_sym_{i:02}(x: i32) -> i32 {{ x }}\n"
         ));
@@ -315,9 +315,9 @@ async fn diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_12_symbols_
     );
     assert!(
         out.text
-            .contains("[warning: caller scan capped at first 12 breaking symbols; skipped 3:")
-            && out.text.contains("breaking_sym_12"),
-        "expected honest >12 symbols caller-cap warning, got:\n{}",
+            .contains("[warning: caller scan capped at first 24 breaking symbols; skipped 3:")
+            && out.text.contains("breaking_sym_24"),
+        "expected honest >24 symbols caller-cap warning, got:\n{}",
         out.text
     );
 }

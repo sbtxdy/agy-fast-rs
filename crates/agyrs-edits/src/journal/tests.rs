@@ -449,12 +449,16 @@ async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readon
     let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
     let git_err = restore::rollback(
         &mut local_session,
-        (&ws, &canon_ws),
+        restore::RestoreScope {
+            norm_root: &ws,
+            canon_root: &canon_ws,
+            allow_outside_cwd: true,
+            extra_writable_dirs: &[],
+        },
         &[git_change],
         true,
         false,
         cfg(),
-        true,
     )
     .expect_err(".git rollback must stay blocked even when allow_outside_cwd is true");
     assert!(
@@ -672,12 +676,16 @@ async fn rollback_restores_file_replaced_by_different_case_directory() {
     };
     let restored = restore::rollback(
         &mut session,
-        (&norm_ws, &canon_ws),
+        restore::RestoreScope {
+            norm_root: &norm_ws,
+            canon_root: &canon_ws,
+            allow_outside_cwd: false,
+            extra_writable_dirs: &[],
+        },
         &[change],
         false,
         false,
         cfg(),
-        false,
     )
     .expect("rollback must remove directory and write restored file");
     assert!(

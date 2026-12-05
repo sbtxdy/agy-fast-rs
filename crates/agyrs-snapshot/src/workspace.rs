@@ -170,11 +170,16 @@ fn collect_explicit_roots(
     roots
 }
 
-fn resolve_session_workspace_with(
+pub(crate) struct ResolvedSessionWorkspaces {
+    pub(crate) primary: PathBuf,
+    pub(crate) additional: Vec<PathBuf>,
+}
+
+fn resolve_session_workspaces_with(
     payload: &Map<String, Value>,
     home_dir: Option<&Path>,
     env_plugin_roots: &[PathBuf],
-) -> Option<PathBuf> {
+) -> Option<ResolvedSessionWorkspaces> {
     let canon_home = home_dir.map(canonicalize_best_effort);
     let canon_env_roots: Vec<(&Path, PathBuf)> = env_plugin_roots
         .iter()
@@ -194,29 +199,70 @@ fn resolve_session_workspace_with(
             })
     });
 
-    if let Some(primary) = safe_explicit_roots.first() {
-        if let Some(cwd_dir) = valid_cwd {
+    if let Some(primary_explicit) = safe_explicit_roots.first() {
+        let primary = if let Some(cwd_dir) = valid_cwd {
             let cwd_in_explicit = safe_explicit_roots
                 .iter()
                 .any(|root| rel_posix_under(&root.canon, &cwd_dir.canon).is_some());
             if cwd_in_explicit {
-                return Some(cwd_dir.path);
+                cwd_dir
+            } else {
+                ValidatedDir {
+                    path: primary_explicit.path.clone(),
+                    canon: primary_explicit.canon.clone(),
+                }
             }
+        } else {
+            ValidatedDir {
+                path: primary_explicit.path.clone(),
+                canon: primary_explicit.canon.clone(),
+            }
+        };
+        let mut seen_canons = vec![primary.canon.clone()];
+        let mut additional = Vec::new();
+        for root in &safe_explicit_roots {
+            if rel_posix_under(&root.canon, &primary.canon).is_some()
+                || seen_canons
+                    .iter()
+                    .any(|seen| canon_paths_same_dir(seen, &root.canon))
+            {
+                continue;
+            }
+            seen_canons.push(root.canon.clone());
+            additional.push(root.path.clone());
         }
-        return Some(primary.path.clone());
+        return Some(ResolvedSessionWorkspaces {
+            primary: primary.path,
+            additional,
+        });
     }
 
-    valid_cwd.map(|v| v.path)
+    valid_cwd.map(|v| ResolvedSessionWorkspaces {
+        primary: v.path,
+        additional: Vec::new(),
+    })
 }
 
-/// Resolves the target workspace directory from a parsed SessionStart hook payload.
+#[cfg(test)]
+fn resolve_session_workspace_with(
+    payload: &Map<String, Value>,
+    home_dir: Option<&Path>,
+    env_plugin_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    resolve_session_workspaces_with(payload, home_dir, env_plugin_roots).map(|r| r.primary)
+}
+
+/// Resolves the primary and any additional explicit workspace directories from a parsed
+/// SessionStart hook payload.
 /// Priority: `workspacePaths` / `workspace_paths` / `workspaceRoots` / `workspace_roots` -> `cwd`.
 /// Skips/rejects non-existent paths, filesystem roots, Windows system directories, home directory,
 /// and installed plugin dirs.
-pub(crate) fn resolve_session_workspace(payload: &Map<String, Value>) -> Option<PathBuf> {
+pub(crate) fn resolve_session_workspaces(
+    payload: &Map<String, Value>,
+) -> Option<ResolvedSessionWorkspaces> {
     let home_dir = get_home_dir();
     let env_plugin_roots = collect_env_plugin_roots();
-    resolve_session_workspace_with(payload, home_dir.as_deref(), &env_plugin_roots)
+    resolve_session_workspaces_with(payload, home_dir.as_deref(), &env_plugin_roots)
 }
 
 #[cfg(test)]
@@ -300,6 +346,17 @@ mod tests {
             &env_roots,
         );
         assert!(r4.is_none());
+
+        // 5. Multiple explicit roots preserve primary + deduplicated additional roots
+        let p5 = json!({ "cwd": sub_pkg, "workspacePaths": [mono_root, other_repo, other_repo] });
+        let r5 = resolve_session_workspaces_with(
+            p5.as_object().expect("obj"),
+            Some(&fake_home),
+            &env_roots,
+        )
+        .expect("multi-root workspaces");
+        assert_eq!(r5.primary, sub_pkg);
+        assert_eq!(r5.additional, vec![other_repo]);
     }
 
     #[test]

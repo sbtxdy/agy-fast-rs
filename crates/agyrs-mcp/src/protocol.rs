@@ -12,7 +12,7 @@ pub use agyrs_core::mcp_proto::{
 };
 use agyrs_core::paths::{
     canonicalize_best_effort, file_uri_to_path, find_git_root, normalize_abs_target,
-    resolve_checked_path, should_request_roots_for_args,
+    rel_posix_under, resolve_checked_path, should_request_roots_for_args,
 };
 use agyrs_core::workspace::WorkspaceEngine;
 use serde_json::{Map, Value, json};
@@ -35,8 +35,47 @@ pub struct ToolCallOverrides {
     pub inline_max_bytes: Option<usize>,
     pub call_timeout_secs: Option<u64>,
     pub entered_at: Option<std::time::Instant>,
+    pub client_workspace_roots: Vec<PathBuf>,
     #[cfg(windows)]
     pub cancel: Option<CancellationToken>,
+}
+
+/// Authorizes disjoint sibling roots from a multi-root MCP workspace when `cwd` itself lies
+/// inside one of those roots. Never widens a single-root workspace, never lifts a sub-directory
+/// `cwd` up to its own ancestor root, and never authorizes writes for an unrelated explicit `cwd`.
+pub fn sibling_workspace_roots(cwd: &Path, client_roots: &[PathBuf]) -> Vec<PathBuf> {
+    if client_roots.len() < 2 {
+        return Vec::new();
+    }
+    let canon_cwd = canonicalize_best_effort(cwd);
+    let mut valid = Vec::new();
+    for root in client_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let canon = canonicalize_best_effort(root);
+        if valid
+            .iter()
+            .any(|(_, existing): &(PathBuf, PathBuf)| canonical_paths_eq(existing, &canon))
+        {
+            continue;
+        }
+        valid.push((root.clone(), canon));
+    }
+    if valid.len() < 2 {
+        return Vec::new();
+    }
+    let cwd_in_workspace = valid
+        .iter()
+        .any(|(_, canon)| rel_posix_under(canon, &canon_cwd).is_some());
+    if !cwd_in_workspace {
+        return Vec::new();
+    }
+    valid
+        .into_iter()
+        .filter(|(_, canon)| rel_posix_under(canon, &canon_cwd).is_none())
+        .map(|(root, _)| root)
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +167,9 @@ pub(crate) fn extract_abs_targets_for_tool(
                 .or_else(|| args.get("outlines"))
                 .or_else(|| args.get("files")),
         ),
-        "diff_impact" | "dep_graph" => extract_abs_targets_from_raw(args.get("paths")),
+        "diff_impact" | "dep_graph" | "checkpoint" => {
+            extract_abs_targets_from_raw(args.get("paths"))
+        }
         _ => None,
     }
 }
@@ -529,6 +570,10 @@ impl McpServer {
             .clone()
     }
 
+    pub fn client_workspace_roots(&self) -> Vec<PathBuf> {
+        self.roots_tx.borrow().clone()
+    }
+
     async fn ensure_roots_if_needed(&self, peer: &PeerHandle, cancel: CancellationToken) {
         if peer.is_closed() {
             return;
@@ -681,13 +726,22 @@ impl McpHandler for McpServer {
                 Value::Object(map) => map,
                 _ => Map::new(),
             };
-            if !ctx.modern_2026 && should_request_roots_for_args(&args) {
+            if !ctx.modern_2026
+                && (should_request_roots_for_args(&args)
+                    || matches!(name.as_str(), "apply_edits" | "checkpoint"))
+            {
                 self.ensure_roots_if_needed(&ctx.peer, ctx.cancel.clone())
                     .await;
             }
             let default_root = self.default_workspace_root();
+            let client_workspace_roots = if matches!(name.as_str(), "apply_edits" | "checkpoint") {
+                self.client_workspace_roots()
+            } else {
+                Vec::new()
+            };
             let overrides = ToolCallOverrides {
                 entered_at: Some(ctx.entered_at),
+                client_workspace_roots,
                 #[cfg(windows)]
                 cancel: Some(ctx.cancel),
                 ..Default::default()

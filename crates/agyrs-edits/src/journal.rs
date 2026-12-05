@@ -428,12 +428,11 @@ impl Request {
     fn execute(
         self,
         s: &mut Session,
-        norm_root: &Path,
-        canon_root: &Path,
+        scope: restore::RestoreScope<'_>,
         max_bytes: usize,
         config: ToolRuntimeConfig,
-        allow_outside_cwd: bool,
     ) -> Result<String, String> {
+        let canon_root = scope.canon_root;
         if self.action != Action::Rollback && (self.force || self.dry_run) {
             return Err("dryRun and force apply only to rollback".into());
         }
@@ -485,12 +484,11 @@ impl Request {
                 let id = s.resolve(canon_root, target)?;
                 let changes = restore::since(
                     s,
-                    (norm_root, canon_root),
+                    scope,
                     id,
                     self.paths.as_deref(),
                     self.force,
                     self.action == Action::Rollback,
-                    allow_outside_cwd,
                 )?;
                 if changes.is_empty()
                     && let Some(hint) = s.previous_baseline_hint(canon_root, id)
@@ -504,15 +502,7 @@ impl Request {
                 if self.action == Action::Diff {
                     restore::summarize(s, &changes, max_bytes)
                 } else {
-                    restore::rollback(
-                        s,
-                        (norm_root, canon_root),
-                        &changes,
-                        self.force,
-                        self.dry_run,
-                        config,
-                        allow_outside_cwd,
-                    )
+                    restore::rollback(s, scope, &changes, self.force, self.dry_run, config)
                 }
             }
         }
@@ -521,11 +511,22 @@ impl Request {
 
 /// Executes a checkpoint action in the same resident session as apply_edits.
 pub async fn run_checkpoint(args: Value, base_cwd: &Path, config: ToolRuntimeConfig) -> ToolOutput {
+    run_checkpoint_with_writable_dirs(args, base_cwd, config, &[]).await
+}
+
+/// Executes a checkpoint action with additional authorized writable roots (e.g. sibling MCP roots).
+pub async fn run_checkpoint_with_writable_dirs(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    extra_writable_dirs: &[PathBuf],
+) -> ToolOutput {
     run_checkpoint_inner(
         args,
         base_cwd,
         config,
         crate::commit::fs_ops::is_outside_cwd_write_allowed(),
+        extra_writable_dirs.to_vec(),
     )
     .await
 }
@@ -537,7 +538,7 @@ pub(crate) async fn run_checkpoint_with_outside_cwd(
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
 ) -> ToolOutput {
-    run_checkpoint_inner(args, base_cwd, config, allow_outside_cwd).await
+    run_checkpoint_inner(args, base_cwd, config, allow_outside_cwd, Vec::new()).await
 }
 
 async fn run_checkpoint_inner(
@@ -545,6 +546,7 @@ async fn run_checkpoint_inner(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
+    extra_writable_dirs: Vec<PathBuf>,
 ) -> ToolOutput {
     if let Some(obj) = args.as_object_mut() {
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
@@ -565,14 +567,13 @@ async fn run_checkpoint_inner(
     let result = tokio::task::spawn_blocking(move || {
         let _commit = commit_mutex().blocking_lock();
         with_session(Some(&canon_cwd), |s| {
-            req.execute(
-                s,
-                &norm_cwd,
-                &canon_cwd,
-                max_bytes,
-                config,
+            let scope = restore::RestoreScope {
+                norm_root: &norm_cwd,
+                canon_root: &canon_cwd,
                 allow_outside_cwd,
-            )
+                extra_writable_dirs: &extra_writable_dirs,
+            };
+            req.execute(s, scope, max_bytes, config)
         })
     })
     .await;

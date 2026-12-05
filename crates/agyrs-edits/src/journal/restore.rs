@@ -18,23 +18,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy)]
+pub(super) struct RestoreScope<'a> {
+    pub(super) norm_root: &'a Path,
+    pub(super) canon_root: &'a Path,
+    pub(super) allow_outside_cwd: bool,
+    pub(super) extra_writable_dirs: &'a [PathBuf],
+}
+
 pub(super) fn since(
     s: &Session,
-    roots: (&Path, &Path),
+    scope: RestoreScope<'_>,
     id: u64,
     paths: Option<&[String]>,
     force: bool,
     rolling: bool,
-    allow_outside_cwd: bool,
 ) -> Result<Vec<Change>, String> {
-    let (norm_root, canon_root) = roots;
+    let RestoreScope {
+        norm_root,
+        canon_root,
+        allow_outside_cwd,
+        extra_writable_dirs,
+    } = scope;
     if paths.is_some_and(|p| p.is_empty() || p.len() > 500 || p.iter().any(|p| p.trim().is_empty()))
     {
         return Err("paths must contain 1-500 file paths".into());
     }
     let selected = if let Some(paths) = paths {
         let roots = (!allow_outside_cwd)
-            .then(|| collect_writable_roots((norm_root, canon_root), &[]))
+            .then(|| collect_writable_roots((norm_root, canon_root), extra_writable_dirs))
             .transpose()?;
         let mut keys = BTreeSet::new();
         for raw in paths {
@@ -363,14 +375,18 @@ pub(super) fn preflight_restore_size(
 
 pub(super) fn rollback(
     s: &mut Session,
-    roots: (&Path, &Path),
+    scope: RestoreScope<'_>,
     changes: &[Change],
     force: bool,
     dry: bool,
     cfg: ToolRuntimeConfig,
-    allow_outside_cwd: bool,
 ) -> Result<String, String> {
-    let (norm_root, canon_root) = roots;
+    let RestoreScope {
+        norm_root,
+        canon_root,
+        allow_outside_cwd,
+        extra_writable_dirs,
+    } = scope;
     let mut refs = Vec::new();
     for c in changes {
         refs.extend([c.before_path.as_path(), c.after_path.as_path()]);
@@ -378,7 +394,7 @@ pub(super) fn rollback(
     let _locks = acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)?;
     let readonly = collect_read_only_dir_boundaries(norm_root, &[]);
     let writable_roots = (!allow_outside_cwd)
-        .then(|| collect_writable_roots((norm_root, canon_root), &[]))
+        .then(|| collect_writable_roots((norm_root, canon_root), extra_writable_dirs))
         .transpose()?;
     let policy = LockBoundaryPolicy {
         writable_roots: writable_roots.as_deref(),

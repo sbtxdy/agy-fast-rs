@@ -27,7 +27,10 @@ use std::{
 };
 use window::{Scan, Window, merge_members, merge_selectors};
 
-pub use request::{ReadSlice, ReadSlicesRequest, parse_read_slices_from_json};
+pub use request::{
+    MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, ReadSlice, ReadSlicesRequest,
+    parse_read_slices_from_json,
+};
 
 struct Group {
     path: PathBuf,

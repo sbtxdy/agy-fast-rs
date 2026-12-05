@@ -182,7 +182,7 @@ fn snapshot_and_outline_subcommands() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr_str(&missing).contains("ERROR"));
 
-    // Explicit --max-chars > 16384 must auto-raise default inline_max_bytes without --max-bytes.
+    // Explicit --max-chars > 9800 must auto-raise default inline_max_bytes without --max-bytes.
     let mut big_src = String::new();
     for i in 0..400 {
         big_src.push_str(&format!(
@@ -191,7 +191,7 @@ fn snapshot_and_outline_subcommands() {
     }
     std::fs::write(root.join("src/big.rs"), big_src).expect("write big.rs");
     let big_outline = run_bin(
-        &["outline", "src/big.rs", "--max-chars", "20000"],
+        &["outline", "src/big.rs", "--max-chars", "12000"],
         Some(root),
         None,
     );
@@ -203,8 +203,8 @@ fn snapshot_and_outline_subcommands() {
     );
     let big_out = stdout_str(&big_outline);
     assert!(
-        big_out.len() > 16_384,
-        "outline --max-chars 20000 should exceed default 16384B cap (got {}B)",
+        big_out.len() > 9_800,
+        "outline --max-chars 12000 should exceed default 9800B cap (got {}B)",
         big_out.len()
     );
 }
@@ -2307,4 +2307,69 @@ fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
     let _ = std::fs::remove_dir(&junc);
     #[cfg(unix)]
     let _ = std::fs::remove_file(&junc);
+}
+
+#[test]
+fn env_writable_dirs_authorizes_scoped_external_edits_and_rejects_unlisted_dirs() {
+    let ws = TempDirGuard::new("env-writable-dirs");
+    let main_repo = ws.path().join("main-repo");
+    let allowed_ext = ws.path().join("allowed-ext");
+    let denied_ext = ws.path().join("denied-ext");
+    for d in [&main_repo, &allowed_ext, &denied_ext] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let allowed_file = allowed_ext.join("note.txt");
+    let denied_file = denied_ext.join("secret.txt");
+    std::fs::write(&allowed_file, "before\n").expect("write allowed");
+    std::fs::write(&denied_file, "before\n").expect("write denied");
+
+    let run_with_env = |payload: Value| {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["apply", "--json-stdin"])
+            .current_dir(&main_repo)
+            .env("AGYRS_WRITABLE_DIRS", &allowed_ext)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn agyrs apply");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(payload.to_string().as_bytes())
+            .expect("write payload");
+        child.wait_with_output().expect("wait apply")
+    };
+
+    let ok_out = run_with_env(json!({
+        "edits": [{ "path": allowed_file, "target": "before", "replacement": "after" }]
+    }));
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "AGYRS_WRITABLE_DIRS should authorize listed dir: {}",
+        stderr_str(&ok_out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&allowed_file).expect("read allowed"),
+        "after\n"
+    );
+
+    let err_out = run_with_env(json!({
+        "edits": [{ "path": denied_file, "target": "before", "replacement": "after" }]
+    }));
+    assert_eq!(
+        err_out.status.code(),
+        Some(1),
+        "unlisted external dir must remain rejected"
+    );
+    assert!(
+        stderr_str(&err_out).contains("AGYRS_WRITABLE_DIRS"),
+        "rejection error should mention AGYRS_WRITABLE_DIRS: {}",
+        stderr_str(&err_out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&denied_file).expect("read denied"),
+        "before\n"
+    );
 }
