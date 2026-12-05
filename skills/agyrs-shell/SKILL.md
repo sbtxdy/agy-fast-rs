@@ -19,7 +19,8 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 **Path & env rules**:
 - Each call starts a fresh process; set `cwd` to the project and use relative paths.
 - Native switches like `/probe` pass literally (`MSYS_NO_PATHCONV=1` by default); convert Windows paths for native tools with `cygpath -m` / `cygpath -w`.
-- Host children inherit credentials by default; set `AGYRS_SHELL_SCRUB_ENV=1` to scrub credential-shaped vars and `AGYRS_SHELL_PRESERVE_ENV` for exceptions.
+- Host children inherit credentials by default; set `AGYRS_SHELL_SCRUB_ENV=1` (or sync with `scripts/sync-plugin.ps1 -ScrubEnv -PreserveEnv "GH_TOKEN,..."`) to scrub credential-shaped vars and `AGYRS_SHELL_PRESERVE_ENV` for exceptions.
+- Commands that depend on dynamic host-injected session tokens (such as `ANTIGRAVITY_*`) or perform remote/irreversible operations (`git push`, history rewrites, bulk deletes, global config edits) should run on the host's built-in `run_command` rather than inside `exec`.
 
 ## Output & Filtering
 
@@ -55,6 +56,7 @@ In the default unified plugin configuration (`mcpServers.agyrs`), only the 7 sta
   agyrs file-locks "<ABS_PATH>" --json                # find up to 16 processes holding file handles
   ```
 - **MCP mode & subsetting**: Start the server with `--tools <csv>`, `--eager-tools <csv|none>`, `--read-only`, or `--workspace <DIR>`. For diagnostics, use the CLI commands above.
+- **MCP log resources (`agyrs-shell://logs/{id}`)**: Default `resources/read` calls without `?limit=` cap to `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` (`9216 B` in the plugin, `16 KiB` standalone) with a continuation hint; pass explicit `?offset=<N>&limit=<N>` (up to `1 MiB`) or use `log_read` to page larger logs.
 - **Other direct CLI commands** (no MCP session): `agyrs schema [TOOL] [--pretty]`, `agyrs audit` (and `audit clean`), or `agyrs exec` in one of three mutually exclusive modes: named flags (`--command ... --shell bash --cwd ... --tail-bytes ... --output-encoding ...`), a single positional JSON argument, or `--stdin-json` / `-` (add `--pretty` for indented JSON and `--log-dir DIR` to stream full raw stdout/stderr).
 
 ## High-Yield Patterns & Anti-Patterns

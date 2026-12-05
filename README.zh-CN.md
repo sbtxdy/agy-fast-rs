@@ -131,7 +131,7 @@ node scripts/verify-install.mjs --check-source
 
 - **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
 - **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`diff_impact` 调用方影响面与 `dep_graph` Tarjan 环检测。
-- **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 净增语法门禁、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入隔离（`AGYRS_ALLOW_OUTSIDE_CWD=1` 放行），以及内联 `verify` 与可选自动回滚。
+- **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 净增语法门禁、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verifyCwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify` 与可选自动回滚。
 - **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
 
 ## 工具能力一览
@@ -202,7 +202,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>装了 <code>agyrs</code> 后，还会用到内置 <code>read_file</code> / <code>edit_file</code> 吗？</b></summary>
 
-会。配套规则明确约定混合路由：单文件 `≤800` 行或已知行段直接走原生 `read_file`，单处小改走 `edit_file`，单条极简只读 `git` 查询可直接走原生 `run_command`；而多路检索、大文件大纲、跨文件原子重构、依赖查环、噪声构建压缩与后台终端托管则交给 `agyrs`。
+会。配套规则明确约定混合路由：单文件 `≤800` 行或已知行段直接走原生 `read_file`，普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令走原生 `run_command`；而多路检索、大文件大纲、跨文件原子重构、依赖查环、噪声构建压缩与后台终端托管则交给 `agyrs`。
 
 </details>
 

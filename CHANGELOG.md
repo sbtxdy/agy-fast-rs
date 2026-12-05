@@ -4,6 +4,13 @@ All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Antigravity Runtime & Monorepo Limit Tuning (`agyrs-core`, `agyrs-edits`, `agyrs-analyze`, `agyrs-mcp`, `scripts/`)**: Allowed `apply_edits` `verifyCwd` inside all authorized `writable_roots` (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, and multi-root workspace siblings) while preserving strict escape/symlink rejection; widened `DEFAULT_VERIFY_MAX_CHARS` (`4,000` -> `6,000`), `MAX_SNAPSHOT_BYTES` (`2,800` -> `3,600`), `WorkspaceEngine` `MAX_INDEXED_FILES` (`50,000` -> `100,000`), `dep_graph` `MAX_SCAN_FILES`/`MAX_KNOWN_FILES` (`25,000`/`20,000` -> `100,000`), and session checkpoint storage (`64 MiB` -> `128 MiB` default, tunable via `AGYRS_CHECKPOINT_MAX_BYTES` in `16 MiB..=1 GiB`).
+- **Bounded Default MCP Resource Log Reads (`agyrs-shell`)**: Tightened default `resources/read` (`agyrs-shell://logs/{id}` without `?limit=`) from `1 MiB` to the configured preview budget (`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`, `9,216 B` in plugin / `16 KiB` standalone) with continuation hints, while preserving explicit `?limit=<N>` reads up to `1 MiB`.
+- **Lean Default MCP Templates, Opt-In `-ScrubEnv` & Aligned Routing Rules (`plugin/`, `scripts/`, `skills/`, `docs`)**: Removed hardcoded full `--tools` / `--eager-tools` lists from default Windows and Unix `mcp_config` templates so binary defaults apply automatically; added `-ScrubEnv` / `-PreserveEnv` switches to `scripts/sync-plugin.ps1`; and aligned `plugin/rules/AGENTS.*.md`, `skills/`, `specs/NON_GOALS.md`, `SECURITY.md`, and READMEs on single-file `edit_file` (`Edits[]`), `syntaxCheck: "strict"`, host-token (`ANTIGRAVITY_*`) and high-risk remote command routing to `run_command`.
+
 ## [3.1.1] - 2026-12-05
 
 Patch release fixing aliased-root workspace boundary checks in `agyrs-edits` across macOS symlinks and Windows 8.3 short paths.

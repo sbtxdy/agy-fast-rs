@@ -11,7 +11,7 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 
 | Goal | Command | Notes |
 | :--- | :--- | :--- |
-| Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + docs + 2-level tree, then Git status/commits (`2800 B` cap; `--stable-prefix` omits Git) |
+| Orient in a repo / worktree (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + docs + 2-level tree, then Git status/commits (`3600 B` cap; `--stable-prefix` omits Git) |
 | Map symbols / dirs / signatures | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; accepts dirs (auto compact `--view names`, up to 200 files), `-k/--kinds struct,fn`, `--signatures` skeleton (+ compact type fields), `-f` filter or exact `-s/--symbol Parent::member` |
 | Read exact slices / symbols + `rev` | `agyrs read <LOCATORS...>` | Read exact line ranges (`file:10-40`), single-line windows (`file:42` / `file:42~8`), or symbol bodies (`file::Sym`) with `rev` hashes for `apply` |
 | Fast search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query via flags (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 parallel queries via JSON |
@@ -27,7 +27,7 @@ Use this skill when **`agyrs` MCP tools are unavailable** (standalone CLI agents
 
 ```bash
 # 1. Instant workspace briefing
-agyrs snapshot . --max-bytes 2800
+agyrs snapshot . --max-bytes 3600
 
 # 2. AST directory maps, symbol outlines, API signatures and source excerpts
 agyrs outline crates/agyrs-outline/src --kinds struct,enum,fn         # dir auto-uses compact names view

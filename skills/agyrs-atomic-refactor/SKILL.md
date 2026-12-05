@@ -10,7 +10,8 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 ## 4-Step Execution Protocol
 
 ### 1. Lock Scope & Read Exact Context
-- To edit a second workspace, pass `--writable-dir <DIR>` when starting the MCP host or running `agyrs apply`. Repeat the flag for additional directories. Read-only directory restrictions still apply.
+- Multi-root workspaces automatically authorize sibling roots reported by the host; for additional external directories, configure `AGYRS_WRITABLE_DIRS` (PATH-separator delimited) or pass repeatable `--writable-dir <DIR>` when starting the MCP host or running `agyrs apply`. Both file edits and `verifyCwd` honor these writable roots, while `--read-only-dir` / `AGYRS_READ_ONLY_DIRS` always take precedence.
+- For ordinary single-file edits without rename/delete, CAS `expectedRev`, strict syntax gating, or inline `verify`, built-in `edit_file` (supporting `Edits[]`) is the faster path. Use `apply_edits` for coordinated `>=2`-file changes, renames/deletes, CAS guards, or strict syntax/verify gates.
 - Use `read_slices` or `agyrs read src/lib.rs:20-40 src/api.rs::Client::send` to read target regions together. Copy each file’s `rev` into its edit as `expectedRev`. For a single-file unified diff, pass `{path, expectedRev, patch}`. Each hunk needs exact context or deleted lines.
 - Prefer exact `target` + `startLine`/`endLine` bounds over broad `regex` / `replaceAll`. For single-hunk edits, you can use the flat shorthand `{ path, target, replacement, ... }` directly instead of `hunks[]` (mutually exclusive with `hunks`/`create`/`delete`). For anchored edits, note that `endTarget` replaces a **whole-line** range (pass `endLine` or a more specific `endTarget` if multiple matches exist after `target`) and `insert: "before"|"after"` performs **whole-line** insertion.
 - Keep changes minimal: touch only the files locked in your plan/recon scope.
@@ -22,11 +23,11 @@ Use this workflow for coordinated multi-file changes, API/symbol refactors, or T
 - Confirm: zero hunk match failures, zero newly introduced Tree-sitter syntax errors (`syntaxCheck` defaults to `"warn"` with delta filtering against preexisting file errors; use `"strict"` to block writes on broken syntax), and clean rename/collision checks.
 
 ### 3. Atomic CAS Commit (+ Narrow Fast Check & Optional Auto-Rollback)
-- Before a large multi-step refactor in an MCP/IPC session, optionally call `checkpoint({ action: "mark", label: "before-refactor" })` so you can later inspect (`action: "diff"`, with optional `paths`) or selectively undo (`action: "rollback"`) only this session's edits without touching `git`.
+- Before a large multi-step refactor in an MCP/IPC session, optionally call `checkpoint({ action: "mark", label: "before-refactor" })` so you can later inspect (`action: "diff"`, with optional `paths`) or selectively undo (`action: "rollback"`) only this session's edits without touching `git`. Checkpoint journal storage defaults to `128 MiB` and can be tuned via `AGYRS_CHECKPOINT_MAX_BYTES` (`16 MiB`–`1 GiB`).
 - Commit all coordinated files in **one** transaction so two-phase CAS + reverse rollback prevents half-applied states:
   - Default (`bestEffort: false`): all-or-nothing atomicity for tightly coupled edits.
   - Set `bestEffort: true` only when editing `>=3` largely independent files where preserving valid progress outweighs all-or-nothing rollback.
-- Attach inline `verify` (string command, with optional `verifyCwd` / `--verify-cwd` and `verifyTimeoutSec`) **only** for a single deterministic `<15s` check (e.g. `cargo test -p <crate>`, `tsc --noEmit`, or one test file). Add `rollbackOnVerifyFail: true` (`--rollback-on-verify-fail`) on speculative/high-risk edits to automatically restore pre-edit disk state if `verify` fails. Use the returned `log_id` with `log_read` to read an abbreviated verify. On Windows, run a slower pipeline directly with `exec` or `job_start`. The standalone CLI also supports `agyrs verify`.
+- Attach inline `verify` (string command, with optional `verifyCwd` / `--verify-cwd` and `verifyTimeoutSec`, defaulting to `6000` compacted chars) **only** for a single deterministic `<15s` check (e.g. `cargo test -p <crate>`, `tsc --noEmit`, or one test file). Add `rollbackOnVerifyFail: true` (`--rollback-on-verify-fail`) on speculative/high-risk edits to automatically restore pre-edit disk state if `verify` fails. Use the returned `log_id` with `log_read` to read an abbreviated verify. On Windows, run a slower pipeline directly with `exec` or `job_start`. The standalone CLI also supports `agyrs verify`.
 
 ### 4. Noise-Compacted Red-Green Verification & Semantic Self-Check
 - Run the narrowest failing test first, fix exact `file:line`, and re-run until green:

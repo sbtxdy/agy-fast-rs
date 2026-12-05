@@ -8,7 +8,7 @@
 - **插件资源**：代码引擎技能由插件目录分发，快照由 SessionStart 或 CLI 提供。Windows Shell 的 MCP 日志资源仅支持按句柄读取（`resources/list` 不列举跨工作区历史日志）。
 - **`batch_search`**：`-w`（`wordBoundary`）对文本和正则均保持 ASCII 词字符集 `[A-Za-z0-9_$]`，不发明跨符号边界；`type: "git"` 严格只读；目录扫盘跳过 `>8 MiB` 文件（`DIR_SEARCH_MAX_FILE_BYTES`）且单文件命中封顶 `100` 条（`DIR_PER_FILE_CAP`）；未命中内存索引激活条件（非目录、`includeIgnored`、穿透隐藏目录或非常规编码）时透明降级为并行/融合扫盘并保持输出契约一致；AST 能力仅经 `Arc<dyn agyrs_core::AstAnalyzer>`。
 - **`quick_outline`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 列表参数（由 `dep_graph` 负责）；不做整文件全文倾倒；不把 `method` 并入 `fn|func|function|def` 同义词（0 匹配时列出 `available kinds: ...`）；大纲保留 names / standard / signatures 三种显示模式，行范围和符号体由 `read_slices` 读取；仅 `agyrs-mcp`（及 `dev-dependencies`）可直接依赖 `agyrs-outline`。
-- **`apply_edits`**：会话撤回快照仅存于用户私有临时区，绝不写入工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换（必须锚定文本）；`dryRun: true` 跳过 `verify`；默认拦截逃逸 `cwd`；可重复指定 `--writable-dir` 或设置 `AGYRS_WRITABLE_DIRS` 授权额外写目录，`--read-only-dir` 优先；提交成功且 `rollbackOnVerifyFail == false` 时，即使 `verify` 失败仍须返回 `is_error == false` 与 `[effects: applied — ...]`；参数增删须同步 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与白名单契约测试。
+- **`apply_edits`**：会话撤回快照仅存于用户私有临时区（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 在 `16 MiB..=1 GiB` 间调节），绝不写入工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换（必须锚定文本）；`dryRun: true` 跳过 `verify`；默认拦截逃逸 `cwd`；可重复指定 `--writable-dir`、设置 `AGYRS_WRITABLE_DIRS` 或由多根工作区自动授权兄弟根（文件写入与 `verifyCwd` 共用同一写边界），`--read-only-dir` 优先；提交成功且 `rollbackOnVerifyFail == false` 时，即使 `verify` 失败仍须返回 `is_error == false` 与 `[effects: applied — ...]`；参数增删须同步 `tools.rs`、`cli/*.rs`、`cli/help.rs` 与白名单契约测试。
 - **`diff_impact` / `dep_graph`**：不做 LSP/编译器级类型推导调用图；不隐藏焦点与深度内的真实双向模块循环；`gix_odb::Store` 读完即弃，严禁跨请求持有长生命周期 packfile 内存映射。
 - **`verify` 与双壳入口**：校验失败时 `stderr` 附于 `stdout` 之后，不做按时间戳交错合并；MCP CLI 退出前必须刷新 `stdio` 并显式调用 `std::process::exit(...)`。
 
@@ -29,7 +29,7 @@
 - **`#7c` 热重启检查点重置边界**：`checkpoints_reset == true` 时允许热切换并由 CLI 与 `sync-plugin.ps1` 显式告警提示内存检查点已清空；绝不跨子 worker 重启持久化内存检查点日志（checkpoint journal）。
 - **`#10c` 故意不兜底的窄竞态与 OS 边界**：
   - 游离孙进程（detached grandchild）继承 stdout/stderr 管道导致阻塞 `ReadFile` 线程在有限退出排空硬上限后仍存活。
-  - 多工作区并发场景下 64 MiB 全局检查点预算底线的跨工作区标签淘汰。
+  - 多工作区并发场景下全局检查点预算底线（默认 128 MiB，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节）的跨工作区标签淘汰。
   - 冷启动 `job_start` 与内嵌 `ExecutionService::close` 之间的并发关闭竞态。
   - Windows 上并发 `job_kill(discard: true)` 与 `log_read` 触发的 `STATUS_DELETE_PENDING`。
   - Windows Restart Manager / `port-listeners` 在不可强杀的内核/驱动文件锁上的阻塞。

@@ -131,7 +131,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 
 - **Persistent RAM Workspace Engine**: OS file watcher (`notify`) + sharded trigram index + LRU content & AST caches with synchronous write-through invalidation on edits and rollbacks.
 - **Zero-LSP Code Intelligence**: Bundled Tree-sitter grammars + lightweight scanners for 32-language symbol outlines, API signature skeletons, comment/string AST filtering, `diff_impact` caller blast radius, and `dep_graph` Tarjan cycle detection.
-- **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit net-new Tree-sitter syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write confinement (`AGYRS_ALLOW_OUTSIDE_CWD=1` opt-out), and inline `verify` with optional rollback.
+- **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit net-new Tree-sitter syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write & `verifyCwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root workspace siblings, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), configurable session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`), and inline `verify` with optional rollback.
 - **Native Windows Process & Handle Isolation**: Clean cold-spawn execution across 4 runtimes (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, and sub-millisecond Win32 port/file-lock diagnostics.
 
 ## Tool Reference
@@ -202,7 +202,7 @@ The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the 
 <details>
 <summary><b>Does <code>agyrs</code> replace built-in <code>read_file</code> or <code>edit_file</code>?</b></summary>
 
-No. The bundled routing rules keep single-file reads (`≤800` lines), known line ranges, single-block tweaks, and trivial one-off `git` reads on built-in tools, while routing multi-query search, large-file outlines, multi-file atomic refactors, architecture analysis, noisy builds, and background jobs to `agyrs`.
+No. The bundled routing rules keep single-file reads (`≤800` lines), known line ranges, ordinary single-file edits (`edit_file` with `Edits[]`), trivial read-only `git` checks, host-token commands (`ANTIGRAVITY_*`), and high-risk remote/destructive commands on built-in tools, while routing multi-query search, large-file outlines, multi-file atomic refactors, architecture analysis, noisy builds, and background jobs to `agyrs`.
 
 </details>
 
