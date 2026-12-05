@@ -28,6 +28,8 @@ function runSyncScript({
   shellTools = "",
   shellEagerTools = "",
   shellBashPath = "",
+  scrubEnv = false,
+  preserveEnv = "",
   skipShell = false,
   skipChecks = true,
   skipRules = false,
@@ -57,6 +59,10 @@ function runSyncScript({
     }
     if (shellBashPath) {
       args.push("-ShellBashPath", shellBashPath);
+    }
+    if (scrubEnv) args.push("-ScrubEnv");
+    if (preserveEnv) {
+      args.push("-PreserveEnv", preserveEnv);
     }
     if (skipShell) args.push("-SkipShell");
     if (skipChecks) args.push("-SkipChecks");
@@ -703,8 +709,10 @@ export async function s11PluginPackagingAndSync({
         assert.equal(unifiedMcp.mcpServers.agyrs.command, unifiedCodeBin);
         assert.deepEqual(Object.keys(unifiedMcp.mcpServers), ["agyrs"]);
         const server = unifiedMcp.mcpServers.agyrs;
-        const enabled = server.args[server.args.indexOf("--tools") + 1].split(",");
-        assert.equal(new Set(enabled).size, 14);
+        assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
+        assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
+        const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { encoding: "utf8" }));
+        assert.equal(defaultSchema.tools.length, 14);
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
@@ -713,6 +721,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(server.env.AGYRS_SHELL_STRUCTURED_CONTENT, "0");
         assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
         assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
+        assert.equal(server.env.AGYRS_SHELL_SCRUB_ENV, undefined);
 
         // Verify unified dual-fingerprint manifest, sync-plugin -Verify, and tamper detection.
         const unifiedManifestPath = path.join(unifiedDir, ".install-manifest.json");
@@ -1050,6 +1059,27 @@ export async function s11PluginPackagingAndSync({
           false,
           `Up-to-date unified mcp_config.json should not emit upgrade NOTICE, got:\n${freshResyncOut}`,
         );
+
+        // Opt-in -ScrubEnv and -PreserveEnv configure AGYRS_SHELL_SCRUB_ENV / AGYRS_SHELL_PRESERVE_ENV cleanly,
+        // while -PreserveEnv without -ScrubEnv fails fast.
+        let preserveWithoutScrubErr = null;
+        try {
+          runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, preserveEnv: "GH_TOKEN" });
+        } catch (err) {
+          preserveWithoutScrubErr = err;
+        }
+        assert.ok(preserveWithoutScrubErr, "-PreserveEnv without -ScrubEnv should fail fast");
+        runSyncScript({
+          repoRoot,
+          pluginDir: unifiedDir,
+          binPath,
+          scrubEnv: true,
+          preserveEnv: "GH_TOKEN, OPENAI_API_KEY, GH_TOKEN",
+        });
+        const scrubbedMcp = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
+        assert.equal(scrubbedMcp.env.AGYRS_SHELL_SCRUB_ENV, "1");
+        assert.equal(scrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, "GH_TOKEN,OPENAI_API_KEY");
+        assert.equal(scrubbedMcp.args.includes("--tools"), false);
 
         windowsUnifiedTested = true;
       } finally {

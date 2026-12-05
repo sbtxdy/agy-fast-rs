@@ -824,22 +824,9 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     let args = code_srv["args"]
         .as_array()
         .expect("mcp_config.unix.template.json args array");
-    let tools_flag_idx = args
-        .iter()
-        .position(|v| v.as_str() == Some("--tools"))
-        .expect("mcp_config.unix.template.json missing --tools flag");
-    let tools_csv = args
-        .get(tools_flag_idx + 1)
-        .and_then(Value::as_str)
-        .expect("mcp_config.unix.template.json missing --tools value");
-    let expected_csv = TOOL_SPECS
-        .iter()
-        .map(|s| s.name)
-        .collect::<Vec<_>>()
-        .join(",");
-    assert_eq!(
-        tools_csv, expected_csv,
-        "plugin/mcp_config.unix.template.json --tools list drifted from TOOL_SPECS"
+    assert!(
+        !args.iter().any(|v| v.as_str() == Some("--tools")),
+        "plugin/mcp_config.unix.template.json should rely on binary defaults instead of pinning a static --tools list"
     );
     assert!(
         args.iter().any(|v| v.as_str() == Some("--ipc")),
@@ -853,6 +840,12 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     let win_args = win_srv["args"]
         .as_array()
         .expect("mcp_config.template.json args array");
+    assert!(
+        !win_args
+            .iter()
+            .any(|v| matches!(v.as_str(), Some("--tools" | "--eager-tools"))),
+        "plugin/mcp_config.template.json should rely on binary defaults instead of pinning static --tools/--eager-tools lists"
+    );
     assert!(
         win_args.iter().any(|v| v.as_str() == Some("--ipc")),
         "plugin/mcp_config.template.json must enable --ipc by default"

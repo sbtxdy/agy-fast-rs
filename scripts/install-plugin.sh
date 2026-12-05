@@ -365,6 +365,7 @@ EOF
 
 render_legacy_mcp_v31() {
   local dst="$1"
+  local inline_bytes="$2"
   cat > "${dst}" <<EOF
 {
   "mcpServers": {
@@ -376,7 +377,7 @@ render_legacy_mcp_v31() {
         "--ipc"
       ],
       "env": {
-        "AGYRS_MAX_INLINE_BYTES": "16384"
+        "AGYRS_MAX_INLINE_BYTES": "${inline_bytes}"
       },
       "tools": {
         "batch_search": {
@@ -434,11 +435,13 @@ matches_legacy_mcp_default() {
       fi
     done
   done
-  render_legacy_mcp_v31 "${tmp}"
-  if cmp -s "${target}" "${tmp}"; then
-    rm -f "${tmp}"
-    return 0
-  fi
+  for b in 9800 16384; do
+    render_legacy_mcp_v31 "${tmp}" "${b}"
+    if cmp -s "${target}" "${tmp}"; then
+      rm -f "${tmp}"
+      return 0
+    fi
+  done
   rm -f "${tmp}"
   return 1
 }
@@ -464,8 +467,10 @@ if [[ -f "${SOURCE_MCP_TEMPLATE}" ]]; then
     render_template "${SOURCE_MCP_TEMPLATE}" "${TARGET_MCP}" "__AGYRS_BIN__" "${JSON_BIN}"
   else
     missing_mcp=()
-    grep -Fq 'read_slices' "${TARGET_MCP}" || missing_mcp+=("read_slices")
-    grep -Fq 'checkpoint' "${TARGET_MCP}" || missing_mcp+=("checkpoint")
+    if grep -Fq '"--tools"' "${TARGET_MCP}"; then
+      grep -Fq 'read_slices' "${TARGET_MCP}" || missing_mcp+=("read_slices")
+      grep -Fq 'checkpoint' "${TARGET_MCP}" || missing_mcp+=("checkpoint")
+    fi
     grep -Fq '"--ipc"' "${TARGET_MCP}" || missing_mcp+=("--ipc")
     if grep -Fq '"16384"' "${TARGET_MCP}"; then
       missing_mcp+=("AGYRS_MAX_INLINE_BYTES=9800")

@@ -12,6 +12,8 @@ param(
     [string]$ShellTools = "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
     [string]$ShellEagerTools = "exec",
     [string]$ShellBashPath = "",
+    [switch]$ScrubEnv,
+    [string]$PreserveEnv = "",
     [switch]$SkipShell,
     [switch]$SkipChecks,
     [switch]$SkipSkills,
@@ -26,10 +28,25 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$DefaultCodeTools = @(
+    "batch_search", "apply_edits", "quick_outline",
+    "diff_impact", "dep_graph", "read_slices", "checkpoint"
+)
+$DefaultCodeEagerTools = @("batch_search", "apply_edits")
+$DefaultShellEagerTools = @("exec")
 $ValidShellTools = @(
     "exec", "exec_batch", "log_read",
     "job_start", "job_wait", "job_list", "job_kill"
 )
+
+function Test-SameStringSet {
+    param([string[]]$A, [string[]]$B)
+    if ($A.Count -ne $B.Count) { return $false }
+    foreach ($item in $A) {
+        if ($B -cnotcontains $item) { return $false }
+    }
+    return $true
+}
 
 function Resolve-CallerAbsolutePath {
     param(
@@ -589,7 +606,7 @@ function Render-McpConfigJson {
             }
         }
     }
-    $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $SkipShell
+    $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $ExplicitScrubEnv -or $ExplicitPreserveEnv -or $SkipShell
     $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
     $existingHotEnv = Get-ConfigField (Get-ConfigField $unified env) AGYRS_HOT_RELOAD
     $existingHotOptOut = ($null -ne $existingHotEnv) -and (([string]$existingHotEnv).Trim().ToLowerInvariant() -in @("0", "false", "no", "off"))
@@ -651,7 +668,7 @@ function Render-McpConfigJson {
         $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
         return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
     }
-    $defaultCode = Read-ToolSelection $base @() @($base.tools.PSObject.Properties.Name)
+    $defaultCode = Read-ToolSelection $base ($DefaultCodeTools + $ValidShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
     $defaultCode.Enabled = @($defaultCode.Enabled | Where-Object { $_ -notin $ValidShellTools })
     $defaultCode.Eager = @($defaultCode.Eager | Where-Object { $_ -notin $ValidShellTools })
     $codeChoice = Read-ToolSelection $code $defaultCode.Enabled $defaultCode.Eager
@@ -733,11 +750,41 @@ function Render-McpConfigJson {
     elseif ($profile -ne "code" -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
         $envMap["AGYRS_BASH"] = $DefaultGitBash
     }
+    if ($profile -ne "code") {
+        if ($ScrubEnv) {
+            $envMap["AGYRS_SHELL_SCRUB_ENV"] = "1"
+        }
+        if ($ExplicitPreserveEnv) {
+            $scrubActive = $ScrubEnv -or ($envMap.Contains("AGYRS_SHELL_SCRUB_ENV") -and (([string]$envMap["AGYRS_SHELL_SCRUB_ENV"]).Trim().ToLowerInvariant() -in @("1", "true")))
+            if ($PreserveEnvList.Count -gt 0 -and -not $scrubActive) {
+                throw "-PreserveEnv requires -ScrubEnv (or an existing AGYRS_SHELL_SCRUB_ENV=1 setting)."
+            }
+            if ($PreserveEnvList.Count -gt 0) {
+                $envMap["AGYRS_SHELL_PRESERVE_ENV"] = ($PreserveEnvList -join ",")
+            } elseif ($envMap.Contains("AGYRS_SHELL_PRESERVE_ENV")) {
+                $envMap.Remove("AGYRS_SHELL_PRESERVE_ENV")
+            }
+        }
+    }
 
     $hotEnvVal = if ($envMap.Contains("AGYRS_HOT_RELOAD")) { ([string]$envMap["AGYRS_HOT_RELOAD"]).Trim().ToLowerInvariant() } else { "" }
     $hotOptOut = $hotEnvVal -in @("0", "false", "no", "off")
     $extrasWithoutHotReload = @($extras | Where-Object { $_ -cne "--hot-reload" })
-    $coreArgs = @("--profile", $profile, "--tools", ($enabled -join ","), "--eager-tools", $eagerValue)
+    $allDefaultTools = @($DefaultCodeTools + $ValidShellTools)
+    $allDefaultEager = @($DefaultCodeEagerTools + $DefaultShellEagerTools)
+    $isDefaultAll = ($profile -eq "all") -and (-not $readOnlyMerged) `
+        -and (Test-SameStringSet -A $enabled -B $allDefaultTools) `
+        -and (Test-SameStringSet -A $eager -B $allDefaultEager)
+    $isDefaultCode = ($profile -eq "code") -and (-not $readOnlyMerged) `
+        -and (Test-SameStringSet -A $enabled -B $DefaultCodeTools) `
+        -and (Test-SameStringSet -A $eager -B $DefaultCodeEagerTools)
+    if ($isDefaultAll) {
+        $coreArgs = @()
+    } elseif ($isDefaultCode) {
+        $coreArgs = @("--profile", "code")
+    } else {
+        $coreArgs = @("--profile", $profile, "--tools", ($enabled -join ","), "--eager-tools", $eagerValue)
+    }
     if (-not $hotOptOut -and ($extras -cnotcontains "--hot-reload-worker")) {
         $coreArgs += "--hot-reload"
     }
@@ -820,6 +867,12 @@ function Retire-ShellBinary {
 $ExplicitShellTools = $PSBoundParameters.ContainsKey("ShellTools")
 $ExplicitShellEager = $PSBoundParameters.ContainsKey("ShellEagerTools")
 $ExplicitShellBash = $PSBoundParameters.ContainsKey("ShellBashPath")
+$ExplicitScrubEnv = $PSBoundParameters.ContainsKey("ScrubEnv")
+$ExplicitPreserveEnv = $PSBoundParameters.ContainsKey("PreserveEnv")
+$PreserveEnvList = Split-UniqueCsv -Csv $PreserveEnv
+if ($SkipShell -and ($ExplicitScrubEnv -or $ExplicitPreserveEnv)) {
+    throw "-ScrubEnv and -PreserveEnv apply to agyrs-shell and cannot be combined with -SkipShell."
+}
 $DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
 $template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
 $existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
@@ -827,7 +880,7 @@ $existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
 }
 $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
 $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
-$templateDefaults = Read-ToolSelection $template.mcpServers.agyrs @() @($template.mcpServers.agyrs.tools.PSObject.Properties.Name)
+$templateDefaults = Read-ToolSelection $template.mcpServers.agyrs ($DefaultCodeTools + $ValidShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
 $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
 $HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
 
